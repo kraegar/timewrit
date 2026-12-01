@@ -1,6 +1,5 @@
 from django.urls import path
 from . import views, admin_views
-from django.shortcuts import render
 
 urlpatterns = [
     path('', views.index, name='index'),
@@ -14,7 +13,6 @@ urlpatterns = [
     path('admin/import-gedcom/', admin_views.gedcom_import_view, name='import_gedcom'),
     path('admin/cloning-guide/', admin_views.cloning_guide, name='cloning_guide'),
     path('admin/research-board/', admin_views.research_board_view, name='research_board'),
-    path('test-vis/', lambda request: render(request, 'timeline/test_vis.html')),
     path('api/history/<str:model_name>/<int:obj_id>/', views.get_history, name='get_history'),
     path('api/network-graph/', views.network_graph_api, name='network_graph_api'),
     path('api/export-json/', views.export_json, name='export_json'),

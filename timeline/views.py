@@ -16,7 +16,7 @@ from datetime import datetime
 from django.views.decorators.cache import cache_page
 from django.views.decorators.vary import vary_on_cookie
 from collections import defaultdict
-from django.contrib.auth.decorators import user_passes_test
+from django.contrib.auth.decorators import login_required, user_passes_test
 from django.utils.html import strip_tags
 
 
@@ -203,9 +203,9 @@ def _get_filtered_events(request):
     show_births_deaths = request.GET.get('show_births_deaths')
     if show_births_deaths != 'false':
         # Get people who appear in the events of the selected timelines
-        people_in_scope = Person.objects.filter(events__timelines__id__in=all_timeline_ids).distinct()
+        people_in_scope = people_qs.filter(events__timelines__id__in=all_timeline_ids).distinct()
         
-        auto_events = TimelineEvent.objects.filter(
+        auto_events = events_qs.filter(
             is_auto_generated=True,
             people__in=people_in_scope
         ).distinct()
@@ -315,8 +315,12 @@ def events_json(request):
         relationship_cache['to'][r.to_person_id].append(r)
 
     # Bulk-fetch StoryEvents upfront to avoid an N+1 query (one DB hit per event).
+    is_public = not request.user.is_authenticated
     story_events_by_event = defaultdict(list)
-    for se in StoryEvent.objects.filter(event__in=events).select_related('story'):
+    se_qs = StoryEvent.objects.filter(event__in=events).select_related('story')
+    if is_public:
+        se_qs = se_qs.exclude(story__is_private=True)
+    for se in se_qs:
         story_events_by_event[se.event_id].append(se)
 
     for event in events:
@@ -369,7 +373,10 @@ def events_json(request):
 
     if additional_ids:
         # Bulk load and serialize these additional people (relatives without direct events).
-        for extra_p in Person.objects.filter(id__in=additional_ids):
+        extra_people_qs = Person.objects.filter(id__in=additional_ids)
+        if is_public:
+            extra_people_qs = extra_people_qs.exclude(is_private=True)
+        for extra_p in extra_people_qs:
             if extra_p.id not in all_people:
                 all_people[extra_p.id] = serialize_person(
                     extra_p, sources_cache,
@@ -387,6 +394,8 @@ def events_json(request):
     # Base Scope Querset (Everything in the selected timelines)
     if expanded_timeline_ids:
         events_in_scope = TimelineEvent.objects.filter(timelines__id__in=expanded_timeline_ids)
+        if is_public:
+            events_in_scope = events_in_scope.exclude(is_private=True)
     else:
         events_in_scope = TimelineEvent.objects.none()
     
@@ -394,6 +403,9 @@ def events_json(request):
     available_locations = Location.objects.filter(
         Q(events__in=events_in_scope) | Q(events_ending_here__in=events_in_scope)
     ).distinct().order_by('name')
+    if is_public:
+        available_people = available_people.exclude(is_private=True)
+        available_locations = available_locations.exclude(is_private=True)
     available_tags = Tag.objects.filter(
         Q(tagged_events__in=events_in_scope) |
         Q(locations__events__in=events_in_scope) |
@@ -508,6 +520,8 @@ def export_markdown(request):
                 md_content += f"**👥 Involved:** {people_list}\n\n"
 
             stories = Story.objects.filter(storyevent__event=event)
+            if not request.user.is_authenticated:
+                stories = stories.exclude(is_private=True)
             if stories.exists():
                 stories_list = ", ".join([s.title for s in stories])
                 md_content += f"**📖 Stories:** {stories_list}\n\n"
@@ -522,6 +536,8 @@ def export_markdown(request):
 
         # People Appendix
         all_people = Person.objects.filter(events__in=events).distinct().order_by('name')
+        if not request.user.is_authenticated:
+            all_people = all_people.exclude(is_private=True)
         if all_people.exists():
             md_content += "# 👥 People Appendix\n\n"
             for person in all_people:
@@ -579,6 +595,8 @@ def export_markdown(request):
         all_death_locations = Location.objects.filter(deaths__in=all_people).distinct()
         
         all_locations = (all_event_locations | all_end_locations | all_birth_locations | all_death_locations).distinct().order_by('name')
+        if not request.user.is_authenticated:
+            all_locations = all_locations.exclude(is_private=True)
 
         if all_locations.exists():
             md_content += "# 📍 Locations Appendix\n\n"
@@ -604,6 +622,8 @@ def export_markdown(request):
 
         # Stories Appendix
         all_stories = Story.objects.filter(storyevent__event__in=events).distinct().order_by('title')
+        if not request.user.is_authenticated:
+            all_stories = all_stories.exclude(is_private=True)
         if all_stories.exists():
             md_content += "# 📖 Stories Appendix\n\n"
             for story in all_stories:
@@ -663,7 +683,11 @@ def sources_library(request):
             self.usages = []
             self.total_usages = 0
 
-    sources = list(Source.objects.all().order_by('title'))
+    is_public = not request.user.is_authenticated
+    sources_qs = Source.objects.all().order_by('title')
+    if is_public:
+        sources_qs = sources_qs.exclude(is_private=True)
+    sources = list(sources_qs)
     source_stats = {s.id: SourceStat(s) for s in sources}
     
     # Timeline Events
@@ -673,6 +697,8 @@ def sources_library(request):
         models.Q(location_source__isnull=False) |
         models.Q(description_sources__isnull=False)
     ).distinct()
+    if is_public:
+        events = events.exclude(is_private=True)
     
     for event in events:
         used_sources = set()
@@ -695,6 +721,8 @@ def sources_library(request):
         models.Q(death_location_source__isnull=False) |
         models.Q(description_sources__isnull=False)
     ).distinct()
+    if is_public:
+        people = people.exclude(is_private=True)
     
     for person in people:
         used_sources = set()
@@ -717,6 +745,8 @@ def sources_library(request):
         models.Q(ceased_date_source__isnull=False) |
         models.Q(description_sources__isnull=False)
     ).distinct()
+    if is_public:
+        locations = locations.exclude(is_private=True)
     
     for loc in locations:
         used_sources = set()
@@ -749,6 +779,12 @@ def get_history(request, model_name, obj_id):
         return JsonResponse({'error': 'Invalid model'}, status=400)
     
     obj = get_object_or_404(ModelClass, pk=obj_id)
+    if getattr(obj, 'is_private', False) and not request.user.is_authenticated:
+        return JsonResponse({'error': 'Private entity'}, status=403)
+
+    include_private_fields = request.user.is_authenticated and request.user.is_staff
+    private_history_fields = {'researcher_notes', 'needs_research'}
+
     history_records = obj.history.all()
     
     history_data = []
@@ -761,6 +797,8 @@ def get_history(request, model_name, obj_id):
         if previous_record:
             diff = record.diff_against(previous_record)
             for change in diff.changes:
+                if not include_private_fields and change.field in private_history_fields:
+                    continue
                 changes.append({
                     'field': change.field,
                     'old': str(change.old),
@@ -837,8 +875,12 @@ def network_graph_api(request):
             story_ids.add(se.story_id)
             edges.append({'from': events_node_id, 'to': f'story_{se.story_id}', 'label': 'part of story'})
 
+    is_public = not request.user.is_authenticated
+
     # 2. People
     people = Person.objects.filter(pk__in=person_ids).prefetch_related('description_sources', 'relationships_from__to_person')
+    if is_public:
+        people = people.exclude(is_private=True)
     for p in people:
         person_node_id = f'person_{p.pk}'
         nodes.append({
@@ -868,6 +910,8 @@ def network_graph_api(request):
 
     # 3. Locations
     locations = Location.objects.filter(pk__in=location_ids).select_related('parent').prefetch_related('description_sources')
+    if is_public:
+        locations = locations.exclude(is_private=True)
     for loc in locations:
         loc_node_id = f'location_{loc.pk}'
         nodes.append({
@@ -890,6 +934,8 @@ def network_graph_api(request):
 
     # 4. Stories
     stories = Story.objects.filter(pk__in=story_ids).prefetch_related('tags')
+    if is_public:
+        stories = stories.exclude(is_private=True)
     for s in stories:
         story_node_id = f'story_{s.pk}'
         nodes.append({
@@ -905,8 +951,10 @@ def network_graph_api(request):
             # Optional: link stories to tags if we want to show that in the graph
             pass
 
-    # 4. Sources
+    # 5. Sources
     sources = Source.objects.filter(pk__in=source_ids).select_related('parent')
+    if is_public:
+        sources = sources.exclude(is_private=True)
     for src in sources:
         src_node_id = f'source_{src.pk}'
         nodes.append({
@@ -922,11 +970,14 @@ def network_graph_api(request):
             if src.parent.pk in source_ids:
                 edges.append({'from': src_node_id, 'to': f'source_{src.parent.pk}', 'label': 'contained in'})
 
+    valid_node_ids = {n['id'] for n in nodes}
+    edges = [e for e in edges if e['from'] in valid_node_ids and e['to'] in valid_node_ids]
+
     return JsonResponse({'nodes': nodes, 'edges': edges})
 
 import json
 
-@user_passes_test(lambda u: u.is_staff)
+@user_passes_test(lambda u: u.is_superuser)
 def backup_all_json(request):
     """
     Exports a high-fidelity 'Deep Archive' including ALL objects in the database.
@@ -994,9 +1045,7 @@ def backup_all_json(request):
     }
     
     response = HttpResponse(json.dumps(export_payload, indent=2), content_type='application/json')
-    
-    response = HttpResponse(json.dumps(export_payload, indent=2), content_type='application/json')
-    response['Content-Disposition'] = f'attachment; filename="timewrit_full_backup_{datetime.now().strftime("%Y%md_%H%M")}.json"'
+    response['Content-Disposition'] = f'attachment; filename="timewrit_full_backup_{datetime.now().strftime("%Y%m%d_%H%M")}.json"'
     return response
 
 def export_json(request):
@@ -1039,6 +1088,7 @@ def export_json(request):
     response['Content-Disposition'] = 'attachment; filename="timeline_portable.json"'
     return response
 
+@login_required
 def export_gedcom(request):
     """
     Exports the People and their Relationships into a basic GEDCOM format.
@@ -1050,7 +1100,8 @@ def export_gedcom(request):
     timeline_ids = request.GET.getlist('timeline')
     people_qs = Person.objects.filter(owner=request.user)
     if timeline_ids:
-        people_qs = people_qs.filter(events__timelines__id__in=timeline_ids).distinct()
+        expanded_tl_ids = _get_expanded_timelines(timeline_ids)
+        people_qs = people_qs.filter(events__timelines__id__in=expanded_tl_ids).distinct()
     
     # Internal maps for building FAM records
     # family_id -> {husb: id, wife: id, children: [ids]}
@@ -1085,11 +1136,13 @@ def export_gedcom(request):
     for rel in all_rels.filter(relationship_type='spouse'):
         get_couple_fam(rel.from_person_id, rel.to_person_id)
         
-    # 2. Process Parent relationships
+    # 2. Process Parent & Child relationships (handle both storage directions)
     # Group children by parents
     child_to_parents = defaultdict(set)
     for rel in all_rels.filter(relationship_type='parent'):
         child_to_parents[rel.to_person_id].add(rel.from_person_id)
+    for rel in all_rels.filter(relationship_type='child'):
+        child_to_parents[rel.from_person_id].add(rel.to_person_id)
         
     for c_id, parents in child_to_parents.items():
         parents = list(parents)
@@ -1164,6 +1217,9 @@ def export_gedcom(request):
     response['Content-Disposition'] = 'attachment; filename="family_tree.ged"'
     return response
 
+ALLOWED_COMMENT_MODELS = {'timelineevent', 'person', 'location', 'story'}
+
+
 @ratelimit(key='ip', rate='5/h', method='POST', block=True)
 def submit_comment(request):
     if request.method != 'POST':
@@ -1174,7 +1230,7 @@ def submit_comment(request):
     if website:  # Bots usually fill this out
         return JsonResponse({'status': 'success'}, status=200)
 
-    entity_type = request.POST.get('entity_type')
+    entity_type = (request.POST.get('entity_type') or '').strip().lower()
     entity_id = request.POST.get('entity_id')
     author_name = request.POST.get('author_name')
     if author_name:
@@ -1187,9 +1243,15 @@ def submit_comment(request):
     if not all([entity_type, entity_id, author_name, body]):
         return JsonResponse({'error': 'Missing required fields'}, status=400)
 
+    if entity_type not in ALLOWED_COMMENT_MODELS:
+        return JsonResponse({'error': 'Invalid entity type'}, status=400)
+
     try:
-        content_type = ContentType.objects.get(model=entity_type.lower())
+        content_type = ContentType.objects.get(app_label='timeline', model=entity_type)
         obj = content_type.get_object_for_this_type(pk=entity_id)
+
+        if getattr(obj, 'is_private', False) and not request.user.is_authenticated:
+            return JsonResponse({'error': 'Cannot comment on private entity'}, status=403)
 
         PublicComment.objects.create(
             content_type=content_type,
@@ -1204,7 +1266,7 @@ def submit_comment(request):
 
     except (ContentType.DoesNotExist, ValueError, TypeError):
         return JsonResponse({'error': 'Invalid entity'}, status=400)
-    except Exception as e:
+    except Exception:
         return JsonResponse({'error': 'Entity not found'}, status=404)
 
 
@@ -1272,6 +1334,19 @@ class PDFReport(FPDF):
         for char, repl in mapping.items():
             text = text.replace(char, repl)
         return text.encode('latin-1', 'replace').decode('latin-1')
+
+def _load_image_stream(image_field):
+    """
+    Loads an ImageField into an in-memory BytesIO stream so fpdf2 works
+    consistently with both local FileSystemStorage and GoogleCloudStorage.
+    """
+    if not image_field:
+        return None
+    with image_field.open('rb') as f:
+        buf = io.BytesIO(f.read())
+    buf.seek(0)
+    return buf
+
 
 def export_pdf(request):
     """
@@ -1369,20 +1444,22 @@ def export_pdf(request):
                 # Place Image at the TOP of the block (aligned with title)
                 if has_image:
                     try:
-                        current_y = pdf.get_y()
-                        current_page = pdf.page_no()
-                        
-                        # Go back to start page and pos to place image
-                        if current_page == start_page:
-                             pdf.image(event.image.path, x=pdf.w - 44, y=start_y, w=34)
-                             # Ensure next content starts after the image OR the text, whichever is lower
-                             # Add 5mm buffer
-                             pdf.set_y(max(current_y, start_y + 34) + 5)
-                        else:
-                             # Page break happened; placing image at start_y might overlap old page content.
-                             pdf.image(event.image.path, w=34)
+                        img_stream = _load_image_stream(event.image)
+                        if img_stream:
+                            current_y = pdf.get_y()
+                            current_page = pdf.page_no()
+                            
+                            # Go back to start page and pos to place image
+                            if current_page == start_page:
+                                pdf.image(img_stream, x=pdf.w - 44, y=start_y, w=34)
+                                # Ensure next content starts after the image OR the text, whichever is lower
+                                # Add 5mm buffer
+                                pdf.set_y(max(current_y, start_y + 34) + 5)
+                            else:
+                                # Page break happened; placing image at start_y might overlap old page content.
+                                pdf.image(img_stream, w=34)
                     except Exception:
-                         pass
+                        pass
                     
                     # Reset margin explicitly
                     pdf.set_right_margin(base_right_margin)
@@ -1391,6 +1468,8 @@ def export_pdf(request):
 
     if 'people' in show_sections:
         all_people = Person.objects.filter(events__in=events).distinct().order_by('name')
+        if not request.user.is_authenticated:
+            all_people = all_people.exclude(is_private=True)
         if all_people.exists():
             pdf.add_page()
             pdf.chapter_title('People Appendix')
@@ -1462,14 +1541,16 @@ def export_pdf(request):
                 # Place Image at the TOP
                 if has_image:
                     try:
-                        current_y = pdf.get_y()
-                        current_page = pdf.page_no()
-                        if current_page == start_page:
-                            pdf.image(person.image.path, x=pdf.w - 44, y=start_y, w=34)
-                            # Ensure next block starts after photo + padding
-                            pdf.set_y(max(current_y, start_y + 34) + 5)
-                        else:
-                            pdf.image(person.image.path, x=pdf.w - 44, w=34)
+                        img_stream = _load_image_stream(person.image)
+                        if img_stream:
+                            current_y = pdf.get_y()
+                            current_page = pdf.page_no()
+                            if current_page == start_page:
+                                pdf.image(img_stream, x=pdf.w - 44, y=start_y, w=34)
+                                # Ensure next block starts after photo + padding
+                                pdf.set_y(max(current_y, start_y + 34) + 5)
+                            else:
+                                pdf.image(img_stream, x=pdf.w - 44, w=34)
                     except Exception:
                         pass
                     pdf.set_right_margin(base_right_margin)
@@ -1482,6 +1563,10 @@ def export_pdf(request):
         all_birth_locations = Location.objects.filter(births__in=all_people).distinct()
         all_death_locations = Location.objects.filter(deaths__in=all_people).distinct()
         all_locations = (all_event_locations | all_end_locations | all_birth_locations | all_death_locations).distinct().order_by('name')
+        if not request.user.is_authenticated:
+            all_locations = all_locations.exclude(is_private=True)
+        if not request.user.is_authenticated:
+            all_locations = all_locations.exclude(is_private=True)
 
         if all_locations.exists():
             pdf.add_page()
@@ -1510,6 +1595,8 @@ def export_pdf(request):
 
     if 'stories' in show_sections:
         all_stories = Story.objects.filter(storyevent__event__in=events).distinct().order_by('title')
+        if not request.user.is_authenticated:
+            all_stories = all_stories.exclude(is_private=True)
         if all_stories.exists():
             pdf.add_page()
             pdf.chapter_title('Stories Appendix')
@@ -1644,7 +1731,10 @@ def global_search_json(request):
     # 4. Sources - Deduplicate by Title
     sources_qs = Source.objects.filter(
         Q(title__icontains=query) | Q(author__icontains=query)
-    ).distinct().order_by('title')
+    )
+    if is_public:
+        sources_qs = sources_qs.exclude(is_private=True)
+    sources_qs = sources_qs.distinct().order_by('title')
     seen_sources = set()
     for s in sources_qs:
         key = s.title.strip().lower()
@@ -1668,16 +1758,17 @@ def global_search_json(request):
             seen_stories.add(key)
             if len(results['stories']) >= 10: break
 
-    # 6. Attachments - Deduplicate by Title
-    attachments_qs = Attachment.objects.filter(
-        Q(title__icontains=query) | Q(description__icontains=query)
-    ).distinct().order_by('title')
-    seen_attachments = set()
-    for a in attachments_qs:
-        key = a.title.strip().lower()
-        if key not in seen_attachments:
-            results['attachments'].append({'id': a.id, 'title': a.title, 'type': a.file_type})
-            seen_attachments.add(key)
-            if len(results['attachments']) >= 10: break
+    # 6. Attachments - Deduplicate by Title (restricted to authenticated users since Attachment has no is_private flag)
+    if not is_public:
+        attachments_qs = Attachment.objects.filter(
+            Q(title__icontains=query) | Q(description__icontains=query)
+        ).distinct().order_by('title')
+        seen_attachments = set()
+        for a in attachments_qs:
+            key = a.title.strip().lower()
+            if key not in seen_attachments:
+                results['attachments'].append({'id': a.id, 'title': a.title, 'type': a.file_type})
+                seen_attachments.add(key)
+                if len(results['attachments']) >= 10: break
 
     return JsonResponse({'results': results})

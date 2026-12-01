@@ -19,7 +19,10 @@ def gedcom_import_view(request):
         timeline_id = request.POST.get('timeline_id')
         target_timeline = None
         if timeline_id:
-            target_timeline = get_object_or_404(Timeline, pk=timeline_id)
+            if request.user.is_superuser:
+                target_timeline = get_object_or_404(Timeline, pk=timeline_id)
+            else:
+                target_timeline = get_object_or_404(Timeline, pk=timeline_id, owner=request.user)
 
         # Save to a temporary file for GedcomReader
         import tempfile

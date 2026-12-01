@@ -60,7 +60,7 @@ class GedcomImporter:
             if line_s and line_s[0].isdigit():
                 tmp.write(line + '\n')
             elif line_s:
-                print(f"DEBUG: Skipping malformed GEDCOM line: {repr(line_s)}")
+                logger.debug("Skipping malformed GEDCOM line: %r", line_s)
         tmp.close()
         return tmp.name
 
@@ -88,35 +88,46 @@ class GedcomImporter:
         return str(val) if val is not None else ""
 
     def _parse_date(self, date_str):
-        """Minimal date parser for GEDCOM format."""
+        """Parses GEDCOM dates (DD MON YYYY, MON YYYY, or YYYY) with precision & granularity."""
         if not date_str:
             return None, 'exact', 'day'
-        
-        # ged4py might have better date support, but for now we do simple string cleaning
-        # and attempt to parse years at least.
-        precision = 'exact'
-        if 'ABT' in date_str or 'CIRCA' in date_str:
-            precision = 'circa'
-            date_str = date_str.replace('ABT', '').replace('CIRCA', '').strip()
-        elif 'BEF' in date_str:
-            precision = 'before'
-            date_str = date_str.replace('BEF', '').strip()
-        elif 'AFT' in date_str:
-            precision = 'after'
-            date_str = date_str.replace('AFT', '').strip()
 
-        # Try to extract a year
-        try:
-            # Very naive: look for 4 digits
-            import re
-            match = re.search(r'\d{4}', date_str)
-            if match:
-                year = int(match.group())
-                # For safety in our models which use DateField, we pick Jan 1st if only year is found
-                return f"{year}-01-01", precision, 'year'
-        except:
-            pass
-        
+        import re
+        cleaned = str(date_str).strip().upper()
+        precision = 'exact'
+        for prefix, prec in (('ABT', 'circa'), ('CIRCA', 'circa'), ('EST', 'circa'), ('BEF', 'before'), ('AFT', 'after')):
+            if re.search(rf'\b{prefix}\b', cleaned):
+                precision = prec
+                cleaned = re.sub(rf'\b{prefix}\b\.?', '', cleaned).strip()
+                break
+
+        months = {
+            'JAN': 1, 'FEB': 2, 'MAR': 3, 'APR': 4, 'MAY': 5, 'JUN': 6,
+            'JUL': 7, 'AUG': 8, 'SEP': 9, 'OCT': 10, 'NOV': 11, 'DEC': 12,
+        }
+
+        # 1. Full date: DD MON YYYY (e.g., "19 MAR 1848")
+        m_full = re.search(r'\b(\d{1,2})\s+([A-Z]{3})\s+(\d{4})\b', cleaned)
+        if m_full and m_full.group(2) in months:
+            day, mon, year = int(m_full.group(1)), months[m_full.group(2)], int(m_full.group(3))
+            try:
+                parsed = datetime(year, mon, day).date()
+                return parsed.isoformat(), precision, 'day'
+            except ValueError:
+                pass
+
+        # 2. Month + Year: MON YYYY (e.g., "MAR 1848")
+        m_mon = re.search(r'\b([A-Z]{3})\s+(\d{4})\b', cleaned)
+        if m_mon and m_mon.group(1) in months:
+            mon, year = months[m_mon.group(1)], int(m_mon.group(2))
+            return f"{year:04d}-{mon:02d}-01", precision, 'month'
+
+        # 3. Year only: YYYY
+        m_year = re.search(r'\b(\d{4})\b', cleaned)
+        if m_year:
+            year = int(m_year.group(1))
+            return f"{year:04d}-01-01", precision, 'year'
+
         return None, precision, 'day'
 
     def import_all(self):

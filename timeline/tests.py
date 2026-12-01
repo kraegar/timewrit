@@ -87,3 +87,247 @@ class ImportTest(TestCase):
         self.assertEqual(event.people.first().name, "Wyatt Earp")
         self.assertEqual(event.timelines.count(), 1)
         self.assertEqual(event.timelines.first().name, "Wild West")
+
+
+class SecurityPrivacyAndRegressionTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        from django.contrib.auth import get_user_model
+        User = get_user_model()
+        self.staff_user = User.objects.create_user(
+            username='staff1', email='staff1@example.com', password='pw', is_staff=True
+        )
+        self.other_user = User.objects.create_user(
+            username='staff2', email='staff2@example.com', password='pw', is_staff=True
+        )
+        self.super_user = User.objects.create_superuser(
+            username='admin1', email='admin1@example.com', password='pw'
+        )
+        self.client = Client()
+
+    def test_private_person_auto_events_inherit_privacy_and_no_bogus_1900_date(self):
+        loc = Location.objects.create(name="Secret Town", is_private=True, owner=self.staff_user)
+        # Only location, no birth_date -> should NOT create a bogus 1900-01-01 event
+        p_no_date = Person.objects.create(name="No Date Person", birth_location=loc, owner=self.staff_user)
+        self.assertFalse(TimelineEvent.objects.filter(people=p_no_date, is_auto_generated=True).exists())
+
+        # Private person with birth_date -> auto birth event MUST be is_private=True
+        p_priv = Person.objects.create(
+            name="Private Person", birth_date=date(1850, 5, 1), is_private=True, owner=self.staff_user
+        )
+        birth_ev = TimelineEvent.objects.get(people=p_priv, is_auto_generated=True)
+        self.assertTrue(birth_ev.is_private)
+
+    def test_get_history_blocks_private_and_redacts_researcher_notes(self):
+        priv_ev = TimelineEvent.objects.create(
+            title="Classified Event",
+            description="Secret",
+            start_date=date(1900, 1, 1),
+            is_private=True,
+            owner=self.staff_user,
+        )
+        resp = self.client.get(reverse('get_history', args=['TimelineEvent', priv_ev.id]))
+        self.assertEqual(resp.status_code, 403)
+
+        pub_ev = TimelineEvent.objects.create(
+            title="Public Event",
+            description="Initial",
+            start_date=date(1900, 1, 1),
+            is_private=False,
+            researcher_notes="Secret note 1",
+            owner=self.staff_user,
+        )
+        pub_ev.researcher_notes = "Secret note 2"
+        pub_ev.save()
+
+        resp = self.client.get(reverse('get_history', args=['TimelineEvent', pub_ev.id]))
+        self.assertEqual(resp.status_code, 200)
+        all_fields = [c['field'] for entry in resp.json()['history'] for c in entry['changes']]
+        self.assertNotIn('researcher_notes', all_fields)
+
+    def test_privacy_across_search_sources_graph_and_events(self):
+        from .models import Source, Story, StoryEvent, PersonRelationship
+
+        tl = Timeline.objects.create(name="Public TL", owner=self.staff_user)
+        pub_src = Source.objects.create(title="Public Book", is_private=False, owner=self.staff_user)
+        priv_src = Source.objects.create(title="Private Diary", is_private=True, owner=self.staff_user)
+        pub_person = Person.objects.create(name="Public Hero", is_private=False, owner=self.staff_user)
+        priv_relative = Person.objects.create(name="Hidden Relative", is_private=True, owner=self.staff_user)
+        PersonRelationship.objects.create(from_person=pub_person, to_person=priv_relative, relationship_type='spouse')
+        priv_story = Story.objects.create(title="Secret Story", is_private=True, owner=self.staff_user)
+
+        ev = TimelineEvent.objects.create(
+            title="Public Event",
+            description="Details",
+            start_date=date(1880, 1, 1),
+            start_date_source=priv_src,
+            is_private=False,
+            owner=self.staff_user,
+        )
+        ev.timelines.add(tl)
+        ev.people.add(pub_person)
+        StoryEvent.objects.create(story=priv_story, event=ev, sequence=1)
+
+        # global_search_json should hide Private Diary
+        resp = self.client.get(reverse('global_search_json') + '?q=Diary')
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()['results']['sources'], [])
+
+        # sources_library should hide Private Diary
+        resp = self.client.get(reverse('sources_library'))
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, "Public Book")
+        self.assertNotContains(resp, "Private Diary")
+
+        # events_json should hide Hidden Relative and Secret Story
+        resp = self.client.get(reverse('events_json') + f'?timeline={tl.id}')
+        self.assertEqual(resp.status_code, 200)
+        payload = resp.json()
+        person_names = [p['name'] for p in payload['entities']['people']]
+        story_titles = [s['title'] for s in payload['entities']['stories']]
+        self.assertIn("Public Hero", person_names)
+        self.assertNotIn("Hidden Relative", person_names)
+        self.assertNotIn("Secret Story", story_titles)
+
+        # network_graph_api should hide Private Diary and Secret Story
+        resp = self.client.get(reverse('network_graph_api') + f'?timeline={tl.id}')
+        self.assertEqual(resp.status_code, 200)
+        node_labels = [n['label'] for n in resp.json()['nodes']]
+        self.assertNotIn("Private Diary", node_labels)
+        self.assertNotIn("Secret Story", node_labels)
+
+    def test_submit_comment_allowlist_and_private_guard(self):
+        # Disallowed model ('user') must be rejected
+        resp = self.client.post(reverse('submit_comment'), {
+            'entity_type': 'user',
+            'entity_id': self.staff_user.id,
+            'author_name': 'Tester',
+            'body': 'Attempt on User model',
+        })
+        self.assertEqual(resp.status_code, 400)
+
+        # Private event must be rejected for anonymous users
+        priv_ev = TimelineEvent.objects.create(
+            title="Private", description="Secret", start_date=date(1900, 1, 1), is_private=True, owner=self.staff_user
+        )
+        resp = self.client.post(reverse('submit_comment'), {
+            'entity_type': 'timelineevent',
+            'entity_id': priv_ev.id,
+            'author_name': 'Tester',
+            'body': 'Attempt on private event',
+        })
+        self.assertEqual(resp.status_code, 403)
+
+    def test_backup_all_json_requires_superuser(self):
+        self.client.login(username='staff1', password='pw')
+        resp = self.client.get(reverse('backup_json'))
+        self.assertEqual(resp.status_code, 302)  # Redirected (not superuser)
+
+        self.client.login(username='admin1', password='pw')
+        resp = self.client.get(reverse('backup_json'))
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn('timewrit_full_backup_', resp['Content-Disposition'])
+        self.assertNotIn('d_', resp['Content-Disposition'])
+
+    def test_export_gedcom_requires_login_and_handles_child_relationships(self):
+        from .models import PersonRelationship
+
+        # Anonymous user should be redirected to login (not 500)
+        resp = self.client.get(reverse('export_gedcom'))
+        self.assertEqual(resp.status_code, 302)
+
+        parent = Person.objects.create(name="Parent One", owner=self.staff_user)
+        child = Person.objects.create(name="Child One", owner=self.staff_user)
+        # Store using 'child' direction: child is child of parent
+        PersonRelationship.objects.create(from_person=child, to_person=parent, relationship_type='child')
+
+        self.client.login(username='staff1', password='pw')
+        resp = self.client.get(reverse('export_gedcom'))
+        self.assertEqual(resp.status_code, 200)
+        body = resp.content.decode('utf-8')
+        self.assertIn(f"1 CHIL @I{child.id}@", body)
+        self.assertIn(f"1 HUSB @I{parent.id}@", body)
+
+    def test_json_importer_disputed_facts_portable_v2_and_user_isolation(self):
+        import json
+        from django.contrib.contenttypes.models import ContentType
+        from .models import DisputedFact
+        from .importers.json_importer import JsonEventImporter
+
+        # Existing record owned by staff_user
+        Location.objects.create(name="Shared Name", description="Staff1 original", owner=self.staff_user)
+
+        # Deep archive imported by other_user must NOT overwrite staff_user's location
+        deep_payload = {
+            'version': '4.0',
+            'type': 'deep-archive',
+            'entities': {
+                'tags': [],
+                'sources': [],
+                'locations': [{'name': 'Shared Name', 'description': 'Staff2 copy'}],
+                'timelines': [{'name': 'T1'}],
+                'people': [],
+                'relationships': [],
+                'stories': [],
+                'events': [{
+                    'event_title': 'Battle of X',
+                    'title': 'Truncated tooltip...',
+                    'description': 'A battle happened.',
+                    'start_date': '1863-07-01',
+                    'timelines': ['T1'],
+                    'disputed_facts': {
+                        'start_date': [{'alternative_value': '1863-07-02', 'notes': 'Alternate diary'}]
+                    }
+                }],
+            }
+        }
+        importer = JsonEventImporter(user=self.other_user)
+        count, reports = importer.import_data(json.dumps(deep_payload).encode('utf-8'))
+        self.assertEqual(count, 1)
+        self.assertEqual(Location.objects.get(name="Shared Name", owner=self.staff_user).description, "Staff1 original")
+        self.assertEqual(Location.objects.get(name="Shared Name", owner=self.other_user).description, "Staff2 copy")
+
+        ev = TimelineEvent.objects.get(title='Battle of X', owner=self.other_user)
+        ct = ContentType.objects.get_for_model(TimelineEvent)
+        self.assertTrue(DisputedFact.objects.filter(
+            content_type=ct, object_id=ev.id, field_name='start_date', alternative_value='1863-07-02'
+        ).exists())
+
+        # Portable v2.0 JSON import
+        portable_payload = {
+            'version': '2.0',
+            'type': 'portable-export',
+            'events': [{
+                'event_title': 'Portable Event',
+                'description': 'From v2 export',
+                'start_date': '1905-03-15',
+                'timelines': ['Portable TL'],
+                'people': ['Portable Person'],
+            }],
+            'sources': [],
+        }
+        p_importer = JsonEventImporter(user=self.other_user)
+        p_count, _ = p_importer.import_data(json.dumps(portable_payload).encode('utf-8'))
+        self.assertEqual(p_count, 1)
+        self.assertTrue(TimelineEvent.objects.filter(title='Portable Event', owner=self.other_user).exists())
+
+    def test_gedcom_date_parser_granularity(self):
+        from .gedcom_import import GedcomImporter
+        dummy = object.__new__(GedcomImporter)
+        self.assertEqual(dummy._parse_date("19 MAR 1848"), ("1848-03-19", "exact", "day"))
+        self.assertEqual(dummy._parse_date("ABT MAR 1848"), ("1848-03-01", "circa", "month"))
+        self.assertEqual(dummy._parse_date("BEF 1850"), ("1850-01-01", "before", "year"))
+
+    def test_iap_middleware_rejects_spoofed_email_without_jwt(self):
+        import os
+        from unittest.mock import patch
+        from django.test import RequestFactory
+        from .middleware import IAPMiddleware
+
+        rf = RequestFactory()
+        req = rf.get('/', HTTP_X_GOOG_AUTHENTICATED_USER_EMAIL='accounts.google.com:admin1@example.com')
+        mw = IAPMiddleware(lambda r: None)
+
+        with patch.dict(os.environ, {'USE_IAP': 'True', 'IAP_AUDIENCE': '/projects/1/apps/test'}):
+            resp = mw(req)
+            self.assertEqual(resp.status_code, 403)

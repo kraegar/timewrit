@@ -291,9 +291,18 @@
             }
         }
 
+        // Sync initial theme toggle icon visibility on page load
+        if (document.documentElement.classList.contains('dark')) {
+            darkIcon.classList.add('hidden');
+            lightIcon.classList.remove('hidden');
+        } else {
+            darkIcon.classList.remove('hidden');
+            lightIcon.classList.add('hidden');
+        }
+
         themeToggleBtn.addEventListener('click', function() {
-            if (localStorage.theme === 'light') setTheme('dark');
-            else setTheme('light');
+            if (document.documentElement.classList.contains('dark')) setTheme('light');
+            else setTheme('dark');
         });
 
         document.getElementById('sidebar-theme-light').addEventListener('click', () => {

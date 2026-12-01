@@ -255,8 +255,8 @@ class Person(models.Model):
     def save(self, *args, **kwargs):
         super().save(*args, **kwargs)
         
-        # Handle Birth Event
-        if self.birth_date or self.birth_location:
+        # Handle Birth Event (only when birth_date is known; avoids bogus 1900-01-01 events)
+        if self.birth_date:
             birth_title = f"Birth of {self.name}"
             # Find by people link + auto-flag + title keywords to be robust to renames
             event = TimelineEvent.objects.filter(
@@ -269,7 +269,8 @@ class Person(models.Model):
                     title=birth_title,
                     is_auto_generated=True,
                     owner=self.owner,
-                    start_date=self.birth_date or '1900-01-01',
+                    is_private=self.is_private,
+                    start_date=self.birth_date,
                     description=f"Automatic event for the birth of {self.name}."
                 )
                 event.people.add(self)
@@ -277,7 +278,8 @@ class Person(models.Model):
             # Update fields
             event.title = birth_title
             event.owner = self.owner
-            event.start_date = self.birth_date or event.start_date
+            event.is_private = self.is_private
+            event.start_date = self.birth_date
             event.start_date_precision = self.birth_date_precision or 'exact'
             event.start_date_granularity = self.birth_date_granularity or 'day'
             event.start_date_source = self.birth_date_source
@@ -285,8 +287,8 @@ class Person(models.Model):
             event.location_source = self.birth_location_source
             event.save()
 
-        # Handle Death Event
-        if self.death_date or self.death_location:
+        # Handle Death Event (only when death_date is known)
+        if self.death_date:
             death_title = f"Death of {self.name}"
             # Find by people link + auto-flag + title keywords
             event = TimelineEvent.objects.filter(
@@ -299,7 +301,8 @@ class Person(models.Model):
                     title=death_title,
                     is_auto_generated=True,
                     owner=self.owner,
-                    start_date=self.death_date or '1900-01-01',
+                    is_private=self.is_private,
+                    start_date=self.death_date,
                     description=f"Automatic event for the death of {self.name}."
                 )
                 event.people.add(self)
@@ -307,7 +310,8 @@ class Person(models.Model):
             # Update fields
             event.title = death_title
             event.owner = self.owner
-            event.start_date = self.death_date or event.start_date
+            event.is_private = self.is_private
+            event.start_date = self.death_date
             event.start_date_precision = self.death_date_precision or 'exact'
             event.start_date_granularity = self.death_date_granularity or 'day'
             event.start_date_source = self.death_date_source

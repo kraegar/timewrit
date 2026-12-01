@@ -14,6 +14,7 @@ import os
 import sys
 from pathlib import Path
 from urllib.parse import quote_plus
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 import dj_database_url
 
@@ -82,11 +83,18 @@ pull_secrets_from_manager()
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-z9ko8q%m=x!=&q^93s#0x0*dktfwd@170*qtrwrj#ax9k5ze(+'
-
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = os.getenv('DEBUG', 'False').lower() == 'true'
+
+# SECURITY WARNING: keep the secret key used in production secret!
+SECRET_KEY = os.getenv('SECRET_KEY')
+if not SECRET_KEY:
+    if DEBUG or 'test' in sys.argv:
+        SECRET_KEY = 'django-insecure-local-dev-only-key'
+    else:
+        raise ImproperlyConfigured(
+            "SECRET_KEY environment variable must be set when DEBUG is False."
+        )
 
 # ALLOWED_HOSTS derived from Secret Manager / Environment
 ALLOWED_HOSTS = [host.strip() for host in os.getenv('ALLOWED_HOSTS', '').split(',') if host.strip()]
@@ -184,20 +192,26 @@ if USE_GOOGLE_OAUTH:
 USE_X_FORWARDED_HOST = True
 USE_X_FORWARDED_PORT = True
 
+TEMPLATE_CONTEXT_PROCESSORS = [
+    'django.template.context_processors.request',
+    'django.contrib.auth.context_processors.auth',
+    'django.contrib.messages.context_processors.messages',
+    'timeline.context_processors.auth_settings',
+]
+
+if USE_GOOGLE_OAUTH:
+    TEMPLATE_CONTEXT_PROCESSORS += [
+        'social_django.context_processors.backends',
+        'social_django.context_processors.login_redirect',
+    ]
+
 TEMPLATES = [
     {
         'BACKEND': 'django.template.backends.django.DjangoTemplates',
         'DIRS': [BASE_DIR / 'templates'],
         'APP_DIRS': True,
         'OPTIONS': {
-            'context_processors': [
-                'django.template.context_processors.request',
-                'django.contrib.auth.context_processors.auth',
-                'django.contrib.messages.context_processors.messages',
-                'social_django.context_processors.backends',
-                'social_django.context_processors.login_redirect',
-                'timeline.context_processors.auth_settings',
-            ],
+            'context_processors': TEMPLATE_CONTEXT_PROCESSORS,
         },
     },
 ]
@@ -304,13 +318,22 @@ STATIC_URL = 'static/'
 STATIC_ROOT = BASE_DIR / "staticfiles"
 STATICFILES_DIRS = [BASE_DIR / 'static']
 
-# Use WhiteNoise for serving compressed static files
+# Use WhiteNoise for serving compressed static files in production;
+# use plain StaticFilesStorage during local dev or `manage.py test` so
+# missing manifest entries don't break tests.
+IS_TESTING = 'test' in sys.argv
+STATICFILES_STORAGE_BACKEND = (
+    "django.contrib.staticfiles.storage.StaticFilesStorage"
+    if (DEBUG or IS_TESTING)
+    else "whitenoise.storage.CompressedManifestStaticFilesStorage"
+)
+
 STORAGES = {
     "default": {
         "BACKEND": "django.core.files.storage.FileSystemStorage",
     },
     "staticfiles": {
-        "BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage",
+        "BACKEND": STATICFILES_STORAGE_BACKEND,
     },
 }
 
@@ -320,8 +343,8 @@ MEDIA_ROOT = BASE_DIR / 'media'
 
 if os.getenv('USE_GCS', 'False') == 'True':
     from datetime import timedelta
-    GS_PROJECT_ID = os.getenv('GCP_PROJECT_ID', 'bg-helpers')
-    GS_BUCKET_NAME = os.getenv('GS_BUCKET_NAME', 'timewrit-assets-bg-helpers')
+    GS_PROJECT_ID = os.getenv('GCP_PROJECT_ID')
+    GS_BUCKET_NAME = os.getenv('GS_BUCKET_NAME')
 
     # On Cloud Run, generate_signed_url() needs explicit signing credentials.
     # We use the IAM credentials API to self-impersonate the running service account.
@@ -367,7 +390,7 @@ if os.getenv('USE_GCS', 'False') == 'True':
         },
         # Static assets (CSS/JS) stay on WhiteNoise — no GCS bucket needed
         "staticfiles": {
-            "BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage",
+            "BACKEND": STATICFILES_STORAGE_BACKEND,
         },
     }
 

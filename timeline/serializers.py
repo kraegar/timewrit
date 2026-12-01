@@ -31,8 +31,8 @@ def serialize_attachments(attachments_manager, include_private=False):
         {
             'id': attachment.id, 
             'title': attachment.title, 
-            'url': attachment.file.url if attachment.file else None, 
-            'relative_path': attachment.file.name if attachment.file and include_private else None,
+            'url': _safe_image_url(attachment.file), 
+            'relative_path': _safe_image_url(attachment.file, relative=True) if include_private else None,
             'type': attachment.file_type, 
             'description': attachment.description
         } for attachment in attachments_manager.all()
@@ -406,6 +406,7 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
         'status': event.status,
         'is_private': event.is_private,
         'is_auto_generated': event.is_auto_generated,
+        'is_stale': is_stale,
         'timelines': [tl.name for tl in event.timelines.all()],
         'people': [p.name for p in event.people.all()],
         'tags': serialize_tags(event.tags),
