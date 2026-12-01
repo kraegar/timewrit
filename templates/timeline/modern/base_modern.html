@@ -51,6 +51,15 @@
       <a href="/admin/" class="tw-nav-link" title="Manage Library">
         <i class="fa-solid fa-database"></i><span>Manage</span>
       </a>
+      {% if PENDING_COMMENTS_COUNT %}
+      <a href="/admin/timeline/publiccomment/?status__exact=pending"
+         class="tw-btn tw-btn-ghost"
+         style="padding:4px 8px;color:var(--rose);background:var(--rose-soft);border-color:rgba(225,29,72,.25);"
+         title="{{ PENDING_COMMENTS_COUNT }} pending public comment(s) awaiting moderation">
+        <i class="fa-solid fa-bell"></i>
+        <span style="font-size:11px;font-weight:700;">{{ PENDING_COMMENTS_COUNT }}</span>
+      </a>
+      {% endif %}
       <a href="{% url 'help_index' %}" class="tw-nav-link {% if 'help' in request.resolver_match.url_name %}active{% endif %}" title="Help Center">
         <i class="fa-solid fa-circle-question"></i><span>Help</span>
       </a>

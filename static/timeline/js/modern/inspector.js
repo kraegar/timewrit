@@ -41,11 +41,18 @@
 
     backdrop.classList.remove('hidden');
     drawer.classList.add('open');
+
+    if (editTarget && window.TW.app && window.TW.app.setOpenUrlParam) {
+      window.TW.app.setOpenUrlParam(`${editTarget.type}:${editTarget.id}`);
+    }
   }
 
   function closeDrawer() {
     document.getElementById('m-inspector')?.classList.remove('open');
     document.getElementById('m-inspector-backdrop')?.classList.add('hidden');
+    if (window.TW.app && window.TW.app.setOpenUrlParam) {
+      window.TW.app.setOpenUrlParam(null);
+    }
   }
 
   function openLightbox(src) {
@@ -193,9 +200,12 @@
       </div>` : '';
 
     const staleBanner = ev.is_stale ? `
-      <div style="background:var(--amber-soft);border:1px solid rgba(217,119,6,.3);border-radius:8px;padding:8px 12px;font-size:12px;">
-        <i class="fa-solid fa-clock-rotate-left" style="color:var(--amber);margin-right:6px;"></i>
-        <strong>Upstream Update Available:</strong> The original event this was cloned from has been updated.
+      <div style="background:var(--amber-soft);border:1px solid rgba(217,119,6,.3);border-radius:8px;padding:10px 12px;font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <div>
+          <i class="fa-solid fa-clock-rotate-left" style="color:var(--amber);margin-right:6px;"></i>
+          <strong>Upstream Update Available:</strong> The original event this was cloned from has changed.
+        </div>
+        ${window.TIMEWRIT_CONFIG.isStaff ? `<button type="button" class="tw-btn tw-btn-soft" data-open-clone-diff="${ev.id}" style="padding:4px 9px;font-size:11.5px;"><i class="fa-solid fa-code-compare"></i> View &amp; Sync</button>` : ''}
       </div>` : '';
 
     const bodyHtml = `
@@ -547,6 +557,80 @@
     }
   }
 
+  // -------------------------------------------------------------------------
+  // Clone Sync / Diff Modal
+  // -------------------------------------------------------------------------
+  async function openCloneDiffModal(eventId) {
+    const modal = document.getElementById('m-clone-diff-modal');
+    const body = document.getElementById('m-clone-diff-body');
+    const applyBtn = document.getElementById('m-clone-diff-apply');
+    if (!modal || !body || !applyBtn) return;
+
+    body.innerHTML = `<div style="text-align:center;padding:28px;color:var(--text-muted);"><i class="fa-solid fa-spinner fa-spin"></i> Comparing with upstream original...</div>`;
+    applyBtn.disabled = true;
+    modal.classList.remove('hidden');
+
+    try {
+      const resp = await fetch(`/api/events/${eventId}/clone-diff/`);
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Unable to load diff');
+
+      const { escapeHtml } = window.TW.utils;
+      const diffs = data.diffs || [];
+      if (!diffs.length) {
+        body.innerHTML = `<p style="text-align:center;color:var(--text-secondary);">All synced fields already match the upstream original (<strong>${escapeHtml(data.upstream_title)}</strong>). Click Sync to mark as up to date.</p>`;
+      } else {
+        body.innerHTML = `
+          <p style="margin:0 0 12px;font-size:12.5px;color:var(--text-secondary);">
+            Comparing against <strong>${escapeHtml(data.upstream_title)}</strong> (by ${escapeHtml(data.upstream_owner)}). Select the fields you want to pull into your copy:
+          </p>
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            ${diffs.map(d => `
+              <label class="tw-card" style="padding:12px;display:block;cursor:pointer;">
+                <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+                  <input type="checkbox" class="m-sync-field-cb" value="${escapeHtml(d.field)}" checked style="accent-color:var(--accent);">
+                  <strong style="font-size:13px;">${escapeHtml(d.label)}</strong>
+                </div>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;font-size:12px;">
+                  <div style="background:var(--rose-soft);padding:8px;border-radius:6px;">
+                    <div style="font-size:10px;font-weight:700;text-transform:uppercase;color:var(--rose);margin-bottom:4px;">Your Copy</div>
+                    <div style="white-space:pre-wrap;word-break:break-word;">${escapeHtml(d.local || '—')}</div>
+                  </div>
+                  <div style="background:var(--emerald-soft);padding:8px;border-radius:6px;">
+                    <div style="font-size:10px;font-weight:700;text-transform:uppercase;color:var(--emerald);margin-bottom:4px;">Upstream Original</div>
+                    <div style="white-space:pre-wrap;word-break:break-word;">${escapeHtml(d.upstream || '—')}</div>
+                  </div>
+                </div>
+              </label>`).join('')}
+          </div>`;
+      }
+
+      applyBtn.disabled = false;
+      applyBtn.onclick = async () => {
+        applyBtn.disabled = true;
+        const fields = Array.from(body.querySelectorAll('.m-sync-field-cb:checked')).map(c => c.value);
+        try {
+          const syncResp = await fetch(`/api/events/${eventId}/sync-clone/`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+            body: JSON.stringify({ fields }),
+          });
+          const syncData = await syncResp.json();
+          if (!syncResp.ok) throw new Error(syncData.error || 'Sync failed');
+          modal.classList.add('hidden');
+          if (window.TW.editor) window.TW.editor.showToast('Synced with upstream!');
+          if (window.TW.app) await window.TW.app.refresh();
+          openEvent(eventId);
+        } catch (err) {
+          if (window.TW.editor) window.TW.editor.showToast(err.message, true);
+          applyBtn.disabled = false;
+        }
+      };
+    } catch (err) {
+      body.innerHTML = `<p style="color:var(--rose);text-align:center;">${window.TW.utils.escapeHtml(err.message)}</p>`;
+    }
+  }
+
   // Event delegation inside Inspector Drawer
   document.addEventListener('DOMContentLoaded', () => {
     const body = document.getElementById('m-inspector-body');
@@ -560,6 +644,8 @@
         if (eBtn) { openEvent(Number(eBtn.dataset.openEvent)); return; }
         const lbImg = e.target.closest('[data-lightbox-src]');
         if (lbImg) { openLightbox(lbImg.dataset.lightboxSrc); return; }
+        const diffBtn = e.target.closest('[data-open-clone-diff]');
+        if (diffBtn) { openCloneDiffModal(Number(diffBtn.dataset.openCloneDiff)); return; }
         const hBtn = e.target.closest('[data-open-history]');
         if (hBtn) {
           const [model, id] = hBtn.dataset.openHistory.split(':');
