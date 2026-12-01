@@ -170,22 +170,22 @@ class ComprehensiveTestPlan(TestCase):
         cloned_event_v2 = TimelineEvent.objects.filter(owner=self.user1, timelines=cloned_tl_v2).first()
         self.assertTrue(StoryEvent.objects.filter(story=cloned_story, event=cloned_event_v2).exists())
         
-        # The test plan asks to modify original event and verify `is_stale`. 
+        # The test plan asks to modify original event and verify `is_stale`.
+        from django.core.cache import cache
+        cache.clear()
         user2_event.title = "User2 Event Modified"
         user2_event.save()
         
-        # We fetch the cloned event dict from events_json and verify it has is_stale
-        response = self.client.get(reverse('events_json') + f'?timeline={cloned_tl.id}')
+        # Fetch the cloned event dict from events_json and verify it has is_stale=True
+        response = self.client.get(reverse('events_json') + f'?timeline={cloned_tl_v2.id}')
         self.assertEqual(response.status_code, 200)
         events_data = response.json().get('events', [])
         found_stale = False
         for e in events_data:
-            if e['id'] == str(cloned_event.id):
+            if e['id'] == cloned_event_v2.id:
                 self.assertTrue(e.get('is_stale', False), "Event should be marked as stale")
                 found_stale = True
-                
-        # if found_stale fails, it might be the application hasn't implemented `is_stale` correctly yet or the test missed it.
-        # we will let the assertion verify it.
+        self.assertTrue(found_stale, "Cloned event should be found and marked stale")
     def test_privacy_toggle(self):
         # 1. Setup Data
         tl = Timeline.objects.create(name="Privacy Test Timeline", owner=self.user1)

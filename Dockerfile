@@ -1,9 +1,9 @@
 # Use a slim Python image for the build stage
-FROM python:3.10-slim as builder
+FROM python:3.12-slim AS builder
 
 # Prevents Python from writing .pyc files and ensures output is sent to logs
-ENV PYTHONDONTWRITEBYTECODE 1
-ENV PYTHONUNBUFFERED 1
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
 
 WORKDIR /app
 
@@ -22,7 +22,12 @@ RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
 RUN pip install --no-cache-dir --prefix=/install gunicorn
 
 # --- Final Production Image ---
-FROM python:3.10-slim
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+ENV PORT=8080
+ENV DEBUG=False
 
 WORKDIR /app
 
@@ -32,19 +37,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libjpeg62-turbo \
     && rm -rf /var/lib/apt/lists/*
 
+# Create non-root user
+RUN useradd --create-home --shell /bin/bash appuser
+
 # Copy the installed site-packages from the builder stage
 COPY --from=builder /install /usr/local
 
 # Copy the rest of the application code
-COPY . .
+COPY --chown=appuser:appuser . .
 
 # Collect static files for production
-RUN SECRET_KEY="collectstatic-dummy" DATABASE_URL="sqlite:///:memory:" python manage.py collectstatic --noinput
+RUN SECRET_KEY="collectstatic-dummy" DATABASE_URL="sqlite:///:memory:" python manage.py collectstatic --noinput \
+    && chown -R appuser:appuser /app/staticfiles
 
-# Expose the Cloud Run default port
-ENV PORT 8080
-ENV DEBUG False
+USER appuser
 
-# Start the application with Gunicorn
+# Start the application with Gunicorn, honoring Cloud Run's PORT env var
 # Using 2 workers to keep memory usage low on a shared-core instance
-CMD ["gunicorn", "--bind", ":8080", "--workers", "2", "--access-logfile", "-", "timeline_project.wsgi:application"]
+CMD ["sh", "-c", "exec gunicorn --bind :${PORT:-8080} --workers 2 --access-logfile - timeline_project.wsgi:application"]

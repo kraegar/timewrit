@@ -22,5 +22,9 @@ from django.conf.urls.static import static
 urlpatterns = [
     path('', include('timeline.urls')),
     path('admin/', admin.site.urls),
-    path('auth/', include('social_django.urls', namespace='social')),
-] + static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
+]
+
+if getattr(settings, 'USE_GOOGLE_OAUTH', False):
+    urlpatterns.append(path('auth/', include('social_django.urls', namespace='social')))
+
+urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)

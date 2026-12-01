@@ -6,6 +6,7 @@ from ..models import (
     Timeline, Source, PersonRelationship, LocationAlias, 
     Attachment, EventImage, DisputedFact, PublicComment, ResearchQuestion
 )
+from django.db import transaction
 from django.utils.dateparse import parse_date
 from django.contrib.contenttypes.models import ContentType
 
@@ -49,34 +50,34 @@ class JsonEventImporter:
         entities = parsed_data.get('entities', {})
         
         try:
-            # 1. Base Entities (No FK dependencies)
-            self._import_tags(entities.get('tags', []))
-            self._import_sources(entities.get('sources', []))
-            
-            # 2. Hierarchical Infrastructure (Parent links)
-            self._import_locations(entities.get('locations', []))
-            self._import_timelines(entities.get('timelines', []))
-            
-            # 3. People & Stories
-            self._import_people(entities.get('people', []))
-            self._import_stories(entities.get('stories', []))
-            
-            # 4. Connecting People (Relationships)
-            self._import_relationships(entities.get('relationships', []))
-            
-            # 5. Events (The Final Graph)
-            created_count, event_errors = self._import_events(entities.get('events', []))
-            errors.extend(event_errors)
+            with transaction.atomic():
+                # 1. Base Entities (No FK dependencies)
+                self._import_tags(entities.get('tags', []))
+                self._import_sources(entities.get('sources', []))
+                
+                # 2. Hierarchical Infrastructure (Parent links)
+                self._import_locations(entities.get('locations', []))
+                self._import_timelines(entities.get('timelines', []))
+                
+                # 3. People & Stories
+                self._import_people(entities.get('people', []))
+                self._import_stories(entities.get('stories', []))
+                
+                # 4. Connecting People (Relationships)
+                self._import_relationships(entities.get('relationships', []))
+                
+                # 5. Events (The Final Graph)
+                created_count, event_errors = self._import_events(entities.get('events', []))
+                errors.extend(event_errors)
 
-            # 6. Generic Relations (Disputed Facts, Research Questions, etc.)
-            self._import_generic_relations(entities)
-            
+                # 6. Generic Relations (Disputed Facts, Research Questions, etc.)
+                self._import_generic_relations(entities)
             
         except Exception as e:
             errors.append(f"Critical error during deep import: {str(e)}")
 
         summary = ", ".join([f"{count} {key.capitalize()}" for key, count in self.stats.items()])
-        return self.stats.get('events', 0), errors if errors else [f"Imported: {summary}"]
+        return created_count, errors if errors else [f"Imported: {summary}"]
 
     def _import_tags(self, tags: List[Dict]):
         for t in tags:
@@ -90,12 +91,20 @@ class JsonEventImporter:
             )
             self.stats['tags'] += 1
 
+    @staticmethod
+    def _safe_relative_image(data: Dict[str, Any]):
+        """Return only a relative storage path, never an http(s) signed URL."""
+        path = data.get('image_path')
+        if path and not str(path).startswith(('http://', 'https://')):
+            return path
+        return None
+
     def _import_sources(self, sources: List[Dict]):
         created = {}
         for s_data in sources:
             source, _ = Source.objects.update_or_create(
                 title=s_data['title'],
-                # Secondary selector: author or date if available to help disambiguate
+                owner=self.user,
                 defaults={
                     'author': s_data.get('author', ''),
                     'publication_date': s_data.get('publication_date'),
@@ -103,7 +112,6 @@ class JsonEventImporter:
                     'researcher_notes': s_data.get('researcher_notes', ''),
                     'needs_research': s_data.get('needs_research', False),
                     'is_private': s_data.get('is_private', False),
-                    'owner': self.user
                 }
             )
             created[s_data['title']] = source
@@ -135,10 +143,11 @@ class JsonEventImporter:
             loc, _ = Location.objects.update_or_create(
                 name=name,
                 parent=parent,
+                owner=self.user,
                 defaults={
                     'coordinates': loc_data.get('coordinates'),
                     'description': loc_data.get('description', ''),
-                    'image': loc_data.get('image_path') or loc_data.get('image'),
+                    'image': self._safe_relative_image(loc_data),
                     'link': loc_data.get('link'),
                     'established_date': parse_date(loc_data['established_date']) if loc_data.get('established_date') else None,
                     'established_date_precision': loc_data.get('established_date_precision', 'exact'),
@@ -150,7 +159,6 @@ class JsonEventImporter:
                     'researcher_notes': loc_data.get('researcher_notes', ''),
                     'needs_research': loc_data.get('needs_research', False),
                     'is_private': loc_data.get('is_private', False),
-                    'owner': self.user
                 }
             )
             self.stats['locations'] += 1
@@ -184,6 +192,7 @@ class JsonEventImporter:
             
             tl, _ = Timeline.objects.update_or_create(
                 name=name,
+                owner=self.user,
                 defaults={
                     'parent': parent_obj,
                     'description': tl_data.get('description', ''),
@@ -191,7 +200,6 @@ class JsonEventImporter:
                     'researcher_notes': tl_data.get('researcher_notes', ''),
                     'needs_research': tl_data.get('needs_research', False),
                     'is_private': tl_data.get('is_private', False),
-                    'owner': self.user
                 }
             )
             created[name] = tl
@@ -204,12 +212,13 @@ class JsonEventImporter:
             person, _ = Person.objects.update_or_create(
                 name=p['name'],
                 disambiguation=p.get('disambiguation'),
+                owner=self.user,
                 defaults={
                     'gender': p.get('gender', 'unknown'),
                     'gender_custom': p.get('gender_custom'),
                     'status': p.get('status', 'unverified'),
                     'description': p.get('description', ''),
-                    'image': p.get('image_path') or p.get('image'),
+                    'image': self._safe_relative_image(p),
                     'link': p.get('link'),
                     'birth_date': parse_date(p['birth_date']) if p.get('birth_date') else None,
                     'birth_date_precision': p.get('birth_date_precision', 'exact'),
@@ -221,7 +230,6 @@ class JsonEventImporter:
                     'researcher_notes': p.get('researcher_notes', ''),
                     'needs_research': p.get('needs_research', False),
                     'is_private': p.get('is_private', False),
-                    'owner': self.user
                 }
             )
             self.stats['people'] += 1
@@ -230,21 +238,21 @@ class JsonEventImporter:
         for s in stories:
             Story.objects.update_or_create(
                 title=s.get('title') or s.get('story_title'),
+                owner=self.user,
                 defaults={
                     'description': s.get('description', ''),
                     'color': s.get('color', '#8B5CF6'),
                     'researcher_notes': s.get('researcher_notes', ''),
                     'needs_research': s.get('needs_research', False),
                     'is_private': s.get('is_private', False),
-                    'owner': self.user
                 }
             )
             self.stats['stories'] += 1
 
     def _import_relationships(self, rels: List[Dict]):
         for r in rels:
-            from_p = Person.objects.filter(name=r['from_person_name']).first()
-            to_p = Person.objects.filter(name=r['to_person_name']).first()
+            from_p = Person.objects.filter(name=r['from_person_name'], owner=self.user).first()
+            to_p = Person.objects.filter(name=r['to_person_name'], owner=self.user).first()
             if from_p and to_p:
                 PersonRelationship.objects.update_or_create(
                     from_person=from_p,
@@ -263,24 +271,26 @@ class JsonEventImporter:
         errors = []
         for e in events:
             try:
-                # Resolve primary FKs
-                location = Location.objects.filter(name=e.get('location_name')).first() if e.get('location_name') else None
-                end_loc = Location.objects.filter(name=e.get('end_location_name')).first() if e.get('end_location_name') else None
+                # Resolve primary FKs (scoped to current user)
+                location = Location.objects.filter(name=e.get('location_name'), owner=self.user).first() if e.get('location_name') else None
+                end_loc = Location.objects.filter(name=e.get('end_location_name'), owner=self.user).first() if e.get('end_location_name') else None
                 
                 # Use 'event_title' if available to avoid mangled tooltip 'title'
-                canonical_title = e.get('event_title') or e.get('title')
+                canonical_title = e.get('event_title') or e.get('content') or e.get('title')
+                start_val = e.get('start_date') or e.get('start')
+                end_val = e.get('end_date') or e.get('end')
                 
                 event, created = TimelineEvent.objects.update_or_create(
                     title=canonical_title,
-                    start_date=parse_date(e['start_date']),
+                    start_date=parse_date(start_val),
                     owner=self.user,
                     defaults={
                         'description': e.get('description', ''),
-                        'end_date': parse_date(e['end_date']) if e.get('end_date') else None,
-                        'start_date_precision': e.get('start_date_precision', 'exact'),
-                        'start_date_granularity': e.get('start_date_granularity', 'day'),
-                        'end_date_precision': e.get('end_date_precision', 'exact'),
-                        'end_date_granularity': e.get('end_date_granularity', 'day'),
+                        'end_date': parse_date(end_val) if end_val else None,
+                        'start_date_precision': e.get('start_date_precision') or 'exact',
+                        'start_date_granularity': e.get('start_date_granularity') or 'day',
+                        'end_date_precision': e.get('end_date_precision') or 'exact',
+                        'end_date_granularity': e.get('end_date_granularity') or 'day',
                         'location': location,
                         'end_location': end_loc,
                         'status': e.get('status', 'unverified'),
@@ -289,46 +299,48 @@ class JsonEventImporter:
                         'researcher_notes': e.get('researcher_notes', ''),
                         'needs_research': e.get('needs_research', False),
                         'link': e.get('link'),
-                        'image': e.get('image_path') or e.get('image')
+                        'image': self._safe_relative_image(e)
                     }
                 )
                 
                 # Resolve M2Ms
                 if e.get('people'):
-                    event.people.set(Person.objects.filter(name__in=e['people']))
+                    event.people.set(Person.objects.filter(name__in=e['people'], owner=self.user))
                 if e.get('timelines'):
-                    event.timelines.set(Timeline.objects.filter(name__in=e['timelines']))
+                    event.timelines.set(Timeline.objects.filter(name__in=e['timelines'], owner=self.user))
                 if e.get('tags'):
-                    event.tags.set(Tag.objects.filter(name__in=[t['name'] for t in e['tags']]))
+                    tag_names = [t['name'] if isinstance(t, dict) else t for t in e['tags']]
+                    event.tags.set(Tag.objects.filter(name__in=tag_names))
 
                 # Story links
                 for s_link in e.get('stories', []):
-                    story = Story.objects.filter(title=s_link['title']).first()
+                    story = Story.objects.filter(title=s_link['title'], owner=self.user).first()
                     if story:
                         StoryEvent.objects.get_or_create(story=story, event=event, defaults={'sequence': s_link.get('sequence', 0)})
 
                 # Attachments & Gallery
                 self._import_attachments(event, e.get('attachments', []), 'event')
                 for img in e.get('images', []):
-                    if img.get('path'):
+                    if img.get('path') and not str(img['path']).startswith(('http://', 'https://')):
                         EventImage.objects.get_or_create(event=event, image=img['path'], defaults={'caption': img.get('caption', '')})
 
                 count += 1
+                self.stats['events'] += 1
             except Exception as ex:
-                errors.append(f"Event import error '{e.get('title')}': {str(ex)}")
+                errors.append(f"Event import error '{e.get('event_title') or e.get('title')}': {str(ex)}")
         return count, errors
 
     def _import_attachments(self, obj, attachments: List[Dict], type_name: str):
         for a in attachments:
-            path = a.get('relative_path') or a.get('url')
-            if path:
+            path = a.get('relative_path')
+            if path and not str(path).startswith(('http://', 'https://')):
                 attachment, _ = Attachment.objects.update_or_create(
                     file=path,
+                    owner=self.user,
                     defaults={
                         'title': a.get('title', 'Imported'),
                         'file_type': a.get('type', 'other'),
                         'description': a.get('description', ''),
-                        'owner': self.user
                     }
                 )
                 self.stats['attachments'] += 1
@@ -339,7 +351,6 @@ class JsonEventImporter:
         Processes Disputed Facts, Research Questions, and Public Comments 
         nested within their parent entities.
         """
-        # We need to map model names to their actual classes for ContentType resolution
         model_map = {
             'location': Location,
             'person': Person,
@@ -350,40 +361,60 @@ class JsonEventImporter:
         for type_key, model_class in model_map.items():
             entity_list = entities.get(f"{type_key}s", [])
             for e_data in entity_list:
-                # Find the existing object by natural key
-                name_key = 'title' if type_key in ['event', 'story'] else 'name'
-                obj = model_class.objects.filter(**{name_key: e_data[name_key]}).first()
-                if not obj: continue
+                # Find the existing object by natural key (scoped to current user)
+                if type_key == 'event':
+                    lookup_val = e_data.get('event_title') or e_data.get('content') or e_data.get('title')
+                    obj = model_class.objects.filter(title=lookup_val, owner=self.user).first()
+                elif type_key == 'story':
+                    lookup_val = e_data.get('title') or e_data.get('story_title')
+                    obj = model_class.objects.filter(title=lookup_val, owner=self.user).first()
+                else:
+                    obj = model_class.objects.filter(name=e_data.get('name'), owner=self.user).first()
+                if not obj:
+                    continue
 
                 ct = ContentType.objects.get_for_model(model_class)
 
-                # Disputed Facts
-                for df in e_data.get('disputed_facts', []):
-                    if isinstance(df, dict):
-                        for field, choices in df.items():
-                            for choice in choices:
-                                DisputedFact.objects.update_or_create(
-                                    content_type=ct, object_id=obj.id,
-                                    field_name=field,
-                                    alternative_value=choice['alternative_value'],
-                                    defaults={
-                                        'notes': choice.get('notes', ''), 
-                                        'is_resolved': choice.get('is_resolved', False),
-                                        'owner': self.user
-                                    }
-                                )
-                                self.stats['disputed_facts'] += 1
+                # Disputed Facts: serialize_disputed_facts outputs {field_name: [choices]}
+                raw_df = e_data.get('disputed_facts')
+                df_dicts = []
+                if isinstance(raw_df, dict):
+                    df_dicts = [raw_df]
+                elif isinstance(raw_df, list):
+                    df_dicts = [d for d in raw_df if isinstance(d, dict)]
+
+                for df_map in df_dicts:
+                    for field, choices in df_map.items():
+                        for choice in choices:
+                            source_obj = None
+                            if isinstance(choice.get('source'), dict) and choice['source'].get('title'):
+                                source_obj = Source.objects.filter(
+                                    title=choice['source']['title'], owner=self.user
+                                ).first()
+                            DisputedFact.objects.update_or_create(
+                                content_type=ct,
+                                object_id=obj.id,
+                                field_name=field,
+                                alternative_value=choice['alternative_value'],
+                                owner=self.user,
+                                defaults={
+                                    'source': source_obj,
+                                    'notes': choice.get('notes', ''),
+                                    'is_resolved': choice.get('is_resolved', False),
+                                }
+                            )
+                            self.stats['disputed_facts'] += 1
 
                 # Public Comments
                 for pc in e_data.get('public_comments', []):
                     PublicComment.objects.update_or_create(
-                        content_type=ct, object_id=obj.id,
+                        content_type=ct,
+                        object_id=obj.id,
                         author_name=pc['author_name'],
                         body=pc['body'],
                         defaults={
-                            'status': 'approved', 
-                            'created_at': parse_date(pc['created_at']) if pc.get('created_at') else None,
-                            'target_owner': self.user # Take over target ownership for notifications
+                            'status': 'approved',
+                            'target_owner': self.user
                         }
                     )
                     self.stats['public_comments'] += 1
@@ -391,17 +422,61 @@ class JsonEventImporter:
                 # Research Questions
                 for rq in e_data.get('research_questions', []):
                     ResearchQuestion.objects.update_or_create(
-                        content_type=ct, object_id=obj.id,
+                        content_type=ct,
+                        object_id=obj.id,
                         question=rq['question'],
+                        owner=self.user,
                         defaults={
-                            'answer': rq.get('answer'), 
+                            'answer': rq.get('answer'),
                             'status': rq.get('status', 'open'),
-                            'owner': self.user
                         }
                     )
                     self.stats['research_questions'] += 1
 
     def _legacy_import(self, data):
-        # [Implementation of old create_record logic redirected here if needed]
-        # For now, we recommend current v4.0 for best results.
-        return 0, ["Legacy import format detected. Please use v4.0 Deep Archive for full data restoration."]
+        """
+        Handles v2.0 portable JSON exports produced by `/api/export-json/`
+        (payload shape: {'events': [...], 'sources': [...]} or a list of events).
+        """
+        events_list = data.get('events', []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        sources_list = data.get('sources', []) if isinstance(data, dict) else []
+
+        if not events_list:
+            return 0, ["No events found in JSON payload."]
+
+        errors = []
+        try:
+            with transaction.atomic():
+                if sources_list:
+                    self._import_sources(sources_list)
+
+                # Pre-create referenced locations, people, timelines, tags, and stories for this user
+                for e in events_list:
+                    for loc_key in ('location_name', 'end_location_name'):
+                        loc_name = e.get(loc_key)
+                        if loc_name:
+                            Location.objects.get_or_create(name=loc_name, owner=self.user)
+                    for person_name in e.get('people', []):
+                        Person.objects.get_or_create(name=person_name, owner=self.user)
+                    for tl_name in e.get('timelines', []):
+                        Timeline.objects.get_or_create(name=tl_name, owner=self.user)
+                    for tag in e.get('tags', []):
+                        t_name = tag['name'] if isinstance(tag, dict) else tag
+                        t_color = tag.get('color', '#3B82F6') if isinstance(tag, dict) else '#3B82F6'
+                        Tag.objects.get_or_create(name=t_name, defaults={'color': t_color})
+                    for s_link in e.get('stories', []):
+                        if isinstance(s_link, dict) and s_link.get('title'):
+                            Story.objects.get_or_create(
+                                title=s_link['title'],
+                                owner=self.user,
+                                defaults={'color': s_link.get('color', '#8B5CF6')}
+                            )
+
+                created_count, event_errors = self._import_events(events_list)
+                errors.extend(event_errors)
+        except Exception as exc:
+            errors.append(f"Error during portable JSON import: {str(exc)}")
+            created_count = 0
+
+        summary = ", ".join([f"{count} {key.capitalize()}" for key, count in self.stats.items()])
+        return created_count, errors if errors else [f"Imported: {summary}"]

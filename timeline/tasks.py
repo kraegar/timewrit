@@ -1,32 +1,45 @@
 from background_task import background
 from django.contrib.auth import get_user_model
+from django.db import transaction
 
-@background(schedule=1)
-def process_full_deep_copy(timeline_id, user_id):
-    from timeline.models import Timeline, TimelineEvent
-    
+
+@transaction.atomic
+def run_full_deep_copy(timeline_id, user_id):
+    """
+    Synchronously deep-copies a Timeline, its Events, related Stories,
+    M2M relations (people, tags, description_sources, attachments),
+    and additional images inside a single atomic transaction.
+    """
+    from timeline.models import Story, StoryEvent, Timeline, TimelineEvent
+
     User = get_user_model()
     try:
         user = User.objects.get(pk=user_id)
         original_timeline = Timeline.objects.get(pk=timeline_id)
     except (User.DoesNotExist, Timeline.DoesNotExist):
-        return
+        return None
 
-    # 1. Copy the timeline itself
+    # 1. Copy the timeline itself (never inherit is_default on a clone)
     new_timeline = Timeline.objects.get(pk=timeline_id)
     new_timeline.pk = None
     new_timeline.owner = user
     new_timeline.cloned_from = original_timeline
+    new_timeline.is_default = False
+    new_timeline.researcher_notes = ""
+    new_timeline.needs_research = False
     new_timeline.name = f"{original_timeline.name} (Copy)"
     new_timeline.save()
-    
+
     # Pre-collect stories to clone them only once per timeline
-    events_to_copy = TimelineEvent.objects.filter(timelines__id=timeline_id)
-    story_map = {} # old_story_id -> new_story
-    from timeline.models import Story, StoryEvent
-    
+    events_to_copy = list(
+        TimelineEvent.objects.filter(timelines__id=timeline_id).prefetch_related(
+            'people', 'tags', 'description_sources', 'attachments', 'additional_images'
+        )
+    )
+    story_map = {}  # old_story_id -> new_story
+
     for event in events_to_copy:
-        for story_event in StoryEvent.objects.filter(event=event):
+        for story_event in StoryEvent.objects.filter(event=event).select_related('story'):
             old_story = story_event.story
             if old_story.id not in story_map:
                 new_story = Story.objects.get(pk=old_story.id)
@@ -36,36 +49,49 @@ def process_full_deep_copy(timeline_id, user_id):
                 new_story.researcher_notes = ""
                 new_story.needs_research = False
                 new_story.save()
+                new_story.tags.set(old_story.tags.all())
                 story_map[old_story.id] = new_story
 
     # 2. Copy all events in this timeline
-    for event in events_to_copy:
-        # Shallow copy the event
-        old_event_pk = event.pk
-        original_event = TimelineEvent.objects.get(pk=old_event_pk)
-        new_event = event
+    for original_event in events_to_copy:
+        old_event_pk = original_event.pk
+        people_list = list(original_event.people.all())
+        tags_list = list(original_event.tags.all())
+        desc_sources_list = list(original_event.description_sources.all())
+        attachments_list = list(original_event.attachments.all())
+        additional_imgs = list(original_event.additional_images.all())
+        old_story_events = list(StoryEvent.objects.filter(event_id=old_event_pk).select_related('story'))
+
+        new_event = TimelineEvent.objects.get(pk=old_event_pk)
         new_event.pk = None
         new_event.owner = user
         new_event.cloned_from = original_event
         new_event.researcher_notes = ""
         new_event.needs_research = False
         new_event.save()
-        
+
         # Link to the NEW timeline ONLY
         new_event.timelines.set([new_timeline])
-        
-        # Copy M2M relationships (People)
-        new_event.people.set(original_event.people.all())
-        
+
+        # Copy M2M relationships
+        if people_list:
+            new_event.people.set(people_list)
+        if tags_list:
+            new_event.tags.set(tags_list)
+        if desc_sources_list:
+            new_event.description_sources.set(desc_sources_list)
+        if attachments_list:
+            new_event.attachments.set(attachments_list)
+
         # Copy additional images if they exist
-        for img in original_event.additional_images.all():
+        for img in additional_imgs:
             img.pk = None
             img.event = new_event
             img.save()
-            
+
         # Link new event to the new cloned stories
-        for old_se in StoryEvent.objects.filter(event=original_event):
-            new_story = story_map.get(old_se.story.id)
+        for old_se in old_story_events:
+            new_story = story_map.get(old_se.story_id)
             if new_story:
                 StoryEvent.objects.create(
                     story=new_story,
@@ -73,3 +99,9 @@ def process_full_deep_copy(timeline_id, user_id):
                     sequence=old_se.sequence
                 )
 
+    return new_timeline
+
+
+@background(schedule=1)
+def process_full_deep_copy(timeline_id, user_id):
+    return run_full_deep_copy(timeline_id, user_id)

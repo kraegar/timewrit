@@ -66,30 +66,6 @@ class OwnedAdmin(admin.ModelAdmin):
             instance.save()
         formset.save_m2m()
 
-    def add_view(self, request, form_url='', extra_context=None):
-        clone_from_id = request.GET.get('clone_from')
-        if clone_from_id:
-            try:
-                # Get the source object
-                source_obj = self.model.objects.get(pk=clone_from_id)
-                # Populate initial data from source
-                initial = {}
-                for field in source_obj._meta.fields:
-                    if field.name not in ['id', 'pk', 'owner', 'created_at', 'updated_at']:
-                        initial[field.name] = getattr(source_obj, field.name)
-                
-                # For M2M fields, we need to handle them after save or via initial if possible.
-                # Standard Django add_view doesn't handle M2M initial data easily via request.GET.
-                # We'll just pass them in extra_context or handle them in the template? 
-                # Better: override get_changeform_initial_data if possible.
-                
-                # Actually, let's just use the 'initial' parameter in GET if it's simple, 
-                # but for a full clone, it's easier to just pass a custom initial dict.
-                pass
-            except self.model.DoesNotExist:
-                pass
-        return super().add_view(request, form_url, extra_context)
-
     def get_changeform_initial_data(self, request):
         initial = super().get_changeform_initial_data(request)
         clone_id = request.GET.get('clone_from')
@@ -155,32 +131,34 @@ class OwnedAdmin(admin.ModelAdmin):
     @admin.action(description="Quick Copy selected to my collection")
     def clone_to_my_collection(self, request, queryset):
         count = 0
+        field_names = {f.name for f in self.model._meta.fields}
         for obj in queryset:
-            # Create a true new instance
             orig_pk = obj.pk
             orig_obj = self.model.objects.get(pk=orig_pk)
             obj.pk = None
             obj.owner = request.user
-            obj.cloned_from = orig_obj
+            if 'cloned_from' in field_names:
+                obj.cloned_from = orig_obj
+            if 'is_default' in field_names:
+                obj.is_default = False
+            if 'researcher_notes' in field_names:
+                obj.researcher_notes = ""
+            if 'needs_research' in field_names:
+                obj.needs_research = False
             obj.save()
             new_obj = obj
-            
-            # Handle ManyToMany fields safely
-            # Re-fetch original to get relationships
-            orig_obj = self.model.objects.get(pk=orig_pk)
-            
+
             if hasattr(orig_obj, 'people'):
                 new_obj.people.set(orig_obj.people.all())
             if hasattr(orig_obj, 'timelines'):
                 # ONLY keep links to timelines owned by the current user
                 # to avoid polluting other people's timelines with clones
                 new_obj.timelines.set(orig_obj.timelines.filter(owner=request.user))
-            
-            # Privacy: Clear research notes on clone
-            new_obj.researcher_notes = ""
-            new_obj.needs_research = False
-            new_obj.save()
-            
+            if hasattr(orig_obj, 'tags'):
+                new_obj.tags.set(orig_obj.tags.all())
+            if hasattr(orig_obj, 'description_sources'):
+                new_obj.description_sources.set(orig_obj.description_sources.all())
+
             count += 1
         self.message_user(request, f"Successfully copied {count} items to your collection.")
 
@@ -217,21 +195,14 @@ class SourceAdmin(OwnedAdmin):
 @admin.register(Timeline)
 class TimelineAdmin(OwnedAdmin):
     list_select_related = ('owner', 'parent')
-    @admin.action(description="🚀 Full Deep Copy (including events in background)")
+    @admin.action(description="🚀 Full Deep Copy (including events and stories)")
     def full_deep_copy(self, request, queryset):
-        from .tasks import process_full_deep_copy
+        from .tasks import run_full_deep_copy
         count = 0
         for timeline in queryset:
-            process_full_deep_copy(timeline.pk, request.user.pk)
+            run_full_deep_copy(timeline.pk, request.user.pk)
             count += 1
-        self.message_user(request, f"Scheduled {count} full deep copies. These will be processed in the background.")
-
-    @admin.display(description='Import')
-    def import_gedcom_link(self):
-        from django.utils.html import format_html
-        from django.urls import reverse
-        return format_html('<a class="button" href="{}" style="background-color: #7C3AED; color: white; padding: 4px 12px; border-radius: 4px; font-weight: bold;">GEDCOM Import</a>', 
-                           reverse('import_gedcom'))
+        self.message_user(request, f"Successfully deep-copied {count} timeline(s) to your collection.")
 
     list_display = ('name', 'owner_display', 'parent', 'is_default', 'is_private', 'needs_research', 'clone_link')
     search_fields = ('name', 'parent__name', 'owner__username')
@@ -512,12 +483,12 @@ class PublicCommentAdmin(admin.ModelAdmin):
     def has_change_permission(self, request, obj=None):
         if obj is not None and not request.user.is_superuser and obj.target_owner != request.user:
             return False
-        return True
+        return super().has_change_permission(request, obj)
 
     def has_delete_permission(self, request, obj=None):
         if obj is not None and not request.user.is_superuser and obj.target_owner != request.user:
             return False
-        return True
+        return super().has_delete_permission(request, obj)
 
 @admin.register(ResearchQuestion)
 class ResearchQuestionAdmin(OwnedAdmin):
