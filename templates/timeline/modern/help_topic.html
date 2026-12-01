@@ -1,0 +1,65 @@
+{% extends 'timeline/modern/base_modern.html' %}
+
+{% block title %}{{ topic.title }} — TimeWrit Help{% endblock %}
+{% block body_class %}tw-scrollable{% endblock %}
+
+{% block content %}
+<main class="tw-page-container" style="display:grid;grid-template-columns:260px minmax(0,1fr);gap:28px;align-items:start;">
+  <aside class="tw-card" style="padding:16px;position:sticky;top:20px;">
+    <a href="{% url 'help_index' %}" class="tw-btn tw-btn-ghost" style="margin-bottom:14px;padding-left:0;">
+      <i class="fa-solid fa-arrow-left"></i> All Help Topics
+    </a>
+    {% for cat in categories %}
+    <div style="margin-bottom:16px;">
+      <div class="tw-section-label">{{ cat.name }}</div>
+      {% for t in cat.topics.all %}
+      {% if t.is_published %}
+      <a href="{% url 'help_topic_detail' t.slug %}"
+         class="tw-menu-item {% if t.id == topic.id %}active{% endif %}"
+         style="{% if t.id == topic.id %}background:var(--accent-soft);color:var(--accent-text);font-weight:700;{% endif %}padding:6px 8px;font-size:12.5px;">
+        {{ t.title }}
+      </a>
+      {% endif %}
+      {% endfor %}
+    </div>
+    {% endfor %}
+  </aside>
+
+  <article class="tw-card" style="padding:28px 32px;">
+    <div style="font-size:12px;color:var(--text-muted);margin-bottom:8px;">
+      <span class="tw-chip">{{ topic.category.name }}</span>
+      <span style="margin-left:8px;">Updated {{ topic.updated_at|date:"M d, Y" }}</span>
+    </div>
+    <h1 class="tw-page-title" style="margin-bottom:20px;">{{ topic.title }}</h1>
+
+    <div id="modern-help-content" class="tw-prose">{{ topic.content }}</div>
+
+    {% if topic.images.all %}
+    <div style="margin-top:28px;display:flex;flex-direction:column;gap:18px;">
+      <h3 style="margin:0;font-size:16px;">Visual Examples</h3>
+      {% for img in topic.images.all %}
+      <figure style="margin:0;border:1px solid var(--border-subtle);border-radius:var(--radius-md);overflow:hidden;background:var(--bg-subtle);">
+        <img src="{{ img.image.url }}" alt="{{ img.caption }}" style="width:100%;display:block;">
+        {% if img.caption %}
+        <figcaption style="padding:10px 14px;font-size:12.5px;color:var(--text-secondary);text-align:center;font-style:italic;">{{ img.caption }}</figcaption>
+        {% endif %}
+      </figure>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </article>
+</main>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  document.addEventListener('DOMContentLoaded', () => {
+    const el = document.getElementById('modern-help-content');
+    if (el && typeof marked !== 'undefined') {
+      const raw = el.textContent.trim();
+      const html = marked.parse(raw, { breaks: true, gfm: true });
+      el.innerHTML = typeof DOMPurify !== 'undefined' ? DOMPurify.sanitize(html) : html;
+    }
+  });
+</script>
+{% endblock %}

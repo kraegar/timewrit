@@ -1,0 +1,123 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{% block title %}TimeWrit{% endblock %}</title>
+
+  <!-- Theme Init (Prevent FOUC) -->
+  <script>
+    if (localStorage.theme === 'dark' || (!('theme' in localStorage) && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+      document.documentElement.classList.add('dark');
+    } else {
+      document.documentElement.classList.remove('dark');
+    }
+  </script>
+
+  <!-- Pinned Third-Party Assets with SRI -->
+  <link rel="stylesheet"
+        href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css"
+        integrity="sha512-iecdLmaskl7CVkqkXNQ/ZH/XLlvWZOJyj7Yy7tcenmpD1ypASozpmT/E0iPtmFIB46ZmdtAc9eNBvH0H/ZpiBw=="
+        crossorigin="anonymous" referrerpolicy="no-referrer" />
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.0.6/dist/purify.min.js"
+          crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/marked@11.1.1/marked.min.js"
+          crossorigin="anonymous"></script>
+
+  {% block extra_head %}{% endblock %}
+
+  <!-- TimeWrit Modern Design System -->
+  <link rel="stylesheet" href="{% static 'timeline/css/modern.css' %}">
+</head>
+<body class="tw-app {% block body_class %}{% endblock %}">
+
+  <header class="tw-topbar">
+    <div style="display:flex;align-items:center;gap:14px;min-width:0;">
+      <a href="/" class="tw-brand">
+        <div class="tw-brand-icon"><i class="fa-solid fa-timeline"></i></div>
+        <div class="tw-brand-text">
+          <span class="tw-brand-title">TimeWrit</span>
+          <span class="tw-brand-sub">Think 4th Dimensionally</span>
+        </div>
+      </a>
+      {% block topbar_center %}{% endblock %}
+    </div>
+
+    <div class="tw-topbar-actions">
+      <a href="{% url 'sources_library' %}" class="tw-nav-link {% if request.resolver_match.url_name == 'sources_library' %}active{% endif %}" title="Bibliography">
+        <i class="fa-solid fa-book-open"></i><span>Bibliography</span>
+      </a>
+      <a href="/admin/" class="tw-nav-link" title="Manage Library">
+        <i class="fa-solid fa-database"></i><span>Manage</span>
+      </a>
+      <a href="{% url 'help_index' %}" class="tw-nav-link {% if 'help' in request.resolver_match.url_name %}active{% endif %}" title="Help Center">
+        <i class="fa-solid fa-circle-question"></i><span>Help</span>
+      </a>
+
+      {% if user.is_authenticated and user.is_staff %}
+      <div class="tw-divider"></div>
+      <div class="tw-dropdown" data-dropdown>
+        <button type="button" class="tw-btn tw-btn-primary" data-dropdown-trigger title="Quick Add Record">
+          <i class="fa-solid fa-plus"></i><span>Add</span><i class="fa-solid fa-chevron-down" style="font-size:9px;opacity:.8;"></i>
+        </button>
+        <div class="tw-popover tw-popover-right hidden" data-dropdown-menu>
+          <div class="tw-popover-header">Quick Create</div>
+          <div class="tw-popover-body">
+            <a class="tw-menu-item" href="/admin/timeline/timelineevent/add/" data-quick-add="event" target="_blank"><i class="fa-solid fa-calendar-plus" style="color:var(--accent);"></i> New Event</a>
+            <a class="tw-menu-item" href="/admin/timeline/person/add/" data-quick-add="person" target="_blank"><i class="fa-solid fa-user-plus" style="color:var(--emerald);"></i> New Person</a>
+            <a class="tw-menu-item" href="/admin/timeline/location/add/" data-quick-add="location" target="_blank"><i class="fa-solid fa-location-dot" style="color:var(--amber);"></i> New Location</a>
+            <div style="height:1px;background:var(--border-subtle);margin:4px 0;"></div>
+            <a class="tw-menu-item" href="/admin/timeline/source/add/" target="_blank"><i class="fa-solid fa-book-medical" style="color:var(--purple);"></i> New Source <i class="fa-solid fa-arrow-up-right-from-square" style="margin-left:auto;font-size:9px;opacity:.6;"></i></a>
+            <a class="tw-menu-item" href="/admin/timeline/story/add/" target="_blank"><i class="fa-solid fa-feather" style="color:var(--rose);"></i> New Story <i class="fa-solid fa-arrow-up-right-from-square" style="margin-left:auto;font-size:9px;opacity:.6;"></i></a>
+          </div>
+        </div>
+      </div>
+      {% endif %}
+
+      <button type="button" id="modern-theme-toggle" class="tw-btn tw-btn-ghost tw-btn-icon" title="Toggle Light / Dark Theme">
+        <i id="modern-theme-icon" class="fa-solid fa-moon"></i>
+      </button>
+    </div>
+  </header>
+
+  {% block content %}{% endblock %}
+
+  <script>
+    (function () {
+      const btn = document.getElementById('modern-theme-toggle');
+      const icon = document.getElementById('modern-theme-icon');
+      function syncIcon() {
+        const isDark = document.documentElement.classList.contains('dark');
+        icon.className = isDark ? 'fa-solid fa-sun' : 'fa-solid fa-moon';
+      }
+      syncIcon();
+      if (btn) {
+        btn.addEventListener('click', () => {
+          const isDark = document.documentElement.classList.toggle('dark');
+          localStorage.theme = isDark ? 'dark' : 'light';
+          syncIcon();
+        });
+      }
+
+      // Global click-to-toggle dropdown handler
+      document.addEventListener('click', (e) => {
+        const trigger = e.target.closest('[data-dropdown-trigger]');
+        if (trigger) {
+          const wrapper = trigger.closest('[data-dropdown]');
+          const menu = wrapper.querySelector('[data-dropdown-menu]');
+          const wasOpen = !menu.classList.contains('hidden');
+          document.querySelectorAll('[data-dropdown-menu]').forEach(m => m.classList.add('hidden'));
+          if (!wasOpen) menu.classList.remove('hidden');
+          e.stopPropagation();
+          return;
+        }
+        if (!e.target.closest('[data-dropdown-menu]')) {
+          document.querySelectorAll('[data-dropdown-menu]').forEach(m => m.classList.add('hidden'));
+        }
+      });
+    })();
+  </script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

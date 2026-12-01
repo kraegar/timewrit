@@ -141,15 +141,21 @@ def resolve_location_name(location, event_date=None):
              
     return location.name
 
-def resolve_location_full_name(location, event_date=None):
+def resolve_location_full_name(location, event_date=None, _seen=None):
     if not location:
         return None
     if isinstance(location, str):
         return location
-        
+    if _seen is None:
+        _seen = set()
+    if getattr(location, 'pk', None) in _seen:
+        return location.name
+    if getattr(location, 'pk', None) is not None:
+        _seen.add(location.pk)
+
     local_name = resolve_location_name(location, event_date)
     if hasattr(location, 'parent') and location.parent:
-        parent_name = resolve_location_full_name(location.parent, event_date)
+        parent_name = resolve_location_full_name(location.parent, event_date, _seen=_seen)
         return f"{parent_name} > {local_name}"
     return local_name
 
@@ -231,7 +237,7 @@ def serialize_person(person, sources_cache=None, include_details=True, relations
     
     if include_details:
         relationships_data = []
-        for r in person.get_relationships():
+        for r in person.get_relationships(relationship_cache=relationship_cache):
             relationships_data.append({
                 'to_person': r['to_person'].name,
                 'to_person_id': r['to_person'].id,

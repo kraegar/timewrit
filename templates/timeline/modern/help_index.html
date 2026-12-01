@@ -1,0 +1,53 @@
+{% extends 'timeline/modern/base_modern.html' %}
+
+{% block title %}Help Center — TimeWrit{% endblock %}
+{% block body_class %}tw-scrollable{% endblock %}
+
+{% block content %}
+<main class="tw-page-container">
+  <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-end;gap:16px;margin-bottom:28px;padding-bottom:16px;border-bottom:1px solid var(--border-subtle);">
+    <div>
+      <h1 class="tw-page-title">Help Center</h1>
+      <p style="margin:0;color:var(--text-secondary);font-size:14px;">Guides and reference documentation for researching and exploring in TimeWrit.</p>
+    </div>
+    <div style="display:flex;align-items:center;gap:10px;">
+      <input type="text" id="help-search" class="tw-input" style="width:240px;" placeholder="Search help topics...">
+      <a href="/" class="tw-btn"><i class="fa-solid fa-arrow-left"></i> Workspace</a>
+    </div>
+  </div>
+
+  <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:18px;">
+    {% for category in categories %}
+    <section class="tw-card" style="padding:18px 20px;">
+      <h2 style="margin:0 0 12px;font-size:15px;font-weight:700;color:var(--accent-text);display:flex;align-items:center;gap:8px;">
+        <i class="fa-solid fa-folder-open"></i> {{ category.name }}
+      </h2>
+      <div style="display:flex;flex-direction:column;gap:6px;">
+        {% for topic in category.topics.all %}
+        {% if topic.is_published %}
+        <a href="{% url 'help_topic_detail' topic.slug %}" class="tw-menu-item help-topic-link" data-title="{{ topic.title|lower }}">
+          <i class="fa-regular fa-file-lines"></i>
+          <span>{{ topic.title }}</span>
+        </a>
+        {% endif %}
+        {% endfor %}
+      </div>
+    </section>
+    {% endfor %}
+  </div>
+</main>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  const input = document.getElementById('help-search');
+  if (input) {
+    input.addEventListener('input', (e) => {
+      const q = e.target.value.trim().toLowerCase();
+      document.querySelectorAll('.help-topic-link').forEach(link => {
+        link.style.display = !q || link.dataset.title.includes(q) ? '' : 'none';
+      });
+    });
+  }
+</script>
+{% endblock %}

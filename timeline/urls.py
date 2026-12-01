@@ -4,6 +4,11 @@ from . import views, admin_views
 urlpatterns = [
     path('', views.index, name='index'),
     path('api/events/', views.events_json, name='events_json'),
+    path('api/events/<int:event_id>/', views.event_detail_json, name='event_detail_json'),
+    path('api/events/save/', views.save_event_json, name='save_event_json'),
+    path('api/people/save/', views.save_person_json, name='save_person_json'),
+    path('api/locations/save/', views.save_location_json, name='save_location_json'),
+    path('api/editor-options/', views.editor_options_json, name='editor_options_json'),
     path('api/comments/', views.submit_comment, name='submit_comment'),
     path('api/people/<int:person_id>/', views.person_detail_json, name='person_detail_json'),
     path('api/locations/<int:location_id>/', views.location_detail_json, name='location_detail_json'),

@@ -1,0 +1,106 @@
+{% extends 'timeline/modern/base_modern.html' %}
+
+{% block title %}Citation Library — TimeWrit{% endblock %}
+{% block body_class %}tw-scrollable{% endblock %}
+
+{% block content %}
+<main class="tw-page-container">
+  <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-end;gap:16px;margin-bottom:24px;padding-bottom:16px;border-bottom:1px solid var(--border-subtle);">
+    <div>
+      <h1 class="tw-page-title">Citation Library</h1>
+      <p style="margin:0;color:var(--text-secondary);font-size:14px;">Browse bibliography sources and explore every event, person, and place that cites them.</p>
+    </div>
+    <div style="display:flex;align-items:center;gap:10px;">
+      <input type="text" id="source-filter-input" class="tw-input" style="width:240px;" placeholder="Filter sources by title or author...">
+      <a href="/" class="tw-btn"><i class="fa-solid fa-arrow-left"></i> Workspace</a>
+    </div>
+  </div>
+
+  <div id="sources-list" style="display:flex;flex-direction:column;gap:12px;">
+    {% for stat in sources %}
+    <div class="tw-card source-item" data-search="{{ stat.obj.title|lower }} {{ stat.obj.author|default:''|lower }}">
+      <details>
+        <summary style="list-style:none;cursor:pointer;padding:16px 20px;display:flex;justify-content:space-between;align-items:center;gap:16px;">
+          <div style="min-width:0;flex:1;">
+            <div style="font-size:16px;font-weight:700;display:flex;align-items:center;gap:10px;color:var(--text-primary);">
+              <i class="fa-solid fa-book" style="color:var(--accent);"></i>
+              <span>{{ stat.obj.title }}</span>
+            </div>
+            <div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:14px;font-size:12.5px;color:var(--text-secondary);">
+              {% if stat.obj.author %}<span><i class="fa-solid fa-user-pen"></i> {{ stat.obj.author }}</span>{% endif %}
+              {% if stat.obj.publication_date %}<span><i class="fa-solid fa-calendar"></i> {{ stat.obj.publication_date }}</span>{% endif %}
+              {% if stat.obj.parent %}<span><i class="fa-solid fa-layer-group"></i> In: {{ stat.obj.parent.title }}</span>{% endif %}
+              {% if stat.obj.url %}
+              <a href="{{ stat.obj.url }}" target="_blank" rel="noopener" style="color:var(--accent-text);" onclick="event.stopPropagation()">
+                <i class="fa-solid fa-arrow-up-right-from-square"></i> External Link
+              </a>
+              {% endif %}
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:14px;flex-shrink:0;">
+            <div style="text-align:center;">
+              <div style="font-size:18px;font-weight:800;line-height:1;color:var(--text-primary);">{{ stat.total_usages }}</div>
+              <div style="font-size:10px;text-transform:uppercase;letter-spacing:.06em;color:var(--text-muted);">Citations</div>
+            </div>
+            <i class="fa-solid fa-chevron-down" style="color:var(--text-muted);font-size:12px;"></i>
+          </div>
+        </summary>
+
+        <div style="padding:16px 20px;background:var(--bg-subtle);border-top:1px solid var(--border-subtle);">
+          <div class="tw-section-label">Cited By ({{ stat.total_usages }})</div>
+          {% if stat.usages %}
+          <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px;">
+            {% for usage in stat.usages %}
+            <div class="tw-card" style="padding:10px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <a href="/?open={{ usage.type|lower }}:{{ usage.id }}" style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
+                {% if usage.type == 'Event' %}
+                <i class="fa-solid fa-calendar-day" style="color:var(--accent);"></i>
+                {% elif usage.type == 'Person' %}
+                <i class="fa-solid fa-user" style="color:var(--emerald);"></i>
+                {% else %}
+                <i class="fa-solid fa-location-dot" style="color:var(--amber);"></i>
+                {% endif %}
+                <div style="min-width:0;">
+                  <div style="font-size:10px;font-weight:700;text-transform:uppercase;color:var(--text-muted);">{{ usage.type }}</div>
+                  <div style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{{ usage.title }}</div>
+                </div>
+              </a>
+              {% if user.is_authenticated and user.is_staff %}
+              <a href="{{ usage.link }}" target="_blank" class="tw-btn tw-btn-ghost tw-btn-icon" title="Edit in Admin">
+                <i class="fa-solid fa-pen-to-square" style="font-size:11px;"></i>
+              </a>
+              {% endif %}
+            </div>
+            {% endfor %}
+          </div>
+          {% else %}
+          <p style="margin:0;font-size:13px;color:var(--text-muted);font-style:italic;">Not currently cited by any records.</p>
+          {% endif %}
+        </div>
+      </details>
+    </div>
+    {% empty %}
+    <div class="tw-card" style="padding:48px;text-align:center;">
+      <i class="fa-solid fa-book-open" style="font-size:36px;color:var(--text-muted);margin-bottom:12px;"></i>
+      <h3 style="margin:0 0 6px;">No Sources Yet</h3>
+      <p style="margin:0 0 18px;color:var(--text-secondary);font-size:13.5px;">Add bibliography sources in the admin panel to build your citation library.</p>
+      <a href="/admin/timeline/source/add/" class="tw-btn tw-btn-primary">Add First Source</a>
+    </div>
+    {% endfor %}
+  </div>
+</main>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  const filterInput = document.getElementById('source-filter-input');
+  if (filterInput) {
+    filterInput.addEventListener('input', (e) => {
+      const q = e.target.value.trim().toLowerCase();
+      document.querySelectorAll('.source-item').forEach(el => {
+        el.style.display = !q || el.dataset.search.includes(q) ? '' : 'none';
+      });
+    });
+  }
+</script>
+{% endblock %}

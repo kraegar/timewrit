@@ -30,7 +30,7 @@ def help_index(request):
     Landing page for help documenting all features.
     """
     categories = HelpCategory.objects.prefetch_related('topics').all()
-    return render(request, 'timeline/help_index.html', {'categories': categories})
+    return render(request, 'timeline/modern/help_index.html', {'categories': categories})
 
 def help_topic_detail(request, slug):
     """
@@ -38,10 +38,246 @@ def help_topic_detail(request, slug):
     """
     topic = get_object_or_404(HelpTopic, slug=slug, is_published=True)
     categories = HelpCategory.objects.prefetch_related('topics').all()
-    return render(request, 'timeline/help_topic.html', {
+    return render(request, 'timeline/modern/help_topic.html', {
         'topic': topic,
-        'categories': categories
+        'categories': categories,
     })
+
+
+def _can_edit_entity(user, obj=None):
+    """Matches OwnedAdmin permission semantics for staff inline editing."""
+    if not user or not user.is_authenticated or not user.is_staff:
+        return False
+    if obj is None or user.is_superuser:
+        return True
+    if getattr(obj, 'owner_id', None) == user.id:
+        return True
+    return user.groups.filter(name='Researchers').exists()
+
+
+def _parse_iso_date_or_none(val):
+    from django.utils.dateparse import parse_date
+    if not val:
+        return None
+    return parse_date(str(val).strip())
+
+
+def _parse_save_payload(request):
+    """Supports both application/json and multipart/form-data (with JSON in 'payload')."""
+    if request.content_type and 'multipart/form-data' in request.content_type:
+        raw = request.POST.get('payload', '{}')
+        return json.loads(raw)
+    return json.loads(request.body.decode('utf-8'))
+
+
+def _apply_primary_image(obj, request, payload):
+    """Handles adding, replacing, or clearing an entity's primary ImageField."""
+    uploaded = request.FILES.get('image')
+    if uploaded:
+        obj.image = uploaded
+    elif payload.get('clear_image'):
+        obj.image = None
+
+
+def event_detail_json(request, event_id):
+    """Returns fresh serialized Event details (including editable FK/M2M IDs for staff)."""
+    event = get_object_or_404(
+        TimelineEvent.objects.select_related('location', 'end_location', 'owner')
+        .prefetch_related('timelines', 'people', 'tags', 'additional_images', 'attachments', 'description_sources', 'disputed_facts'),
+        pk=event_id,
+    )
+    if event.is_private and not request.user.is_authenticated:
+        return JsonResponse({'error': 'Private event'}, status=403)
+    sources_cache = {}
+    include_priv = _can_edit_entity(request.user, event)
+    data = serialize_event(event, sources_cache=sources_cache, request_user=request.user, include_private=include_priv)
+    data['timeline_ids'] = list(event.timelines.values_list('id', flat=True))
+    data['person_ids'] = list(event.people.values_list('id', flat=True))
+    data['tag_ids'] = list(event.tags.values_list('id', flat=True))
+    data['location_id'] = event.location_id
+    data['end_location_id'] = event.end_location_id
+    try:
+        data['image'] = event.image.url if event.image else None
+    except Exception:
+        data['image'] = None
+    return JsonResponse({'event': data, 'sources': list(sources_cache.values())})
+
+
+def editor_options_json(request):
+    """Returns dropdown/multi-select options for the inline modern editor."""
+    if not _can_edit_entity(request.user):
+        return JsonResponse({'error': 'Staff access required'}, status=403)
+    return JsonResponse({
+        'timelines': [{'id': t.id, 'name': str(t)} for t in Timeline.objects.select_related('parent').order_by('name')],
+        'locations': [{'id': l.id, 'name': str(l)} for l in Location.objects.select_related('parent').order_by('name')],
+        'people': [{'id': p.id, 'name': p.name} for p in Person.objects.order_by('name')],
+        'tags': [{'id': t.id, 'name': t.name, 'color': t.color} for t in Tag.objects.order_by('name')],
+    })
+
+
+def save_event_json(request):
+    """Staff-only inline create/update endpoint for TimelineEvent."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not _can_edit_entity(request.user):
+        return JsonResponse({'error': 'Staff access required'}, status=403)
+
+    try:
+        payload = _parse_save_payload(request)
+    except Exception:
+        return JsonResponse({'error': 'Invalid payload'}, status=400)
+
+    title = (payload.get('title') or '').strip()
+    start_date = _parse_iso_date_or_none(payload.get('start_date'))
+    if not title or not start_date:
+        return JsonResponse({'error': 'Title and valid Start Date are required.'}, status=400)
+
+    event_id = payload.get('id')
+    if event_id:
+        event = get_object_or_404(TimelineEvent, pk=event_id)
+        if not _can_edit_entity(request.user, event):
+            return JsonResponse({'error': 'Permission denied'}, status=403)
+    else:
+        event = TimelineEvent(owner=request.user)
+
+    event.title = title
+    event.description = payload.get('description') or ''
+    event.start_date = start_date
+    event.start_date_precision = payload.get('start_date_precision') or 'exact'
+    event.start_date_granularity = payload.get('start_date_granularity') or 'day'
+    event.end_date = _parse_iso_date_or_none(payload.get('end_date'))
+    event.end_date_precision = payload.get('end_date_precision') or 'exact'
+    event.end_date_granularity = payload.get('end_date_granularity') or 'day'
+    event.location_id = payload.get('location_id') or None
+    event.end_location_id = payload.get('end_location_id') or None
+    event.status = payload.get('status') or 'unverified'
+    event.is_private = bool(payload.get('is_private', False))
+    event.link = (payload.get('link') or '').strip() or None
+    event.researcher_notes = payload.get('researcher_notes') or ''
+    event.needs_research = bool(payload.get('needs_research', False))
+    _apply_primary_image(event, request, payload)
+    event.save()
+
+    if 'timeline_ids' in payload:
+        event.timelines.set(Timeline.objects.filter(id__in=payload['timeline_ids']))
+    if 'person_ids' in payload:
+        event.people.set(Person.objects.filter(id__in=payload['person_ids']))
+    if 'tag_ids' in payload:
+        event.tags.set(Tag.objects.filter(id__in=payload['tag_ids']))
+
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({'status': 'ok', 'id': event.id})
+
+
+def save_person_json(request):
+    """Staff-only inline create/update endpoint for Person."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not _can_edit_entity(request.user):
+        return JsonResponse({'error': 'Staff access required'}, status=403)
+
+    try:
+        payload = _parse_save_payload(request)
+    except Exception:
+        return JsonResponse({'error': 'Invalid payload'}, status=400)
+
+    name = (payload.get('name') or '').strip()
+    if not name:
+        return JsonResponse({'error': 'Name is required.'}, status=400)
+
+    person_id = payload.get('id')
+    if person_id:
+        person = get_object_or_404(Person, pk=person_id)
+        if not _can_edit_entity(request.user, person):
+            return JsonResponse({'error': 'Permission denied'}, status=403)
+    else:
+        person = Person(owner=request.user)
+
+    person.name = name
+    person.disambiguation = (payload.get('disambiguation') or '').strip() or None
+    person.gender = payload.get('gender') or 'unknown'
+    person.status = payload.get('status') or 'unverified'
+    person.is_private = bool(payload.get('is_private', False))
+    person.description = payload.get('description') or ''
+    person.birth_date = _parse_iso_date_or_none(payload.get('birth_date'))
+    person.birth_date_precision = payload.get('birth_date_precision') or 'exact'
+    person.birth_date_granularity = payload.get('birth_date_granularity') or 'day'
+    person.birth_location_id = payload.get('birth_location_id') or None
+    person.death_date = _parse_iso_date_or_none(payload.get('death_date'))
+    person.death_date_precision = payload.get('death_date_precision') or 'exact'
+    person.death_date_granularity = payload.get('death_date_granularity') or 'day'
+    person.death_location_id = payload.get('death_location_id') or None
+    person.burial_location = (payload.get('burial_location') or '').strip() or None
+    person.link = (payload.get('link') or '').strip() or None
+    person.researcher_notes = payload.get('researcher_notes') or ''
+    person.needs_research = bool(payload.get('needs_research', False))
+    _apply_primary_image(person, request, payload)
+    person.save()
+
+    if 'tag_ids' in payload:
+        person.tags.set(Tag.objects.filter(id__in=payload['tag_ids']))
+
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({'status': 'ok', 'id': person.id})
+
+
+def save_location_json(request):
+    """Staff-only inline create/update endpoint for Location."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not _can_edit_entity(request.user):
+        return JsonResponse({'error': 'Staff access required'}, status=403)
+
+    try:
+        payload = _parse_save_payload(request)
+    except Exception:
+        return JsonResponse({'error': 'Invalid payload'}, status=400)
+
+    name = (payload.get('name') or '').strip()
+    if not name:
+        return JsonResponse({'error': 'Name is required.'}, status=400)
+
+    loc_id = payload.get('id')
+    if loc_id:
+        loc = get_object_or_404(Location, pk=loc_id)
+        if not _can_edit_entity(request.user, loc):
+            return JsonResponse({'error': 'Permission denied'}, status=403)
+    else:
+        loc = Location(owner=request.user)
+
+    loc.name = name
+    loc.parent_id = payload.get('parent_id') or None
+    loc.coordinates = (payload.get('coordinates') or '').strip() or None
+    loc.status = payload.get('status') or 'unverified'
+    loc.is_private = bool(payload.get('is_private', False))
+    loc.description = payload.get('description') or ''
+    loc.established_date = _parse_iso_date_or_none(payload.get('established_date'))
+    loc.established_date_precision = payload.get('established_date_precision') or 'exact'
+    loc.established_date_granularity = payload.get('established_date_granularity') or 'day'
+    loc.ceased_date = _parse_iso_date_or_none(payload.get('ceased_date'))
+    loc.ceased_date_precision = payload.get('ceased_date_precision') or 'exact'
+    loc.ceased_date_granularity = payload.get('ceased_date_granularity') or 'day'
+    loc.link = (payload.get('link') or '').strip() or None
+    loc.researcher_notes = payload.get('researcher_notes') or ''
+    loc.needs_research = bool(payload.get('needs_research', False))
+    _apply_primary_image(loc, request, payload)
+
+    from django.core.exceptions import ValidationError
+    try:
+        loc.clean()
+    except ValidationError as exc:
+        return JsonResponse({'error': '; '.join(exc.messages)}, status=400)
+
+    loc.save()
+
+    if 'tag_ids' in payload:
+        loc.tags.set(Tag.objects.filter(id__in=payload['tag_ids']))
+
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({'status': 'ok', 'id': loc.id})
 
 
 def person_detail_json(request, person_id):
@@ -54,7 +290,17 @@ def person_detail_json(request, person_id):
     if person.is_private and not request.user.is_authenticated:
         return JsonResponse({'error': 'Private person'}, status=403)
     sources_cache = {}
-    data = serialize_person(person, sources_cache=sources_cache, request_user=request.user, include_family_tree=True)
+    include_priv = _can_edit_entity(request.user, person)
+    data = serialize_person(
+        person,
+        sources_cache=sources_cache,
+        request_user=request.user,
+        include_private=include_priv,
+        include_family_tree=True,
+    )
+    data['birth_location_id'] = person.birth_location_id
+    data['death_location_id'] = person.death_location_id
+    data['tag_ids'] = list(person.tags.values_list('id', flat=True))
     return JsonResponse({'person': data, 'sources': list(sources_cache.values())})
 
 def location_detail_json(request, location_id):
@@ -66,7 +312,15 @@ def location_detail_json(request, location_id):
     if location.is_private and not request.user.is_authenticated:
         return JsonResponse({'error': 'Private location'}, status=403)
     sources_cache = {}
-    data = serialize_location(location, sources_cache=sources_cache, request_user=request.user)
+    include_priv = _can_edit_entity(request.user, location)
+    data = serialize_location(
+        location,
+        sources_cache=sources_cache,
+        request_user=request.user,
+        include_private=include_priv,
+    )
+    data['parent_id'] = location.parent_id
+    data['tag_ids'] = list(location.tags.values_list('id', flat=True))
     return JsonResponse({'location': data, 'sources': list(sources_cache.values())})
 
 
@@ -86,7 +340,7 @@ def index(request):
         timelines = timelines.exclude(is_private=True)
         stories = stories.exclude(is_private=True)
 
-    return render(request, 'timeline/index.html', {
+    return render(request, 'timeline/modern/index.html', {
         'locations': locations,
         'people': people,
         'timelines': timelines,
@@ -770,7 +1024,7 @@ def sources_library(request):
         
     library_data.sort(key=lambda x: str(x.obj))
     
-    return render(request, 'timeline/sources.html', {'sources': library_data})
+    return render(request, 'timeline/modern/sources.html', {'sources': library_data})
 
 def get_history(request, model_name, obj_id):
     model_map = {'TimelineEvent': TimelineEvent, 'Person': Person, 'Location': Location}
@@ -837,6 +1091,15 @@ def network_graph_api(request):
     source_ids = set()
     story_ids = set()
 
+    # Bulk-fetch StoryEvents upfront to avoid N+1 queries inside the event loop
+    is_public = not request.user.is_authenticated
+    se_by_event = defaultdict(list)
+    se_qs = StoryEvent.objects.filter(event__in=events_qs)
+    if is_public:
+        se_qs = se_qs.exclude(story__is_private=True)
+    for se in se_qs:
+        se_by_event[se.event_id].append(se)
+
     # 1. Events
     for e in events_qs:
         events_node_id = f'event_{e.pk}'
@@ -871,11 +1134,9 @@ def network_graph_api(request):
              source_ids.add(e.location_source.pk)
              edges.append({'from': events_node_id, 'to': f'source_{e.location_source.pk}', 'label': 'location sourced'})
 
-        for se in StoryEvent.objects.filter(event=e):
+        for se in se_by_event[e.pk]:
             story_ids.add(se.story_id)
             edges.append({'from': events_node_id, 'to': f'story_{se.story_id}', 'label': 'part of story'})
-
-    is_public = not request.user.is_authenticated
 
     # 2. People
     people = Person.objects.filter(pk__in=person_ids).prefetch_related('description_sources', 'relationships_from__to_person')

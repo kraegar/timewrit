@@ -1,0 +1,630 @@
+(function () {
+  'use strict';
+
+  window.TW = window.TW || {};
+
+  function _openDrawer(eyebrow, title, adminUrl, bodyHtml, editTarget = null) {
+    const drawer = document.getElementById('m-inspector');
+    const backdrop = document.getElementById('m-inspector-backdrop');
+    const eyebrowEl = document.getElementById('m-inspector-eyebrow');
+    const titleEl = document.getElementById('m-inspector-title');
+    const bodyEl = document.getElementById('m-inspector-body');
+    const adminLink = document.getElementById('m-inspector-admin-link');
+    const editBtn = document.getElementById('m-inspector-edit-btn');
+
+    eyebrowEl.textContent = eyebrow;
+    titleEl.textContent = title;
+    bodyEl.innerHTML = bodyHtml;
+
+    if (editBtn) {
+      if (window.TIMEWRIT_CONFIG.isStaff && editTarget) {
+        editBtn.classList.remove('hidden');
+        editBtn.onclick = () => {
+          if (editTarget.type === 'event') window.TW.editor.openEventEditor(editTarget.id);
+          else if (editTarget.type === 'person') window.TW.editor.openPersonEditor(editTarget.id);
+          else if (editTarget.type === 'location') window.TW.editor.openLocationEditor(editTarget.id);
+        };
+      } else {
+        editBtn.classList.add('hidden');
+        editBtn.onclick = null;
+      }
+    }
+
+    if (adminLink) {
+      if (window.TIMEWRIT_CONFIG.isStaff && adminUrl) {
+        adminLink.href = adminUrl;
+        adminLink.classList.remove('hidden');
+      } else {
+        adminLink.classList.add('hidden');
+      }
+    }
+
+    backdrop.classList.remove('hidden');
+    drawer.classList.add('open');
+  }
+
+  function closeDrawer() {
+    document.getElementById('m-inspector')?.classList.remove('open');
+    document.getElementById('m-inspector-backdrop')?.classList.add('hidden');
+  }
+
+  function openLightbox(src) {
+    const lb = document.getElementById('m-lightbox');
+    const img = document.getElementById('m-lightbox-img');
+    if (lb && img) {
+      img.src = src;
+      lb.classList.remove('hidden');
+    }
+  }
+
+  function _renderTagsAndAttachments(tags, attachments) {
+    const { escapeHtml } = window.TW.utils;
+    let html = '';
+    if (tags && tags.length) {
+      html += `
+        <div>
+          <div class="tw-section-label">Tags</div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;">
+            ${tags.map(t => `<span class="tw-chip" style="border-left:3px solid ${escapeHtml(t.color || '#3b82f6')};">${escapeHtml(t.name)}</span>`).join('')}
+          </div>
+        </div>`;
+    }
+    if (attachments && attachments.length) {
+      html += `
+        <div>
+          <div class="tw-section-label">Attachments</div>
+          <div style="display:flex;flex-direction:column;gap:6px;">
+            ${attachments.map(a => `
+              <a href="${escapeHtml(a.url || '#')}" target="_blank" rel="noopener" class="tw-card" style="padding:8px 12px;display:flex;align-items:center;gap:10px;font-size:12.5px;">
+                <i class="fa-solid fa-paperclip" style="color:var(--accent);"></i>
+                <span style="font-weight:600;flex:1;">${escapeHtml(a.title)}</span>
+                <span class="tw-chip" style="font-size:10px;">${escapeHtml(a.type || 'file')}</span>
+              </a>`).join('')}
+          </div>
+        </div>`;
+    }
+    return html;
+  }
+
+  function _renderResearchQuestions(questions) {
+    if (!questions || !questions.length) return '';
+    const { renderMarkdown } = window.TW.utils;
+    return `
+      <div>
+        <div class="tw-section-label">Open Research Questions</div>
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          ${questions.map(q => `
+            <div style="background:var(--purple-soft);border:1px solid rgba(124,58,237,.25);border-radius:8px;padding:10px 12px;font-size:12.5px;">
+              <div class="tw-prose" style="font-size:12.5px;">${renderMarkdown(q.question)}</div>
+              ${q.answer ? `<div style="margin-top:6px;padding-top:6px;border-top:1px solid rgba(124,58,237,.2);font-size:12px;color:var(--text-secondary);"><strong>Answer:</strong> ${renderMarkdown(q.answer)}</div>` : ''}
+            </div>`).join('')}
+        </div>
+      </div>`;
+  }
+
+  function _renderCommentsSection(entityType, entityId, comments) {
+    const { escapeHtml, renderMarkdown } = window.TW.utils;
+    const listHtml = (comments && comments.length)
+      ? comments.map(c => `
+          <div class="tw-card" style="padding:10px 12px;margin-bottom:8px;">
+            <div style="display:flex;justify-content:space-between;font-size:11.5px;margin-bottom:4px;">
+              <strong>${escapeHtml(c.author_name)}</strong>
+              <span style="color:var(--text-muted);">${new Date(c.created_at).toLocaleDateString()}</span>
+            </div>
+            <div class="tw-prose" style="font-size:12.5px;">${renderMarkdown(c.body)}</div>
+          </div>`).join('')
+      : `<p style="margin:0 0 8px;font-size:12px;color:var(--text-muted);font-style:italic;">No public notes or corrections yet.</p>`;
+
+    return `
+      <div style="border-top:1px solid var(--border-subtle);padding-top:14px;">
+        <div class="tw-section-label">Public Notes &amp; Corrections</div>
+        ${listHtml}
+        <details style="margin-top:8px;">
+          <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--accent-text);">+ Submit a note or correction</summary>
+          <form class="m-comment-form" data-entity-type="${escapeHtml(entityType)}" data-entity-id="${entityId}" style="margin-top:10px;display:flex;flex-direction:column;gap:8px;">
+            <input type="text" name="website" tabindex="-1" autocomplete="off" style="display:none;">
+            <input type="text" name="author_name" class="tw-input" placeholder="Your name *" required>
+            <input type="email" name="email" class="tw-input" placeholder="Email (optional, for researcher reply)">
+            <textarea name="body" rows="3" class="tw-textarea" placeholder="Share a source, correction, or historical note *" required></textarea>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <span class="m-comment-status" style="font-size:12px;"></span>
+              <button type="submit" class="tw-btn tw-btn-primary">Submit for Review</button>
+            </div>
+          </form>
+        </details>
+      </div>`;
+  }
+
+  // -------------------------------------------------------------------------
+  // Event Inspector
+  // -------------------------------------------------------------------------
+  function openEvent(eventId) {
+    const ev = (window.TW.state.events || []).find(e => Number(e.id) === Number(eventId));
+    if (!ev) return;
+
+    const { escapeHtml, formatDate, renderMarkdown, renderStatusBadge, renderDisputedFacts, renderSourcesList } = window.TW.utils;
+    const startStr = formatDate(ev.start_date || ev.start, ev.start_date_precision, ev.start_date_granularity);
+    const endStr = ev.end_date ? ` — ${formatDate(ev.end_date, ev.end_date_precision, ev.end_date_granularity)}` : '';
+
+    const sourceRefs = [
+      ev.start_date_source,
+      ev.end_date_source,
+      ev.location_source,
+      ev.end_location_source,
+      ...(ev.description_sources || []),
+    ].filter(Boolean);
+
+    const galleryHtml = (ev.images && ev.images.length) ? `
+      <div>
+        <div class="tw-section-label">Gallery</div>
+        <div class="tw-gallery">
+          ${ev.images.map(img => `<img src="${escapeHtml(img.url)}" alt="${escapeHtml(img.caption || '')}" title="${escapeHtml(img.caption || '')}" data-lightbox-src="${escapeHtml(img.url)}">`).join('')}
+        </div>
+      </div>` : '';
+
+    const peopleHtml = (ev.people && ev.people.length) ? `
+      <div>
+        <div class="tw-section-label">People Involved</div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;">
+          ${ev.people.map(name => {
+            const p = window.TW.state.peopleByName[name];
+            return p
+              ? `<button type="button" class="tw-chip tw-chip-btn" data-open-person="${p.id}"><i class="fa-solid fa-user" style="color:var(--emerald);font-size:10px;"></i>${escapeHtml(name)}</button>`
+              : `<span class="tw-chip">${escapeHtml(name)}</span>`;
+          }).join('')}
+        </div>
+      </div>` : '';
+
+    const locChips = [];
+    if (ev.location) {
+      locChips.push(`<button type="button" class="tw-chip tw-chip-btn" data-open-location="${ev.location.id}"><i class="fa-solid fa-location-dot" style="color:var(--amber);font-size:10px;"></i>${escapeHtml(ev.location.name)}</button>`);
+    }
+    if (ev.end_location) {
+      locChips.push(`<span style="color:var(--text-muted);font-size:12px;">&rarr;</span>`);
+      locChips.push(`<button type="button" class="tw-chip tw-chip-btn" data-open-location="${ev.end_location.id}"><i class="fa-solid fa-flag-checkered" style="color:var(--accent);font-size:10px;"></i>${escapeHtml(ev.end_location.name)}</button>`);
+    }
+
+    const storiesHtml = (ev.stories && ev.stories.length) ? `
+      <div>
+        <div class="tw-section-label">Narrative Stories</div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;">
+          ${ev.stories.map(s => `<span class="tw-chip" style="border-left:3px solid ${escapeHtml(s.color || '#8b5cf6')};">${escapeHtml(s.title)}</span>`).join('')}
+        </div>
+      </div>` : '';
+
+    const staleBanner = ev.is_stale ? `
+      <div style="background:var(--amber-soft);border:1px solid rgba(217,119,6,.3);border-radius:8px;padding:8px 12px;font-size:12px;">
+        <i class="fa-solid fa-clock-rotate-left" style="color:var(--amber);margin-right:6px;"></i>
+        <strong>Upstream Update Available:</strong> The original event this was cloned from has been updated.
+      </div>` : '';
+
+    const bodyHtml = `
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+        ${renderStatusBadge(ev.status)}
+        <span style="font-size:13px;font-weight:700;color:var(--text-primary);"><i class="fa-regular fa-calendar" style="margin-right:5px;color:var(--accent);"></i>${escapeHtml(startStr + endStr)}</span>
+      </div>
+      ${staleBanner}
+      ${renderDisputedFacts(ev.disputed_facts, 'start_date')}
+      ${renderDisputedFacts(ev.disputed_facts, 'end_date')}
+      ${locChips.length ? `<div><div class="tw-section-label">Location</div><div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">${locChips.join('')}</div>${renderDisputedFacts(ev.disputed_facts, 'location')}</div>` : ''}
+      ${galleryHtml}
+      <div>
+        <div class="tw-section-label">Historical Account</div>
+        <div class="tw-prose">${renderMarkdown(ev.description || '<em>No description provided.</em>')}</div>
+        ${renderDisputedFacts(ev.disputed_facts, 'description')}
+        ${ev.link ? `<a href="${escapeHtml(ev.link)}" target="_blank" rel="noopener" class="tw-btn tw-btn-soft" style="margin-top:8px;"><i class="fa-solid fa-arrow-up-right-from-square"></i> External Reference</a>` : ''}
+      </div>
+      ${peopleHtml}
+      ${storiesHtml}
+      ${_renderTagsAndAttachments(ev.tags, ev.attachments)}
+      ${renderSourcesList(sourceRefs)}
+      ${_renderCommentsSection('timelineevent', ev.id, ev.public_comments)}
+      <div style="display:flex;justify-content:flex-end;">
+        <button type="button" class="tw-btn tw-btn-ghost" data-open-history="TimelineEvent:${ev.id}"><i class="fa-solid fa-clock-rotate-left"></i> Revision History</button>
+      </div>`;
+
+    _openDrawer(
+      'Historical Event',
+      ev.event_title || ev.content,
+      `/admin/timeline/timelineevent/${ev.id}/change/`,
+      bodyHtml,
+      { type: 'event', id: ev.id }
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Person Inspector
+  // -------------------------------------------------------------------------
+  async function openPerson(personId) {
+    _openDrawer('Person', 'Loading...', null, `<div style="text-align:center;padding:36px;color:var(--text-muted);"><i class="fa-solid fa-spinner fa-spin"></i> Loading profile...</div>`);
+    try {
+      const p = await window.TW.api.fetchPersonDetail(personId);
+      if (!p) return;
+      const { escapeHtml, formatDate, renderMarkdown, renderStatusBadge, renderDisputedFacts, renderSourcesList } = window.TW.utils;
+
+      const birthStr = p.birth_date ? formatDate(p.birth_date, p.birth_date_precision, p.birth_date_granularity) : 'Unknown';
+      const deathStr = p.death_date ? formatDate(p.death_date, p.death_date_precision, p.death_date_granularity) : '—';
+      const sourceRefs = [
+        p.birth_date_source, p.birth_location_source,
+        p.death_date_source, p.death_location_source,
+        p.burial_location_source, ...(p.description_sources || []),
+      ].filter(Boolean);
+
+      const relsHtml = (p.relationships && p.relationships.length) ? `
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+            <div class="tw-section-label" style="margin:0;">Family &amp; Relationships</div>
+            ${p.family_tree ? `<button type="button" class="tw-btn tw-btn-soft" id="m-open-family-tree" style="padding:3px 9px;font-size:11px;"><i class="fa-solid fa-sitemap"></i> Family Tree</button>` : ''}
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;">
+            ${p.relationships.map(r => `
+              <button type="button" class="tw-chip tw-chip-btn" data-open-person="${r.to_person_id}">
+                <span style="text-transform:capitalize;color:var(--text-muted);font-weight:500;">${escapeHtml(r.type)}:</span>
+                <strong>${escapeHtml(r.to_person)}</strong>
+              </button>`).join('')}
+          </div>
+        </div>` : '';
+
+      const relatedEvents = (window.TW.state.events || []).filter(e => (e.people || []).includes(p.name));
+      const miniEventsHtml = relatedEvents.length ? `
+        <div>
+          <div class="tw-section-label">Timeline Appearances (${relatedEvents.length})</div>
+          <div style="display:flex;flex-direction:column;gap:6px;">
+            ${relatedEvents.map(ev => `
+              <button type="button" class="tw-card" data-open-event="${ev.id}" style="padding:8px 12px;text-align:left;cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px;border:1px solid var(--border-subtle);background:var(--bg-surface);">
+                <span style="font-size:12.5px;font-weight:600;color:var(--text-primary);">${escapeHtml(ev.event_title || ev.content)}</span>
+                <span style="font-size:11px;color:var(--text-muted);white-space:nowrap;">${escapeHtml(formatDate(ev.start_date || ev.start, ev.start_date_precision, ev.start_date_granularity))}</span>
+              </button>`).join('')}
+          </div>
+        </div>` : '';
+
+      const portrait = p.image ? `<img src="${escapeHtml(p.image)}" alt="${escapeHtml(p.name)}" data-lightbox-src="${escapeHtml(p.image)}" style="width:96px;height:96px;object-fit:cover;border-radius:12px;border:1px solid var(--border-subtle);cursor:zoom-in;flex-shrink:0;">` : '';
+
+      const bodyHtml = `
+        <div style="display:flex;gap:14px;align-items:flex-start;">
+          ${portrait}
+          <div style="flex:1;display:flex;flex-direction:column;gap:6px;font-size:13px;">
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              ${renderStatusBadge(p.status)}
+              ${p.disambiguation ? `<span class="tw-chip">${escapeHtml(p.disambiguation)}</span>` : ''}
+            </div>
+            <div><strong>Born:</strong> ${escapeHtml(birthStr)}${p.birth_location_name ? ` — ${escapeHtml(p.birth_location_name)}` : ''}</div>
+            <div><strong>Died:</strong> ${escapeHtml(deathStr)}${p.death_location_name ? ` — ${escapeHtml(p.death_location_name)}` : ''}</div>
+            ${p.burial_location ? `<div><strong>Burial:</strong> ${escapeHtml(p.burial_location)}</div>` : ''}
+          </div>
+        </div>
+        ${renderDisputedFacts(p.disputed_facts, 'birth_date')}
+        ${renderDisputedFacts(p.disputed_facts, 'death_date')}
+        <div>
+          <div class="tw-section-label">Biography</div>
+          <div class="tw-prose">${renderMarkdown(p.description || '<em>No biography recorded.</em>')}</div>
+          ${renderDisputedFacts(p.disputed_facts, 'description')}
+          ${p.link ? `<a href="${escapeHtml(p.link)}" target="_blank" rel="noopener" class="tw-btn tw-btn-soft" style="margin-top:8px;"><i class="fa-solid fa-arrow-up-right-from-square"></i> External Reference</a>` : ''}
+        </div>
+        ${relsHtml}
+        ${miniEventsHtml}
+        ${_renderTagsAndAttachments(p.tags, p.attachments)}
+        ${renderSourcesList(sourceRefs)}
+        ${_renderResearchQuestions(p.research_questions)}
+        ${_renderCommentsSection('person', p.id, p.public_comments)}
+        <div style="display:flex;justify-content:flex-end;">
+          <button type="button" class="tw-btn tw-btn-ghost" data-open-history="Person:${p.id}"><i class="fa-solid fa-clock-rotate-left"></i> Revision History</button>
+        </div>`;
+
+      _openDrawer(
+        'Historical Person',
+        p.name,
+        `/admin/timeline/person/${p.id}/change/`,
+        bodyHtml,
+        { type: 'person', id: p.id }
+      );
+
+      const treeBtn = document.getElementById('m-open-family-tree');
+      if (treeBtn && p.family_tree) {
+        treeBtn.onclick = () => openFamilyTreeModal(p.name, p.family_tree);
+      }
+    } catch (err) {
+      _openDrawer('Person', 'Unavailable', null, `<p style="color:var(--rose);">${window.TW.utils.escapeHtml(err.message)}</p>`);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Location Inspector
+  // -------------------------------------------------------------------------
+  async function openLocation(locationId) {
+    _openDrawer('Location', 'Loading...', null, `<div style="text-align:center;padding:36px;color:var(--text-muted);"><i class="fa-solid fa-spinner fa-spin"></i> Loading location...</div>`);
+    try {
+      const loc = await window.TW.api.fetchLocationDetail(locationId);
+      if (!loc) return;
+      const { escapeHtml, formatDate, renderMarkdown, renderStatusBadge, renderDisputedFacts, renderSourcesList } = window.TW.utils;
+
+      const sourceRefs = [
+        loc.coordinates_source, loc.established_date_source, loc.ceased_date_source,
+        ...(loc.description_sources || []),
+      ].filter(Boolean);
+
+      const aliasesHtml = (loc.aliases && loc.aliases.length) ? `
+        <div>
+          <div class="tw-section-label">Historical Names &amp; Aliases</div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;">
+            ${loc.aliases.map(a => `<span class="tw-chip">${escapeHtml(a.name)}${a.valid_from || a.valid_to ? ` (${a.valid_from || '?'} – ${a.valid_to || '?'})` : ''}</span>`).join('')}
+          </div>
+        </div>` : '';
+
+      const relatedEvents = (window.TW.state.events || []).filter(e => e.location_name === loc.name || e.end_location_name === loc.name);
+      const miniEventsHtml = relatedEvents.length ? `
+        <div>
+          <div class="tw-section-label">Events at this Location (${relatedEvents.length})</div>
+          <div style="display:flex;flex-direction:column;gap:6px;">
+            ${relatedEvents.map(ev => `
+              <button type="button" class="tw-card" data-open-event="${ev.id}" style="padding:8px 12px;text-align:left;cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px;border:1px solid var(--border-subtle);background:var(--bg-surface);">
+                <span style="font-size:12.5px;font-weight:600;color:var(--text-primary);">${escapeHtml(ev.event_title || ev.content)}</span>
+                <span style="font-size:11px;color:var(--text-muted);white-space:nowrap;">${escapeHtml(formatDate(ev.start_date || ev.start, ev.start_date_precision, ev.start_date_granularity))}</span>
+              </button>`).join('')}
+          </div>
+        </div>` : '';
+
+      const photo = loc.image ? `<img src="${escapeHtml(loc.image)}" alt="${escapeHtml(loc.name)}" data-lightbox-src="${escapeHtml(loc.image)}" style="width:100%;max-height:190px;object-fit:cover;border-radius:10px;border:1px solid var(--border-subtle);cursor:zoom-in;">` : '';
+
+      const bodyHtml = `
+        ${photo}
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+          ${renderStatusBadge(loc.status)}
+          ${loc.parent_name ? `<span class="tw-chip"><i class="fa-solid fa-layer-group" style="font-size:10px;"></i> ${escapeHtml(loc.display_name || loc.parent_name)}</span>` : ''}
+          ${loc.coordinates ? `<span class="tw-chip" style="font-family:var(--font-mono);font-size:11px;"><i class="fa-solid fa-map-pin" style="color:var(--emerald);"></i> ${escapeHtml(loc.coordinates)}</span>` : ''}
+        </div>
+        ${loc.established_date || loc.ceased_date ? `
+          <div style="font-size:13px;display:flex;gap:16px;flex-wrap:wrap;">
+            ${loc.established_date ? `<span><strong>Established:</strong> ${escapeHtml(formatDate(loc.established_date, loc.established_date_precision, loc.established_date_granularity))}</span>` : ''}
+            ${loc.ceased_date ? `<span><strong>Ceased:</strong> ${escapeHtml(formatDate(loc.ceased_date, loc.ceased_date_precision, loc.ceased_date_granularity))}</span>` : ''}
+          </div>` : ''}
+        ${aliasesHtml}
+        <div>
+          <div class="tw-section-label">Description</div>
+          <div class="tw-prose">${renderMarkdown(loc.description || '<em>No description recorded.</em>')}</div>
+          ${renderDisputedFacts(loc.disputed_facts, 'description')}
+          ${loc.link ? `<a href="${escapeHtml(loc.link)}" target="_blank" rel="noopener" class="tw-btn tw-btn-soft" style="margin-top:8px;"><i class="fa-solid fa-arrow-up-right-from-square"></i> External Reference</a>` : ''}
+        </div>
+        ${miniEventsHtml}
+        ${_renderTagsAndAttachments(loc.tags, loc.attachments)}
+        ${renderSourcesList(sourceRefs)}
+        ${_renderResearchQuestions(loc.research_questions)}
+        ${_renderCommentsSection('location', loc.id, loc.public_comments)}
+        <div style="display:flex;justify-content:flex-end;">
+          <button type="button" class="tw-btn tw-btn-ghost" data-open-history="Location:${loc.id}"><i class="fa-solid fa-clock-rotate-left"></i> Revision History</button>
+        </div>`;
+
+      _openDrawer(
+        'Historical Location',
+        loc.name,
+        `/admin/timeline/location/${loc.id}/change/`,
+        bodyHtml,
+        { type: 'location', id: loc.id }
+      );
+    } catch (err) {
+      _openDrawer('Location', 'Unavailable', null, `<p style="color:var(--rose);">${window.TW.utils.escapeHtml(err.message)}</p>`);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 5-Generation Interactive SVG Family Tree Modal
+  // -------------------------------------------------------------------------
+  function openFamilyTreeModal(personName, treeData) {
+    const modal = document.getElementById('m-tree-modal');
+    const title = document.getElementById('m-tree-title');
+    const canvas = document.getElementById('m-tree-canvas');
+    if (!modal || !canvas || !treeData) return;
+
+    title.innerHTML = `<i class="fa-solid fa-sitemap" style="color:var(--accent);margin-right:8px;"></i>Family Tree — ${window.TW.utils.escapeHtml(personName)}`;
+
+    const nodes = treeData.nodes || [];
+    const links = treeData.links || [];
+    const rootId = treeData.current_person_id;
+
+    // Assign generation tier via BFS from rootId
+    const tier = new Map([[rootId, 0]]);
+    const queue = [rootId];
+    while (queue.length) {
+      const curr = queue.shift();
+      const t = tier.get(curr);
+      links.forEach(l => {
+        if (l.type === 'parent') {
+          if (l.target === curr && !tier.has(l.source)) { tier.set(l.source, t - 1); queue.push(l.source); }
+          if (l.source === curr && !tier.has(l.target)) { tier.set(l.target, t + 1); queue.push(l.target); }
+        } else if (l.type === 'spouse') {
+          if (l.source === curr && !tier.has(l.target)) { tier.set(l.target, t); queue.push(l.target); }
+          if (l.target === curr && !tier.has(l.source)) { tier.set(l.source, t); queue.push(l.source); }
+        }
+      });
+    }
+
+    const byTier = new Map();
+    nodes.forEach(n => {
+      const t = tier.has(n.id) ? tier.get(n.id) : 0;
+      if (!byTier.has(t)) byTier.set(t, []);
+      byTier.get(t).push(n);
+    });
+
+    const sortedTiers = Array.from(byTier.keys()).sort((a, b) => a - b);
+    const boxW = 156, boxH = 48, gapX = 28, gapY = 74, pad = 36;
+    const maxRowLen = Math.max(1, ...sortedTiers.map(t => byTier.get(t).length));
+    const svgW = Math.max(640, maxRowLen * (boxW + gapX) + pad * 2);
+    const svgH = Math.max(300, sortedTiers.length * (boxH + gapY) + pad * 2);
+
+    const pos = new Map();
+    sortedTiers.forEach((t, rowIdx) => {
+      const row = byTier.get(t);
+      const rowW = row.length * boxW + (row.length - 1) * gapX;
+      const startX = (svgW - rowW) / 2;
+      const y = pad + rowIdx * (boxH + gapY);
+      row.forEach((n, i) => {
+        pos.set(n.id, { x: startX + i * (boxW + gapX), y, node: n });
+      });
+    });
+
+    const isDark = document.documentElement.classList.contains('dark');
+    const lineColor = isDark ? '#475569' : '#94a3b8';
+    const spouseColor = '#ec4899';
+
+    let edgesSvg = '';
+    links.forEach(l => {
+      const a = pos.get(l.source);
+      const b = pos.get(l.target);
+      if (!a || !b) return;
+      if (l.type === 'spouse') {
+        const y1 = a.y + boxH / 2;
+        const x1 = a.x < b.x ? a.x + boxW : a.x;
+        const x2 = a.x < b.x ? b.x : b.x + boxW;
+        edgesSvg += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y1}" stroke="${spouseColor}" stroke-width="2" stroke-dasharray="4 3"/>`;
+      } else {
+        const x1 = a.x + boxW / 2, y1 = a.y + boxH;
+        const x2 = b.x + boxW / 2, y2 = b.y;
+        const midY = (y1 + y2) / 2;
+        edgesSvg += `<path d="M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}" fill="none" stroke="${lineColor}" stroke-width="1.8"/>`;
+      }
+    });
+
+    let nodesSvg = '';
+    pos.forEach(({ x, y, node }) => {
+      const isRoot = node.id === rootId;
+      const fill = isRoot ? (isDark ? '#1e3a8a' : '#eff6ff') : (isDark ? '#1e293b' : '#ffffff');
+      const stroke = isRoot ? '#2563eb' : (isDark ? '#475569' : '#cbd5e1');
+      const textFill = isDark ? '#f8fafc' : '#0f172a';
+      const subFill = isDark ? '#94a3b8' : '#64748b';
+      const label = node.name.length > 20 ? node.name.slice(0, 19) + '…' : node.name;
+      nodesSvg += `
+        <g class="m-tree-node" data-tree-person="${node.id}" style="cursor:pointer;">
+          <rect x="${x}" y="${y}" width="${boxW}" height="${boxH}" rx="8" fill="${fill}" stroke="${stroke}" stroke-width="${isRoot ? 2.2 : 1.2}"/>
+          <text x="${x + boxW / 2}" y="${y + 21}" text-anchor="middle" font-size="12" font-weight="700" fill="${textFill}">${window.TW.utils.escapeHtml(label)}</text>
+          <text x="${x + boxW / 2}" y="${y + 37}" text-anchor="middle" font-size="10" fill="${subFill}">${window.TW.utils.escapeHtml(node.dates || '')}</text>
+        </g>`;
+    });
+
+    canvas.innerHTML = `<svg width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}" style="display:block;">${edgesSvg}${nodesSvg}</svg>`;
+    canvas.onclick = (e) => {
+      const g = e.target.closest('[data-tree-person]');
+      if (g) {
+        modal.classList.add('hidden');
+        openPerson(Number(g.dataset.treePerson));
+      }
+    };
+    modal.classList.remove('hidden');
+  }
+
+  // -------------------------------------------------------------------------
+  // Revision History Modal
+  // -------------------------------------------------------------------------
+  async function openHistoryModal(modelName, objId) {
+    const modal = document.getElementById('m-history-modal');
+    const body = document.getElementById('m-history-body');
+    if (!modal || !body) return;
+    body.innerHTML = `<div style="text-align:center;padding:24px;color:var(--text-muted);"><i class="fa-solid fa-spinner fa-spin"></i> Loading history...</div>`;
+    modal.classList.remove('hidden');
+
+    try {
+      const data = await window.TW.api.fetchHistory(modelName, objId);
+      const { escapeHtml } = window.TW.utils;
+      const list = data.history || [];
+      if (!list.length) {
+        body.innerHTML = `<p style="color:var(--text-muted);text-align:center;">No historical revisions recorded.</p>`;
+        return;
+      }
+      body.innerHTML = list.map(rec => `
+        <div class="tw-card" style="padding:12px 14px;margin-bottom:10px;">
+          <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--text-muted);margin-bottom:6px;">
+            <strong>${escapeHtml(rec.user)} · ${escapeHtml(rec.type)}</strong>
+            <span>${new Date(rec.date).toLocaleString()}</span>
+          </div>
+          ${(rec.changes || []).map(ch => `
+            <div style="font-size:12px;margin-top:4px;">
+              <strong style="color:var(--accent-text);">${escapeHtml(ch.field)}:</strong>
+              ${ch.old ? `<span style="text-decoration:line-through;color:var(--rose);margin-right:6px;">${escapeHtml(ch.old)}</span>` : ''}
+              <span>${escapeHtml(ch.new)}</span>
+            </div>`).join('')}
+        </div>`).join('');
+    } catch (err) {
+      body.innerHTML = `<p style="color:var(--rose);text-align:center;">${window.TW.utils.escapeHtml(err.message)}</p>`;
+    }
+  }
+
+  // Event delegation inside Inspector Drawer
+  document.addEventListener('DOMContentLoaded', () => {
+    const body = document.getElementById('m-inspector-body');
+    if (body) {
+      body.addEventListener('click', (e) => {
+        const pBtn = e.target.closest('[data-open-person]');
+        if (pBtn) { openPerson(Number(pBtn.dataset.openPerson)); return; }
+        const lBtn = e.target.closest('[data-open-location]');
+        if (lBtn) { openLocation(Number(lBtn.dataset.openLocation)); return; }
+        const eBtn = e.target.closest('[data-open-event]');
+        if (eBtn) { openEvent(Number(eBtn.dataset.openEvent)); return; }
+        const lbImg = e.target.closest('[data-lightbox-src]');
+        if (lbImg) { openLightbox(lbImg.dataset.lightboxSrc); return; }
+        const hBtn = e.target.closest('[data-open-history]');
+        if (hBtn) {
+          const [model, id] = hBtn.dataset.openHistory.split(':');
+          openHistoryModal(model, Number(id));
+        }
+      });
+
+      body.addEventListener('submit', async (e) => {
+        const form = e.target.closest('.m-comment-form');
+        if (!form) return;
+        e.preventDefault();
+        const statusEl = form.querySelector('.m-comment-status');
+        const btn = form.querySelector('button[type="submit"]');
+        const fd = new FormData(form);
+        fd.append('entity_type', form.dataset.entityType);
+        fd.append('entity_id', form.dataset.entityId);
+
+        btn.disabled = true;
+        statusEl.textContent = 'Submitting...';
+        try {
+          const resp = await fetch(window.TIMEWRIT_CONFIG.urls.submitComment, {
+            method: 'POST',
+            headers: { 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+            body: fd,
+          });
+          const data = await resp.json();
+          if (resp.ok) {
+            statusEl.style.color = 'var(--emerald)';
+            statusEl.textContent = 'Submitted! Pending researcher approval.';
+            form.reset();
+          } else {
+            statusEl.style.color = 'var(--rose)';
+            statusEl.textContent = data.error || 'Submission failed.';
+          }
+        } catch {
+          statusEl.style.color = 'var(--rose)';
+          statusEl.textContent = 'Network error. Please try again.';
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
+
+    document.getElementById('m-inspector-close')?.addEventListener('click', closeDrawer);
+    document.getElementById('m-inspector-backdrop')?.addEventListener('click', closeDrawer);
+    document.getElementById('m-inspector-expand')?.addEventListener('click', () => {
+      document.getElementById('m-inspector')?.classList.toggle('expanded');
+    });
+    document.getElementById('m-lightbox')?.addEventListener('click', () => {
+      document.getElementById('m-lightbox').classList.add('hidden');
+    });
+    document.querySelectorAll('[data-close-modal]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.getElementById(btn.dataset.closeModal)?.classList.add('hidden');
+      });
+    });
+  });
+
+  window.TW.inspector = {
+    openEvent,
+    openPerson,
+    openLocation,
+    closeDrawer,
+    openFamilyTreeModal,
+    openHistoryModal,
+    openLightbox,
+  };
+})();

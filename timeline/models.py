@@ -1,3 +1,4 @@
+from django.core.exceptions import ValidationError
 from django.db import models
 from django.contrib.auth.models import User
 from simple_history.models import HistoricalRecords
@@ -110,6 +111,34 @@ def format_date_with_precision(date, precision, granularity='day'):
     return base
 
 
+def _validate_no_parent_cycle(instance):
+    """Prevents self-parenting or cyclic parent chains on hierarchical models."""
+    if not instance.parent_id:
+        return
+    if instance.pk and instance.parent_id == instance.pk:
+        raise ValidationError({'parent': 'An item cannot be its own parent.'})
+    seen = {instance.pk} if instance.pk else set()
+    curr = instance.parent
+    while curr is not None:
+        if curr.pk in seen:
+            raise ValidationError({'parent': 'Circular parent hierarchy detected.'})
+        seen.add(curr.pk)
+        curr = curr.parent
+
+
+def _format_hierarchy(instance, attr='name', sep=' > '):
+    """Cycle-safe hierarchical display string."""
+    parts = []
+    seen = set()
+    curr = instance
+    while curr is not None and curr.pk not in seen:
+        if curr.pk is not None:
+            seen.add(curr.pk)
+        parts.append(getattr(curr, attr, ''))
+        curr = curr.parent
+    return sep.join(reversed(parts))
+
+
 class Tag(models.Model):
     name = models.CharField(max_length=50, unique=True)
     color = models.CharField(max_length=50, default="#3B82F6", help_text="Hex color code (e.g. #3B82F6) or Tailwind color class")
@@ -137,9 +166,13 @@ class Source(models.Model):
     tags = models.ManyToManyField(Tag, blank=True, related_name='sources')
     is_private = models.BooleanField(default=False, help_text="Check to hide this item from public view")
 
+    def clean(self):
+        super().clean()
+        _validate_no_parent_cycle(self)
+
     def __str__(self):
         if self.parent:
-            return f"{self.parent} - {self.title}"
+            return _format_hierarchy(self, attr='title', sep=' - ')
         if self.author:
             return f"{self.title} by {self.author}"
         return self.title
@@ -186,9 +219,13 @@ class Location(models.Model):
     history = HistoricalRecords(excluded_fields=['updated_at'])
     is_private = models.BooleanField(default=False, help_text="Check to hide this item from public view")
 
+    def clean(self):
+        super().clean()
+        _validate_no_parent_cycle(self)
+
     def __str__(self):
         if self.parent:
-            return f"{self.parent} > {self.name}"
+            return _format_hierarchy(self, attr='name', sep=' > ')
         return self.name
 
     class Meta:
@@ -339,14 +376,17 @@ class Person(models.Model):
             'other': 'other'
         }
 
-        # 1. Process relationships
+        # 1. Process relationships (supports both indexed dict cache and flat list cache)
         if relationship_cache is not None:
-            # Filter the cache in-memory for performance
-            from_rels = [r for r in relationship_cache if r.from_person_id == self.id]
-            to_rels = [r for r in relationship_cache if r.to_person_id == self.id]
+            if isinstance(relationship_cache, dict):
+                from_rels = relationship_cache['from'].get(self.id, [])
+                to_rels = relationship_cache['to'].get(self.id, [])
+            else:
+                from_rels = [r for r in relationship_cache if r.from_person_id == self.id]
+                to_rels = [r for r in relationship_cache if r.to_person_id == self.id]
         else:
-            from_rels = self.relationships_from.all()
-            to_rels = self.relationships_to.all()
+            from_rels = self.relationships_from.select_related('to_person').all()
+            to_rels = self.relationships_to.select_related('from_person').all()
 
         for rel in from_rels:
             target_role = inverses.get(rel.relationship_type, 'other')
@@ -390,17 +430,23 @@ class Person(models.Model):
 
         if parent_ids:
             if relationship_cache is not None:
-                # Find siblings from cache
+                # Find siblings from cache (supports dict index or flat list)
                 potential_siblings = set()
-                for rel in relationship_cache:
-                    if rel.relationship_type in ['parent', 'child']:
-                        # Someone is a sibling if they have one of my parents as their parent
-                        # Case A: rel.from_person is the parent (type=parent) and rel.to_person is the sibling
-                        if rel.relationship_type == 'parent' and rel.from_person_id in parent_ids:
-                            potential_siblings.add(rel.to_person)
-                        # Case B: rel.to_person is the parent (type=child) and rel.from_person is the sibling
-                        elif rel.relationship_type == 'child' and rel.to_person_id in parent_ids:
-                            potential_siblings.add(rel.from_person)
+                if isinstance(relationship_cache, dict):
+                    for pid in parent_ids:
+                        for rel in relationship_cache['from'].get(pid, []):
+                            if rel.relationship_type == 'parent':
+                                potential_siblings.add(rel.to_person)
+                        for rel in relationship_cache['to'].get(pid, []):
+                            if rel.relationship_type == 'child':
+                                potential_siblings.add(rel.from_person)
+                else:
+                    for rel in relationship_cache:
+                        if rel.relationship_type in ['parent', 'child']:
+                            if rel.relationship_type == 'parent' and rel.from_person_id in parent_ids:
+                                potential_siblings.add(rel.to_person)
+                            elif rel.relationship_type == 'child' and rel.to_person_id in parent_ids:
+                                potential_siblings.add(rel.from_person)
                 
                 for sibling in potential_siblings:
                     if sibling.id != self.id and (sibling.id, 'sibling') not in seen:
@@ -631,9 +677,13 @@ class Timeline(models.Model):
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
     is_private = models.BooleanField(default=False, help_text="Check to hide this item from public view")
 
+    def clean(self):
+        super().clean()
+        _validate_no_parent_cycle(self)
+
     def __str__(self):
         if self.parent:
-            return f"{self.parent} > {self.name}"
+            return _format_hierarchy(self, attr='name', sep=' > ')
         return self.name
 
     class Meta:

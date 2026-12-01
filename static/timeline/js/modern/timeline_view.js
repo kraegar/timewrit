@@ -1,0 +1,324 @@
+(function () {
+  'use strict';
+
+  window.TW = window.TW || {};
+
+  let timelineInstance = null;
+  let itemsDataSet = null;
+  let groupsDataSet = null;
+  let playbackTimer = null;
+  let playbackMinMs = 0;
+  let playbackMaxMs = 0;
+
+  function _layoutOptions(style) {
+    const base = {
+      height: '100%',
+      stack: true,
+      showCurrentTime: false,
+      zoomMin: 1000 * 60 * 60 * 24 * 7,
+      zoomMax: 1000 * 60 * 60 * 24 * 365 * 400,
+      margin: { item: { horizontal: 8, vertical: 6 } },
+      orientation: 'top',
+      align: 'center',
+      tooltip: { followMouse: true, overflowMethod: 'cap' },
+    };
+    if (style === 'axis-bottom') {
+      base.orientation = 'bottom';
+    } else if (style === 'left-aligned') {
+      base.align = 'left';
+    } else if (style === 'compact') {
+      base.margin = { item: { horizontal: 4, vertical: 2 } };
+    }
+    return base;
+  }
+
+  function _itemType(ev, style) {
+    if (ev.end) return 'range';
+    return style === 'axis-bottom' ? 'box' : 'point';
+  }
+
+  function _eventClassName(ev) {
+    const classes = [`status-${ev.status || 'unverified'}`];
+    if (ev.is_auto_generated) classes.push('tw-auto-event');
+    return classes.join(' ');
+  }
+
+  function _buildCompareData(events, style) {
+    const t1 = document.getElementById('m-compare-type-1')?.value;
+    const v1 = document.getElementById('m-compare-target-1')?.value;
+    const t2 = document.getElementById('m-compare-type-2')?.value;
+    const v2 = document.getElementById('m-compare-target-2')?.value;
+
+    const groups = [
+      { id: 'lane1', content: `Lane 1: ${document.getElementById('m-compare-target-1')?.selectedOptions[0]?.text || 'Select...'}` },
+      { id: 'lane2', content: `Lane 2: ${document.getElementById('m-compare-target-2')?.selectedOptions[0]?.text || 'Select...'}` },
+    ];
+
+    function matches(ev, type, val) {
+      if (!val) return false;
+      if (type === 'person') return (ev.people || []).includes(val);
+      if (type === 'location') return ev.location_name === val || ev.end_location_name === val;
+      if (type === 'timeline') return (ev.timelines || []).includes(val);
+      if (type === 'story') return (ev.stories || []).some(s => String(s.id) === String(val));
+      return false;
+    }
+
+    const items = [];
+    events.forEach(ev => {
+      const m1 = matches(ev, t1, v1);
+      const m2 = matches(ev, t2, v2);
+      if (m1) {
+        items.push({
+          id: `l1_${ev.id}`,
+          eventId: ev.id,
+          group: 'lane1',
+          type: _itemType(ev, style),
+          content: window.TW.utils.escapeHtml(ev.event_title || ev.content),
+          start: ev.start,
+          end: ev.end || undefined,
+          title: ev.title,
+          className: _eventClassName(ev),
+        });
+      }
+      if (m2) {
+        items.push({
+          id: `l2_${ev.id}`,
+          eventId: ev.id,
+          group: 'lane2',
+          type: _itemType(ev, style),
+          content: window.TW.utils.escapeHtml(ev.event_title || ev.content),
+          start: ev.start,
+          end: ev.end || undefined,
+          title: ev.title,
+          className: _eventClassName(ev),
+        });
+      }
+    });
+
+    return { items, groups };
+  }
+
+  function _buildGroupedData(events, groupBy, style) {
+    const groupMap = new Map();
+    const items = [];
+
+    events.forEach(ev => {
+      let keys = [];
+      if (groupBy === 'timeline') {
+        keys = (ev.timelines && ev.timelines.length) ? ev.timelines : ['Unassigned'];
+      } else if (groupBy === 'location') {
+        keys = ev.location_name ? [ev.location_name] : ['Unknown Location'];
+      } else if (groupBy === 'person') {
+        keys = (ev.people && ev.people.length) ? ev.people : ['No People Linked'];
+      } else if (groupBy === 'story') {
+        keys = (ev.stories && ev.stories.length) ? ev.stories.map(s => s.title) : ['Standalone Events'];
+      } else {
+        keys = [null];
+      }
+
+      keys.forEach((key, idx) => {
+        if (key !== null && !groupMap.has(key)) {
+          groupMap.set(key, { id: key, content: window.TW.utils.escapeHtml(key) });
+        }
+        items.push({
+          id: groupBy === 'none' ? ev.id : `${ev.id}_${idx}`,
+          eventId: ev.id,
+          group: key !== null ? key : undefined,
+          type: _itemType(ev, style),
+          content: window.TW.utils.escapeHtml(ev.event_title || ev.content),
+          start: ev.start,
+          end: ev.end || undefined,
+          title: ev.title,
+          className: _eventClassName(ev),
+        });
+      });
+    });
+
+    // Optional lifespan background bar when filtering by a single person
+    const selectedPeople = Array.from(window.TW.state.selectedFilters.people);
+    if (selectedPeople.length === 1 && groupBy === 'none') {
+      const person = window.TW.state.peopleById[Number(selectedPeople[0])];
+      if (person && person.birth_date) {
+        const end = person.death_date || new Date().toISOString().split('T')[0];
+        items.push({
+          id: `lifespan_${person.id}`,
+          content: `${window.TW.utils.escapeHtml(person.name)} Lifespan`,
+          start: person.birth_date,
+          end: end,
+          type: 'background',
+          className: 'lifespan-bar',
+        });
+      }
+    }
+
+    const groups = groupBy === 'none' ? null : Array.from(groupMap.values()).sort((a, b) => a.id.localeCompare(b.id));
+    return { items, groups };
+  }
+
+  function render() {
+    const container = document.getElementById('m-timeline-canvas');
+    if (!container || typeof vis === 'undefined') return;
+
+    const events = window.TW.state.events || [];
+    const style = document.getElementById('m-layout-select')?.value || 'default';
+    const groupBy = document.getElementById('m-group-select')?.value || 'none';
+
+    const { items, groups } = window.TW.state.compareMode
+      ? _buildCompareData(events, style)
+      : _buildGroupedData(events, groupBy, style);
+
+    itemsDataSet = new vis.DataSet(items);
+    groupsDataSet = groups ? new vis.DataSet(groups) : null;
+
+    if (!timelineInstance) {
+      timelineInstance = new vis.Timeline(container, itemsDataSet, groupsDataSet, _layoutOptions(style));
+      timelineInstance.on('select', (props) => {
+        if (!props.items || !props.items.length) return;
+        const raw = itemsDataSet.get(props.items[0]);
+        const evId = raw ? (raw.eventId || raw.id) : null;
+        if (evId && !String(evId).startsWith('lifespan_')) {
+          window.TW.inspector.openEvent(evId);
+        }
+      });
+    } else {
+      timelineInstance.setOptions(_layoutOptions(style));
+      timelineInstance.setGroups(groupsDataSet);
+      timelineInstance.setItems(itemsDataSet);
+    }
+
+    if (items.length) {
+      setTimeout(() => timelineInstance && timelineInstance.fit({ animation: false }), 30);
+    }
+
+    const countEl = document.getElementById('m-status-count');
+    if (countEl) {
+      const autoCount = events.filter(e => e.is_auto_generated).length;
+      const mainCount = events.length - autoCount;
+      countEl.textContent = `${mainCount} event${mainCount === 1 ? '' : 's'}${autoCount ? ` · ${autoCount} birth/death` : ''}`;
+    }
+
+    if (window.TW.state.playbackMode) {
+      initPlaybackBounds();
+    }
+  }
+
+  function zoomIn() { if (timelineInstance) timelineInstance.zoomIn(0.4); }
+  function zoomOut() { if (timelineInstance) timelineInstance.zoomOut(0.4); }
+  function fit() { if (timelineInstance) timelineInstance.fit({ animation: true }); }
+
+  function populateCompareTargets(laneNum) {
+    const typeEl = document.getElementById(`m-compare-type-${laneNum}`);
+    const targetEl = document.getElementById(`m-compare-target-${laneNum}`);
+    if (!typeEl || !targetEl) return;
+
+    const type = typeEl.value;
+    let opts = [];
+    if (type === 'person') {
+      opts = (window.TW.state.entities.people || []).map(p => ({ val: p.name, label: p.name }));
+    } else if (type === 'location') {
+      opts = (window.TW.state.entities.locations || []).map(l => ({ val: l.name, label: l.name }));
+    } else if (type === 'timeline') {
+      opts = Array.from(document.querySelectorAll('.m-timeline-cb')).map(cb => ({ val: cb.dataset.name, label: cb.dataset.name }));
+    } else if (type === 'story') {
+      opts = (window.TW.state.entities.stories || []).map(s => ({ val: String(s.id), label: s.title }));
+    }
+
+    const prev = targetEl.value;
+    targetEl.innerHTML = '<option value="">Select target...</option>' +
+      opts.map(o => `<option value="${window.TW.utils.escapeHtml(o.val)}">${window.TW.utils.escapeHtml(o.label)}</option>`).join('');
+    if (prev && opts.some(o => o.val === prev)) targetEl.value = prev;
+  }
+
+  // --- Playback Mode ---
+  function initPlaybackBounds() {
+    const dates = (window.TW.state.events || [])
+      .map(e => new Date(e.start).getTime())
+      .filter(t => !Number.isNaN(t));
+    if (!dates.length) return;
+    playbackMinMs = Math.min(...dates);
+    playbackMaxMs = Math.max(...dates);
+    if (playbackMinMs === playbackMaxMs) playbackMaxMs += 86400000 * 365;
+    applyPlaybackAt(0);
+  }
+
+  function applyPlaybackAt(scrubberVal) {
+    const ratio = Number(scrubberVal) / 1000;
+    const currentMs = playbackMinMs + ratio * (playbackMaxMs - playbackMinMs);
+    const currentDate = new Date(currentMs);
+    const label = document.getElementById('m-pb-date');
+    if (label && !Number.isNaN(currentMs)) {
+      label.textContent = currentDate.toISOString().split('T')[0];
+    }
+
+    if (!itemsDataSet) return;
+    const updates = [];
+    itemsDataSet.forEach(item => {
+      if (item.type === 'background') return;
+      const itemMs = new Date(item.start).getTime();
+      const baseCls = (item.className || '').replace(/\bfuture-event\b/g, '').trim();
+      const nextCls = itemMs > currentMs ? `${baseCls} future-event` : baseCls;
+      if (nextCls !== item.className) {
+        updates.push({ id: item.id, className: nextCls });
+      }
+    });
+    if (updates.length) itemsDataSet.update(updates);
+    if (window.TW.views && window.TW.views.updatePlaybackMap) {
+      window.TW.views.updatePlaybackMap(currentMs);
+    }
+  }
+
+  function stopPlayback() {
+    if (playbackTimer) {
+      clearInterval(playbackTimer);
+      playbackTimer = null;
+    }
+    const btn = document.getElementById('m-pb-play');
+    if (btn) btn.innerHTML = '<i class="fa-solid fa-play"></i><span>Play</span>';
+  }
+
+  function togglePlaybackRunning() {
+    const scrubber = document.getElementById('m-pb-scrubber');
+    const btn = document.getElementById('m-pb-play');
+    if (playbackTimer) {
+      stopPlayback();
+      return;
+    }
+    if (Number(scrubber.value) >= 1000) scrubber.value = 0;
+    if (btn) btn.innerHTML = '<i class="fa-solid fa-pause"></i><span>Pause</span>';
+    playbackTimer = setInterval(() => {
+      const speed = Number(document.getElementById('m-pb-speed')?.value || 1);
+      const next = Math.min(1000, Number(scrubber.value) + speed * 4);
+      scrubber.value = next;
+      applyPlaybackAt(next);
+      if (next >= 1000) stopPlayback();
+    }, 80);
+  }
+
+  function clearPlaybackEffects() {
+    stopPlayback();
+    if (!itemsDataSet) return;
+    const updates = [];
+    itemsDataSet.forEach(item => {
+      if (item.className && item.className.includes('future-event')) {
+        updates.push({ id: item.id, className: item.className.replace(/\bfuture-event\b/g, '').trim() });
+      }
+    });
+    if (updates.length) itemsDataSet.update(updates);
+    if (window.TW.views && window.TW.views.updatePlaybackMap) {
+      window.TW.views.updatePlaybackMap(null);
+    }
+  }
+
+  window.TW.timeline = {
+    render,
+    zoomIn,
+    zoomOut,
+    fit,
+    populateCompareTargets,
+    initPlaybackBounds,
+    applyPlaybackAt,
+    togglePlaybackRunning,
+    stopPlayback,
+    clearPlaybackEffects,
+  };
+})();

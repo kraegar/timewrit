@@ -1,0 +1,465 @@
+{% extends 'timeline/modern/base_modern.html' %}
+{% load static %}
+
+{% block title %}TimeWrit — Historical Workspace{% endblock %}
+
+{% block extra_head %}
+  <!-- Pinned Vis-Timeline (7.7.3), Vis-Network (9.1.2), and Leaflet (1.9.4 with SRI) -->
+  <link rel="stylesheet" href="https://unpkg.com/vis-timeline@7.7.3/styles/vis-timeline-graph2d.min.css" crossorigin="anonymous">
+  <script src="https://unpkg.com/vis-timeline@7.7.3/standalone/umd/vis-timeline-graph2d.min.js" crossorigin="anonymous"></script>
+
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/vis-network/9.1.2/dist/dist/vis-network.min.css" crossorigin="anonymous">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/vis-network/9.1.2/standalone/umd/vis-network.min.js" crossorigin="anonymous"></script>
+
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+        integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+          integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+{% endblock %}
+
+{% block topbar_center %}
+  <!-- Primary Segmented View Navigation -->
+  <nav class="tw-view-tabs" aria-label="Workspace Views">
+    <button type="button" class="tw-view-tab active" data-view="timeline" title="Interactive Timeline">
+      <i class="fa-solid fa-timeline"></i><span>Timeline</span>
+    </button>
+    <button type="button" class="tw-view-tab" data-view="map" title="Geographic Map">
+      <i class="fa-solid fa-map-location-dot"></i><span>Map</span>
+    </button>
+    <button type="button" class="tw-view-tab" data-view="read" title="Narrative Reading View">
+      <i class="fa-solid fa-book-open"></i><span>Read</span>
+    </button>
+    <button type="button" class="tw-view-tab" data-view="graph" title="Knowledge Graph">
+      <i class="fa-solid fa-diagram-project"></i><span>Graph</span>
+    </button>
+    <button type="button" class="tw-view-tab" data-view="people" title="People Directory">
+      <i class="fa-solid fa-users"></i><span>People</span>
+    </button>
+    <button type="button" class="tw-view-tab" data-view="places" title="Locations Directory">
+      <i class="fa-solid fa-location-dot"></i><span>Places</span>
+    </button>
+  </nav>
+{% endblock %}
+
+{% block content %}
+  <!-- Secondary Control Strip: Scope, Search, Timeline Controls & Export -->
+  <div class="tw-subbar">
+    <!-- Left: Scope Pickers, Search, Filters -->
+    <div class="tw-subbar-group">
+      <!-- Timelines Click-to-Open Picker -->
+      <div class="tw-dropdown" data-dropdown>
+        <button type="button" class="tw-btn" data-dropdown-trigger>
+          <i class="fa-solid fa-layer-group" style="color:var(--accent);"></i>
+          <span>Timelines</span>
+          <span id="m-timelines-count" class="tw-badge hidden">0</span>
+          <i class="fa-solid fa-chevron-down" style="font-size:9px;opacity:.6;"></i>
+        </button>
+        <div class="tw-popover hidden" data-dropdown-menu>
+          <div class="tw-popover-header">
+            <span>Active Timelines</span>
+            <div style="display:flex;gap:10px;">
+              <button type="button" id="m-tl-all" class="tw-btn tw-btn-ghost" style="padding:2px 4px;font-size:10px;color:var(--accent-text);">ALL</button>
+              <button type="button" id="m-tl-none" class="tw-btn tw-btn-ghost" style="padding:2px 4px;font-size:10px;color:var(--rose);">NONE</button>
+            </div>
+          </div>
+          <div class="tw-popover-body" id="m-timelines-list">
+            {% for tl in timelines %}
+            <label class="tw-check-row">
+              <input type="checkbox" class="m-timeline-cb" value="{{ tl.id }}" data-name="{{ tl.name }}" data-is-default="{{ tl.is_default|yesno:'True,False' }}">
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                <strong style="color:var(--accent-text);font-size:11px;">[{{ tl.owner.username|default:"Public" }}]</strong> {{ tl.name }}
+              </span>
+            </label>
+            {% empty %}
+            <div style="padding:12px;font-size:12px;color:var(--text-muted);font-style:italic;">No timelines found.</div>
+            {% endfor %}
+          </div>
+        </div>
+      </div>
+
+      <!-- Stories Click-to-Open Picker -->
+      <div class="tw-dropdown" data-dropdown>
+        <button type="button" class="tw-btn" data-dropdown-trigger>
+          <i class="fa-solid fa-book" style="color:var(--emerald);"></i>
+          <span>Stories</span>
+          <span id="m-stories-count" class="tw-badge hidden" style="background:var(--emerald);">0</span>
+          <i class="fa-solid fa-chevron-down" style="font-size:9px;opacity:.6;"></i>
+        </button>
+        <div class="tw-popover hidden" data-dropdown-menu>
+          <div class="tw-popover-header">
+            <span>Narrative Arcs</span>
+            <div style="display:flex;gap:10px;">
+              <button type="button" id="m-st-all" class="tw-btn tw-btn-ghost" style="padding:2px 4px;font-size:10px;color:var(--accent-text);">ALL</button>
+              <button type="button" id="m-st-none" class="tw-btn tw-btn-ghost" style="padding:2px 4px;font-size:10px;color:var(--rose);">NONE</button>
+            </div>
+          </div>
+          <div class="tw-popover-body" id="m-stories-list">
+            {% for story in stories %}
+            <label class="tw-check-row">
+              <input type="checkbox" class="m-story-cb" value="{{ story.id }}" data-name="{{ story.title }}">
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{{ story.title }}</span>
+            </label>
+            {% empty %}
+            <div style="padding:12px;font-size:12px;color:var(--text-muted);font-style:italic;">No stories found.</div>
+            {% endfor %}
+          </div>
+        </div>
+      </div>
+
+      <!-- Search Pill -->
+      <div class="tw-search-wrap">
+        <div class="tw-scope-switch" role="group" aria-label="Search Scope">
+          <button type="button" class="tw-scope-btn active" data-search-scope="events">Events</button>
+          <button type="button" class="tw-scope-btn" data-search-scope="all">All</button>
+        </div>
+        <i class="fa-solid fa-magnifying-glass" style="font-size:11px;color:var(--text-muted);margin-left:2px;"></i>
+        <input type="text" id="m-search-input" class="tw-search-input" placeholder="Search events, people...">
+        <span class="tw-kbd">/</span>
+        <div id="m-global-search-results" class="tw-search-results hidden"></div>
+      </div>
+
+      <!-- Advanced Filters Toggle -->
+      <button type="button" id="m-filters-toggle" class="tw-btn">
+        <i class="fa-solid fa-sliders" style="color:var(--accent);"></i>
+        <span>Filters</span>
+        <span id="m-filters-badge" class="tw-badge hidden">0</span>
+      </button>
+
+      <!-- Active Context Summary Pill -->
+      <span id="m-context-pill" class="tw-context-pill" title="Active Timeline Scope">Loading...</span>
+    </div>
+
+    <!-- Right: Timeline-Specific Controls & Unified Export Dropdown -->
+    <div class="tw-subbar-group">
+      <div id="m-timeline-only-controls" class="tw-subbar-group">
+        <select id="m-layout-select" class="tw-select" title="Timeline Layout">
+          <option value="default">Layout: Free</option>
+          <option value="axis-bottom">Layout: Anchored</option>
+          <option value="left-aligned">Layout: Left</option>
+          <option value="compact">Layout: Compact</option>
+        </select>
+
+        <select id="m-group-select" class="tw-select" title="Group Timeline Items">
+          <option value="none">Group: Off</option>
+          <option value="timeline">Group: Timeline</option>
+          <option value="location">Group: Location</option>
+          <option value="person">Group: Person</option>
+          <option value="story">Group: Story</option>
+        </select>
+
+        <div class="tw-divider"></div>
+
+        <button type="button" id="m-split-map-btn" class="tw-btn tw-btn-ghost" title="Show Map Alongside Timeline">
+          <i class="fa-solid fa-map" style="color:var(--emerald);"></i><span>+ Map</span>
+        </button>
+        <button type="button" id="m-playback-btn" class="tw-btn tw-btn-ghost" title="Playback Mode (Animates Timeline & Map)">
+          <i class="fa-solid fa-play" style="color:var(--purple);"></i><span>Play</span>
+        </button>
+        <button type="button" id="m-compare-btn" class="tw-btn tw-btn-ghost" title="Compare Two Entities">
+          <i class="fa-solid fa-code-compare" style="color:var(--accent);"></i><span>Compare</span>
+        </button>
+
+        <div class="tw-divider"></div>
+
+        <div style="display:flex;align-items:center;gap:2px;">
+          <button type="button" id="m-zoom-out" class="tw-btn tw-btn-ghost tw-btn-icon" title="Zoom Out"><i class="fa-solid fa-minus"></i></button>
+          <button type="button" id="m-zoom-fit" class="tw-btn tw-btn-ghost" style="padding:5px 8px;font-size:11px;" title="Fit All Events">Fit</button>
+          <button type="button" id="m-zoom-in" class="tw-btn tw-btn-ghost tw-btn-icon" title="Zoom In"><i class="fa-solid fa-plus"></i></button>
+        </div>
+      </div>
+
+      <!-- Unified Export Dropdown -->
+      <div class="tw-dropdown" data-dropdown>
+        <button type="button" class="tw-btn" data-dropdown-trigger title="Export Current View">
+          <i class="fa-solid fa-arrow-up-from-bracket"></i><span>Export</span><i class="fa-solid fa-chevron-down" style="font-size:9px;opacity:.6;"></i>
+        </button>
+        <div class="tw-popover tw-popover-right hidden" data-dropdown-menu>
+          <div class="tw-popover-header">Export Filtered View</div>
+          <div class="tw-popover-body">
+            <button type="button" id="m-export-pdf" class="tw-menu-item"><i class="fa-solid fa-file-pdf" style="color:var(--rose);"></i> PDF Report...</button>
+            <button type="button" id="m-export-md" class="tw-menu-item"><i class="fa-solid fa-file-lines" style="color:var(--accent);"></i> Markdown (.md)</button>
+            <button type="button" id="m-export-json" class="tw-menu-item"><i class="fa-solid fa-file-code" style="color:var(--emerald);"></i> Portable JSON</button>
+            <button type="button" id="m-export-gedcom" class="tw-menu-item"><i class="fa-solid fa-users-viewfinder" style="color:var(--purple);"></i> GEDCOM (.ged)</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Compare Configuration Bar -->
+  <div id="m-compare-bar" class="tw-aux-bar hidden">
+    <div style="display:flex;align-items:center;gap:6px;">
+      <strong style="color:var(--accent-text);">Lane 1:</strong>
+      <select id="m-compare-type-1" class="tw-select">
+        <option value="person">Person</option>
+        <option value="location">Location</option>
+        <option value="timeline">Timeline</option>
+        <option value="story">Story</option>
+      </select>
+      <select id="m-compare-target-1" class="tw-select" style="min-width:160px;"></select>
+    </div>
+    <span style="font-weight:800;color:var(--text-muted);">VS</span>
+    <div style="display:flex;align-items:center;gap:6px;">
+      <strong style="color:var(--purple);">Lane 2:</strong>
+      <select id="m-compare-type-2" class="tw-select">
+        <option value="person">Person</option>
+        <option value="location">Location</option>
+        <option value="timeline">Timeline</option>
+        <option value="story">Story</option>
+      </select>
+      <select id="m-compare-target-2" class="tw-select" style="min-width:160px;"></select>
+    </div>
+    <button type="button" id="m-compare-close" class="tw-btn tw-btn-ghost" style="color:var(--rose);"><i class="fa-solid fa-xmark"></i> Exit Compare</button>
+  </div>
+
+  <!-- Playback Control Bar -->
+  <div id="m-playback-bar" class="tw-aux-bar hidden" style="background:var(--purple-soft);border-color:rgba(124,58,237,.25);">
+    <button type="button" id="m-pb-play" class="tw-btn tw-btn-primary" style="background:var(--purple);border-color:var(--purple);">
+      <i class="fa-solid fa-play"></i><span>Play</span>
+    </button>
+    <button type="button" id="m-pb-reset" class="tw-btn tw-btn-ghost" title="Reset to Start"><i class="fa-solid fa-backward-step"></i></button>
+    <select id="m-pb-speed" class="tw-select" title="Playback Speed">
+      <option value="1">1x</option>
+      <option value="2">2x</option>
+      <option value="5">5x</option>
+      <option value="10">10x</option>
+    </select>
+    <input type="range" id="m-pb-scrubber" min="0" max="1000" value="0" style="width:260px;max-width:45vw;accent-color:var(--purple);">
+    <span id="m-pb-date" style="font-family:var(--font-mono);font-weight:700;min-width:110px;">—</span>
+    <button type="button" id="m-pb-close" class="tw-btn tw-btn-ghost"><i class="fa-solid fa-xmark"></i></button>
+  </div>
+
+  <!-- Advanced Filters Drawer -->
+  <div id="m-filters-drawer" class="tw-filter-drawer hidden">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <strong style="font-size:13px;"><i class="fa-solid fa-filter" style="color:var(--accent);margin-right:6px;"></i>Refine Visible History</strong>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+          <input type="checkbox" id="m-show-births-deaths" checked style="accent-color:var(--accent);">
+          <span>Show Auto Births &amp; Deaths</span>
+        </label>
+        <button type="button" id="m-filters-clear" class="tw-btn tw-btn-ghost" style="color:var(--rose);font-size:11.5px;">Clear All</button>
+        <button type="button" id="m-filters-close" class="tw-btn tw-btn-ghost tw-btn-icon"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+    </div>
+
+    <div class="tw-filter-grid">
+      <div class="tw-filter-card">
+        <h4>Date Range &amp; Certainty</h4>
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          <input type="date" id="m-start-date" class="tw-input" style="padding:5px 8px;font-size:12px;" title="From Date">
+          <input type="date" id="m-end-date" class="tw-input" style="padding:5px 8px;font-size:12px;" title="To Date">
+          <select id="m-certainty-select" class="tw-select" style="width:100%;">
+            <option value="">Certainty: All</option>
+            <option value="certain">Exact Dates Only</option>
+            <option value="uncertain">Uncertain / Circa Only</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="tw-filter-card">
+        <h4>Locations</h4>
+        <div id="m-filter-locations" class="tw-filter-scroll"></div>
+      </div>
+
+      <div class="tw-filter-card">
+        <h4>People</h4>
+        <div id="m-filter-people" class="tw-filter-scroll"></div>
+      </div>
+
+      <div class="tw-filter-card">
+        <h4>Tags</h4>
+        <div id="m-filter-tags" class="tw-filter-scroll"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Main Workspace Stage (6 Switchable Views) -->
+  <main class="tw-stage">
+    <!-- 1. Timeline View (with optional side-by-side Split Map) -->
+    <section id="m-view-timeline" class="tw-view-pane">
+      <div class="tw-timeline-split-wrap">
+        <div id="m-timeline-canvas" class="tw-timeline-canvas"></div>
+        <div id="m-split-map-pane" class="tw-split-map-pane hidden">
+          <div id="m-split-map-canvas" style="width:100%;height:100%;"></div>
+        </div>
+      </div>
+      <footer class="tw-status-bar">
+        <div class="tw-legend">
+          <span class="tw-legend-item"><span class="tw-dot" style="background:#16a34a;"></span> Verified</span>
+          <span class="tw-legend-item"><span class="tw-dot" style="background:#ca8a04;"></span> Unverified</span>
+          <span class="tw-legend-item"><span class="tw-dot" style="background:#64748b;"></span> Estimate</span>
+          <span class="tw-legend-item"><span class="tw-dot" style="background:#e11d48;"></span> Disputed</span>
+          <span class="tw-legend-item" style="opacity:.75;"><span style="border:1px dashed var(--text-muted);width:12px;height:8px;border-radius:3px;display:inline-block;"></span> Auto Birth/Death</span>
+        </div>
+        <span id="m-status-count">0 events</span>
+      </footer>
+    </section>
+
+    <!-- 2. Map View -->
+    <section id="m-view-map" class="tw-view-pane hidden">
+      <div id="m-map-canvas" style="flex:1;width:100%;height:100%;"></div>
+    </section>
+
+    <!-- 3. Narrative Reading View -->
+    <section id="m-view-read" class="tw-view-pane hidden">
+      <div class="tw-scroll-pane">
+        <div id="m-reading-feed" class="tw-reading-wrap"></div>
+      </div>
+    </section>
+
+    <!-- 4. Knowledge Graph View -->
+    <section id="m-view-graph" class="tw-view-pane hidden">
+      <div id="m-graph-canvas" style="flex:1;width:100%;height:100%;background:var(--bg-surface);"></div>
+    </section>
+
+    <!-- 5. People Directory View -->
+    <section id="m-view-people" class="tw-view-pane hidden">
+      <div class="tw-scroll-pane">
+        <div class="tw-dir-header">
+          <div>
+            <h2 style="margin:0;font-family:var(--font-serif);font-size:22px;">People</h2>
+            <p style="margin:2px 0 0;font-size:12.5px;color:var(--text-muted);">Individuals appearing in the active timeline scope.</p>
+          </div>
+          <input type="text" id="m-people-search" class="tw-input" style="width:240px;" placeholder="Filter people...">
+        </div>
+        <div id="m-people-grid" class="tw-card-grid"></div>
+      </div>
+    </section>
+
+    <!-- 6. Places Directory View -->
+    <section id="m-view-places" class="tw-view-pane hidden">
+      <div class="tw-scroll-pane">
+        <div class="tw-dir-header">
+          <div>
+            <h2 style="margin:0;font-family:var(--font-serif);font-size:22px;">Places</h2>
+            <p style="margin:2px 0 0;font-size:12.5px;color:var(--text-muted);">Historical locations referenced in the active timeline scope.</p>
+          </div>
+          <input type="text" id="m-places-search" class="tw-input" style="width:240px;" placeholder="Filter locations...">
+        </div>
+        <div id="m-places-grid" class="tw-card-grid"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Slide-Over Detail Inspector Drawer (Event / Person / Location) -->
+  <div id="m-inspector-backdrop" class="tw-inspector-backdrop hidden"></div>
+  <aside id="m-inspector" class="tw-inspector" aria-label="Entity Inspector">
+    <div class="tw-inspector-header">
+      <div style="min-width:0;flex:1;">
+        <div id="m-inspector-eyebrow" style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--accent-text);margin-bottom:4px;"></div>
+        <h2 id="m-inspector-title" class="tw-inspector-title"></h2>
+      </div>
+      <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
+        <button type="button" id="m-inspector-edit-btn" class="tw-btn tw-btn-soft hidden" style="padding:5px 10px;" title="Edit Inline">
+          <i class="fa-solid fa-pen"></i><span>Edit</span>
+        </button>
+        <a id="m-inspector-admin-link" href="#" target="_blank" class="tw-btn tw-btn-ghost tw-btn-icon hidden" title="Open Full Django Admin (New Tab)"><i class="fa-solid fa-arrow-up-right-from-square"></i></a>
+        <button type="button" id="m-inspector-expand" class="tw-btn tw-btn-ghost tw-btn-icon" title="Expand / Compact Drawer"><i class="fa-solid fa-up-right-and-down-left-from-center"></i></button>
+        <button type="button" id="m-inspector-close" class="tw-btn tw-btn-ghost tw-btn-icon" title="Close (Esc)"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+    </div>
+    <div id="m-inspector-body" class="tw-inspector-body"></div>
+  </aside>
+
+  <!-- Family Tree Modal (5-Generation Interactive SVG) -->
+  <div id="m-tree-modal" class="tw-modal-overlay hidden">
+    <div class="tw-modal tw-modal-lg">
+      <div class="tw-modal-header">
+        <strong id="m-tree-title" style="font-size:15px;"><i class="fa-solid fa-sitemap" style="color:var(--accent);margin-right:8px;"></i>Family Tree</strong>
+        <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon" data-close-modal="m-tree-modal"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <div id="m-tree-canvas" class="tw-modal-body" style="min-height:420px;display:flex;align-items:center;justify-content:center;overflow:auto;background:var(--bg-canvas);"></div>
+    </div>
+  </div>
+
+  <!-- Revision History Modal -->
+  <div id="m-history-modal" class="tw-modal-overlay hidden">
+    <div class="tw-modal">
+      <div class="tw-modal-header">
+        <strong id="m-history-title" style="font-size:15px;"><i class="fa-solid fa-clock-rotate-left" style="color:var(--accent);margin-right:8px;"></i>Revision History</strong>
+        <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon" data-close-modal="m-history-modal"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <div id="m-history-body" class="tw-modal-body"></div>
+    </div>
+  </div>
+
+  <!-- PDF Export Configuration Modal -->
+  <div id="m-pdf-modal" class="tw-modal-overlay hidden">
+    <div class="tw-modal">
+      <div class="tw-modal-header">
+        <strong style="font-size:15px;"><i class="fa-solid fa-file-pdf" style="color:var(--rose);margin-right:8px;"></i>Configure PDF Report</strong>
+        <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon" data-close-modal="m-pdf-modal"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <div class="tw-modal-body" style="display:flex;flex-direction:column;gap:16px;">
+        <div>
+          <div class="tw-section-label">Page Orientation</div>
+          <div style="display:flex;gap:12px;">
+            <label class="tw-check-row"><input type="radio" name="m-pdf-orient" value="P" checked> Portrait</label>
+            <label class="tw-check-row"><input type="radio" name="m-pdf-orient" value="L"> Landscape</label>
+          </div>
+        </div>
+        <div>
+          <div class="tw-section-label">Typography</div>
+          <div style="display:flex;gap:12px;">
+            <label class="tw-check-row"><input type="radio" name="m-pdf-font" value="Serif" checked> Serif (Classic Book)</label>
+            <label class="tw-check-row"><input type="radio" name="m-pdf-font" value="Sans"> Sans-Serif (Modern)</label>
+          </div>
+        </div>
+        <div>
+          <div class="tw-section-label">Include Sections</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;">
+            <label class="tw-check-row"><input type="checkbox" class="m-pdf-sec" value="timeline" checked> Timeline Events</label>
+            <label class="tw-check-row"><input type="checkbox" class="m-pdf-sec" value="people" checked> People &amp; Locations</label>
+            <label class="tw-check-row"><input type="checkbox" class="m-pdf-sec" value="stories" checked> Stories Appendix</label>
+            <label class="tw-check-row"><input type="checkbox" class="m-pdf-sec" value="bibliography" checked> Bibliography</label>
+          </div>
+        </div>
+      </div>
+      <div class="tw-modal-footer">
+        <button type="button" class="tw-btn" data-close-modal="m-pdf-modal">Cancel</button>
+        <button type="button" id="m-pdf-download" class="tw-btn tw-btn-primary"><i class="fa-solid fa-download"></i> Generate PDF</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Image Lightbox -->
+  <div id="m-lightbox" class="tw-modal-overlay hidden" style="z-index:120;cursor:zoom-out;">
+    <img id="m-lightbox-img" src="" alt="" style="max-width:92vw;max-height:88vh;border-radius:var(--radius-md);box-shadow:var(--shadow-lg);">
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="m-toast" class="tw-toast hidden" role="status" aria-live="polite"></div>
+
+  <script>
+    window.TIMEWRIT_CONFIG = {
+      isAuthenticated: {{ user.is_authenticated|yesno:"true,false" }},
+      isStaff: {{ user.is_staff|yesno:"true,false" }},
+      csrfToken: "{{ csrf_token }}",
+      urls: {
+        eventsJson: "{% url 'events_json' %}",
+        editorOptions: "{% url 'editor_options_json' %}",
+        saveEvent: "{% url 'save_event_json' %}",
+        savePerson: "{% url 'save_person_json' %}",
+        saveLocation: "{% url 'save_location_json' %}",
+        networkGraph: "{% url 'network_graph_api' %}",
+        globalSearch: "{% url 'global_search_json' %}",
+        submitComment: "{% url 'submit_comment' %}",
+        exportMd: "{% url 'export_markdown' %}",
+        exportPdf: "{% url 'export_pdf' %}",
+        exportJson: "{% url 'export_json' %}",
+        exportGedcom: "{% url 'export_gedcom' %}",
+      }
+    };
+  </script>
+{% endblock %}
+
+{% block scripts %}
+  <script src="{% static 'timeline/js/modern/state.js' %}"></script>
+  <script src="{% static 'timeline/js/modern/utils.js' %}"></script>
+  <script src="{% static 'timeline/js/modern/timeline_view.js' %}"></script>
+  <script src="{% static 'timeline/js/modern/views.js' %}"></script>
+  <script src="{% static 'timeline/js/modern/inspector.js' %}"></script>
+  <script src="{% static 'timeline/js/modern/editor.js' %}"></script>
+  <script src="{% static 'timeline/js/modern/app.js' %}"></script>
+{% endblock %}
