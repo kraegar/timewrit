@@ -331,3 +331,162 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         with patch.dict(os.environ, {'USE_IAP': 'True', 'IAP_AUDIENCE': '/projects/1/apps/test'}):
             resp = mw(req)
             self.assertEqual(resp.status_code, 403)
+
+    def test_parent_cycle_validation_and_safe_str(self):
+        from django.core.exceptions import ValidationError
+        from .models import Source
+
+        loc_a = Location.objects.create(name="Region A", owner=self.staff_user)
+        loc_b = Location.objects.create(name="City B", parent=loc_a, owner=self.staff_user)
+
+        # Self-parenting rejected
+        loc_a.parent = loc_a
+        with self.assertRaises(ValidationError):
+            loc_a.clean()
+
+        # Cycle A -> B -> A rejected
+        loc_a.parent = loc_b
+        with self.assertRaises(ValidationError):
+            loc_a.clean()
+
+        # Cycle-safe __str__ even if forced in memory
+        self.assertIsInstance(str(loc_a), str)
+
+        # Same for Timeline and Source
+        tl_a = Timeline.objects.create(name="TL A", owner=self.staff_user)
+        tl_b = Timeline.objects.create(name="TL B", parent=tl_a, owner=self.staff_user)
+        tl_a.parent = tl_b
+        with self.assertRaises(ValidationError):
+            tl_a.clean()
+
+        src_a = Source.objects.create(title="Book A", owner=self.staff_user)
+        src_b = Source.objects.create(title="Chapter B", parent=src_a, owner=self.staff_user)
+        src_a.parent = src_b
+        with self.assertRaises(ValidationError):
+            src_a.clean()
+
+    def test_modern_ui_templates_render_directly(self):
+        resp = self.client.get(reverse('index'))
+        self.assertEqual(resp.status_code, 200)
+        self.assertTemplateUsed(resp, 'timeline/modern/index.html')
+
+        resp_sources = self.client.get(reverse('sources_library'))
+        self.assertEqual(resp_sources.status_code, 200)
+        self.assertTemplateUsed(resp_sources, 'timeline/modern/sources.html')
+
+        resp_help = self.client.get(reverse('help_index'))
+        self.assertEqual(resp_help.status_code, 200)
+        self.assertTemplateUsed(resp_help, 'timeline/modern/help_index.html')
+
+    def test_person_get_relationships_uses_indexed_dict_cache(self):
+        from collections import defaultdict
+        from .models import PersonRelationship
+
+        p1 = Person.objects.create(name="Parent", owner=self.staff_user)
+        p2 = Person.objects.create(name="Child A", owner=self.staff_user)
+        p3 = Person.objects.create(name="Child B", owner=self.staff_user)
+        r1 = PersonRelationship.objects.create(from_person=p1, to_person=p2, relationship_type='parent')
+        r2 = PersonRelationship.objects.create(from_person=p1, to_person=p3, relationship_type='parent')
+
+        cache_dict = {'from': defaultdict(list), 'to': defaultdict(list)}
+        for r in (r1, r2):
+            cache_dict['from'][r.from_person_id].append(r)
+            cache_dict['to'][r.to_person_id].append(r)
+
+        with self.assertNumQueries(0):
+            rels = p2.get_relationships(relationship_cache=cache_dict)
+
+        types = {(r['relationship_type'], r['to_person'].id) for r in rels}
+        self.assertIn(('parent', p1.id), types)
+        self.assertIn(('sibling', p3.id), types)
+
+    def test_inline_editor_crud_permissions_and_save(self):
+        import json
+
+        # Anonymous user blocked
+        resp = self.client.get(reverse('editor_options_json'))
+        self.assertEqual(resp.status_code, 403)
+        resp = self.client.post(
+            reverse('save_event_json'),
+            data=json.dumps({'title': 'Hack', 'start_date': '1881-10-26'}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 403)
+
+        # Staff user can create & update Event, Person, and Location
+        self.client.login(username='staff1', password='pw')
+        tl = Timeline.objects.create(name="Inline TL", owner=self.staff_user)
+
+        resp_loc = self.client.post(
+            reverse('save_location_json'),
+            data=json.dumps({'name': 'Inline Town', 'coordinates': '31.71,-110.06', 'status': 'verified'}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_loc.status_code, 200)
+        loc_id = resp_loc.json()['id']
+
+        resp_p = self.client.post(
+            reverse('save_person_json'),
+            data=json.dumps({'name': 'Inline Person', 'birth_date': '1848-03-19', 'birth_location_id': loc_id}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_p.status_code, 200)
+        person_id = resp_p.json()['id']
+
+        resp_ev = self.client.post(
+            reverse('save_event_json'),
+            data=json.dumps({
+                'title': 'Inline Event',
+                'start_date': '1881-10-26',
+                'location_id': loc_id,
+                'timeline_ids': [tl.id],
+                'person_ids': [person_id],
+                'status': 'verified',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_ev.status_code, 200)
+        ev_id = resp_ev.json()['id']
+
+        # Non-owner, non-Researcher staff2 cannot edit staff1's event
+        self.client.login(username='staff2', password='pw')
+        resp_deny = self.client.post(
+            reverse('save_event_json'),
+            data=json.dumps({'id': ev_id, 'title': 'Hijack', 'start_date': '1881-10-26'}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_deny.status_code, 403)
+
+        # Owner staff1 can update
+        self.client.login(username='staff1', password='pw')
+        resp_upd = self.client.post(
+            reverse('save_event_json'),
+            data=json.dumps({'id': ev_id, 'title': 'Inline Event Updated', 'start_date': '1881-10-26'}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_upd.status_code, 200)
+        self.assertEqual(TimelineEvent.objects.get(pk=ev_id).title, 'Inline Event Updated')
+
+        # Multipart image upload & clear on Person
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        tiny_gif = (
+            b'GIF87a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!'
+            b'\xf9\x04\x00\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;'
+        )
+        img_file = SimpleUploadedFile('portrait.gif', tiny_gif, content_type='image/gif')
+        resp_img = self.client.post(
+            reverse('save_person_json'),
+            data={'payload': json.dumps({'id': person_id, 'name': 'Inline Person'}), 'image': img_file},
+        )
+        self.assertEqual(resp_img.status_code, 200)
+        p_obj = Person.objects.get(pk=person_id)
+        self.assertTrue(bool(p_obj.image))
+
+        # Clear image
+        resp_clr = self.client.post(
+            reverse('save_person_json'),
+            data={'payload': json.dumps({'id': person_id, 'name': 'Inline Person', 'clear_image': True})},
+        )
+        self.assertEqual(resp_clr.status_code, 200)
+        p_obj.refresh_from_db()
+        self.assertFalse(bool(p_obj.image))
