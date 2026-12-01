@@ -18,6 +18,7 @@
     compareMode: false,
     playbackMode: false,
     splitMap: false,
+    expandedParents: new Set(),
     selectedFilters: {
       locations: new Set(),
       people: new Set(),

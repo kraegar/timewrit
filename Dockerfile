@@ -52,6 +52,6 @@ RUN SECRET_KEY="collectstatic-dummy" DATABASE_URL="sqlite:///:memory:" python ma
 
 USER appuser
 
-# Start the application with Gunicorn, honoring Cloud Run's PORT env var
+# Run pending database migrations on container boot, then start Gunicorn
 # Using 2 workers to keep memory usage low on a shared-core instance
-CMD ["sh", "-c", "exec gunicorn --bind :${PORT:-8080} --workers 2 --access-logfile - timeline_project.wsgi:application"]
+CMD ["sh", "-c", "python manage.py migrate --noinput && exec gunicorn --bind :${PORT:-8080} --workers 2 --access-logfile - timeline_project.wsgi:application"]

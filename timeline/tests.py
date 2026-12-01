@@ -578,3 +578,49 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         # Deleting the Location should clean up the orphaned file
         loc.delete()
         self.assertFalse(storage.exists(file_name))
+
+    def test_nestable_events_api_cycle_guard_and_serialization(self):
+        import json
+
+        tl = Timeline.objects.create(name="OK Corral TL", owner=self.staff_user)
+        parent_ev = TimelineEvent.objects.create(
+            title="Gunfight at the O.K. Corral", description="Main event",
+            start_date=date(1881, 10, 26), owner=self.staff_user,
+        )
+        parent_ev.timelines.add(tl)
+
+        self.client.login(username='staff1', password='pw')
+
+        # Create child event nested under parent_ev via inline API
+        resp_child = self.client.post(
+            reverse('save_event_json'),
+            data=json.dumps({
+                'title': 'Death of Billy Clanton',
+                'start_date': '1881-10-26',
+                'parent_id': parent_ev.id,
+                'timeline_ids': [tl.id],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_child.status_code, 200)
+        child_id = resp_child.json()['id']
+
+        # Verify events_json includes parent_id and parent_title
+        resp_list = self.client.get(reverse('events_json') + f'?timeline={tl.id}')
+        self.assertEqual(resp_list.status_code, 200)
+        by_id = {e['id']: e for e in resp_list.json()['events']}
+        self.assertEqual(by_id[child_id]['parent_id'], parent_ev.id)
+        self.assertEqual(by_id[child_id]['parent_title'], 'Gunfight at the O.K. Corral')
+
+        # Attempt circular nesting (parent_ev.parent = child) -> must return 400
+        resp_cycle = self.client.post(
+            reverse('save_event_json'),
+            data=json.dumps({
+                'id': parent_ev.id,
+                'title': parent_ev.title,
+                'start_date': '1881-10-26',
+                'parent_id': child_id,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_cycle.status_code, 400)
