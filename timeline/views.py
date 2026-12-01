@@ -79,6 +79,102 @@ def _apply_primary_image(obj, request, payload):
         obj.image = None
 
 
+CLONE_SYNC_FIELDS = [
+    ('title', 'Title'),
+    ('description', 'Description'),
+    ('start_date', 'Start Date'),
+    ('start_date_precision', 'Start Precision'),
+    ('start_date_granularity', 'Start Granularity'),
+    ('end_date', 'End Date'),
+    ('end_date_precision', 'End Precision'),
+    ('end_date_granularity', 'End Granularity'),
+    ('location', 'Location'),
+    ('end_location', 'Destination Location'),
+    ('status', 'Status'),
+    ('link', 'External Link'),
+]
+
+
+def _format_sync_val(obj, field):
+    val = getattr(obj, field, None)
+    if val is None:
+        return ''
+    if hasattr(val, 'isoformat'):
+        return val.isoformat()
+    return str(val)
+
+
+def event_clone_diff_json(request, event_id):
+    """Returns field-by-field diff between a cloned TimelineEvent and its upstream original."""
+    event = get_object_or_404(
+        TimelineEvent.objects.select_related('cloned_from', 'location', 'end_location', 'cloned_from__location', 'cloned_from__end_location'),
+        pk=event_id,
+    )
+    if not _can_edit_entity(request.user, event):
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+    if not event.cloned_from:
+        return JsonResponse({'error': 'Event is not a clone'}, status=400)
+
+    upstream = event.cloned_from
+    if upstream.is_private and not request.user.is_superuser and upstream.owner_id != request.user.id:
+        return JsonResponse({'error': 'Upstream event is private'}, status=403)
+
+    diffs = []
+    for field, label in CLONE_SYNC_FIELDS:
+        local_val = _format_sync_val(event, field)
+        upstream_val = _format_sync_val(upstream, field)
+        if local_val != upstream_val:
+            diffs.append({
+                'field': field,
+                'label': label,
+                'local': local_val,
+                'upstream': upstream_val,
+            })
+
+    return JsonResponse({
+        'event_id': event.id,
+        'upstream_id': upstream.id,
+        'upstream_title': upstream.title,
+        'upstream_owner': upstream.owner.username if upstream.owner else 'Public',
+        'diffs': diffs,
+    })
+
+
+def sync_event_clone_json(request, event_id):
+    """Pulls selected fields from `event.cloned_from` into `event` and clears staleness."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+
+    event = get_object_or_404(TimelineEvent.objects.select_related('cloned_from'), pk=event_id)
+    if not _can_edit_entity(request.user, event):
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+    if not event.cloned_from:
+        return JsonResponse({'error': 'Event is not a clone'}, status=400)
+
+    upstream = event.cloned_from
+    if upstream.is_private and not request.user.is_superuser and upstream.owner_id != request.user.id:
+        return JsonResponse({'error': 'Upstream event is private'}, status=403)
+
+    try:
+        payload = json.loads(request.body.decode('utf-8')) if request.body else {}
+    except Exception:
+        return JsonResponse({'error': 'Invalid JSON'}, status=400)
+
+    allowed = {f for f, _ in CLONE_SYNC_FIELDS}
+    requested = payload.get('fields')
+    fields_to_sync = [f for f in requested if f in allowed] if isinstance(requested, list) else list(allowed)
+
+    for field in fields_to_sync:
+        setattr(event, field, getattr(upstream, field))
+
+    # Saving updates `updated_at`, clearing `is_stale`
+    event.save()
+
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({'status': 'ok', 'synced_fields': fields_to_sync})
+
+
 def event_detail_json(request, event_id):
     """Returns fresh serialized Event details (including editable FK/M2M IDs for staff)."""
     event = get_object_or_404(

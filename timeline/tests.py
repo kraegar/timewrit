@@ -490,3 +490,91 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         self.assertEqual(resp_clr.status_code, 200)
         p_obj.refresh_from_db()
         self.assertFalse(bool(p_obj.image))
+
+    def test_pending_comment_moderation_badge_in_context(self):
+        from django.contrib.contenttypes.models import ContentType
+        from .models import PublicComment
+
+        ev = TimelineEvent.objects.create(
+            title="Commented Event", description="Desc", start_date=date(1881, 10, 26), owner=self.staff_user
+        )
+        PublicComment.objects.create(
+            content_type=ContentType.objects.get_for_model(TimelineEvent),
+            object_id=ev.id,
+            author_name="Reader",
+            body="Check this date",
+            status='pending',
+            target_owner=self.staff_user,
+        )
+
+        # Anonymous user gets 0
+        resp_anon = self.client.get(reverse('index'))
+        self.assertEqual(resp_anon.context['PENDING_COMMENTS_COUNT'], 0)
+
+        # Owner staff_user sees 1 pending comment badge
+        self.client.login(username='staff1', password='pw')
+        resp_staff = self.client.get(reverse('index'))
+        self.assertEqual(resp_staff.context['PENDING_COMMENTS_COUNT'], 1)
+        self.assertContains(resp_staff, 'status__exact=pending')
+
+        # Other staff user sees 0
+        self.client.login(username='staff2', password='pw')
+        resp_other = self.client.get(reverse('index'))
+        self.assertEqual(resp_other.context['PENDING_COMMENTS_COUNT'], 0)
+
+    def test_clone_diff_and_sync_endpoints(self):
+        import json
+
+        orig = TimelineEvent.objects.create(
+            title="Original Title", description="Orig desc", start_date=date(1881, 10, 26), owner=self.other_user
+        )
+        clone = TimelineEvent.objects.create(
+            title="Original Title", description="Orig desc", start_date=date(1881, 10, 26),
+            owner=self.staff_user, cloned_from=orig,
+        )
+        orig.title = "Updated Upstream Title"
+        orig.description = "Updated upstream details"
+        orig.save()
+
+        self.client.login(username='staff1', password='pw')
+        resp_diff = self.client.get(reverse('event_clone_diff_json', args=[clone.id]))
+        self.assertEqual(resp_diff.status_code, 200)
+        diffs = {d['field']: d for d in resp_diff.json()['diffs']}
+        self.assertIn('title', diffs)
+        self.assertEqual(diffs['title']['upstream'], 'Updated Upstream Title')
+
+        # Sync only title
+        resp_sync = self.client.post(
+            reverse('sync_event_clone_json', args=[clone.id]),
+            data=json.dumps({'fields': ['title']}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_sync.status_code, 200)
+        clone.refresh_from_db()
+        self.assertEqual(clone.title, 'Updated Upstream Title')
+        self.assertEqual(clone.description, 'Orig desc')
+
+    def test_media_resize_and_orphan_cleanup_signals(self):
+        import io
+        from PIL import Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        # Create a 2000x1000 PNG (> MAX_IMAGE_DIMENSION=1600)
+        buf = io.BytesIO()
+        Image.new('RGB', (2000, 1000), color='blue').save(buf, format='PNG')
+        buf.seek(0)
+        upload = SimpleUploadedFile('big_photo.png', buf.read(), content_type='image/png')
+
+        loc = Location.objects.create(name="Big Photo Loc", image=upload, owner=self.staff_user)
+        file_name = loc.image.name
+        storage = loc.image.storage
+        self.assertTrue(storage.exists(file_name))
+
+        # Verify image was resized down to <= 1600px
+        with loc.image.open('rb') as f:
+            resized = Image.open(f)
+            self.assertLessEqual(max(resized.size), 1600)
+
+        # Deleting the Location should clean up the orphaned file
+        loc.delete()
+        self.assertFalse(storage.exists(file_name))

@@ -4,6 +4,30 @@
   window.TW = window.TW || {};
 
   let searchDebounce = null;
+  let currentOpenParam = null;
+
+  function syncUrlState() {
+    const params = window.TW.api.buildFilterParams();
+    if (window.TW.state.activeView && window.TW.state.activeView !== 'timeline') {
+      params.set('view', window.TW.state.activeView);
+    }
+    if (window.TW.state.splitMap) {
+      params.set('split_map', '1');
+    }
+    if (currentOpenParam) {
+      params.set('open', currentOpenParam);
+    }
+    const qs = params.toString();
+    const nextUrl = qs ? `${window.location.pathname}?${qs}` : window.location.pathname;
+    try {
+      window.history.replaceState(null, '', nextUrl);
+    } catch { /* ignore history restrictions */ }
+  }
+
+  function setOpenUrlParam(val) {
+    currentOpenParam = val;
+    syncUrlState();
+  }
 
   function updateContextBadges() {
     const tlCbs = Array.from(document.querySelectorAll('.m-timeline-cb:checked'));
@@ -88,6 +112,7 @@
 
   async function refresh() {
     try {
+      syncUrlState();
       await window.TW.api.loadEvents();
       renderFilterLists();
       updateContextBadges();
@@ -118,6 +143,7 @@
       if (window.TW.state.compareMode) document.getElementById('m-compare-bar')?.classList.remove('hidden');
       if (window.TW.state.playbackMode) document.getElementById('m-playback-bar')?.classList.remove('hidden');
     }
+    syncUrlState();
     renderActiveView();
   }
 
@@ -156,13 +182,44 @@
   }
 
   function init() {
-    // 1. Select default timelines (or first timeline if none marked default)
+    // 1. Hydrate initial state from URL query params (or select default timelines)
+    const urlParams = new URLSearchParams(window.location.search);
+    const urlTimelines = urlParams.getAll('timeline');
+    const urlStories = urlParams.getAll('story');
     const tlCbs = Array.from(document.querySelectorAll('.m-timeline-cb'));
-    const defaults = tlCbs.filter(cb => cb.dataset.isDefault === 'True');
-    if (defaults.length) {
-      defaults.forEach(cb => { cb.checked = true; });
-    } else if (tlCbs.length) {
-      tlCbs[0].checked = true;
+
+    if (urlTimelines.length) {
+      const tlSet = new Set(urlTimelines);
+      tlCbs.forEach(cb => { cb.checked = tlSet.has(cb.value); });
+    } else {
+      const defaults = tlCbs.filter(cb => cb.dataset.isDefault === 'True');
+      if (defaults.length) defaults.forEach(cb => { cb.checked = true; });
+      else if (tlCbs.length) tlCbs[0].checked = true;
+    }
+
+    if (urlStories.length) {
+      const stSet = new Set(urlStories);
+      document.querySelectorAll('.m-story-cb').forEach(cb => { cb.checked = stSet.has(cb.value); });
+    }
+
+    urlParams.getAll('location').forEach(id => window.TW.state.selectedFilters.locations.add(id));
+    urlParams.getAll('person').forEach(id => window.TW.state.selectedFilters.people.add(id));
+    urlParams.getAll('tag').forEach(id => window.TW.state.selectedFilters.tags.add(id));
+
+    if (urlParams.get('search') && document.getElementById('m-search-input')) {
+      document.getElementById('m-search-input').value = urlParams.get('search');
+    }
+    if (urlParams.get('start_date') && document.getElementById('m-start-date')) {
+      document.getElementById('m-start-date').value = urlParams.get('start_date');
+    }
+    if (urlParams.get('end_date') && document.getElementById('m-end-date')) {
+      document.getElementById('m-end-date').value = urlParams.get('end_date');
+    }
+    if (urlParams.get('certainty') && document.getElementById('m-certainty-select')) {
+      document.getElementById('m-certainty-select').value = urlParams.get('certainty');
+    }
+    if (urlParams.get('show_births_deaths') === 'false' && document.getElementById('m-show-births-deaths')) {
+      document.getElementById('m-show-births-deaths').checked = false;
     }
 
     // 2. Primary View Tabs
@@ -291,6 +348,7 @@
         }
       }
       setTimeout(() => window.TW.timeline.fit(), 60);
+      syncUrlState();
     }
     splitMapBtn?.addEventListener('click', () => setSplitMap(!window.TW.state.splitMap));
 
@@ -340,7 +398,17 @@
     document.getElementById('m-people-search')?.addEventListener('input', (e) => window.TW.views.renderPeople(e.target.value));
     document.getElementById('m-places-search')?.addEventListener('input', (e) => window.TW.views.renderPlaces(e.target.value));
 
-    // 10. Unified Exports
+    // 10. Share Link + Unified Exports
+    document.getElementById('m-share-btn')?.addEventListener('click', async () => {
+      syncUrlState();
+      try {
+        await navigator.clipboard.writeText(window.location.href);
+        if (window.TW.editor) window.TW.editor.showToast('Shareable link copied to clipboard!');
+      } catch {
+        window.prompt('Copy shareable link:', window.location.href);
+      }
+    });
+
     document.getElementById('m-export-md')?.addEventListener('click', () => {
       window.location.href = `${window.TIMEWRIT_CONFIG.urls.exportMd}?${window.TW.api.buildFilterParams().toString()}`;
     });
@@ -373,7 +441,7 @@
         searchInput?.select();
       } else if (e.key === 'Escape') {
         window.TW.inspector.closeDrawer();
-        ['m-tree-modal', 'm-history-modal', 'm-pdf-modal', 'm-lightbox'].forEach(id => {
+        ['m-tree-modal', 'm-history-modal', 'm-pdf-modal', 'm-clone-diff-modal', 'm-lightbox'].forEach(id => {
           document.getElementById(id)?.classList.add('hidden');
         });
         gsBox?.classList.add('hidden');
@@ -393,9 +461,26 @@
       });
     });
 
-    // 12. Initial Load + Deep-link (?open=event:123 | person:45 | location:67)
+    // 12. Initial Load + Restore View/SplitMap/Deep-Link from URL
+    const initialView = urlParams.get('view');
+    const validViews = new Set(['timeline', 'map', 'read', 'graph', 'people', 'places']);
+    if (initialView && validViews.has(initialView)) {
+      window.TW.state.activeView = initialView;
+      document.querySelectorAll('.tw-view-tab').forEach(btn => btn.classList.toggle('active', btn.dataset.view === initialView));
+      ['timeline', 'map', 'read', 'graph', 'people', 'places'].forEach(v => {
+        document.getElementById(`m-view-${v}`)?.classList.toggle('hidden', v !== initialView);
+      });
+      document.getElementById('m-timeline-only-controls')?.classList.toggle('hidden', initialView !== 'timeline');
+    }
+
+    const wantSplitMap = urlParams.get('split_map') === '1';
+    const openParam = urlParams.get('open');
+    if (openParam) currentOpenParam = openParam;
+
     refresh().then(() => {
-      const openParam = new URLSearchParams(window.location.search).get('open');
+      if (wantSplitMap && window.TW.state.activeView === 'timeline') {
+        setSplitMap(true);
+      }
       if (openParam && openParam.includes(':')) {
         const [kind, rawId] = openParam.split(':');
         const id = Number(rawId);
@@ -406,6 +491,6 @@
     });
   }
 
-  window.TW.app = { refresh, switchView };
+  window.TW.app = { refresh, switchView, syncUrlState, setOpenUrlParam };
   document.addEventListener('DOMContentLoaded', init);
 })();

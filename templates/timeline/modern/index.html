@@ -168,6 +168,11 @@
         </div>
       </div>
 
+      <!-- Share Deep-Link Button -->
+      <button type="button" id="m-share-btn" class="tw-btn tw-btn-ghost" title="Copy Shareable Link to Current View">
+        <i class="fa-solid fa-link"></i><span>Share</span>
+      </button>
+
       <!-- Unified Export Dropdown -->
       <div class="tw-dropdown" data-dropdown>
         <button type="button" class="tw-btn" data-dropdown-trigger title="Export Current View">
@@ -419,6 +424,21 @@
       <div class="tw-modal-footer">
         <button type="button" class="tw-btn" data-close-modal="m-pdf-modal">Cancel</button>
         <button type="button" id="m-pdf-download" class="tw-btn tw-btn-primary"><i class="fa-solid fa-download"></i> Generate PDF</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Clone Sync / Diff Modal -->
+  <div id="m-clone-diff-modal" class="tw-modal-overlay hidden">
+    <div class="tw-modal tw-modal-lg">
+      <div class="tw-modal-header">
+        <strong id="m-clone-diff-title" style="font-size:15px;"><i class="fa-solid fa-code-compare" style="color:var(--amber);margin-right:8px;"></i>Upstream Changes</strong>
+        <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon" data-close-modal="m-clone-diff-modal"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <div id="m-clone-diff-body" class="tw-modal-body"></div>
+      <div class="tw-modal-footer">
+        <button type="button" class="tw-btn" data-close-modal="m-clone-diff-modal">Cancel</button>
+        <button type="button" id="m-clone-diff-apply" class="tw-btn tw-btn-primary"><i class="fa-solid fa-arrows-rotate"></i> Sync Selected Fields</button>
       </div>
     </div>
   </div>
