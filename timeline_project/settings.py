@@ -85,11 +85,12 @@ pull_secrets_from_manager()
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = os.getenv('DEBUG', 'False').lower() == 'true'
+IS_TESTING = 'test' in sys.argv
 
 # SECURITY WARNING: keep the secret key used in production secret!
 SECRET_KEY = os.getenv('SECRET_KEY')
 if not SECRET_KEY:
-    if DEBUG or 'test' in sys.argv:
+    if DEBUG or IS_TESTING:
         SECRET_KEY = 'django-insecure-local-dev-only-key'
     else:
         raise ImproperlyConfigured(
@@ -100,8 +101,8 @@ if not SECRET_KEY:
 ALLOWED_HOSTS = [host.strip() for host in os.getenv('ALLOWED_HOSTS', '').split(',') if host.strip()]
 ALLOWED_HOSTS += ['localhost', '127.0.0.1', '.a.run.app']
 
-# Production Hardening
-if not DEBUG:
+# Production Hardening (disabled during `manage.py test` so Django's HTTP test client isn't 301-redirected)
+if not DEBUG and not IS_TESTING:
     SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
     SECURE_SSL_REDIRECT = True
     CSRF_TRUSTED_ORIGINS = [f"https://{host}" for host in ALLOWED_HOSTS if host != '*' and not host.startswith('.')]
@@ -321,7 +322,6 @@ STATICFILES_DIRS = [BASE_DIR / 'static']
 # Use WhiteNoise for serving compressed static files in production;
 # use plain StaticFilesStorage during local dev or `manage.py test` so
 # missing manifest entries don't break tests.
-IS_TESTING = 'test' in sys.argv
 STATICFILES_STORAGE_BACKEND = (
     "django.contrib.staticfiles.storage.StaticFilesStorage"
     if (DEBUG or IS_TESTING)
