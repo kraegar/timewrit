@@ -10,6 +10,31 @@
   let playbackMinMs = 0;
   let playbackMaxMs = 0;
 
+  function _renderItemTemplate(item) {
+    const wrap = document.createElement('span');
+    wrap.className = 'tw-vis-label';
+    if (item.isSubEvent) {
+      const pre = document.createElement('span');
+      pre.className = 'tw-sub-prefix';
+      pre.title = 'Nested sub-event';
+      pre.textContent = '↳';
+      wrap.appendChild(pre);
+    }
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = item.labelText !== undefined ? item.labelText : (item.content || '');
+    wrap.appendChild(titleSpan);
+    if (item.childCount > 0) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `tw-nest-toggle${item.isExpanded ? ' expanded' : ''}`;
+      btn.dataset.toggleParent = String(item.eventId || item.id);
+      btn.title = `${item.isExpanded ? 'Collapse' : 'Expand'} ${item.childCount} nested event(s)`;
+      btn.textContent = `${item.isExpanded ? '−' : '+'} ${item.childCount}`;
+      wrap.appendChild(btn);
+    }
+    return wrap;
+  }
+
   function _layoutOptions(style) {
     const base = {
       height: '100%',
@@ -21,6 +46,7 @@
       orientation: 'top',
       align: 'center',
       tooltip: { followMouse: true, overflowMethod: 'cap' },
+      template: _renderItemTemplate,
     };
     if (style === 'axis-bottom') {
       base.orientation = 'bottom';
@@ -162,12 +188,17 @@
         if (key !== null && !groupMap.has(key)) {
           groupMap.set(key, { id: key, content: window.TW.utils.escapeHtml(key) });
         }
+        const children = childrenByParent.get(ev.id) || [];
         items.push({
           id: groupBy === 'none' ? ev.id : `${ev.id}_${idx}`,
           eventId: ev.id,
           group: key !== null ? key : undefined,
           type: _itemType(ev, style),
-          content: _eventLabelHtml(ev, childrenByParent, isSub),
+          content: ev.event_title || ev.content,
+          labelText: ev.event_title || ev.content,
+          isSubEvent: isSub,
+          childCount: children.length,
+          isExpanded: window.TW.state.expandedParents.has(ev.id),
           start: ev.start,
           end: ev.end || undefined,
           title: ev.title,
