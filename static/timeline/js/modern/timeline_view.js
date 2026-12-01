@@ -237,13 +237,22 @@
 
     if (!nestClickWired) {
       nestClickWired = true;
+      // Block Vis.js/Hammer.js pointerdown/mousedown selection before it fires `select`
+      ['pointerdown', 'mousedown', 'touchstart'].forEach(evtName => {
+        container.addEventListener(evtName, (e) => {
+          if (e.target.closest('[data-toggle-parent]')) {
+            suppressNextSelect = true;
+            e.stopPropagation();
+          }
+        }, true);
+      });
       container.addEventListener('click', (e) => {
         const btn = e.target.closest('[data-toggle-parent]');
         if (!btn) return;
         e.preventDefault();
         e.stopPropagation();
         suppressNextSelect = true;
-        setTimeout(() => { suppressNextSelect = false; }, 120);
+        setTimeout(() => { suppressNextSelect = false; }, 250);
         const pid = Number(btn.dataset.toggleParent);
         if (window.TW.state.expandedParents.has(pid)) {
           window.TW.state.expandedParents.delete(pid);
@@ -268,7 +277,10 @@
     if (!timelineInstance) {
       timelineInstance = new vis.Timeline(container, itemsDataSet, groupsDataSet, _layoutOptions(style));
       timelineInstance.on('select', (props) => {
-        if (suppressNextSelect) return;
+        const srcTarget = props.event && props.event.target;
+        if (suppressNextSelect || (srcTarget && srcTarget.closest && srcTarget.closest('[data-toggle-parent]'))) {
+          return;
+        }
         if (!props.items || !props.items.length) return;
         const raw = itemsDataSet.get(props.items[0]);
         const evId = raw ? (raw.eventId || raw.id) : null;
