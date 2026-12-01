@@ -362,7 +362,7 @@ class StoryEventInline(admin.TabularInline):
 
 @admin.register(TimelineEvent)
 class TimelineEventAdmin(SimpleHistoryAdmin, OwnedAdmin):
-    list_select_related = ('owner', 'location')
+    list_select_related = ('owner', 'location', 'parent')
     list_prefetch_related = ('people', 'timelines')
     inlines = [ResearchQuestionInline, EventImageInline, EventAttachmentInline, StoryEventInline, DisputedFactInline, PublicCommentInline]
     
@@ -391,7 +391,7 @@ class TimelineEventAdmin(SimpleHistoryAdmin, OwnedAdmin):
 
     list_filter = (ViewModeFilter, DiscoveryFilter, 'owner', 'is_private', 'needs_research', 'status', 'timelines', 'people', 'location', 'start_date', 'tags')
     search_fields = ('title', 'description', 'people__name', 'people__birth_location__aliases__name', 'people__death_location__aliases__name', 'timelines__name', 'owner__username', 'location__aliases__name', 'end_location__aliases__name')
-    autocomplete_fields = ('location', 'end_location', 'people', 'timelines', 'start_date_source', 'end_date_source', 'location_source', 'end_location_source')
+    autocomplete_fields = ('parent', 'location', 'end_location', 'people', 'timelines', 'start_date_source', 'end_date_source', 'location_source', 'end_location_source')
     filter_horizontal = ('description_sources', 'tags')
     actions = ['clone_to_my_collection']
 
@@ -416,7 +416,7 @@ class TimelineEventAdmin(SimpleHistoryAdmin, OwnedAdmin):
             )
         }),
         ('Relationships', {
-            'fields': ('people', 'timelines')
+            'fields': ('parent', 'people', 'timelines')
         }),
         ('Advanced Options', {
             'classes': ('collapse',),

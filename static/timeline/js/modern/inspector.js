@@ -208,7 +208,29 @@
         ${window.TIMEWRIT_CONFIG.isStaff ? `<button type="button" class="tw-btn tw-btn-soft" data-open-clone-diff="${ev.id}" style="padding:4px 9px;font-size:11.5px;"><i class="fa-solid fa-code-compare"></i> View &amp; Sync</button>` : ''}
       </div>` : '';
 
+    const parentBanner = ev.parent_id ? `
+      <div>
+        <button type="button" class="tw-chip tw-chip-btn" data-open-event="${ev.parent_id}">
+          <i class="fa-solid fa-turn-up" style="color:var(--accent);font-size:10px;"></i>
+          <span>Part of: <strong>${escapeHtml(ev.parent_title || 'Parent Event')}</strong></span>
+        </button>
+      </div>` : '';
+
+    const subEvents = (window.TW.state.events || []).filter(e => Number(e.parent_id) === Number(ev.id));
+    const subEventsHtml = subEvents.length ? `
+      <div>
+        <div class="tw-section-label">Nested Sub-Events (${subEvents.length})</div>
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          ${subEvents.map(sub => `
+            <button type="button" class="tw-card" data-open-event="${sub.id}" style="padding:8px 12px;text-align:left;cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px;border:1px solid var(--border-subtle);background:var(--bg-surface);">
+              <span style="font-size:12.5px;font-weight:600;color:var(--text-primary);">↳ ${escapeHtml(sub.event_title || sub.content)}</span>
+              <span style="font-size:11px;color:var(--text-muted);white-space:nowrap;">${escapeHtml(formatDate(sub.start_date || sub.start, sub.start_date_precision, sub.start_date_granularity))}</span>
+            </button>`).join('')}
+        </div>
+      </div>` : '';
+
     const bodyHtml = `
+      ${parentBanner}
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
         ${renderStatusBadge(ev.status)}
         <span style="font-size:13px;font-weight:700;color:var(--text-primary);"><i class="fa-regular fa-calendar" style="margin-right:5px;color:var(--accent);"></i>${escapeHtml(startStr + endStr)}</span>
@@ -224,6 +246,7 @@
         ${renderDisputedFacts(ev.disputed_facts, 'description')}
         ${ev.link ? `<a href="${escapeHtml(ev.link)}" target="_blank" rel="noopener" class="tw-btn tw-btn-soft" style="margin-top:8px;"><i class="fa-solid fa-arrow-up-right-from-square"></i> External Reference</a>` : ''}
       </div>
+      ${subEventsHtml}
       ${peopleHtml}
       ${storiesHtml}
       ${_renderTagsAndAttachments(ev.tags, ev.attachments)}

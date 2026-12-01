@@ -328,6 +328,17 @@ class JsonEventImporter:
                 self.stats['events'] += 1
             except Exception as ex:
                 errors.append(f"Event import error '{e.get('event_title') or e.get('title')}': {str(ex)}")
+
+        # Resolve nested parent_title links after all events are created
+        for e in events:
+            p_title = e.get('parent_title')
+            if p_title:
+                canonical_title = e.get('event_title') or e.get('content') or e.get('title')
+                child_ev = TimelineEvent.objects.filter(title=canonical_title, owner=self.user).first()
+                parent_ev = TimelineEvent.objects.filter(title=p_title, owner=self.user).first()
+                if child_ev and parent_ev and child_ev.pk != parent_ev.pk:
+                    TimelineEvent.objects.filter(pk=child_ev.pk).update(parent=parent_ev)
+
         return count, errors
 
     def _import_attachments(self, obj, attachments: List[Dict], type_name: str):

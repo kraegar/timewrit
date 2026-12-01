@@ -691,6 +691,14 @@ class Timeline(models.Model):
 
 class TimelineEvent(models.Model):
     title = models.CharField(max_length=255)
+    parent = models.ForeignKey(
+        'self',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='sub_events',
+        help_text="Optional parent event (e.g. a battle or expedition containing this event)",
+    )
     description = models.TextField(help_text=MARKDOWN_HELP_TEXT)
     description_sources = models.ManyToManyField('Source', blank=True, related_name='+')
     start_date = models.DateField(help_text="Requires at least a start date", db_index=True)
@@ -724,6 +732,10 @@ class TimelineEvent(models.Model):
     research_questions = GenericRelation('ResearchQuestion')
     history = HistoricalRecords(excluded_fields=['updated_at'])
     is_private = models.BooleanField(default=False, help_text="Check to hide this item from public view")
+
+    def clean(self):
+        super().clean()
+        _validate_no_parent_cycle(self)
 
     def __str__(self):
         return self.title

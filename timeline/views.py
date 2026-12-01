@@ -208,6 +208,10 @@ def editor_options_json(request):
         'locations': [{'id': l.id, 'name': str(l)} for l in Location.objects.select_related('parent').order_by('name')],
         'people': [{'id': p.id, 'name': p.name} for p in Person.objects.order_by('name')],
         'tags': [{'id': t.id, 'name': t.name, 'color': t.color} for t in Tag.objects.order_by('name')],
+        'events': [
+            {'id': e.id, 'name': f"{e.title} ({e.start_date.year})"}
+            for e in TimelineEvent.objects.order_by('-start_date', 'title')
+        ],
     })
 
 
@@ -237,6 +241,7 @@ def save_event_json(request):
         event = TimelineEvent(owner=request.user)
 
     event.title = title
+    event.parent_id = payload.get('parent_id') or None
     event.description = payload.get('description') or ''
     event.start_date = start_date
     event.start_date_precision = payload.get('start_date_precision') or 'exact'
@@ -252,6 +257,13 @@ def save_event_json(request):
     event.researcher_notes = payload.get('researcher_notes') or ''
     event.needs_research = bool(payload.get('needs_research', False))
     _apply_primary_image(event, request, payload)
+
+    from django.core.exceptions import ValidationError
+    try:
+        event.clean()
+    except ValidationError as exc:
+        return JsonResponse({'error': '; '.join(exc.messages)}, status=400)
+
     event.save()
 
     if 'timeline_ids' in payload:
@@ -500,7 +512,7 @@ def _get_filtered_events(request):
         location_qs = location_qs.exclude(is_private=True)
 
     events = events_qs.select_related(
-        'location', 'owner', 'start_date_source', 'end_date_source', 'location_source'
+        'parent', 'location', 'owner', 'start_date_source', 'end_date_source', 'location_source'
     ).prefetch_related(
         'timelines', 
         'additional_images',

@@ -37,10 +37,50 @@
     return style === 'axis-bottom' ? 'box' : 'point';
   }
 
-  function _eventClassName(ev) {
+  function _eventClassName(ev, isSubEvent = false) {
     const classes = [`status-${ev.status || 'unverified'}`];
     if (ev.is_auto_generated) classes.push('tw-auto-event');
+    if (isSubEvent) classes.push('tw-sub-event');
     return classes.join(' ');
+  }
+
+  function _computeNesting(events) {
+    const presentIds = new Set(events.map(e => e.id));
+    const childrenByParent = new Map();
+    events.forEach(ev => {
+      if (ev.parent_id && presentIds.has(ev.parent_id)) {
+        if (!childrenByParent.has(ev.parent_id)) childrenByParent.set(ev.parent_id, []);
+        childrenByParent.get(ev.parent_id).push(ev);
+      }
+    });
+
+    const expanded = window.TW.state.expandedParents;
+    const byId = new Map(events.map(e => [e.id, e]));
+
+    function isVisible(ev) {
+      let curr = ev;
+      const seen = new Set();
+      while (curr && curr.parent_id && presentIds.has(curr.parent_id) && !seen.has(curr.id)) {
+        seen.add(curr.id);
+        if (!expanded.has(curr.parent_id)) return false;
+        curr = byId.get(curr.parent_id);
+      }
+      return true;
+    }
+
+    return { presentIds, childrenByParent, visibleEvents: events.filter(isVisible) };
+  }
+
+  function _eventLabelHtml(ev, childrenByParent, isSubEvent) {
+    const { escapeHtml } = window.TW.utils;
+    const children = childrenByParent.get(ev.id) || [];
+    const prefix = isSubEvent ? '<span class="tw-sub-prefix" title="Nested sub-event">↳</span>' : '';
+    let toggle = '';
+    if (children.length) {
+      const isExp = window.TW.state.expandedParents.has(ev.id);
+      toggle = ` <button type="button" class="tw-nest-toggle ${isExp ? 'expanded' : ''}" data-toggle-parent="${ev.id}" title="${isExp ? 'Collapse' : 'Expand'} ${children.length} nested event(s)">${isExp ? '−' : '+'} ${children.length}</button>`;
+    }
+    return `${prefix}<span>${escapeHtml(ev.event_title || ev.content)}</span>${toggle}`;
   }
 
   function _buildCompareData(events, style) {
@@ -101,8 +141,10 @@
   function _buildGroupedData(events, groupBy, style) {
     const groupMap = new Map();
     const items = [];
+    const { presentIds, childrenByParent, visibleEvents } = _computeNesting(events);
 
-    events.forEach(ev => {
+    visibleEvents.forEach(ev => {
+      const isSub = Boolean(ev.parent_id && presentIds.has(ev.parent_id));
       let keys = [];
       if (groupBy === 'timeline') {
         keys = (ev.timelines && ev.timelines.length) ? ev.timelines : ['Unassigned'];
@@ -125,11 +167,11 @@
           eventId: ev.id,
           group: key !== null ? key : undefined,
           type: _itemType(ev, style),
-          content: window.TW.utils.escapeHtml(ev.event_title || ev.content),
+          content: _eventLabelHtml(ev, childrenByParent, isSub),
           start: ev.start,
           end: ev.end || undefined,
           title: ev.title,
-          className: _eventClassName(ev),
+          className: _eventClassName(ev, isSub),
         });
       });
     });
@@ -155,9 +197,31 @@
     return { items, groups };
   }
 
-  function render() {
+  let nestClickWired = false;
+  let suppressNextSelect = false;
+
+  function render(opts = {}) {
     const container = document.getElementById('m-timeline-canvas');
     if (!container || typeof vis === 'undefined') return;
+
+    if (!nestClickWired) {
+      nestClickWired = true;
+      container.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-toggle-parent]');
+        if (!btn) return;
+        e.preventDefault();
+        e.stopPropagation();
+        suppressNextSelect = true;
+        setTimeout(() => { suppressNextSelect = false; }, 120);
+        const pid = Number(btn.dataset.toggleParent);
+        if (window.TW.state.expandedParents.has(pid)) {
+          window.TW.state.expandedParents.delete(pid);
+        } else {
+          window.TW.state.expandedParents.add(pid);
+        }
+        render({ preserveWindow: true });
+      }, true);
+    }
 
     const events = window.TW.state.events || [];
     const style = document.getElementById('m-layout-select')?.value || 'default';
@@ -173,6 +237,7 @@
     if (!timelineInstance) {
       timelineInstance = new vis.Timeline(container, itemsDataSet, groupsDataSet, _layoutOptions(style));
       timelineInstance.on('select', (props) => {
+        if (suppressNextSelect) return;
         if (!props.items || !props.items.length) return;
         const raw = itemsDataSet.get(props.items[0]);
         const evId = raw ? (raw.eventId || raw.id) : null;
@@ -186,7 +251,7 @@
       timelineInstance.setItems(itemsDataSet);
     }
 
-    if (items.length) {
+    if (items.length && !opts.preserveWindow) {
       setTimeout(() => timelineInstance && timelineInstance.fit({ animation: false }), 30);
     }
 

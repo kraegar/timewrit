@@ -385,6 +385,8 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
 
         # Deep Archive Parity (Field-accurate names)
         'event_title': event.title,
+        'parent_id': event.parent_id,
+        'parent_title': event.parent.title if event.parent else None,
         'description': event.description,
         'start_date': event.start_date.isoformat(),
         'start_date_precision': event.start_date_precision,

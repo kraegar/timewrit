@@ -226,11 +226,17 @@
       };
 
       const { escapeHtml } = window.TW.utils;
+      const parentEventChoices = (opts.events || []).filter(e => Number(e.id) !== Number(eventId));
       const html = `
         <form id="m-inline-edit-form" class="tw-edit-form">
           <div class="tw-form-field">
             <label>Title *</label>
             <input type="text" name="title" class="tw-input" value="${escapeHtml(ev.event_title || ev.content || '')}" required>
+          </div>
+
+          <div class="tw-form-field">
+            <label>Parent Event (Optional — Nest Under)</label>
+            <select name="parent_id" class="tw-select" style="width:100%;">${_entitySelect(parentEventChoices, ev.parent_id, '— Top-Level Event —')}</select>
           </div>
 
           <div class="tw-form-row">
@@ -339,6 +345,7 @@
         const payload = {
           id: eventId || undefined,
           title: form.title.value,
+          parent_id: form.parent_id.value ? Number(form.parent_id.value) : null,
           status: form.status.value,
           is_private: form.is_private.checked,
           needs_research: form.needs_research.checked,
@@ -361,6 +368,7 @@
           const resp = await _postMultipartSave(window.TIMEWRIT_CONFIG.urls.saveEvent, payload, form);
           const res = await resp.json();
           if (!resp.ok) throw new Error(res.error || 'Save failed');
+          optionsCache = null;
           showToast(isNew ? 'Event created!' : 'Event saved!');
           await window.TW.app.refresh();
           window.TW.inspector.openEvent(res.id);

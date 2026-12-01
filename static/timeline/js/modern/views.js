@@ -143,22 +143,39 @@
       return;
     }
 
-    feed.innerHTML = events.map(ev => {
+    const presentIds = new Set(events.map(e => e.id));
+    const childrenByParent = new Map();
+    const topLevel = [];
+    events.forEach(ev => {
+      if (ev.parent_id && presentIds.has(ev.parent_id)) {
+        if (!childrenByParent.has(ev.parent_id)) childrenByParent.set(ev.parent_id, []);
+        childrenByParent.get(ev.parent_id).push(ev);
+      } else {
+        topLevel.push(ev);
+      }
+    });
+
+    function renderCard(ev, isSub = false) {
       const startLabel = formatDate(ev.start_date || ev.start, ev.start_date_precision, ev.start_date_granularity);
       const endLabel = ev.end_date ? ` — ${formatDate(ev.end_date, ev.end_date_precision, ev.end_date_granularity)}` : '';
       const locText = ev.location_name ? `<span><i class="fa-solid fa-location-dot" style="color:var(--amber);"></i> ${escapeHtml(ev.location_name)}${ev.end_location_name ? ` &rarr; ${escapeHtml(ev.end_location_name)}` : ''}</span>` : '';
       const peopleText = (ev.people && ev.people.length) ? `<span><i class="fa-solid fa-users" style="color:var(--emerald);"></i> ${escapeHtml(ev.people.join(', '))}</span>` : '';
       const thumb = (ev.images && ev.images.length) ? `<img src="${escapeHtml(ev.images[0].url)}" alt="" style="width:110px;height:82px;object-fit:cover;border-radius:8px;flex-shrink:0;border:1px solid var(--border-subtle);">` : '';
+      const children = childrenByParent.get(ev.id) || [];
+      const subHtml = children.length
+        ? `<div class="tw-reading-children">${children.map(ch => renderCard(ch, true)).join('')}</div>`
+        : '';
 
       return `
-        <article class="tw-reading-card" data-read-event="${ev.id}">
+        <article class="tw-reading-card ${isSub ? 'tw-reading-subcard' : ''}" data-read-event="${ev.id}">
           <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:16px;">
             <div style="min-width:0;flex:1;">
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+                ${isSub ? '<span style="color:var(--accent-text);font-weight:700;font-size:12px;">↳</span>' : ''}
                 <span class="tw-reading-date" style="margin:0;">${escapeHtml(startLabel + endLabel)}</span>
                 ${renderStatusBadge(ev.status)}
               </div>
-              <h3 class="tw-reading-title">${escapeHtml(ev.event_title || ev.content)}</h3>
+              <h3 class="tw-reading-title" style="${isSub ? 'font-size:16.5px;' : ''}">${escapeHtml(ev.event_title || ev.content)}</h3>
               <div style="display:flex;flex-wrap:wrap;gap:14px;font-size:12px;color:var(--text-secondary);margin-bottom:10px;">
                 ${locText}${peopleText}
               </div>
@@ -166,8 +183,11 @@
             </div>
             ${thumb}
           </div>
+          ${subHtml}
         </article>`;
-    }).join('');
+    }
+
+    feed.innerHTML = topLevel.map(ev => renderCard(ev, false)).join('');
 
     feed.onclick = (e) => {
       if (e.target.closest('a')) return;
