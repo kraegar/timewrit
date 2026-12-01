@@ -642,7 +642,7 @@
           if (!syncResp.ok) throw new Error(syncData.error || 'Sync failed');
           modal.classList.add('hidden');
           if (window.TW.editor) window.TW.editor.showToast('Synced with upstream!');
-          if (window.TW.app) await window.TW.app.refresh();
+          if (window.TW.app) await window.TW.app.refresh({ preserveWindow: true });
           openEvent(eventId);
         } catch (err) {
           if (window.TW.editor) window.TW.editor.showToast(err.message, true);

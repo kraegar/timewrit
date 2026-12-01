@@ -370,7 +370,7 @@
           if (!resp.ok) throw new Error(res.error || 'Save failed');
           optionsCache = null;
           showToast(isNew ? 'Event created!' : 'Event saved!');
-          await window.TW.app.refresh();
+          await window.TW.app.refresh({ preserveWindow: true });
           window.TW.inspector.openEvent(res.id);
         } catch (err) {
           errEl.textContent = err.message;
@@ -544,7 +544,7 @@
           if (!resp.ok) throw new Error(res.error || 'Save failed');
           optionsCache = null;
           showToast(isNew ? 'Person created!' : 'Person saved!');
-          await window.TW.app.refresh();
+          await window.TW.app.refresh({ preserveWindow: true });
           window.TW.inspector.openPerson(res.id);
         } catch (err) {
           errEl.textContent = err.message;
@@ -701,7 +701,7 @@
           if (!resp.ok) throw new Error(res.error || 'Save failed');
           optionsCache = null;
           showToast(isNew ? 'Location created!' : 'Location saved!');
-          await window.TW.app.refresh();
+          await window.TW.app.refresh({ preserveWindow: true });
           window.TW.inspector.openLocation(res.id);
         } catch (err) {
           errEl.textContent = err.message;

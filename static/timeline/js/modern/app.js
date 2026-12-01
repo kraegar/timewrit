@@ -97,10 +97,10 @@
     fill('m-filter-tags', avail.tags, sel.tags, 'tags');
   }
 
-  function renderActiveView() {
+  function renderActiveView(opts = {}) {
     const view = window.TW.state.activeView;
     if (view === 'timeline') {
-      window.TW.timeline.render();
+      window.TW.timeline.render(opts);
       if (window.TW.state.splitMap) window.TW.views.renderSplitMap();
     }
     else if (view === 'map') window.TW.views.renderMap();
@@ -110,7 +110,7 @@
     else if (view === 'places') window.TW.views.renderPlaces(document.getElementById('m-places-search')?.value || '');
   }
 
-  async function refresh() {
+  async function refresh(opts = {}) {
     try {
       syncUrlState();
       await window.TW.api.loadEvents();
@@ -120,7 +120,7 @@
         window.TW.timeline.populateCompareTargets(1);
         window.TW.timeline.populateCompareTargets(2);
       }
-      renderActiveView();
+      renderActiveView(opts);
     } catch (err) {
       console.error('TimeWrit refresh error:', err);
     }
