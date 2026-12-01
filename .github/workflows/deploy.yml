@@ -35,9 +35,9 @@ jobs:
 
       - name: Run Django system checks & test suite
         env:
-          SECRET_KEY: ci-test-secret-key-not-for-production
+          SECRET_KEY: 'ci-test-secret-key-not-for-production'
           DEBUG: 'False'
-          DATABASE_URL: sqlite:///:memory:
+          DATABASE_URL: 'sqlite:///:memory:'
         run: |
           python manage.py check
           python manage.py test timeline
