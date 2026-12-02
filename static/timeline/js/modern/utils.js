@@ -80,15 +80,15 @@
   function renderSourceTierBadge(tier, label) {
     if (!tier || tier === 'unspecified') return '';
     const styles = {
-      primary:      ['Primary',      '#047857', 'rgba(16,185,129,.14)', 'rgba(16,185,129,.35)'],
-      contemporary: ['Contemporary', '#1d4ed8', 'rgba(37,99,235,.12)',  'rgba(37,99,235,.32)'],
-      memoir:       ['Memoir',       '#b45309', 'rgba(217,119,6,.13)',  'rgba(217,119,6,.34)'],
-      secondary:    ['Secondary',    '#475569', 'rgba(100,116,139,.13)','rgba(100,116,139,.32)'],
-      folklore:     ['Folklore',     '#be123c', 'rgba(225,29,72,.12)',  'rgba(225,29,72,.32)'],
+      primary:      ['Primary',      '#047857', 'rgba(16,185,129,.14)', 'rgba(16,185,129,.35)', 'Primary / Eyewitness — created close to the event. Indicates proximity, not automatic truth; eyewitnesses can still err or conflict.'],
+      contemporary: ['Contemporary', '#1d4ed8', 'rgba(37,99,235,.12)',  'rgba(37,99,235,.32)',  'Contemporary Press — published around the time of the event. Indicates proximity, not automatic truth; period reporting may reflect bias or rumor.'],
+      memoir:       ['Memoir',       '#b45309', 'rgba(217,119,6,.13)',  'rgba(217,119,6,.34)',  'Late Memoir / Retrospective — recorded years later. Indicates source type, not automatic truth; memory can fade or be colored by hindsight.'],
+      secondary:    ['Secondary',    '#475569', 'rgba(100,116,139,.13)','rgba(100,116,139,.32)','Secondary Book / Study — later historical analysis. Indicates source type, not automatic truth; well-researched secondary studies can be highly reliable.'],
+      folklore:     ['Folklore',     '#be123c', 'rgba(225,29,72,.12)',  'rgba(225,29,72,.32)',  'Folklore / Legend — oral tradition or popular myth. Useful cultural evidence, though rarely verifiable as literal fact.'],
     };
-    const [fallbackLabel, fg, bg, border] = styles[tier] || styles.secondary;
+    const [fallbackLabel, fg, bg, border, tip] = styles[tier] || styles.secondary;
     const text = label || fallbackLabel;
-    return `<span style="display:inline-flex;align-items:center;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:700;letter-spacing:.02em;color:${fg};background:${bg};border:1px solid ${border};vertical-align:middle;">${escapeHtml(text)}</span>`;
+    return `<span title="${escapeHtml(tip)}" style="cursor:help;display:inline-flex;align-items:center;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:700;letter-spacing:.02em;color:${fg};background:${bg};border:1px solid ${border};vertical-align:middle;">${escapeHtml(text)}</span>`;
   }
 
   function renderDisputedFacts(disputedMap, fieldName) {

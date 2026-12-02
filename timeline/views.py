@@ -1735,28 +1735,46 @@ def events_json(request):
     })
 
 
+SOURCE_TIER_TOOLTIPS = {
+    'primary': 'Primary / Eyewitness — created close to the event. Indicates proximity, not automatic truth; eyewitnesses can still err or conflict.',
+    'contemporary': 'Contemporary Press — published around the time of the event. Indicates proximity, not automatic truth; period reporting may reflect bias or rumor.',
+    'memoir': 'Late Memoir / Retrospective — recorded years later. Indicates source type, not automatic truth; memory can fade or be colored by hindsight.',
+    'secondary': 'Secondary Book / Study — later historical analysis. Indicates source type, not automatic truth; well-researched secondary studies can be highly reliable.',
+    'folklore': 'Folklore / Legend — oral tradition or popular myth. Useful cultural evidence, though rarely verifiable as literal fact.',
+    'unspecified': '',
+}
+
+
 class SourceTracker:
     """
-    Accumulates and deduplicates source citations during Markdown generation,
+    Accumulates and deduplicates source citations during Markdown/PDF generation,
     assigning sequential reference numbers for footnote/bibliography rendering.
 
     Usage::
 
-        tracker = SourceTracker()
+        tracker = SourceTracker(is_public=not request.user.is_authenticated)
         text = f"Born{tracker.ref(person.birth_date_source)} in London."
         bibliography = tracker.bibliography()
     """
 
-    def __init__(self):
+    def __init__(self, is_public=False):
         self._sources = []   # ordered list of Source objects in citation order
-        self._index = {}     # source.id → 1-based reference number
+        self._index = {}     # source.id -> 1-based reference number
+        self.is_public = is_public
+
+    def _is_visible(self, source_obj):
+        if not source_obj:
+            return False
+        if self.is_public and getattr(source_obj, 'is_private', False):
+            return False
+        return True
 
     def ref(self, source_obj):
         """
         Returns a superscript HTML reference like ``<sup>[1]</sup>`` for a single
-        source, or an empty string if ``source_obj`` is None.
+        source, or an empty string if ``source_obj`` is None or private in public mode.
         """
-        if not source_obj:
+        if not self._is_visible(source_obj):
             return ""
         if source_obj.id not in self._index:
             self._sources.append(source_obj)
@@ -1766,10 +1784,12 @@ class SourceTracker:
     def multi_ref(self, source_objs):
         """
         Returns a combined superscript reference for an iterable of sources,
-        e.g. ``<sup>[1, 3]</sup>``. Returns an empty string if no sources given.
+        e.g. ``<sup>[1, 3]</sup>``. Returns an empty string if no visible sources given.
         """
         indices = []
         for src in source_objs:
+            if not self._is_visible(src):
+                continue
             if src.id not in self._index:
                 self._sources.append(src)
                 self._index[src.id] = len(self._sources)
@@ -1783,22 +1803,104 @@ class SourceTracker:
         return self._sources
 
 
+def _disputed_facts_by_entity(model_cls, object_ids, is_public=False):
+    """
+    Bulk-fetches DisputedFact rows keyed by object_id for the given model class,
+    filtering out private sources for unauthenticated callers while keeping
+    unattributed (source=None) competing accounts intact.
+    """
+    ids = list(object_ids)
+    if not ids:
+        return {}
+    ct = ContentType.objects.get_for_model(model_cls)
+    qs = (
+        DisputedFact.objects.filter(content_type=ct, object_id__in=ids)
+        .select_related('source', 'source__parent')
+        .order_by('field_name', 'created_at', 'id')
+    )
+    if is_public:
+        qs = qs.filter(Q(source__isnull=True) | Q(source__is_private=False))
+    grouped = defaultdict(list)
+    for df in qs:
+        grouped[df.object_id].append(df)
+    return grouped
+
+
+def _format_disputes_md(disputes, tracker):
+    """Formats a Competing Accounts Markdown block and registers cited sources."""
+    if not disputes:
+        return ""
+    lines = ["**⚖️ Competing Accounts:**\n"]
+    for df in disputes:
+        field_label = df.get_field_name_display()
+        alt_val = (df.alternative_value or '').strip()
+        ref = tracker.ref(df.source)
+        src_meta = ""
+        if df.source and not (tracker.is_public and df.source.is_private):
+            tier = (
+                f" [{df.source.get_source_tier_display()}]"
+                if df.source.source_tier and df.source.source_tier != 'unspecified'
+                else ""
+            )
+            src_meta = f" — *{df.source.title}*{tier}{ref}"
+        note_str = f" *(Note: {df.notes.strip()})*" if df.notes and df.notes.strip() else ""
+        lines.append(f"- **{field_label}:** {alt_val}{src_meta}{note_str}\n")
+    lines.append("\n")
+    return "".join(lines)
+
+
+def _render_disputes_pdf(pdf, disputes, tracker):
+    """Renders a Competing Accounts block into an FPDF document and registers cited sources."""
+    if not disputes:
+        return
+    pdf.set_font(pdf.font_name, 'B', 9)
+    pdf.set_text_color(190, 18, 60)
+    pdf.set_x(pdf.l_margin)
+    pdf.multi_cell(pdf.epw, 5, pdf.s("Competing Accounts:"), markdown=False, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.set_font(pdf.font_name, '', 9)
+    pdf.set_text_color(71, 85, 105)
+    for df in disputes:
+        field_label = df.get_field_name_display()
+        alt_val = (df.alternative_value or '').strip()
+        ref = tracker.ref(df.source)
+        src_meta = ""
+        if df.source and not (tracker.is_public and df.source.is_private):
+            tier = (
+                f" [{df.source.get_source_tier_display()}]"
+                if df.source.source_tier and df.source.source_tier != 'unspecified'
+                else ""
+            )
+            src_meta = f" ({df.source.title}{tier}){ref}"
+        note_str = f" -- Note: {df.notes.strip()}" if df.notes and df.notes.strip() else ""
+        line = f"- {field_label}: {alt_val}{src_meta}{note_str}"
+        pdf.set_x(pdf.l_margin + 4)
+        pdf.multi_cell(max(20, pdf.epw - 4), 4.5, pdf.s(line), markdown=False, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.set_font(pdf.font_name, '', 10)
+    pdf.set_text_color(71, 85, 105)
+    pdf.ln(1)
+
+
 def export_markdown(request):
     """
-    Generates a Markdown report of the filtered events, including people and
-    stories appendices and a bibliography of cited sources.
+    Generates a Markdown report of the filtered events, including people,
+    locations, stories, competing accounts, and a tiered bibliography.
     """
+    is_public = not request.user.is_authenticated
     events = _get_filtered_events(request)
+    events_list = list(events)
 
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     md_content = f"# Timeline Report\n*Generated on {now}*\n\n---\n\n"
 
-    tracker = SourceTracker()
+    tracker = SourceTracker(is_public=is_public)
 
-    if not events.exists():
+    if not events_list:
         md_content += "No events found matching the selected filters.\n"
     else:
-        for event in events:
+        event_ids = [e.id for e in events_list]
+        event_disputes = _disputed_facts_by_entity(TimelineEvent, event_ids, is_public=is_public)
+
+        for event in events_list:
             date_label = format_date_with_precision(event.start_date, event.start_date_precision or 'exact', event.start_date_granularity or 'day')
             date_label += tracker.ref(event.start_date_source)
             if event.end_date:
@@ -1808,24 +1910,26 @@ def export_markdown(request):
 
             md_content += f"## 📅 {date_label} | {event.title}\n"
 
-            if event.location or event.end_location:
+            ev_loc = event.location if (event.location and not (is_public and event.location.is_private)) else None
+            ev_end_loc = event.end_location if (event.end_location and not (is_public and event.end_location.is_private)) else None
+            if ev_loc or ev_end_loc:
                 loc_str = ""
-                if event.location:
-                    loc_str += f"{event.location}{tracker.ref(event.location_source)}"
-                if event.end_location:
+                if ev_loc:
+                    loc_str += f"{ev_loc}{tracker.ref(event.location_source)}"
+                if ev_end_loc:
                     if loc_str:
-                        loc_str += f" → {event.end_location}{tracker.ref(event.end_location_source)}"
+                        loc_str += f" → {ev_end_loc}{tracker.ref(event.end_location_source)}"
                     else:
-                        loc_str += f"To {event.end_location}{tracker.ref(event.end_location_source)}"
+                        loc_str += f"To {ev_end_loc}{tracker.ref(event.end_location_source)}"
                 md_content += f"**📍 Location:** {loc_str}\n\n"
 
-            people = event.people.all()
-            if people.exists():
+            people = [p for p in event.people.all() if not (is_public and p.is_private)]
+            if people:
                 people_list = ", ".join([p.name for p in people])
                 md_content += f"**👥 Involved:** {people_list}\n\n"
 
             stories = Story.objects.filter(storyevent__event=event)
-            if not request.user.is_authenticated:
+            if is_public:
                 stories = stories.exclude(is_private=True)
             if stories.exists():
                 stories_list = ", ".join([s.title for s in stories])
@@ -1833,6 +1937,7 @@ def export_markdown(request):
 
             desc_sources = tracker.multi_ref(event.description_sources.all())
             md_content += f"> {event.description}{desc_sources}\n\n"
+            md_content += _format_disputes_md(event_disputes.get(event.id), tracker)
 
             if event.link:
                 md_content += f"[🔗 More Information]({event.link})\n"
@@ -1840,12 +1945,15 @@ def export_markdown(request):
             md_content += "\n---\n\n"
 
         # People Appendix
-        all_people = Person.objects.filter(events__in=events).distinct().order_by('name')
-        if not request.user.is_authenticated:
+        all_people = Person.objects.filter(events__id__in=event_ids).distinct().order_by('name')
+        if is_public:
             all_people = all_people.exclude(is_private=True)
-        if all_people.exists():
+        people_list = list(all_people)
+        person_ids = [p.id for p in people_list]
+        if people_list:
+            person_disputes = _disputed_facts_by_entity(Person, person_ids, is_public=is_public)
             md_content += "# 👥 People Appendix\n\n"
-            for person in all_people:
+            for person in people_list:
                 name_display = person.name
                 if person.disambiguation:
                     name_display += f" ({person.disambiguation})"
@@ -1859,16 +1967,18 @@ def export_markdown(request):
                 if person.birth_date:
                     date = format_date_with_precision(person.birth_date, person.birth_date_precision or 'exact', person.birth_date_granularity or 'day')
                     date += tracker.ref(person.birth_date_source)
-                    loc_source = tracker.ref(person.birth_location_source)
-                    loc = f" in {person.birth_location}{loc_source}" if person.birth_location else ""
+                    b_loc = person.birth_location if (person.birth_location and not (is_public and person.birth_location.is_private)) else None
+                    loc_source = tracker.ref(person.birth_location_source) if b_loc else ""
+                    loc = f" in {b_loc}{loc_source}" if b_loc else ""
                     birth_info = f"**👶 Birth:** {date}{loc}\n"
 
                 death_info = ""
                 if person.death_date:
                     date = format_date_with_precision(person.death_date, person.death_date_precision or 'exact', person.death_date_granularity or 'day')
                     date += tracker.ref(person.death_date_source)
-                    loc_source = tracker.ref(person.death_location_source)
-                    loc = f" in {person.death_location}{loc_source}" if person.death_location else ""
+                    d_loc = person.death_location if (person.death_location and not (is_public and person.death_location.is_private)) else None
+                    loc_source = tracker.ref(person.death_location_source) if d_loc else ""
+                    loc = f" in {d_loc}{loc_source}" if d_loc else ""
                     death_info = f"**⚰️ Death:** {date}{loc}\n"
 
                 burial_info = ""
@@ -1879,7 +1989,10 @@ def export_markdown(request):
                     md_content += f"{birth_info}{death_info}{burial_info}\n"
 
                 # Relationships
-                rels = person.get_relationships()
+                rels = [
+                    r for r in person.get_relationships()
+                    if not (is_public and getattr(r['to_person'], 'is_private', False))
+                ]
                 if rels:
                     rel_strings = []
                     for r in rels:
@@ -1890,24 +2003,27 @@ def export_markdown(request):
                 desc_sources = tracker.multi_ref(person.description_sources.all())
                 if person.description:
                     md_content += f"> {person.description}{desc_sources}\n\n"
+                md_content += _format_disputes_md(person_disputes.get(person.id), tracker)
 
             md_content += "\n---\n\n"
 
         # Locations Appendix
-        all_event_locations = Location.objects.filter(events__in=events).distinct()
-        all_end_locations = Location.objects.filter(events_ending_here__in=events).distinct()
-        all_birth_locations = Location.objects.filter(births__in=all_people).distinct()
-        all_death_locations = Location.objects.filter(deaths__in=all_people).distinct()
-        
-        all_locations = (all_event_locations | all_end_locations | all_birth_locations | all_death_locations).distinct().order_by('name')
-        if not request.user.is_authenticated:
-            all_locations = all_locations.exclude(is_private=True)
+        all_event_locations = Location.objects.filter(events__id__in=event_ids).distinct()
+        all_end_locations = Location.objects.filter(events_ending_here__id__in=event_ids).distinct()
+        all_birth_locations = Location.objects.filter(births__id__in=person_ids).distinct() if person_ids else Location.objects.none()
+        all_death_locations = Location.objects.filter(deaths__id__in=person_ids).distinct() if person_ids else Location.objects.none()
 
-        if all_locations.exists():
+        all_locations = (all_event_locations | all_end_locations | all_birth_locations | all_death_locations).distinct().order_by('name')
+        if is_public:
+            all_locations = all_locations.exclude(is_private=True)
+        locations_list = list(all_locations)
+
+        if locations_list:
+            loc_disputes = _disputed_facts_by_entity(Location, [l.id for l in locations_list], is_public=is_public)
             md_content += "# 📍 Locations Appendix\n\n"
-            for loc in all_locations:
+            for loc in locations_list:
                 md_content += f"## 🗺️ {loc.name}\n"
-                
+
                 meta_info = []
                 if loc.established_date:
                     meta_info.append(f"Est: {format_date_with_precision(loc.established_date, loc.established_date_precision or 'exact')}{tracker.ref(loc.established_date_source)}")
@@ -1915,19 +2031,20 @@ def export_markdown(request):
                     meta_info.append(f"Ceased: {format_date_with_precision(loc.ceased_date, loc.ceased_date_precision or 'exact')}{tracker.ref(loc.ceased_date_source)}")
                 if loc.coordinates:
                     meta_info.append(f"Coords: `{loc.coordinates}`{tracker.ref(loc.coordinates_source)}")
-                
+
                 if meta_info:
                     md_content += f"**Info:** {' | '.join(meta_info)}\n\n"
 
                 if loc.description:
                     desc_sources = tracker.multi_ref(loc.description_sources.all())
                     md_content += f"> {loc.description}{desc_sources}\n\n"
-            
+                md_content += _format_disputes_md(loc_disputes.get(loc.id), tracker)
+
             md_content += "\n---\n\n"
 
         # Stories Appendix
-        all_stories = Story.objects.filter(storyevent__event__in=events).distinct().order_by('title')
-        if not request.user.is_authenticated:
+        all_stories = Story.objects.filter(storyevent__event__id__in=event_ids).distinct().order_by('title')
+        if is_public:
             all_stories = all_stories.exclude(is_private=True)
         if all_stories.exists():
             md_content += "# 📖 Stories Appendix\n\n"
@@ -1939,7 +2056,7 @@ def export_markdown(request):
                     md_content += f"> {story.description}\n\n"
 
                 story_events = StoryEvent.objects.filter(
-                    story=story, event__in=events
+                    story=story, event__id__in=event_ids
                 ).select_related('event').order_by('sequence', 'event__start_date')
                 if story_events.exists():
                     md_content += "### Story Timeline:\n"
@@ -1957,7 +2074,9 @@ def export_markdown(request):
             md_content += "# 📚 Bibliography\n\n"
             for idx, source in enumerate(sources, 1):
                 md_content += f"{idx}. **{source.title}**"
-                if source.parent:
+                if source.source_tier and source.source_tier != 'unspecified':
+                    md_content += f" *[{source.get_source_tier_display()}]*"
+                if source.parent and not (is_public and source.parent.is_private):
                     md_content += f" (in *{source.parent.title}*)"
                 if source.author:
                     md_content += f", by {source.author}"
@@ -1977,23 +2096,38 @@ def export_markdown(request):
 def sources_library(request):
     """
     View to browse all Citation Sources and see what entities cite them.
-    Aggregates usage manually since related_names are set to '+'
+    Aggregates direct citations across Events, People, Locations, DisputedFacts,
+    MapOverlays, and MapAnnotations, and rolls child-source citations up to parents.
     """
     class SourceStat:
-        def __init__(self, obj):
+        def __init__(self, obj, visible_parent=None):
             self.obj = obj
+            self.visible_parent = visible_parent
             self.event_count = 0
             self.person_count = 0
             self.loc_count = 0
+            self.map_count = 0
             self.usages = []
+            self.direct_usages = []
+            self.rolled_up_usages = []
+            self.direct_count = 0
+            self.rolled_up_count = 0
             self.total_usages = 0
+            self.child_sources = []
+            self.tier_tooltip = SOURCE_TIER_TOOLTIPS.get(obj.source_tier, '')
 
     is_public = not request.user.is_authenticated
-    sources_qs = Source.objects.all().order_by('title')
+    sources_qs = Source.objects.select_related('parent').all().order_by('title')
     if is_public:
         sources_qs = sources_qs.exclude(is_private=True)
     sources = list(sources_qs)
-    source_stats = {s.id: SourceStat(s) for s in sources}
+    source_stats = {
+        s.id: SourceStat(
+            s,
+            visible_parent=s.parent if (s.parent and not (is_public and s.parent.is_private)) else None,
+        )
+        for s in sources
+    }
     
     # Timeline Events
     events = TimelineEvent.objects.prefetch_related('description_sources').filter(
@@ -2092,12 +2226,83 @@ def sources_library(request):
             'id': target.pk,
             'link': f'/admin/timeline/{model_name}/{target.pk}/change/',
         })
-                
+
+    # Historical Map Overlays
+    overlays = MapOverlay.objects.select_related('timeline').filter(source__isnull=False)
+    if is_public:
+        overlays = overlays.exclude(is_private=True).filter(
+            Q(timeline__isnull=True) | Q(timeline__is_private=False)
+        )
+    for ov in overlays:
+        sid = ov.source_id
+        if sid not in source_stats:
+            continue
+        date_str = ov.format_map_date()
+        ov_title = f"{ov.title} ({date_str})" if date_str else ov.title
+        href = f"/?view=map&timeline={ov.timeline_id}" if ov.timeline_id else "/?view=map"
+        source_stats[sid].map_count += 1
+        source_stats[sid].usages.append({
+            'type': 'Map Overlay',
+            'open_kind': 'map',
+            'href': href,
+            'title': ov_title,
+            'id': ov.id,
+            'link': f'/admin/timeline/mapoverlay/{ov.id}/change/',
+        })
+
+    # Tactical Map Markup / Annotations
+    annotations = MapAnnotation.objects.select_related('timeline', 'overlay').filter(source__isnull=False)
+    if is_public:
+        annotations = annotations.exclude(is_private=True).filter(
+            Q(timeline__isnull=True) | Q(timeline__is_private=False)
+        ).filter(
+            Q(overlay__isnull=True) | Q(overlay__is_private=False)
+        )
+    for ann in annotations:
+        sid = ann.source_id
+        if sid not in source_stats:
+            continue
+        href = f"/?view=map&timeline={ann.timeline_id}" if ann.timeline_id else "/?view=map"
+        source_stats[sid].map_count += 1
+        source_stats[sid].usages.append({
+            'type': 'Map Markup',
+            'open_kind': 'map',
+            'href': href,
+            'title': ann.label,
+            'id': ann.id,
+            'link': f'/admin/timeline/mapannotation/{ann.id}/change/',
+        })
+
+    # Roll up direct citations from visible child sources into visible ancestor sources (cycle-safe)
+    for stat in source_stats.values():
+        stat.direct_usages = list(stat.usages)
+        stat.direct_count = len(stat.direct_usages)
+
+    for sid, stat in source_stats.items():
+        if stat.obj.parent_id and stat.obj.parent_id in source_stats:
+            source_stats[stat.obj.parent_id].child_sources.append(stat.obj)
+        seen = {sid}
+        curr_parent_id = stat.obj.parent_id
+        while curr_parent_id and curr_parent_id not in seen:
+            seen.add(curr_parent_id)
+            parent_stat = source_stats.get(curr_parent_id)
+            if not parent_stat:
+                break
+            for u in stat.direct_usages:
+                rolled = dict(u)
+                rolled['via_source_title'] = stat.obj.title
+                rolled['via_source_id'] = stat.obj.id
+                parent_stat.rolled_up_usages.append(rolled)
+            curr_parent_id = parent_stat.obj.parent_id
+
     # Prepare list for template
     library_data = []
     for stat in source_stats.values():
-        stat.total_usages = stat.event_count + stat.person_count + stat.loc_count
-        stat.usages.sort(key=lambda x: x['title'])
+        stat.child_sources.sort(key=lambda c: c.title.lower())
+        stat.usages = stat.direct_usages + stat.rolled_up_usages
+        stat.usages.sort(key=lambda x: (x['title'].lower(), x.get('via_source_title', '').lower()))
+        stat.rolled_up_count = len(stat.rolled_up_usages)
+        stat.total_usages = len(stat.usages)
         library_data.append(stat)
         
     library_data.sort(key=lambda x: str(x.obj))
@@ -2111,34 +2316,61 @@ def sources_library(request):
 def source_detail_view(request, source_id):
     """
     Source Cross-Examination Chronology:
-    Displays every event and disputed claim attributed to a specific Source in
-    chronological order, side-by-side with corroborating sources and competing
-    accounts from other sources.
+    Displays every event, disputed claim, person, location, and map overlay/markup
+    attributed to a specific Source (or its child excerpts) in chronological order,
+    side-by-side with corroborating sources and competing accounts from other sources.
     """
     is_public = not request.user.is_authenticated
     source = get_object_or_404(Source.objects.select_related('parent'), pk=source_id)
     if source.is_private and is_public:
         return HttpResponse("Private source", status=403)
 
+    visible_parent = (
+        source.parent if (source.parent and not (is_public and source.parent.is_private)) else None
+    )
+
+    # Collect visible descendant child sources (cycle-safe BFS)
+    all_descendants = []
+    seen_ids = {source.id}
+    frontier = [source.id]
+    direct_children = []
+    while frontier:
+        children_qs = Source.objects.filter(parent_id__in=frontier).order_by('title')
+        if is_public:
+            children_qs = children_qs.exclude(is_private=True)
+        batch = []
+        for ch in children_qs:
+            if ch.id not in seen_ids:
+                seen_ids.add(ch.id)
+                batch.append(ch)
+                if ch.parent_id == source.id:
+                    direct_children.append(ch)
+        all_descendants.extend(batch)
+        frontier = [ch.id for ch in batch]
+
+    direct_children.sort(key=lambda c: c.title.lower())
+    scope_source_ids = {source.id} | {c.id for c in all_descendants}
+    descendant_by_id = {c.id: c for c in all_descendants}
+
     events_qs = TimelineEvent.objects.filter(
-        Q(start_date_source=source) |
-        Q(end_date_source=source) |
-        Q(location_source=source) |
-        Q(end_location_source=source) |
-        Q(description_sources=source)
+        Q(start_date_source_id__in=scope_source_ids) |
+        Q(end_date_source_id__in=scope_source_ids) |
+        Q(location_source_id__in=scope_source_ids) |
+        Q(end_location_source_id__in=scope_source_ids) |
+        Q(description_sources__id__in=scope_source_ids)
     ).distinct().select_related(
         'location', 'start_date_source', 'end_date_source', 'location_source', 'end_location_source'
     ).prefetch_related('description_sources', 'disputed_facts__source')
     if is_public:
         events_qs = events_qs.exclude(is_private=True)
 
-    # Also gather events referenced ONLY via a DisputedFact attributed to this source
+    # Also gather events referenced ONLY via a DisputedFact attributed to this source (or child excerpts)
     event_ct = ContentType.objects.get_for_model(TimelineEvent)
     person_ct = ContentType.objects.get_for_model(Person)
     loc_ct = ContentType.objects.get_for_model(Location)
 
     disputed_by_this_source = list(
-        DisputedFact.objects.filter(source=source).select_related('content_type')
+        DisputedFact.objects.filter(source_id__in=scope_source_ids).select_related('content_type')
     )
     disputed_event_ids = {df.object_id for df in disputed_by_this_source if df.content_type_id == event_ct.id}
     direct_event_ids = set(events_qs.values_list('id', flat=True))
@@ -2157,19 +2389,19 @@ def source_detail_view(request, source_id):
     disputed_claims_count = 0
 
     for ev in all_events_qs:
-        # Collect all other sources citing this event (corroboration)
+        # Collect all other sources citing this event (excluding self and child excerpts)
         other_sources = {}
         for s in (ev.start_date_source, ev.end_date_source, ev.location_source, ev.end_location_source):
-            if s and s.id != source.id and not (is_public and s.is_private):
+            if s and s.id not in scope_source_ids and not (is_public and s.is_private):
                 other_sources[s.id] = s
         for s in ev.description_sources.all():
-            if s.id != source.id and not (is_public and s.is_private):
+            if s.id not in scope_source_ids and not (is_public and s.is_private):
                 other_sources[s.id] = s
 
         this_source_claims = []
         other_source_disputes = []
         for df in ev.disputed_facts.all():
-            if df.source_id == source.id:
+            if df.source_id in scope_source_ids:
                 this_source_claims.append(df)
             else:
                 if df.source and is_public and df.source.is_private:
@@ -2181,9 +2413,26 @@ def source_detail_view(request, source_id):
             corroborated_count += 1
         disputed_claims_count += len(this_source_claims)
 
+        ev_source_ids = {
+            ev.start_date_source_id,
+            ev.end_date_source_id,
+            ev.location_source_id,
+            ev.end_location_source_id,
+        } | {s.id for s in ev.description_sources.all()} | {df.source_id for df in this_source_claims}
+        via_children = []
+        seen_child_titles = set()
+        for sid in ev_source_ids:
+            if sid in descendant_by_id:
+                child_title = descendant_by_id[sid].title
+                if child_title not in seen_child_titles:
+                    seen_child_titles.add(child_title)
+                    via_children.append(child_title)
+        via_children.sort(key=str.lower)
+
         chronology.append({
             'event': ev,
             'is_direct': is_direct,
+            'via_children': via_children,
             'this_source_claims': this_source_claims,
             'corroborating_sources': sorted(other_sources.values(), key=lambda s: s.title.lower()),
             'other_source_disputes': other_source_disputes,
@@ -2191,32 +2440,61 @@ def source_detail_view(request, source_id):
 
     # Cited People & Locations
     cited_people_qs = Person.objects.filter(
-        Q(birth_date_source=source) | Q(birth_location_source=source) |
-        Q(death_date_source=source) | Q(death_location_source=source) |
-        Q(burial_location_source=source) | Q(description_sources=source) |
+        Q(birth_date_source_id__in=scope_source_ids) | Q(birth_location_source_id__in=scope_source_ids) |
+        Q(death_date_source_id__in=scope_source_ids) | Q(death_location_source_id__in=scope_source_ids) |
+        Q(burial_location_source_id__in=scope_source_ids) | Q(description_sources__id__in=scope_source_ids) |
         Q(pk__in=[df.object_id for df in disputed_by_this_source if df.content_type_id == person_ct.id])
     ).distinct().order_by('name')
     if is_public:
         cited_people_qs = cited_people_qs.exclude(is_private=True)
 
     cited_locations_qs = Location.objects.filter(
-        Q(coordinates_source=source) | Q(established_date_source=source) |
-        Q(ceased_date_source=source) | Q(description_sources=source) |
+        Q(coordinates_source_id__in=scope_source_ids) | Q(established_date_source_id__in=scope_source_ids) |
+        Q(ceased_date_source_id__in=scope_source_ids) | Q(description_sources__id__in=scope_source_ids) |
         Q(pk__in=[df.object_id for df in disputed_by_this_source if df.content_type_id == loc_ct.id])
     ).distinct().order_by('name')
     if is_public:
         cited_locations_qs = cited_locations_qs.exclude(is_private=True)
 
+    cited_overlays_qs = MapOverlay.objects.select_related('timeline', 'source').filter(
+        source_id__in=scope_source_ids
+    )
+    if is_public:
+        cited_overlays_qs = cited_overlays_qs.exclude(is_private=True).filter(
+            Q(timeline__isnull=True) | Q(timeline__is_private=False)
+        )
+    cited_overlays = list(cited_overlays_qs.order_by('map_date', 'title'))
+
+    cited_annotations_qs = MapAnnotation.objects.select_related('timeline', 'overlay', 'source').filter(
+        source_id__in=scope_source_ids
+    )
+    if is_public:
+        cited_annotations_qs = cited_annotations_qs.exclude(is_private=True).filter(
+            Q(timeline__isnull=True) | Q(timeline__is_private=False)
+        ).filter(
+            Q(overlay__isnull=True) | Q(overlay__is_private=False)
+        )
+    cited_annotations = list(cited_annotations_qs.order_by('label', 'id'))
+
+    cited_people = list(cited_people_qs)
+    cited_locations = list(cited_locations_qs)
+
     return render(request, 'timeline/modern/source_detail.html', {
         'source': source,
+        'visible_parent': visible_parent,
+        'tier_tooltip': SOURCE_TIER_TOOLTIPS.get(source.source_tier, ''),
+        'child_sources': direct_children,
         'chronology': chronology,
-        'cited_people': list(cited_people_qs),
-        'cited_locations': list(cited_locations_qs),
+        'cited_people': cited_people,
+        'cited_locations': cited_locations,
+        'cited_overlays': cited_overlays,
+        'cited_annotations': cited_annotations,
         'stats': {
             'events_count': len(chronology),
             'corroborated_count': corroborated_count,
             'disputed_claims_count': disputed_claims_count,
-            'entities_count': cited_people_qs.count() + cited_locations_qs.count(),
+            'entities_count': len(cited_people) + len(cited_locations),
+            'maps_count': len(cited_overlays) + len(cited_annotations),
         },
     })
 
@@ -2805,23 +3083,26 @@ def _load_image_stream(image_field):
 
 def export_pdf(request):
     """
-    Generates a professional PDF report using fpdf2, respecting filters and 
-    user-selected configuration.
+    Generates a professional PDF report using fpdf2, respecting filters and
+    user-selected configuration, including competing accounts and tiered bibliography.
     """
+    is_public = not request.user.is_authenticated
     events = _get_filtered_events(request)
-    
+    events_list = list(events)
+    event_ids = [e.id for e in events_list]
+
     # Configuration from request
     orientation = request.GET.get('orientation', 'P') # 'P' or 'L'
     font_family = request.GET.get('font_family', 'Serif')
     show_sections = request.GET.getlist('sections') # ['timeline', 'people', 'stories', 'bibliography']
-    
+
     # If no sections selected via GET (e.g. direct link), default to all
     if not show_sections:
         show_sections = ['timeline', 'people', 'stories', 'bibliography']
 
     pdf = PDFReport(orientation=orientation, font_family=font_family)
     pdf.alias_nb_pages()
-    
+
     # Title Page / Report Header
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     pdf.set_font(pdf.font_name, 'B', 24)
@@ -2831,15 +3112,16 @@ def export_pdf(request):
     pdf.cell(0, 10, f'Generated on {now}', 0, 1, 'C')
     pdf.ln(10)
 
-    tracker = SourceTracker()
+    tracker = SourceTracker(is_public=is_public)
     base_right_margin = pdf.r_margin
 
     if 'timeline' in show_sections:
         pdf.chapter_title('Timeline Events')
-        if not events.exists():
+        if not events_list:
             pdf.body_text("No events found matching the selected filters.")
         else:
-            for event in events:
+            event_disputes = _disputed_facts_by_entity(TimelineEvent, event_ids, is_public=is_public)
+            for event in events_list:
                 # Individual Event Block
                 date_label = format_date_with_precision(event.start_date, event.start_date_precision or 'exact', event.start_date_granularity or 'day')
                 date_label += tracker.ref(event.start_date_source)
@@ -2847,55 +3129,58 @@ def export_pdf(request):
                     end_label = format_date_with_precision(event.end_date, event.end_date_precision or 'exact', event.end_date_granularity or 'day')
                     end_label += tracker.ref(event.end_date_source)
                     date_label += f" — {end_label}"
-                
+
                 # Check for image to determine layout
                 has_image = bool(event.image)
-                orig_margin = pdf.r_margin
-                
+
                 # Image Height Check: 34mm height (15% reduction)
                 # Ensure we don't start it near the bottom
                 if has_image and pdf.get_y() > pdf.h - 50:
                     pdf.add_page()
-                
+
                 start_y = pdf.get_y()
                 start_page = pdf.page_no()
-                
+
                 # Ensure we start at the left margin to avoid carrying over X from previous event
                 pdf.set_x(pdf.l_margin)
-                
+
                 if has_image:
                     pdf.set_right_margin(base_right_margin + 40) # Leave room for image (34mm + padding)
 
                 # Header: Date | Title
                 pdf.section_title(pdf.s(f"{date_label} | {event.title}"))
-                
+
                 # Metadata
-                if event.location or event.end_location:
+                ev_loc = event.location if (event.location and not (is_public and event.location.is_private)) else None
+                ev_end_loc = event.end_location if (event.end_location and not (is_public and event.end_location.is_private)) else None
+                if ev_loc or ev_end_loc:
                     loc_str = ""
-                    if event.location:
-                        loc_str += f"{event.location}{tracker.ref(event.location_source)}"
-                    if event.end_location:
+                    if ev_loc:
+                        loc_str += f"{ev_loc}{tracker.ref(event.location_source)}"
+                    if ev_end_loc:
                         if loc_str:
-                            loc_str += f" -> {event.end_location}{tracker.ref(event.end_location_source)}"
+                            loc_str += f" -> {ev_end_loc}{tracker.ref(event.end_location_source)}"
                         else:
-                            loc_str += f"To {event.end_location}{tracker.ref(event.end_location_source)}"
-                    
+                            loc_str += f"To {ev_end_loc}{tracker.ref(event.end_location_source)}"
+
                     pdf.set_font(pdf.font_name, 'B', 9)
                     pdf.set_x(pdf.l_margin)
                     pdf.multi_cell(pdf.epw, 5, pdf.s(f"Location: {loc_str}"), markdown=False, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-                people_involved = event.people.all()
-                if people_involved.exists():
+
+                people_involved = [p for p in event.people.all() if not (is_public and p.is_private)]
+                if people_involved:
                     names = ", ".join([p.name for p in people_involved])
                     pdf.set_font(pdf.font_name, 'B', 9)
                     # Use explicit reset and width for safety
                     pdf.set_x(pdf.l_margin)
                     pdf.multi_cell(pdf.epw, 5, pdf.s(f"Involved: {names}"), markdown=False, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-                
-                # Description
+
+                # Description & Competing Accounts
                 desc_sources = tracker.multi_ref(event.description_sources.all())
                 pdf.ln(2)
                 pdf.body_text(f"{event.description}{desc_sources}", indent=True)
-                
+                _render_disputes_pdf(pdf, event_disputes.get(event.id), tracker)
+
                 # Place Image at the TOP of the block (aligned with title)
                 if has_image:
                     try:
@@ -2903,7 +3188,7 @@ def export_pdf(request):
                         if img_stream:
                             current_y = pdf.get_y()
                             current_page = pdf.page_no()
-                            
+
                             # Go back to start page and pos to place image
                             if current_page == start_page:
                                 pdf.image(img_stream, x=pdf.w - 44, y=start_y, w=34)
@@ -2915,34 +3200,36 @@ def export_pdf(request):
                                 pdf.image(img_stream, w=34)
                     except Exception:
                         pass
-                    
+
                     # Reset margin explicitly
                     pdf.set_right_margin(base_right_margin)
-                
+
                 pdf.ln(5)
 
     if 'people' in show_sections:
-        all_people = Person.objects.filter(events__in=events).distinct().order_by('name')
-        if not request.user.is_authenticated:
+        all_people = Person.objects.filter(events__id__in=event_ids).distinct().order_by('name') if event_ids else Person.objects.none()
+        if is_public:
             all_people = all_people.exclude(is_private=True)
-        if all_people.exists():
+        people_list = list(all_people)
+        person_ids = [p.id for p in people_list]
+        if people_list:
+            person_disputes = _disputed_facts_by_entity(Person, person_ids, is_public=is_public)
             pdf.add_page()
             pdf.chapter_title('People Appendix')
-            for person in all_people:
+            for person in people_list:
                 name_display = person.name
                 if person.disambiguation:
                     name_display += f" ({person.disambiguation})"
-                
+
                 # Image layout check
                 has_image = bool(person.image)
-                orig_margin = pdf.r_margin
-                
+
                 if has_image and pdf.get_y() > pdf.h - 50:
                     pdf.add_page()
-                
+
                 start_y = pdf.get_y()
                 start_page = pdf.page_no()
-                
+
                 # Ensure we start at the left margin to avoid carrying over X from previous person
                 pdf.set_x(pdf.l_margin)
 
@@ -2950,7 +3237,7 @@ def export_pdf(request):
                     pdf.set_right_margin(base_right_margin + 40)
 
                 pdf.section_title(pdf.s(name_display))
-                
+
                 if person.gender != 'unknown':
                     pdf.set_font(pdf.font_name, 'B', 9)
                     pdf.set_x(pdf.l_margin)
@@ -2960,8 +3247,9 @@ def export_pdf(request):
                 if person.birth_date:
                     date = format_date_with_precision(person.birth_date, person.birth_date_precision or 'exact', person.birth_date_granularity or 'day')
                     date += tracker.ref(person.birth_date_source)
-                    loc_source = tracker.ref(person.birth_location_source)
-                    loc = f" in {person.birth_location}{loc_source}" if person.birth_location else ""
+                    b_loc = person.birth_location if (person.birth_location and not (is_public and person.birth_location.is_private)) else None
+                    loc_source = tracker.ref(person.birth_location_source) if b_loc else ""
+                    loc = f" in {b_loc}{loc_source}" if b_loc else ""
                     pdf.set_font(pdf.font_name, 'B', 9)
                     pdf.set_x(pdf.l_margin)
                     pdf.multi_cell(pdf.epw, 5, pdf.s(f"Birth: {date}{loc}"), markdown=False, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
@@ -2969,19 +3257,23 @@ def export_pdf(request):
                 if person.death_date:
                     date = format_date_with_precision(person.death_date, person.death_date_precision or 'exact', person.death_date_granularity or 'day')
                     date += tracker.ref(person.death_date_source)
-                    loc_source = tracker.ref(person.death_location_source)
-                    loc = f" in {person.death_location}{loc_source}" if person.death_location else ""
+                    d_loc = person.death_location if (person.death_location and not (is_public and person.death_location.is_private)) else None
+                    loc_source = tracker.ref(person.death_location_source) if d_loc else ""
+                    loc = f" in {d_loc}{loc_source}" if d_loc else ""
                     pdf.set_font(pdf.font_name, 'B', 9)
                     pdf.set_x(pdf.l_margin)
                     pdf.multi_cell(pdf.epw, 5, pdf.s(f"Death: {date}{loc}"), markdown=False, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-                
+
                 if person.burial_location:
                     pdf.set_font(pdf.font_name, 'B', 9)
                     pdf.set_x(pdf.l_margin)
                     pdf.multi_cell(pdf.epw, 5, pdf.s(f"Burial: {person.burial_location}{tracker.ref(person.burial_location_source)}"), markdown=False, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
                 # Relationships
-                rels = person.get_relationships()
+                rels = [
+                    r for r in person.get_relationships()
+                    if not (is_public and getattr(r['to_person'], 'is_private', False))
+                ]
                 if rels:
                     rel_strings = [f"{r['relationship_type'].title()}: {r['to_person'].name}" for r in rels]
                     pdf.set_font(pdf.font_name, 'B', 9)
@@ -2992,7 +3284,8 @@ def export_pdf(request):
                     desc_sources = tracker.multi_ref(person.description_sources.all())
                     pdf.ln(2)
                     pdf.body_text(f"{person.description}{desc_sources}", indent=True)
-                
+                _render_disputes_pdf(pdf, person_disputes.get(person.id), tracker)
+
                 # Place Image at the TOP
                 if has_image:
                     try:
@@ -3009,26 +3302,30 @@ def export_pdf(request):
                     except Exception:
                         pass
                     pdf.set_right_margin(base_right_margin)
-                
-                pdf.ln(5)
-        
-        # Location Appendix
-        all_event_locations = Location.objects.filter(events__in=events).distinct()
-        all_end_locations = Location.objects.filter(events_ending_here__in=events).distinct()
-        all_birth_locations = Location.objects.filter(births__in=all_people).distinct()
-        all_death_locations = Location.objects.filter(deaths__in=all_people).distinct()
-        all_locations = (all_event_locations | all_end_locations | all_birth_locations | all_death_locations).distinct().order_by('name')
-        if not request.user.is_authenticated:
-            all_locations = all_locations.exclude(is_private=True)
-        if not request.user.is_authenticated:
-            all_locations = all_locations.exclude(is_private=True)
 
-        if all_locations.exists():
+                pdf.ln(5)
+
+        # Location Appendix
+        if event_ids:
+            all_event_locations = Location.objects.filter(events__id__in=event_ids).distinct()
+            all_end_locations = Location.objects.filter(events_ending_here__id__in=event_ids).distinct()
+        else:
+            all_event_locations = Location.objects.none()
+            all_end_locations = Location.objects.none()
+        all_birth_locations = Location.objects.filter(births__id__in=person_ids).distinct() if person_ids else Location.objects.none()
+        all_death_locations = Location.objects.filter(deaths__id__in=person_ids).distinct() if person_ids else Location.objects.none()
+        all_locations = (all_event_locations | all_end_locations | all_birth_locations | all_death_locations).distinct().order_by('name')
+        if is_public:
+            all_locations = all_locations.exclude(is_private=True)
+        locations_list = list(all_locations)
+
+        if locations_list:
+            loc_disputes = _disputed_facts_by_entity(Location, [l.id for l in locations_list], is_public=is_public)
             pdf.add_page()
             pdf.chapter_title('Locations Appendix')
-            for loc in all_locations:
+            for loc in locations_list:
                 pdf.section_title(pdf.s(loc.name))
-                
+
                 meta = []
                 if loc.established_date:
                     meta.append(f"Est: {format_date_with_precision(loc.established_date, loc.established_date_precision or 'exact')}{tracker.ref(loc.established_date_source)}")
@@ -3036,21 +3333,22 @@ def export_pdf(request):
                     meta.append(f"Ceased: {format_date_with_precision(loc.ceased_date, loc.ceased_date_precision or 'exact')}{tracker.ref(loc.ceased_date_source)}")
                 if loc.coordinates:
                     meta.append(f"Coords: {loc.coordinates}{tracker.ref(loc.coordinates_source)}")
-                
+
                 if meta:
                     pdf.set_font(pdf.font_name, 'I', 9)
                     pdf.set_x(pdf.l_margin)
                     pdf.multi_cell(pdf.epw, 5, pdf.s(f"{' | '.join(meta)}"), markdown=False, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-                
+
                 if loc.description:
                     desc_sources = tracker.multi_ref(loc.description_sources.all())
                     pdf.ln(2)
                     pdf.body_text(f"{loc.description}{desc_sources}", indent=True)
+                _render_disputes_pdf(pdf, loc_disputes.get(loc.id), tracker)
                 pdf.ln(5)
 
     if 'stories' in show_sections:
-        all_stories = Story.objects.filter(storyevent__event__in=events).distinct().order_by('title')
-        if not request.user.is_authenticated:
+        all_stories = Story.objects.filter(storyevent__event__id__in=event_ids).distinct().order_by('title') if event_ids else Story.objects.none()
+        if is_public:
             all_stories = all_stories.exclude(is_private=True)
         if all_stories.exists():
             pdf.add_page()
@@ -3059,11 +3357,11 @@ def export_pdf(request):
                 pdf.section_title(pdf.s(story.title))
                 if story.description:
                     pdf.body_text(story.description, indent=True)
-                
+
                 story_events = StoryEvent.objects.filter(
-                    story=story, event__in=events
+                    story=story, event__id__in=event_ids
                 ).select_related('event').order_by('sequence', 'event__start_date')
-                
+
                 if story_events.exists():
                     pdf.set_font(pdf.font_name, 'I', 9)
                     pdf.cell(0, 5, "Story Timeline:", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
@@ -3084,18 +3382,23 @@ def export_pdf(request):
             for idx, source in enumerate(sources, 1):
                 pdf.set_font(pdf.font_name, 'B', 10)
                 pdf.set_x(pdf.l_margin)
-                
+
                 details = []
-                if source.parent: details.append(f"in {source.parent.title}")
-                if source.author: details.append(f"by {source.author}")
-                if source.publication_date: details.append(f"({source.publication_date})")
-                
+                if source.source_tier and source.source_tier != 'unspecified':
+                    details.append(source.get_source_tier_display())
+                if source.parent and not (is_public and source.parent.is_private):
+                    details.append(f"in {source.parent.title}")
+                if source.author:
+                    details.append(f"by {source.author}")
+                if source.publication_date:
+                    details.append(f"({source.publication_date})")
+
                 source_text = f"{idx}. {source.title}"
                 if details:
                     source_text += f" ({', '.join(details)})"
-                
+
                 pdf.multi_cell(pdf.epw, 6, pdf.s(source_text), markdown=False, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-                
+
                 if source.url:
                     pdf.ln(5)
                     pdf.set_font(pdf.font_name, '', 8)

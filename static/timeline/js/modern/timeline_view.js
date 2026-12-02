@@ -75,6 +75,13 @@
       cam.setAttribute('aria-hidden', 'true');
       wrap.appendChild(cam);
     }
+    if (item.uncertaintyPrefix) {
+      const prec = document.createElement('span');
+      prec.className = 'tw-prec-badge';
+      prec.title = `Approximate / uncertain date (${item.dateLabel || item.uncertaintyPrefix})`;
+      prec.textContent = item.uncertaintyPrefix;
+      wrap.appendChild(prec);
+    }
     const titleSpan = document.createElement('span');
     titleSpan.textContent = item.labelText !== undefined ? item.labelText : (item.content || '');
     wrap.appendChild(titleSpan);
@@ -118,10 +125,26 @@
     return style === 'axis-bottom' ? 'box' : 'point';
   }
 
+  function _isDateUncertain(ev) {
+    const sp = ev.start_date_precision || 'exact';
+    const ep = ev.end ? (ev.end_date_precision || 'exact') : 'exact';
+    return sp !== 'exact' || ep !== 'exact';
+  }
+
+  function _dateUncertaintyPrefix(ev) {
+    const sp = ev.start_date_precision || 'exact';
+    const ep = ev.end ? (ev.end_date_precision || 'exact') : 'exact';
+    const map = { circa: 'c.', before: 'bef.', after: 'aft.', decade: '~' };
+    if (map[sp]) return map[sp];
+    if (map[ep]) return '~';
+    return '';
+  }
+
   function _eventClassName(ev, isSubEvent = false) {
     const classes = [`status-${ev.status || 'unverified'}`];
     if (ev.is_auto_generated) classes.push('tw-auto-event');
     if (isSubEvent) classes.push('tw-sub-event');
+    if (_isDateUncertain(ev)) classes.push('tw-date-uncertain');
     return classes.join(' ');
   }
 
@@ -197,6 +220,7 @@
         type: _itemType(ev, style),
         content: ev.event_title || ev.content,
         labelText: ev.event_title || ev.content,
+        uncertaintyPrefix: _dateUncertaintyPrefix(ev),
         thumbUrl,
         thumbCount,
         dateLabel,
@@ -252,6 +276,7 @@
           type: _itemType(ev, style),
           content: ev.event_title || ev.content,
           labelText: ev.event_title || ev.content,
+          uncertaintyPrefix: _dateUncertaintyPrefix(ev),
           thumbUrl,
           thumbCount,
           dateLabel,
