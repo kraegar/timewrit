@@ -74,4 +74,11 @@ class Command(BaseCommand):
                 else:
                     self.stdout.write(self.style.WARNING(f"  Asset image MISSING: {asset_img_path}"))
 
+        # 4. Remove retired duplicate stub topics
+        retired_slugs = data.get('retired_slugs', [])
+        if retired_slugs:
+            deleted_count, _ = HelpTopic.objects.filter(slug__in=retired_slugs).delete()
+            if deleted_count:
+                self.stdout.write(f"Removed {deleted_count} retired help topic(s): {', '.join(retired_slugs)}")
+
         self.stdout.write(self.style.SUCCESS("\nHelp content successfully synchronized from assets."))

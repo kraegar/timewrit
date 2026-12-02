@@ -18,14 +18,16 @@
 
   <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:18px;">
     {% for category in categories %}
-    <section class="tw-card" style="padding:18px 20px;">
+    <section class="tw-card help-category-card" style="padding:18px 20px;">
       <h2 style="margin:0 0 12px;font-size:15px;font-weight:700;color:var(--accent-text);display:flex;align-items:center;gap:8px;">
         <i class="fa-solid fa-folder-open"></i> {{ category.name }}
       </h2>
       <div style="display:flex;flex-direction:column;gap:6px;">
         {% for topic in category.topics.all %}
         {% if topic.is_published %}
-        <a href="{% url 'help_topic_detail' topic.slug %}" class="tw-menu-item help-topic-link" data-title="{{ topic.title|lower }}">
+        <a href="{% url 'help_topic_detail' topic.slug %}"
+           class="tw-menu-item help-topic-link"
+           data-search="{{ topic.title|lower }} {{ category.name|lower }} {{ topic.content|truncatewords:60|lower }}">
           <i class="fa-regular fa-file-lines"></i>
           <span>{{ topic.title }}</span>
         </a>
@@ -35,18 +37,37 @@
     </section>
     {% endfor %}
   </div>
+
+  <div id="help-empty-state" class="tw-card hidden" style="padding:36px;text-align:center;margin-top:18px;color:var(--text-muted);">
+    No matching help topics found.
+  </div>
 </main>
 {% endblock %}
 
 {% block scripts %}
 <script>
   const input = document.getElementById('help-search');
+  const emptyState = document.getElementById('help-empty-state');
   if (input) {
     input.addEventListener('input', (e) => {
       const q = e.target.value.trim().toLowerCase();
-      document.querySelectorAll('.help-topic-link').forEach(link => {
-        link.style.display = !q || link.dataset.title.includes(q) ? '' : 'none';
+      let totalVisible = 0;
+      document.querySelectorAll('.help-category-card').forEach(card => {
+        let cardVisible = 0;
+        card.querySelectorAll('.help-topic-link').forEach(link => {
+          const hay = link.dataset.search || '';
+          const match = !q || hay.includes(q);
+          link.style.display = match ? '' : 'none';
+          if (match) {
+            cardVisible++;
+            totalVisible++;
+          }
+        });
+        card.style.display = cardVisible > 0 ? '' : 'none';
       });
+      if (emptyState) {
+        emptyState.classList.toggle('hidden', totalVisible > 0);
+      }
     });
   }
 </script>
