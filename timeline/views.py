@@ -2741,17 +2741,20 @@ def network_graph_api(request):
             }
             if rtype in PersonRelationship.FAMILIAL_TYPES:
                 edge['color'] = {'color': '#10b981', 'highlight': '#059669'}
-                if rtype in ('spouse', 'sibling'):
+                if rtype in ('spouse', 'sibling', 'relative'):
                     edge['arrows'] = ''
+            elif rtype == 'romantic_partner':
+                edge['color'] = {'color': '#db2777', 'highlight': '#be185d'}
+                edge['arrows'] = ''
             elif rtype == 'rival':
                 edge['color'] = {'color': '#e11d48', 'highlight': '#be123c'}
                 edge['dashes'] = True
                 edge['arrows'] = ''
-            elif rtype in ('business_partner', 'ally', 'associate', 'witness'):
+            elif rtype in ('friend', 'business_partner', 'ally', 'colleague', 'associate', 'witness'):
                 edge['color'] = {'color': '#2563eb', 'highlight': '#1d4ed8'}
                 edge['dashes'] = [6, 4]
                 edge['arrows'] = ''
-            elif rtype in ('employer', 'employee', 'commanding_officer', 'subordinate'):
+            elif rtype in ('employer', 'employee', 'commanding_officer', 'subordinate', 'mentor', 'student', 'attorney', 'client'):
                 edge['color'] = {'color': '#7c3aed', 'highlight': '#6d28d9'}
             else:
                 edge['color'] = {'color': '#64748b', 'highlight': '#475569'}

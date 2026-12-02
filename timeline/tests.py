@@ -1319,6 +1319,56 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         self.assertIn('Ike Clanton', cited_names)
         self.assertNotIn('Private Spy', cited_names)
 
+        # 7. Verify newly added roles: friend, romantic_partner, colleague, relative, mentor<->student, attorney<->client, guardian<->ward
+        doc = Person.objects.create(name="Doc Holliday", owner=self.staff_user, is_private=False)
+        mattie = Person.objects.create(name="Mattie Blaylock", owner=self.staff_user, is_private=False)
+        fitch = Person.objects.create(name="Thomas Fitch", owner=self.staff_user, is_private=False)
+
+        self.client.force_login(self.staff_user)
+        for payload in (
+            {'from_person_id': wyatt.id, 'to_person_id': doc.id, 'relationship_type': 'friend'},
+            {'from_person_id': wyatt.id, 'to_person_id': mattie.id, 'relationship_type': 'romantic_partner', 'start_date': '1879-01-01'},
+            {'from_person_id': doc.id, 'to_person_id': virgil.id, 'relationship_type': 'colleague'},
+            {'from_person_id': boss.id, 'to_person_id': morgan.id, 'relationship_type': 'relative'},
+            {'from_person_id': virgil.id, 'to_person_id': morgan.id, 'relationship_type': 'guardian'},
+            {'from_person_id': boss.id, 'to_person_id': doc.id, 'relationship_type': 'mentor'},
+            {'from_person_id': fitch.id, 'to_person_id': wyatt.id, 'relationship_type': 'attorney', 'start_date': '1881-10-31'},
+        ):
+            r = self.client.post(reverse('save_relationship_json'), data=json.dumps(payload), content_type='application/json')
+            self.assertEqual(r.status_code, 200)
+
+        wyatt_p2 = self.client.get(reverse('person_detail_json', args=[wyatt.id])).json()['person']
+        wyatt_map = {(r['type'], r['to_person_id']): r for r in wyatt_p2['relationships']}
+        self.assertEqual(wyatt_map[('friend', doc.id)]['type_label'], 'Friend / Confidant')
+        self.assertEqual(wyatt_map[('romantic_partner', mattie.id)]['type_label'], 'Romantic Partner / Companion')
+        self.assertFalse(wyatt_map[('romantic_partner', mattie.id)]['is_familial'])
+        self.assertEqual(wyatt_map[('attorney', fitch.id)]['type_label'], 'Attorney / Counsel')
+        self.assertEqual(wyatt_p2['family_tree']['links'], [])
+
+        # Check directional inverses: student, client, ward, and relative's is_familial=True
+        doc_p = self.client.get(reverse('person_detail_json', args=[doc.id])).json()['person']
+        doc_map = {(r['type'], r['to_person_id']): r for r in doc_p['relationships']}
+        self.assertEqual(doc_map[('mentor', boss.id)]['type_label'], 'Mentor / Teacher')
+        self.assertEqual(doc_map[('colleague', virgil.id)]['type_label'], 'Colleague / Peer')
+
+        boss_p = self.client.get(reverse('person_detail_json', args=[boss.id])).json()['person']
+        boss_map = {(r['type'], r['to_person_id']): r for r in boss_p['relationships']}
+        self.assertEqual(boss_map[('student', doc.id)]['type_label'], 'Student / Apprentice')
+        self.assertTrue(boss_map[('relative', morgan.id)]['is_familial'])
+
+        fitch_p = self.client.get(reverse('person_detail_json', args=[fitch.id])).json()['person']
+        self.assertTrue(any(r['type'] == 'client' and r['to_person_id'] == wyatt.id for r in fitch_p['relationships']))
+
+        morgan_p = self.client.get(reverse('person_detail_json', args=[morgan.id])).json()['person']
+        self.assertTrue(any(r['type'] == 'guardian' and r['is_familial'] and r['to_person_id'] == virgil.id for r in morgan_p['relationships']))
+        virgil_p2 = self.client.get(reverse('person_detail_json', args=[virgil.id])).json()['person']
+        self.assertTrue(any(r['type'] == 'ward' and r['is_familial'] and r['to_person_id'] == morgan.id for r in virgil_p2['relationships']))
+
+        # romantic_partner must NOT create a GEDCOM MARR record
+        ged_resp = self.client.get(reverse('export_gedcom'))
+        self.assertEqual(ged_resp.status_code, 200)
+        self.assertNotIn('1 MARR', ged_resp.content.decode('utf-8'))
+
     def test_timeslice_snapshot_api(self):
         from .models import LocationAlias
 

@@ -476,7 +476,7 @@
       const canAddRel = window.TIMEWRIT_CONFIG.isStaff;
       const allRels = p.relationships || [];
       const hasRels = allRels.length > 0;
-      const isFam = (r) => r.is_familial !== false && ['parent', 'child', 'spouse', 'sibling'].includes(r.type);
+      const isFam = (r) => r.is_familial !== false && ['parent', 'child', 'spouse', 'sibling', 'relative', 'guardian', 'ward'].includes(r.type);
       const familyRels = allRels.filter(isFam);
       const histRels = allRels.filter(r => !isFam(r));
       const hasFamilyTree = Boolean(p.family_tree && p.family_tree.links && p.family_tree.links.length);
@@ -490,8 +490,9 @@
 
       function _relRoleClass(type) {
         if (type === 'rival') return 'tw-rel-role-rival';
-        if (type === 'business_partner' || type === 'ally') return 'tw-rel-role-ally';
-        if (['employer', 'employee', 'commanding_officer', 'subordinate'].includes(type)) return 'tw-rel-role-hierarchy';
+        if (type === 'romantic_partner') return 'tw-rel-role-romantic';
+        if (['friend', 'business_partner', 'ally', 'colleague'].includes(type)) return 'tw-rel-role-ally';
+        if (['employer', 'employee', 'commanding_officer', 'subordinate', 'mentor', 'student', 'attorney', 'client'].includes(type)) return 'tw-rel-role-hierarchy';
         return 'tw-rel-role-neutral';
       }
 
@@ -560,21 +561,33 @@
             <div style="font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase;">Link Relationship for ${escapeHtml(p.name)}</div>
             <div class="tw-form-row">
               <select name="relationship_type" class="tw-select" style="width:100%;" required>
-                <optgroup label="Family">
+                <optgroup label="Family &amp; Kin">
                   <option value="parent">Is Parent of...</option>
                   <option value="child">Is Child of...</option>
                   <option value="spouse">Is Spouse of...</option>
                   <option value="sibling">Is Sibling of...</option>
+                  <option value="relative">Is Extended Relative / Kin of...</option>
+                  <option value="guardian">Is Guardian of...</option>
+                  <option value="ward">Is Ward of...</option>
                 </optgroup>
-                <optgroup label="Historical &amp; Professional">
-                  <option value="business_partner">Is Business Partner of...</option>
+                <optgroup label="Personal &amp; Conflict">
+                  <option value="romantic_partner">Is Romantic Partner / Companion of...</option>
+                  <option value="friend">Is Friend / Confidant of...</option>
                   <option value="ally">Is Ally of...</option>
                   <option value="rival">Is Rival / Enemy of...</option>
+                </optgroup>
+                <optgroup label="Professional, Military &amp; Legal">
+                  <option value="business_partner">Is Business Partner of...</option>
+                  <option value="colleague">Is Colleague / Peer of...</option>
                   <option value="associate">Is Associate of...</option>
                   <option value="employer">Is Employer of...</option>
                   <option value="employee">Is Employee of...</option>
                   <option value="commanding_officer">Is Commanding Officer of...</option>
                   <option value="subordinate">Is Subordinate of...</option>
+                  <option value="mentor">Is Mentor / Teacher of...</option>
+                  <option value="student">Is Student / Apprentice of...</option>
+                  <option value="attorney">Is Attorney / Counsel for...</option>
+                  <option value="client">Is Client of...</option>
                   <option value="witness">Is Witness for / against...</option>
                   <option value="other">Other Relation to...</option>
                 </optgroup>
