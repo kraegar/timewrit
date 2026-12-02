@@ -918,7 +918,10 @@
         Math.abs(cropStraightenDeg) > 0.01;
       const outMime = needsAlpha ? 'image/png' : 'image/jpeg';
       const ext = needsAlpha ? 'png' : 'jpg';
-      const baseName = (rawFile.name || 'map_overlay').replace(/\.[^.]+$/, '');
+      let baseName = (rawFile.name || 'map_overlay').replace(/\.[^.]+$/, '');
+      if (baseName.length > 60) {
+        baseName = `${baseName.slice(0, 32)}_${baseName.slice(-24)}`;
+      }
 
       canvas.toBlob((blob) => {
         if (!blob) {
