@@ -671,3 +671,50 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         ev_id = resp_ev.json()['id']
         ev_detail = self.client.get(reverse('event_detail_json', args=[ev_id])).json()['event']
         self.assertEqual(ev_detail['wikipedia_url'], 'https://en.wikipedia.org/wiki/Gunfight_at_the_O.K._Corral')
+
+    def test_user_default_timelines_and_owner_timeline_rename(self):
+        import json
+
+        tl1 = Timeline.objects.create(name="Staff1 Timeline", description="Initial desc", owner=self.staff_user)
+        tl2 = Timeline.objects.create(name="Staff2 Timeline", owner=self.other_user)
+
+        # Anonymous cannot save preferences or rename
+        resp_anon = self.client.post(
+            reverse('save_default_timelines_json'),
+            data=json.dumps({'timeline_ids': [tl1.id]}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_anon.status_code, 403)
+
+        # Staff1 saves tl1 as their personal default
+        self.client.login(username='staff1', password='pw')
+        resp_pref = self.client.post(
+            reverse('save_default_timelines_json'),
+            data=json.dumps({'timeline_ids': [tl1.id]}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_pref.status_code, 200)
+        self.assertEqual(resp_pref.json()['default_timeline_ids'], [tl1.id])
+
+        # Index page exposes staff1's saved default timeline IDs
+        resp_idx = self.client.get(reverse('index'))
+        self.assertEqual(json.loads(resp_idx.context['user_default_timeline_ids_json']), [tl1.id])
+
+        # Staff1 can rename their own timeline
+        resp_ren = self.client.post(
+            reverse('save_timeline_json', args=[tl1.id]),
+            data=json.dumps({'name': 'Staff1 Renamed', 'description': 'Updated desc'}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_ren.status_code, 200)
+        tl1.refresh_from_db()
+        self.assertEqual(tl1.name, 'Staff1 Renamed')
+        self.assertEqual(tl1.description, 'Updated desc')
+
+        # Staff1 CANNOT rename Staff2's timeline
+        resp_deny = self.client.post(
+            reverse('save_timeline_json', args=[tl2.id]),
+            data=json.dumps({'name': 'Hijacked'}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_deny.status_code, 403)
