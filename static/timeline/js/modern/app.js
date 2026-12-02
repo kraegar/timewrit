@@ -231,8 +231,28 @@
       localStorage.setItem('timewrit_welcomed', '1');
       modal.classList.add('hidden');
     }
-    document.getElementById('m-welcome-start')?.addEventListener('click', dismiss);
+
+    const tourBtn = document.getElementById('m-welcome-tour');
+    if (tourBtn) {
+      const hasEvents = (window.TW.state.events || []).length > 0;
+      tourBtn.classList.toggle('hidden', !hasEvents);
+      tourBtn.addEventListener('click', () => {
+        dismiss();
+        window.TW.views.openStoryTour(null);
+      });
+    }
+    document.getElementById('m-welcome-map')?.addEventListener('click', () => {
+      dismiss();
+      switchView('map');
+    });
+    document.getElementById('m-welcome-start')?.addEventListener('click', () => {
+      dismiss();
+      if (window.TW.state.activeView !== 'timeline') switchView('timeline');
+    });
     document.getElementById('m-welcome-close')?.addEventListener('click', dismiss);
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal) dismiss();
+    });
     modal.classList.remove('hidden');
   }
 
@@ -432,9 +452,51 @@
       refresh();
     });
 
-    // 6. Timeline Layout, Group, Zoom
-    document.getElementById('m-layout-select')?.addEventListener('change', () => window.TW.timeline.render());
-    document.getElementById('m-group-select')?.addEventListener('change', () => window.TW.timeline.render());
+    // 6. Timeline Display Popover (Layout, Group, Reset) & Zoom
+    const layoutSelect = document.getElementById('m-layout-select');
+    const groupSelect = document.getElementById('m-group-select');
+    const displayTrigger = document.getElementById('m-display-trigger');
+    const displayBadge = document.getElementById('m-display-badge');
+    const displayReset = document.getElementById('m-display-reset');
+    const compareBtn = document.getElementById('m-compare-btn');
+    const compareBar = document.getElementById('m-compare-bar');
+    const compareBtnLabel = document.getElementById('m-compare-btn-label');
+    const compareBtnState = document.getElementById('m-compare-btn-state');
+
+    function syncDisplayIndicator() {
+      const layoutVal = layoutSelect ? layoutSelect.value : 'default';
+      const groupVal = groupSelect ? groupSelect.value : 'none';
+      const compareOn = Boolean(window.TW.state.compareMode);
+
+      let count = 0;
+      if (layoutVal !== 'default') count += 1;
+      if (groupVal !== 'none') count += 1;
+      if (compareOn) count += 1;
+
+      if (displayBadge) {
+        displayBadge.textContent = String(count);
+        displayBadge.classList.toggle('hidden', count === 0);
+      }
+      displayTrigger?.classList.toggle('active', count > 0);
+      displayReset?.classList.toggle('hidden', count === 0);
+
+      compareBtn?.classList.toggle('active', compareOn);
+      if (compareBtnLabel) {
+        compareBtnLabel.textContent = compareOn ? 'Exit Compare Mode' : 'Compare Two Entities';
+      }
+      if (compareBtnState) {
+        compareBtnState.textContent = compareOn ? 'On' : 'Off';
+      }
+    }
+
+    layoutSelect?.addEventListener('change', () => {
+      syncDisplayIndicator();
+      window.TW.timeline.render();
+    });
+    groupSelect?.addEventListener('change', () => {
+      syncDisplayIndicator();
+      window.TW.timeline.render();
+    });
     document.getElementById('m-zoom-in')?.addEventListener('click', () => window.TW.timeline.zoomIn());
     document.getElementById('m-zoom-out')?.addEventListener('click', () => window.TW.timeline.zoomOut());
     document.getElementById('m-zoom-fit')?.addEventListener('click', () => window.TW.timeline.fit());
@@ -460,24 +522,36 @@
     window.TW.app.setSplitMap = setSplitMap;
 
     // 8. Compare Mode
-    const compareBtn = document.getElementById('m-compare-btn');
-    const compareBar = document.getElementById('m-compare-bar');
-    function setCompare(on) {
+    function setCompare(on, { renderTimeline = true } = {}) {
       window.TW.state.compareMode = on;
-      compareBtn?.classList.toggle('active', on);
       compareBar?.classList.toggle('hidden', !on);
       if (on) {
         window.TW.timeline.populateCompareTargets(1);
         window.TW.timeline.populateCompareTargets(2);
       }
-      window.TW.timeline.render();
+      syncDisplayIndicator();
+      if (renderTimeline) window.TW.timeline.render();
     }
-    compareBtn?.addEventListener('click', () => setCompare(!window.TW.state.compareMode));
+    compareBtn?.addEventListener('click', () => {
+      const next = !window.TW.state.compareMode;
+      setCompare(next);
+      if (next) {
+        document.querySelectorAll('[data-dropdown-menu]').forEach(m => m.classList.add('hidden'));
+      }
+    });
+    displayReset?.addEventListener('click', () => {
+      if (layoutSelect) layoutSelect.value = 'default';
+      if (groupSelect) groupSelect.value = 'none';
+      setCompare(false, { renderTimeline: false });
+      syncDisplayIndicator();
+      window.TW.timeline.render();
+    });
     document.getElementById('m-compare-close')?.addEventListener('click', () => setCompare(false));
     document.getElementById('m-compare-type-1')?.addEventListener('change', () => { window.TW.timeline.populateCompareTargets(1); window.TW.timeline.render(); });
     document.getElementById('m-compare-type-2')?.addEventListener('change', () => { window.TW.timeline.populateCompareTargets(2); window.TW.timeline.render(); });
     document.getElementById('m-compare-target-1')?.addEventListener('change', () => window.TW.timeline.render());
     document.getElementById('m-compare-target-2')?.addEventListener('change', () => window.TW.timeline.render());
+    syncDisplayIndicator();
 
     // 8. Playback Mode
     const pbBtn = document.getElementById('m-playback-btn');
@@ -586,6 +660,12 @@
         }
         window.TW.inspector.closeDrawer();
         window.TW.views.closeStoryTour();
+        const welcomeModal = document.getElementById('m-welcome-modal');
+        if (welcomeModal && !welcomeModal.classList.contains('hidden')) {
+          localStorage.setItem('timewrit_welcomed', '1');
+          welcomeModal.classList.add('hidden');
+        }
+        document.querySelectorAll('[data-dropdown-menu]').forEach(m => m.classList.add('hidden'));
         ['m-tree-modal', 'm-history-modal', 'm-pdf-modal', 'm-clone-diff-modal', 'm-bulk-modal', 'm-lightbox'].forEach(id => {
           document.getElementById(id)?.classList.add('hidden');
         });

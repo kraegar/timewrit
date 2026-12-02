@@ -161,31 +161,52 @@
     <!-- Right: Timeline-Specific Controls & Unified Export Dropdown -->
     <div class="tw-subbar-group">
       <div id="m-timeline-only-controls" class="tw-subbar-group">
-        <select id="m-layout-select" class="tw-select" title="Timeline Layout">
-          <option value="default">Layout: Free</option>
-          <option value="axis-bottom">Layout: Anchored</option>
-          <option value="left-aligned">Layout: Left</option>
-          <option value="compact">Layout: Compact</option>
-        </select>
-
-        <select id="m-group-select" class="tw-select" title="Group Timeline Items">
-          <option value="none">Group: Off</option>
-          <option value="timeline">Group: Timeline</option>
-          <option value="location">Group: Location</option>
-          <option value="person">Group: Person</option>
-          <option value="story">Group: Story</option>
-        </select>
-
-        <div class="tw-divider"></div>
+        <div class="tw-dropdown" data-dropdown>
+          <button type="button" id="m-display-trigger" class="tw-btn" data-dropdown-trigger title="Timeline Layout, Grouping &amp; Compare">
+            <i class="fa-solid fa-table-columns" style="color:var(--accent);"></i>
+            <span>Display</span>
+            <span id="m-display-badge" class="tw-badge hidden">0</span>
+            <i class="fa-solid fa-chevron-down" style="font-size:9px;opacity:.6;"></i>
+          </button>
+          <div class="tw-popover tw-popover-right tw-display-popover hidden" data-dropdown-menu>
+            <div class="tw-popover-header">
+              <span>Timeline Display</span>
+              <button type="button" id="m-display-reset" class="tw-btn tw-btn-ghost hidden" style="padding:2px 4px;font-size:10px;color:var(--rose);">RESET</button>
+            </div>
+            <div class="tw-popover-body tw-display-popover-body">
+              <label class="tw-display-field">
+                <span class="tw-display-label">Layout</span>
+                <select id="m-layout-select" class="tw-select" style="width:100%;" title="Timeline Layout">
+                  <option value="default">Free (Stacked)</option>
+                  <option value="axis-bottom">Anchored (Axis Bottom)</option>
+                  <option value="left-aligned">Left-Aligned</option>
+                  <option value="compact">Compact</option>
+                </select>
+              </label>
+              <label class="tw-display-field">
+                <span class="tw-display-label">Group Lanes By</span>
+                <select id="m-group-select" class="tw-select" style="width:100%;" title="Group Timeline Items">
+                  <option value="none">None (Flat)</option>
+                  <option value="timeline">Timeline</option>
+                  <option value="location">Location</option>
+                  <option value="person">Person</option>
+                  <option value="story">Story</option>
+                </select>
+              </label>
+              <div class="tw-display-sep"></div>
+              <button type="button" id="m-compare-btn" class="tw-btn" style="width:100%;justify-content:space-between;" title="Compare Two Entities Side-by-Side">
+                <span style="display:inline-flex;align-items:center;gap:6px;"><i class="fa-solid fa-code-compare" style="color:var(--accent);"></i><span id="m-compare-btn-label">Compare Two Entities</span></span>
+                <span id="m-compare-btn-state" style="font-size:10px;text-transform:uppercase;letter-spacing:.05em;opacity:.7;">Off</span>
+              </button>
+            </div>
+          </div>
+        </div>
 
         <button type="button" id="m-split-map-btn" class="tw-btn tw-btn-ghost" title="Show Map Alongside Timeline">
           <i class="fa-solid fa-map" style="color:var(--emerald);"></i><span>+ Map</span>
         </button>
         <button type="button" id="m-playback-btn" class="tw-btn tw-btn-ghost" title="Playback Mode (Animates Timeline & Map)">
           <i class="fa-solid fa-play" style="color:var(--purple);"></i><span>Play</span>
-        </button>
-        <button type="button" id="m-compare-btn" class="tw-btn tw-btn-ghost" title="Compare Two Entities">
-          <i class="fa-solid fa-code-compare" style="color:var(--accent);"></i><span>Compare</span>
         </button>
 
         <div class="tw-divider"></div>
@@ -990,14 +1011,16 @@
         </p>
         <div id="m-welcome-active-tl" class="tw-card" style="padding:12px 14px;background:var(--bg-subtle);"></div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:12px;color:var(--text-secondary);">
-          <div style="display:flex;gap:8px;align-items:flex-start;"><i class="fa-solid fa-hand-pointer" style="color:var(--accent);margin-top:2px;"></i><span><strong>Click any event</strong> to open citations, photos &amp; relationships.</span></div>
-          <div style="display:flex;gap:8px;align-items:flex-start;"><i class="fa-solid fa-map-location-dot" style="color:var(--emerald);margin-top:2px;"></i><span><strong>Use + Map &amp; Play</strong> to watch history unfold across the map.</span></div>
-          <div style="display:flex;gap:8px;align-items:flex-start;"><i class="fa-solid fa-layer-group" style="color:var(--purple);margin-top:2px;"></i><span><strong>Switch Timelines</strong> anytime — click the timeline pill for details.</span></div>
-          <div style="display:flex;gap:8px;align-items:flex-start;"><i class="fa-solid fa-magnifying-glass" style="color:var(--amber);margin-top:2px;"></i><span><strong>Press /</strong> to search events, people, places &amp; sources.</span></div>
+          <div style="display:flex;gap:8px;align-items:flex-start;"><i class="fa-solid fa-hand-pointer" style="color:var(--accent);margin-top:2px;"></i><span><strong>Click any event</strong> to open citations, photos &amp; competing accounts.</span></div>
+          <div style="display:flex;gap:8px;align-items:flex-start;"><i class="fa-solid fa-map-location-dot" style="color:var(--emerald);margin-top:2px;"></i><span><strong>Historical Maps &amp; + Map</strong> layer historic surveys alongside your timeline.</span></div>
+          <div style="display:flex;gap:8px;align-items:flex-start;"><i class="fa-solid fa-table-columns" style="color:var(--purple);margin-top:2px;"></i><span><strong>Display &amp; Play</strong> let you group lanes, compare entities &amp; animate history.</span></div>
+          <div style="display:flex;gap:8px;align-items:flex-start;"><i class="fa-solid fa-magnifying-glass" style="color:var(--amber);margin-top:2px;"></i><span><strong>Press /</strong> anytime to search events, people, places &amp; sources.</span></div>
         </div>
       </div>
-      <div class="tw-modal-footer">
-        <button type="button" id="m-welcome-start" class="tw-btn tw-btn-primary">Start Exploring <i class="fa-solid fa-arrow-right"></i></button>
+      <div class="tw-modal-footer tw-welcome-actions">
+        <button type="button" id="m-welcome-tour" class="tw-btn"><i class="fa-solid fa-route" style="color:var(--purple);"></i> Guided Tour</button>
+        <button type="button" id="m-welcome-map" class="tw-btn"><i class="fa-solid fa-map-location-dot" style="color:var(--emerald);"></i> Open Map</button>
+        <button type="button" id="m-welcome-start" class="tw-btn tw-btn-primary"><i class="fa-solid fa-timeline"></i> Explore Timeline</button>
       </div>
     </div>
   </div>
