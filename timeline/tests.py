@@ -718,3 +718,59 @@ class SecurityPrivacyAndRegressionTests(TestCase):
             content_type='application/json',
         )
         self.assertEqual(resp_deny.status_code, 403)
+
+    def test_inline_source_creation_linking_and_person_relationships(self):
+        import json
+        from .models import PersonRelationship
+
+        self.client.login(username='staff1', password='pw')
+
+        # Quick-create a primary Source
+        resp_src = self.client.post(
+            reverse('save_source_json'),
+            data=json.dumps({'title': 'Tombstone Epitaph', 'author': 'John Clum', 'publication_date': '1881'}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_src.status_code, 200)
+        src_id = resp_src.json()['source']['id']
+
+        # Attach source inline when creating an Event
+        tl = Timeline.objects.create(name="Rel TL", owner=self.staff_user)
+        resp_ev = self.client.post(
+            reverse('save_event_json'),
+            data=json.dumps({
+                'title': 'Cited Event',
+                'start_date': '1881-10-26',
+                'timeline_ids': [tl.id],
+                'description_source_ids': [src_id],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_ev.status_code, 200)
+        ev_id = resp_ev.json()['id']
+        ev_detail = self.client.get(reverse('event_detail_json', args=[ev_id])).json()['event']
+        self.assertEqual(ev_detail['description_source_ids'], [src_id])
+
+        # Inline PersonRelationship create + self-relation guard + delete
+        p1 = Person.objects.create(name="Virgil Earp", owner=self.staff_user)
+        p2 = Person.objects.create(name="Wyatt Earp", owner=self.staff_user)
+
+        resp_self = self.client.post(
+            reverse('save_relationship_json'),
+            data=json.dumps({'from_person_id': p1.id, 'to_person_id': p1.id, 'relationship_type': 'sibling'}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_self.status_code, 400)
+
+        resp_rel = self.client.post(
+            reverse('save_relationship_json'),
+            data=json.dumps({'from_person_id': p1.id, 'to_person_id': p2.id, 'relationship_type': 'sibling'}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_rel.status_code, 200)
+        rel_id = resp_rel.json()['id']
+        self.assertTrue(PersonRelationship.objects.filter(pk=rel_id).exists())
+
+        resp_del = self.client.post(reverse('delete_relationship_json', args=[rel_id]))
+        self.assertEqual(resp_del.status_code, 200)
+        self.assertFalse(PersonRelationship.objects.filter(pk=rel_id).exists())

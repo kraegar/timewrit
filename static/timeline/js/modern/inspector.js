@@ -287,18 +287,51 @@
         p.burial_location_source, ...(p.description_sources || []),
       ].filter(Boolean);
 
-      const relsHtml = (p.relationships && p.relationships.length) ? `
+      const canAddRel = window.TIMEWRIT_CONFIG.isStaff;
+      const hasRels = p.relationships && p.relationships.length;
+      const relsHtml = (hasRels || canAddRel) ? `
         <div>
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;flex-wrap:wrap;">
             <div class="tw-section-label" style="margin:0;">Family &amp; Relationships</div>
-            ${p.family_tree ? `<button type="button" class="tw-btn tw-btn-soft" id="m-open-family-tree" style="padding:3px 9px;font-size:11px;"><i class="fa-solid fa-sitemap"></i> Family Tree</button>` : ''}
+            <div style="display:flex;gap:6px;">
+              ${canAddRel ? `<button type="button" class="tw-btn tw-btn-ghost" id="m-toggle-add-rel" style="padding:3px 8px;font-size:11px;color:var(--accent-text);"><i class="fa-solid fa-plus"></i> Add</button>` : ''}
+              ${p.family_tree && hasRels ? `<button type="button" class="tw-btn tw-btn-soft" id="m-open-family-tree" style="padding:3px 9px;font-size:11px;"><i class="fa-solid fa-sitemap"></i> Family Tree</button>` : ''}
+            </div>
           </div>
+          ${canAddRel ? `
+          <form id="m-add-rel-form" class="hidden" style="margin-bottom:10px;padding:10px;background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:8px;display:flex;flex-direction:column;gap:8px;">
+            <div style="font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase;">Link Relationship for ${escapeHtml(p.name)}</div>
+            <div class="tw-form-row">
+              <select name="relationship_type" class="tw-select" style="width:100%;" required>
+                <option value="parent">Is Parent of...</option>
+                <option value="child">Is Child of...</option>
+                <option value="spouse">Is Spouse of...</option>
+                <option value="sibling">Is Sibling of...</option>
+                <option value="other">Other Relation to...</option>
+              </select>
+              <select name="to_person_id" id="m-rel-target-select" class="tw-select" style="width:100%;" required>
+                <option value="">Loading people...</option>
+              </select>
+            </div>
+            <div class="tw-form-row">
+              <input type="date" name="start_date" class="tw-input" style="padding:5px 8px;font-size:12px;" title="Optional start date (e.g. marriage)">
+              <input type="text" name="notes" class="tw-input" style="padding:5px 8px;font-size:12px;" placeholder="Notes (optional)">
+            </div>
+            <div style="display:flex;justify-content:flex-end;gap:6px;">
+              <button type="button" id="m-add-rel-cancel" class="tw-btn" style="padding:4px 9px;font-size:11.5px;">Cancel</button>
+              <button type="submit" class="tw-btn tw-btn-primary" style="padding:4px 10px;font-size:11.5px;">Save Link</button>
+            </div>
+          </form>` : ''}
           <div style="display:flex;flex-wrap:wrap;gap:6px;">
-            ${p.relationships.map(r => `
-              <button type="button" class="tw-chip tw-chip-btn" data-open-person="${r.to_person_id}">
-                <span style="text-transform:capitalize;color:var(--text-muted);font-weight:500;">${escapeHtml(r.type)}:</span>
-                <strong>${escapeHtml(r.to_person)}</strong>
-              </button>`).join('')}
+            ${(p.relationships || []).map(r => `
+              <span class="tw-chip" style="padding-right:${canAddRel && r.id ? '4px' : '9px'};">
+                <button type="button" data-open-person="${r.to_person_id}" style="border:none;background:transparent;padding:0;cursor:pointer;display:inline-flex;align-items:center;gap:5px;font-size:inherit;">
+                  <span style="text-transform:capitalize;color:var(--text-muted);font-weight:500;">${escapeHtml(r.type)}:</span>
+                  <strong>${escapeHtml(r.to_person)}</strong>
+                </button>
+                ${canAddRel && r.id ? `<button type="button" data-delete-rel="${r.id}" title="Remove relationship" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:0 3px;margin-left:2px;font-size:11px;">&times;</button>` : ''}
+              </span>`).join('')}
+            ${!hasRels ? '<span style="font-size:12px;color:var(--text-muted);font-style:italic;">No relationships recorded yet.</span>' : ''}
           </div>
         </div>` : '';
 
@@ -364,6 +397,71 @@
       if (treeBtn && p.family_tree) {
         treeBtn.onclick = () => openFamilyTreeModal(p.name, p.family_tree);
       }
+
+      // Wire inline Add / Delete Relationship for staff
+      const addRelBtn = document.getElementById('m-toggle-add-rel');
+      const addRelForm = document.getElementById('m-add-rel-form');
+      if (addRelBtn && addRelForm) {
+        addRelBtn.onclick = async () => {
+          addRelForm.classList.toggle('hidden');
+          if (!addRelForm.classList.contains('hidden')) {
+            const sel = document.getElementById('m-rel-target-select');
+            try {
+              const opts = await window.TW.editor.loadEditorOptions();
+              const others = (opts.people || []).filter(op => Number(op.id) !== Number(p.id));
+              sel.innerHTML = '<option value="">Select person...</option>' +
+                others.map(op => `<option value="${op.id}">${escapeHtml(op.name)}</option>`).join('');
+            } catch {
+              sel.innerHTML = '<option value="">Failed to load people</option>';
+            }
+          }
+        };
+        document.getElementById('m-add-rel-cancel').onclick = () => addRelForm.classList.add('hidden');
+        addRelForm.onsubmit = async (e) => {
+          e.preventDefault();
+          const btn = addRelForm.querySelector('button[type="submit"]');
+          btn.disabled = true;
+          try {
+            const resp = await fetch(window.TIMEWRIT_CONFIG.urls.saveRelationship, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+              body: JSON.stringify({
+                from_person_id: p.id,
+                to_person_id: Number(addRelForm.to_person_id.value),
+                relationship_type: addRelForm.relationship_type.value,
+                start_date: addRelForm.start_date.value || null,
+                notes: addRelForm.notes.value,
+              }),
+            });
+            const data = await resp.json();
+            if (!resp.ok) throw new Error(data.error || 'Could not add relationship');
+            window.TW.editor.showToast('Relationship added!');
+            openPerson(p.id);
+          } catch (err) {
+            window.TW.editor.showToast(err.message, true);
+            btn.disabled = false;
+          }
+        };
+      }
+
+      document.querySelectorAll('[data-delete-rel]').forEach(delBtn => {
+        delBtn.onclick = async (e) => {
+          e.stopPropagation();
+          const relId = Number(delBtn.dataset.deleteRel);
+          if (!window.confirm('Remove this relationship?')) return;
+          try {
+            const resp = await fetch(`/api/relationships/${relId}/delete/`, {
+              method: 'POST',
+              headers: { 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+            });
+            if (!resp.ok) throw new Error('Could not remove relationship');
+            window.TW.editor.showToast('Relationship removed.');
+            openPerson(p.id);
+          } catch (err) {
+            window.TW.editor.showToast(err.message, true);
+          }
+        };
+      });
     } catch (err) {
       _openDrawer('Person', 'Unavailable', null, `<p style="color:var(--rose);">${window.TW.utils.escapeHtml(err.message)}</p>`);
     }

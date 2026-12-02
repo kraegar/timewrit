@@ -240,6 +240,7 @@ def serialize_person(person, sources_cache=None, include_details=True, relations
         relationships_data = []
         for r in person.get_relationships(relationship_cache=relationship_cache):
             relationships_data.append({
+                'id': r.get('id'),
                 'to_person': r['to_person'].name,
                 'to_person_id': r['to_person'].id,
                 'type': r['relationship_type'],

@@ -160,6 +160,82 @@
     });
   }
 
+  function _sourcesFieldHtml(sourcesList, selectedIds) {
+    return `
+      <div class="tw-form-field">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <label>Primary Sources (Citations)</label>
+          <button type="button" class="tw-btn tw-btn-ghost m-toggle-quick-source" style="padding:2px 6px;font-size:11px;color:var(--accent-text);">+ New Source</button>
+        </div>
+        <div class="m-quick-source-box hidden" style="padding:8px;background:var(--accent-soft);border:1px solid var(--accent-border);border-radius:6px;margin-bottom:6px;display:flex;flex-direction:column;gap:6px;">
+          <input type="text" class="tw-input m-qs-title" placeholder="Source title * (e.g. Tombstone Epitaph, Oct 27, 1881)" style="padding:5px 8px;font-size:12px;">
+          <div class="tw-form-row">
+            <input type="text" class="tw-input m-qs-author" placeholder="Author (optional)" style="padding:5px 8px;font-size:12px;">
+            <input type="text" class="tw-input m-qs-date" placeholder="Pub. Date (optional)" style="padding:5px 8px;font-size:12px;">
+          </div>
+          <div style="display:flex;gap:6px;align-items:center;">
+            <input type="url" class="tw-input m-qs-url" placeholder="URL (optional)" style="padding:5px 8px;font-size:12px;flex:1;">
+            <button type="button" class="tw-btn tw-btn-primary m-qs-save" style="padding:5px 10px;font-size:11.5px;">Add</button>
+          </div>
+        </div>
+        ${_multiChecklist('description_source_ids', sourcesList, selectedIds, true)}
+      </div>`;
+  }
+
+  function _wireQuickSourceAdd(container) {
+    const toggleBtn = container.querySelector('.m-toggle-quick-source');
+    const box = container.querySelector('.m-quick-source-box');
+    const saveBtn = container.querySelector('.m-qs-save');
+    if (!toggleBtn || !box || !saveBtn) return;
+
+    toggleBtn.addEventListener('click', () => box.classList.toggle('hidden'));
+    saveBtn.addEventListener('click', async () => {
+      const titleInp = box.querySelector('.m-qs-title');
+      const title = titleInp.value.trim();
+      if (!title) { showToast('Enter a source title first.', true); return; }
+      saveBtn.disabled = true;
+      try {
+        const resp = await fetch(window.TIMEWRIT_CONFIG.urls.saveSource, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+          body: JSON.stringify({
+            title,
+            author: box.querySelector('.m-qs-author').value.trim(),
+            publication_date: box.querySelector('.m-qs-date').value.trim(),
+            url: box.querySelector('.m-qs-url').value.trim(),
+          }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || 'Could not create source');
+        const src = data.source;
+        if (optionsCache && optionsCache.sources) optionsCache.sources.unshift(src);
+
+        // Prepend checked row directly into the sources checklist
+        const listEl = box.parentElement.querySelector('.tw-filter-scroll');
+        if (listEl) {
+          const { escapeHtml } = window.TW.utils;
+          const lbl = document.createElement('label');
+          lbl.className = 'tw-check-row m-cl-row';
+          lbl.dataset.clGroup = 'description_source_ids';
+          lbl.dataset.clLabel = src.name.toLowerCase();
+          lbl.style.cssText = 'padding:3px 6px;font-size:12px;';
+          lbl.innerHTML = `<input type="checkbox" name="description_source_ids" value="${src.id}" checked><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(src.name)}</span>`;
+          listEl.prepend(lbl);
+        }
+        titleInp.value = '';
+        box.querySelector('.m-qs-author').value = '';
+        box.querySelector('.m-qs-date').value = '';
+        box.querySelector('.m-qs-url').value = '';
+        box.classList.add('hidden');
+        showToast('Source created & attached!');
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        saveBtn.disabled = false;
+      }
+    });
+  }
+
   function _openEditorShell(eyebrow, title, adminUrl, formHtml) {
     const drawer = document.getElementById('m-inspector');
     const backdrop = document.getElementById('m-inspector-backdrop');
@@ -181,6 +257,7 @@
     body.innerHTML = formHtml;
     _wireChecklistFilters(body);
     _wireImagePreview(body);
+    _wireQuickSourceAdd(body);
 
     backdrop.classList.remove('hidden');
     drawer.classList.add('open');
@@ -309,6 +386,8 @@
             </div>
           </div>
 
+          ${_sourcesFieldHtml(opts.sources, ev.description_source_ids)}
+
           <div class="tw-form-row">
             <div class="tw-form-field">
               <label>Wikipedia URL</label>
@@ -369,6 +448,7 @@
           researcher_notes: form.researcher_notes.value,
           timeline_ids: Array.from(form.querySelectorAll('input[name="timeline_ids"]:checked')).map(c => Number(c.value)),
           person_ids: Array.from(form.querySelectorAll('input[name="person_ids"]:checked')).map(c => Number(c.value)),
+          description_source_ids: Array.from(form.querySelectorAll('input[name="description_source_ids"]:checked')).map(c => Number(c.value)),
         };
 
         try {
@@ -490,6 +570,8 @@
             <textarea name="description" rows="4" class="tw-textarea">${escapeHtml(p.description || '')}</textarea>
           </div>
 
+          ${_sourcesFieldHtml(opts.sources, p.description_source_ids)}
+
           <div class="tw-form-row">
             <div class="tw-form-field">
               <label>Wikipedia URL</label>
@@ -550,6 +632,7 @@
           link: form.link.value,
           wikipedia_url: form.wikipedia_url.value,
           researcher_notes: form.researcher_notes.value,
+          description_source_ids: Array.from(form.querySelectorAll('input[name="description_source_ids"]:checked')).map(c => Number(c.value)),
         };
 
         try {
@@ -657,6 +740,8 @@
             <textarea name="description" rows="4" class="tw-textarea">${escapeHtml(loc.description || '')}</textarea>
           </div>
 
+          ${_sourcesFieldHtml(opts.sources, loc.description_source_ids)}
+
           <div class="tw-form-row">
             <div class="tw-form-field">
               <label>Wikipedia URL</label>
@@ -714,6 +799,7 @@
           link: form.link.value,
           wikipedia_url: form.wikipedia_url.value,
           researcher_notes: form.researcher_notes.value,
+          description_source_ids: Array.from(form.querySelectorAll('input[name="description_source_ids"]:checked')).map(c => Number(c.value)),
         };
 
         try {
@@ -739,6 +825,7 @@
     openEventEditor,
     openPersonEditor,
     openLocationEditor,
+    loadEditorOptions,
     showToast,
   };
 })();

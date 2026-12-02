@@ -16,6 +16,38 @@
     return [parts[0], parts[1]];
   }
 
+  function _createBaseLayers() {
+    const isDark = document.documentElement.classList.contains('dark');
+    const osm = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '&copy; OpenStreetMap contributors',
+      maxZoom: 18,
+    });
+    const terrain = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Shaded_Relief/MapServer/tile/{z}/{y}/{x}', {
+      attribution: 'Tiles &copy; Esri — Shaded Relief',
+      maxZoom: 13,
+    });
+    const satellite = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+      attribution: 'Tiles &copy; Esri — World Imagery',
+      maxZoom: 18,
+    });
+    const minimalUrl = isDark
+      ? 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png'
+      : 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png';
+    const minimal = L.tileLayer(minimalUrl, {
+      attribution: '&copy; OpenStreetMap &copy; CARTO',
+      maxZoom: 19,
+    });
+    return {
+      defaultLayer: osm,
+      layers: {
+        'Classic Street': osm,
+        'Historical Terrain': terrain,
+        'Satellite': satellite,
+        'Minimal Atlas': minimal,
+      },
+    };
+  }
+
   function _renderMapInto(elementId, cutoffMs = null, skipFit = false) {
     const el = document.getElementById(elementId);
     if (!el || typeof L === 'undefined') return;
@@ -23,10 +55,9 @@
     let entry = maps[elementId];
     if (!entry) {
       const m = L.map(el).setView([36, -98], 4);
-      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-        attribution: '&copy; OpenStreetMap contributors',
-        maxZoom: 18,
-      }).addTo(m);
+      const { defaultLayer, layers } = _createBaseLayers();
+      defaultLayer.addTo(m);
+      L.control.layers(layers, null, { position: 'topright' }).addTo(m);
       const lg = L.layerGroup().addTo(m);
       entry = { map: m, layerGroup: lg, hasFitted: false };
       maps[elementId] = entry;
@@ -327,6 +358,162 @@
     };
   }
 
+  // -------------------------------------------------------------------------
+  // 6. Guided Story Tour Mode (Editorial Slides + Map FlyTo)
+  // -------------------------------------------------------------------------
+  let tourStops = [];
+  let tourIndex = 0;
+  let tourMap = null;
+  let tourLayer = null;
+  let tourWired = false;
+
+  function _renderTourStep() {
+    const slideEl = document.getElementById('m-tour-slide');
+    const progEl = document.getElementById('m-tour-progress');
+    const prevBtn = document.getElementById('m-tour-prev');
+    const nextBtn = document.getElementById('m-tour-next');
+    const noCoordsEl = document.getElementById('m-tour-no-coords');
+    if (!slideEl || !tourStops.length) return;
+
+    const ev = tourStops[tourIndex];
+    const { escapeHtml, formatDate, renderMarkdown, renderStatusBadge } = window.TW.utils;
+    const startStr = formatDate(ev.start_date || ev.start, ev.start_date_precision, ev.start_date_granularity);
+    const endStr = ev.end_date ? ` — ${formatDate(ev.end_date, ev.end_date_precision, ev.end_date_granularity)}` : '';
+
+    progEl.textContent = `Step ${tourIndex + 1} of ${tourStops.length}`;
+    if (prevBtn) prevBtn.disabled = tourIndex === 0;
+    if (nextBtn) nextBtn.disabled = tourIndex >= tourStops.length - 1;
+
+    const photo = (ev.images && ev.images.length)
+      ? `<img src="${escapeHtml(ev.images[0].url)}" alt="" style="width:100%;max-height:240px;object-fit:cover;border-radius:10px;border:1px solid var(--border-subtle);">`
+      : '';
+    const locBadge = ev.location_name
+      ? `<span class="tw-chip"><i class="fa-solid fa-location-dot" style="color:var(--amber);"></i> ${escapeHtml(ev.location_name)}${ev.end_location_name ? ` &rarr; ${escapeHtml(ev.end_location_name)}` : ''}</span>`
+      : '';
+    const peopleHtml = (ev.people && ev.people.length)
+      ? `<div style="display:flex;flex-wrap:wrap;gap:6px;">${ev.people.map(n => `<span class="tw-chip"><i class="fa-solid fa-user" style="color:var(--emerald);font-size:10px;"></i> ${escapeHtml(n)}</span>`).join('')}</div>`
+      : '';
+    const linksHtml = (ev.wikipedia_url || ev.link) ? `
+      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:4px;">
+        ${ev.wikipedia_url ? `<a href="${escapeHtml(ev.wikipedia_url)}" target="_blank" rel="noopener" class="tw-btn"><i class="fa-brands fa-wikipedia-w"></i> Wikipedia</a>` : ''}
+        ${ev.link ? `<a href="${escapeHtml(ev.link)}" target="_blank" rel="noopener" class="tw-btn tw-btn-soft"><i class="fa-solid fa-arrow-up-right-from-square"></i> Reference</a>` : ''}
+      </div>` : '';
+
+    slideEl.innerHTML = `
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span class="tw-reading-date" style="margin:0;">${escapeHtml(startStr + endStr)}</span>
+        ${renderStatusBadge(ev.status)}
+      </div>
+      <h2 style="margin:0;font-family:var(--font-serif);font-size:26px;line-height:1.2;">${escapeHtml(ev.event_title || ev.content)}</h2>
+      ${locBadge ? `<div>${locBadge}</div>` : ''}
+      ${photo}
+      <div class="tw-prose">${renderMarkdown(ev.description || '<em>No narrative description recorded.</em>')}</div>
+      ${peopleHtml}
+      ${linksHtml}`;
+
+    // Sync Tour Map
+    if (!tourMap && typeof L !== 'undefined') {
+      tourMap = L.map('m-tour-map').setView([36, -98], 5);
+      const { defaultLayer, layers } = _createBaseLayers();
+      defaultLayer.addTo(tourMap);
+      L.control.layers(layers, null, { position: 'topright' }).addTo(tourMap);
+      tourLayer = L.layerGroup().addTo(tourMap);
+    }
+    if (tourMap && tourLayer) {
+      tourLayer.clearLayers();
+      const routePts = [];
+      tourStops.forEach((st, idx) => {
+        const c = st.location && _parseCoords(st.location.coordinates);
+        if (!c) return;
+        routePts.push(c);
+        const isCurrent = idx === tourIndex;
+        const marker = L.circleMarker(c, {
+          radius: isCurrent ? 10 : 5,
+          color: isCurrent ? '#1d4ed8' : '#64748b',
+          fillColor: isCurrent ? '#3b82f6' : '#cbd5e1',
+          fillOpacity: isCurrent ? 0.95 : 0.7,
+          weight: isCurrent ? 3 : 1.5,
+        }).bindTooltip(`${idx + 1}. ${st.event_title || st.content}`);
+        marker.on('click', () => { tourIndex = idx; _renderTourStep(); });
+        marker.addTo(tourLayer);
+      });
+      if (routePts.length > 1) {
+        L.polyline(routePts, { color: '#3b82f6', weight: 2, dashArray: '5, 6', opacity: 0.55 }).addTo(tourLayer);
+      }
+
+      const startCoords = ev.location && _parseCoords(ev.location.coordinates);
+      const endCoords = ev.end_location && _parseCoords(ev.end_location.coordinates);
+      if (startCoords && endCoords) {
+        L.polyline([startCoords, endCoords], { color: '#059669', weight: 3.5, opacity: 0.9 }).addTo(tourLayer);
+      }
+
+      setTimeout(() => {
+        tourMap.invalidateSize();
+        if (startCoords) {
+          noCoordsEl?.classList.add('hidden');
+          tourMap.flyTo(startCoords, 11, { duration: 1.1 });
+        } else {
+          noCoordsEl?.classList.remove('hidden');
+        }
+      }, 60);
+    }
+  }
+
+  function openStoryTour(storyId = null) {
+    const overlay = document.getElementById('m-tour-overlay');
+    const titleEl = document.getElementById('m-tour-title');
+    if (!overlay) return;
+
+    const allEvents = window.TW.state.events || [];
+    if (storyId) {
+      const sid = Number(storyId);
+      const matched = allEvents
+        .filter(ev => (ev.stories || []).some(s => Number(s.id) === sid))
+        .sort((a, b) => {
+          const sa = (a.stories.find(s => Number(s.id) === sid)?.sequence) ?? 0;
+          const sb = (b.stories.find(s => Number(s.id) === sid)?.sequence) ?? 0;
+          return sa !== sb ? sa - sb : String(a.start).localeCompare(String(b.start));
+        });
+      const storyObj = window.TW.state.storiesById[sid];
+      titleEl.textContent = storyObj ? storyObj.title : 'Story Tour';
+      tourStops = matched;
+    } else {
+      titleEl.textContent = 'Guided Timeline Tour';
+      tourStops = allEvents.filter(e => !e.is_auto_generated);
+      if (!tourStops.length) tourStops = allEvents.slice();
+    }
+
+    if (!tourStops.length) {
+      if (window.TW.editor) window.TW.editor.showToast('No events found for this tour in the active timelines.', true);
+      return;
+    }
+
+    tourIndex = 0;
+    overlay.classList.remove('hidden');
+
+    if (!tourWired) {
+      tourWired = true;
+      document.getElementById('m-tour-prev')?.addEventListener('click', () => {
+        if (tourIndex > 0) { tourIndex--; _renderTourStep(); }
+      });
+      document.getElementById('m-tour-next')?.addEventListener('click', () => {
+        if (tourIndex < tourStops.length - 1) { tourIndex++; _renderTourStep(); }
+      });
+      document.getElementById('m-tour-close')?.addEventListener('click', closeStoryTour);
+      document.addEventListener('keydown', (e) => {
+        if (overlay.classList.contains('hidden')) return;
+        if (e.key === 'ArrowRight' && tourIndex < tourStops.length - 1) { tourIndex++; _renderTourStep(); }
+        else if (e.key === 'ArrowLeft' && tourIndex > 0) { tourIndex--; _renderTourStep(); }
+      });
+    }
+
+    _renderTourStep();
+  }
+
+  function closeStoryTour() {
+    document.getElementById('m-tour-overlay')?.classList.add('hidden');
+  }
+
   window.TW.views = {
     renderMap,
     renderSplitMap,
@@ -335,5 +522,7 @@
     renderGraph,
     renderPeople,
     renderPlaces,
+    openStoryTour,
+    closeStoryTour,
   };
 })();
