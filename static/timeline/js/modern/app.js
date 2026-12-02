@@ -457,6 +457,7 @@
       syncUrlState();
     }
     splitMapBtn?.addEventListener('click', () => setSplitMap(!window.TW.state.splitMap));
+    window.TW.app.setSplitMap = setSplitMap;
 
     // 8. Compare Mode
     const compareBtn = document.getElementById('m-compare-btn');

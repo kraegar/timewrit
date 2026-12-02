@@ -260,6 +260,15 @@
     </select>
     <input type="range" id="m-pb-scrubber" min="0" max="1000" value="0" style="width:260px;max-width:45vw;accent-color:var(--purple);">
     <span id="m-pb-date" style="font-family:var(--font-mono);font-weight:700;min-width:110px;">—</span>
+    <div id="m-pb-map-hint" class="hidden" style="display:inline-flex;align-items:center;gap:6px;margin-left:4px;padding:3px 8px;border-radius:999px;background:var(--bg-surface);border:1px solid var(--border-strong);font-size:11.5px;">
+      <i class="fa-solid fa-map" style="color:var(--accent);"></i>
+      <span id="m-pb-map-hint-text" style="font-weight:600;color:var(--text-primary);max-width:210px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></span>
+      <button type="button" id="m-pb-map-hint-btn" class="tw-btn tw-btn-soft" style="padding:2px 8px;font-size:11px;">Show</button>
+      <label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--text-muted);cursor:pointer;border-left:1px solid var(--border-subtle);padding-left:6px;" title="Automatically switch the active historical map overlay as playback crosses dated map eras">
+        <input type="checkbox" id="m-pb-map-autosync" style="accent-color:var(--purple);">
+        <span>Auto</span>
+      </label>
+    </div>
     <button type="button" id="m-pb-close" class="tw-btn tw-btn-ghost"><i class="fa-solid fa-xmark"></i></button>
   </div>
 
@@ -455,6 +464,20 @@
             <button type="button" id="m-draw-undo" class="tw-btn hidden" style="padding:4px 10px;font-size:11.5px;"><i class="fa-solid fa-rotate-left"></i> Undo Point</button>
             <button type="button" id="m-draw-cancel" class="tw-btn" style="padding:4px 10px;font-size:11.5px;">Cancel</button>
             <button type="button" id="m-draw-finish" class="tw-btn tw-btn-primary hidden" style="padding:4px 12px;font-size:11.5px;"><i class="fa-solid fa-check"></i> Finish &amp; Label</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Location Coordinate Picker Dock -->
+      <div id="m-pick-bar" class="tw-cal-bar hidden" style="z-index:13;">
+        <div class="tw-cal-row">
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap;">
+            <i class="fa-solid fa-crosshairs" style="color:var(--amber);"></i>
+            <strong style="font-size:12.5px;">Click anywhere on the map (or historical overlay) to capture coordinates</strong>
+            <span id="m-pick-coords-live" class="tw-cal-mono" style="color:var(--text-muted);">—</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+            <button type="button" id="m-pick-cancel" class="tw-btn" style="padding:4px 10px;font-size:11.5px;">Cancel</button>
           </div>
         </div>
       </div>

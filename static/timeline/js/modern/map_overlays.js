@@ -434,6 +434,9 @@
       _renderCompareStrip();
       syncAllMaps();
       window.TW.mapMarkup?.syncVisibility();
+      if (window.TW.state.activeView === 'snapshot') {
+        window.TW.views?.refreshSnapshotMapBanner?.();
+      }
     } catch (err) {
       console.error('Failed to load map overlays:', err);
     }
@@ -1728,6 +1731,10 @@
   }
 
   function handleEscape() {
+    if (pickState) {
+      cancelCoordPicker();
+      return true;
+    }
     if (calState && calState.snapStep > 0) {
       const savedOp = opacities[Number(calState.overlayId)] ?? 0.75;
       _setTempSnapOpacity(savedOp);
@@ -1752,6 +1759,227 @@
     return true;
   }
 
+  function soloOverlay(overlayId, opts = {}) {
+    const oid = Number(overlayId);
+    const ov = overlays.find(o => Number(o.id) === oid);
+    if (!ov) return false;
+    const { fitMap = true, targetMapId = 'm-map-canvas' } = opts;
+
+    activeIds.clear();
+    activeIds.add(oid);
+    _renderPanel();
+    _renderCompareStrip();
+    syncAllMaps();
+    window.TW.mapMarkup?.syncVisibility();
+
+    if (fitMap && _cornersValid(ov.corners)) {
+      const targetMap = registeredMaps[targetMapId];
+      const bounds = _overlayLatLngBounds(ov.corners);
+      if (targetMap && bounds) {
+        targetMap.invalidateSize();
+        targetMap.fitBounds(bounds, { padding: [36, 36], maxZoom: 19 });
+      }
+    }
+    return true;
+  }
+
+  // -------------------------------------------------------------------------
+  // Date-Aware Era Map Lookup (Playback & Time-Slice Snapshot)
+  // -------------------------------------------------------------------------
+  function getBestOverlayForDate(isoDateStr) {
+    if (!isoDateStr || !overlays.length) return null;
+    const targetMs = Date.parse(`${String(isoDateStr).slice(0, 10)}T00:00:00Z`);
+    if (Number.isNaN(targetMs)) return null;
+
+    const dated = overlays
+      .map(o => ({ ov: o, ms: o.map_date ? Date.parse(`${String(o.map_date).slice(0, 10)}T00:00:00Z`) : NaN }))
+      .filter(x => !Number.isNaN(x.ms))
+      .sort((a, b) => a.ms - b.ms);
+    if (!dated.length) return null;
+
+    let bestPrior = null;
+    for (const item of dated) {
+      if (item.ms <= targetMs) bestPrior = item.ov;
+    }
+    if (bestPrior) return bestPrior;
+
+    // Fallback when target date is up to 5 years earlier than the earliest dated map
+    const fiveYearsMs = 5 * 365.25 * 24 * 60 * 60 * 1000;
+    if (dated[0].ms - targetMs <= fiveYearsMs) {
+      return dated[0].ov;
+    }
+    return null;
+  }
+
+  let pbHintWired = false;
+  function _wirePlaybackHint() {
+    if (pbHintWired) return;
+    pbHintWired = true;
+    const btn = document.getElementById('m-pb-map-hint-btn');
+    btn?.addEventListener('click', () => {
+      const oid = Number(btn.dataset.overlayId);
+      if (!oid) return;
+      const inTimeline = window.TW.state.activeView !== 'map';
+      const needOpenSplit = inTimeline && !window.TW.state.splitMap;
+      if (needOpenSplit) {
+        window.TW.app?.setSplitMap?.(true);
+      }
+      const targetMapId = inTimeline ? 'm-split-map-canvas' : 'm-map-canvas';
+      setTimeout(() => {
+        soloOverlay(oid, { fitMap: true, targetMapId });
+        btn.textContent = 'Active';
+      }, needOpenSplit ? 90 : 0);
+    });
+  }
+
+  function onPlaybackDate(isoDateStr) {
+    const hintEl = document.getElementById('m-pb-map-hint');
+    const textEl = document.getElementById('m-pb-map-hint-text');
+    const btnEl = document.getElementById('m-pb-map-hint-btn');
+    const autoCb = document.getElementById('m-pb-map-autosync');
+    if (!hintEl || !textEl || !btnEl) return;
+
+    _wirePlaybackHint();
+    if (!isoDateStr) {
+      hintEl.classList.add('hidden');
+      return;
+    }
+
+    const match = getBestOverlayForDate(isoDateStr);
+    if (!match) {
+      hintEl.classList.add('hidden');
+      return;
+    }
+
+    const oid = Number(match.id);
+    textEl.textContent = match.map_date_label ? `${match.map_date_label} · ${match.title}` : match.title;
+    btnEl.dataset.overlayId = String(oid);
+
+    if (autoCb && autoCb.checked && !(activeIds.size === 1 && activeIds.has(oid))) {
+      soloOverlay(oid, { fitMap: false });
+    }
+
+    const isShown = activeIds.size === 1 && activeIds.has(oid) &&
+      (window.TW.state.activeView === 'map' || window.TW.state.splitMap);
+    btnEl.textContent = isShown ? 'Active' : 'Show';
+    hintEl.classList.remove('hidden');
+  }
+
+  // -------------------------------------------------------------------------
+  // Location Coordinate Picker Mode (Capture [lat, lng] from Map / Overlays)
+  // -------------------------------------------------------------------------
+  let pickState = null;
+  let pickBarWired = false;
+
+  function isPickingCoords() {
+    return Boolean(pickState);
+  }
+
+  function _parseLatLngText(raw) {
+    if (!raw) return null;
+    const parts = String(raw).split(',').map(s => parseFloat(s.trim()));
+    if (parts.length !== 2 || Number.isNaN(parts[0]) || Number.isNaN(parts[1])) return null;
+    if (parts[0] < -90 || parts[0] > 90 || parts[1] < -180 || parts[1] > 180) return null;
+    return [parts[0], parts[1]];
+  }
+
+  function _onPickMove(ev) {
+    const liveEl = document.getElementById('m-pick-coords-live');
+    if (liveEl && ev?.latlng) {
+      liveEl.textContent = `${ev.latlng.lat.toFixed(6)}, ${ev.latlng.lng.toFixed(6)}`;
+    }
+  }
+
+  function _restoreInspectorAfterPick() {
+    document.getElementById('m-inspector-backdrop')?.classList.remove('hidden');
+    document.getElementById('m-inspector')?.classList.add('open');
+  }
+
+  function _teardownCoordPicker() {
+    if (!pickState) return;
+    const map = registeredMaps['m-map-canvas'];
+    if (map) {
+      map.off('mousemove', _onPickMove);
+      map.off('click', _onPickClick);
+      map.getContainer().style.cursor = '';
+      if (pickState.refMarker) {
+        map.removeLayer(pickState.refMarker);
+      }
+    }
+    pickState = null;
+    document.getElementById('m-pick-bar')?.classList.add('hidden');
+    const liveEl = document.getElementById('m-pick-coords-live');
+    if (liveEl) liveEl.textContent = '—';
+  }
+
+  function _onPickClick(ev) {
+    if (!pickState || !ev?.latlng) return;
+    const coordStr = `${ev.latlng.lat.toFixed(6)}, ${ev.latlng.lng.toFixed(6)}`;
+    const cb = pickState.onPick;
+    _teardownCoordPicker();
+    _restoreInspectorAfterPick();
+    if (cb) cb(coordStr);
+  }
+
+  function cancelCoordPicker() {
+    if (!pickState) return;
+    const cb = pickState.onCancel;
+    _teardownCoordPicker();
+    _restoreInspectorAfterPick();
+    if (cb) cb();
+  }
+
+  function startCoordPicker(opts = {}) {
+    if (calState) cancelCalibration();
+    window.TW.mapMarkup?.cancelDrawMode?.();
+    if (pickState) _teardownCoordPicker();
+
+    if (!pickBarWired) {
+      pickBarWired = true;
+      document.getElementById('m-pick-cancel')?.addEventListener('click', cancelCoordPicker);
+    }
+
+    // Set pickState before switching view so initial renderMap skips resetting bounds
+    pickState = {
+      onPick: opts.onPick || null,
+      onCancel: opts.onCancel || null,
+      refMarker: null,
+    };
+
+    document.getElementById('m-inspector')?.classList.remove('open');
+    document.getElementById('m-inspector-backdrop')?.classList.add('hidden');
+
+    if (window.TW.state.activeView !== 'map' && window.TW.app?.switchView) {
+      window.TW.app.switchView('map');
+    }
+
+    const map = registeredMaps['m-map-canvas'];
+    if (!map) return;
+
+    map.getContainer().style.cursor = 'crosshair';
+    map.on('mousemove', _onPickMove);
+    map.on('click', _onPickClick);
+
+    const parsed = _parseLatLngText(opts.initialCoords);
+    if (parsed && typeof L !== 'undefined') {
+      pickState.refMarker = L.circleMarker(parsed, {
+        radius: 7,
+        color: '#d97706',
+        fillColor: '#fbbf24',
+        fillOpacity: 0.9,
+        weight: 2,
+      }).bindTooltip('Current coordinates').addTo(map);
+      setTimeout(() => {
+        map.invalidateSize();
+        map.setView(parsed, Math.max(map.getZoom(), 16));
+      }, 60);
+    } else {
+      setTimeout(() => map.invalidateSize(), 60);
+    }
+
+    document.getElementById('m-pick-bar')?.classList.remove('hidden');
+  }
+
   window.TW.mapOverlays = {
     loadForActiveTimelines,
     onMapRendered,
@@ -1764,6 +1992,12 @@
     isCalibrating,
     handleEscape,
     activateOverlay,
+    soloOverlay,
+    getBestOverlayForDate,
+    onPlaybackDate,
+    startCoordPicker,
+    cancelCoordPicker,
+    isPickingCoords,
     getOverlays: () => overlays.slice(),
     getActiveOverlayIds: () => new Set(activeIds),
   };

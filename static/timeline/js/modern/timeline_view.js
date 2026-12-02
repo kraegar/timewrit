@@ -426,8 +426,9 @@
     const currentMs = playbackMinMs + ratio * (playbackMaxMs - playbackMinMs);
     const currentDate = new Date(currentMs);
     const label = document.getElementById('m-pb-date');
-    if (label && !Number.isNaN(currentMs)) {
-      label.textContent = currentDate.toISOString().split('T')[0];
+    const isoDay = !Number.isNaN(currentMs) ? currentDate.toISOString().split('T')[0] : null;
+    if (label && isoDay) {
+      label.textContent = isoDay;
     }
 
     if (!itemsDataSet) return;
@@ -444,6 +445,9 @@
     if (updates.length) itemsDataSet.update(updates);
     if (window.TW.views && window.TW.views.updatePlaybackMap) {
       window.TW.views.updatePlaybackMap(currentMs);
+    }
+    if (isoDay) {
+      window.TW.mapOverlays?.onPlaybackDate?.(isoDay);
     }
   }
 
@@ -487,6 +491,7 @@
     if (window.TW.views && window.TW.views.updatePlaybackMap) {
       window.TW.views.updatePlaybackMap(null);
     }
+    window.TW.mapOverlays?.onPlaybackDate?.(null);
   }
 
   window.TW.timeline = {

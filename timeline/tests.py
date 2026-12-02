@@ -1177,7 +1177,7 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         resp_idx = self.client.get(reverse('help_index'))
         self.assertEqual(resp_idx.status_code, 200)
 
-        for slug in ('intro', 'navigating', 'bulk-entry', 'timeslice-snapshot', 'sources', 'disputes', 'bulk-actions'):
+        for slug in ('intro', 'navigating', 'bulk-entry', 'locations-mapping', 'historical-maps', 'timeslice-snapshot', 'sources', 'disputes', 'bulk-actions'):
             self.assertTrue(HelpTopic.objects.filter(slug=slug, is_published=True).exists(), f"Missing HelpTopic: {slug}")
             resp_detail = self.client.get(reverse('help_topic_detail', args=[slug]))
             self.assertEqual(resp_detail.status_code, 200, f"Help detail failed for slug={slug}")
