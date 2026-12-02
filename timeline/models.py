@@ -843,6 +843,17 @@ class TimelineEvent(models.Model):
 class Story(models.Model):
     title = models.CharField(max_length=255)
     description = models.TextField(blank=True, null=True, help_text=MARKDOWN_HELP_TEXT)
+    cover_image = models.ImageField(
+        upload_to='story_images/',
+        blank=True,
+        null=True,
+        help_text="Optional cover photograph for the Guided Story Tour opening slide",
+    )
+    conclusion = models.TextField(
+        blank=True,
+        null=True,
+        help_text=MARKDOWN_HELP_TEXT,
+    )
     color = models.CharField(max_length=50, default="#8B5CF6", help_text="Hex color code (e.g. #8B5CF6) or Tailwind color class")
     researcher_notes = models.TextField(blank=True, null=True, help_text="Private notes for research follow-up")
     needs_research = models.BooleanField(default=False, help_text="Flag for researcher follow-up")
@@ -865,17 +876,74 @@ class Story(models.Model):
 
 class StoryEvent(models.Model):
     """
-    Junction model linking a TimelineEvent to a Story.
-    The ``sequence`` field provides a manual ordering override so that events
-    on the same date can be arranged in a deliberate narrative order.
+    Ordered stop within a Story. May link to a TimelineEvent (optionally framed
+    with chapter headings, narrative commentary, archival imagery, or a pinned
+    MapOverlay) or stand alone as a narrative / chapter interlude (``event=None``).
     """
     story = models.ForeignKey(Story, on_delete=models.CASCADE)
-    event = models.ForeignKey(TimelineEvent, on_delete=models.CASCADE)
-    sequence = models.IntegerField(default=0, help_text="Manual override for ordering events exactly on the same date")
+    event = models.ForeignKey(
+        TimelineEvent,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        help_text="Optional linked event; leave blank for a narrative or chapter interlude slide",
+    )
+    sequence = models.IntegerField(default=0, help_text="Manual override for ordering story stops cleanly")
+    heading = models.CharField(
+        max_length=255,
+        blank=True,
+        null=True,
+        help_text="Optional chapter heading or title for a narrative interlude slide",
+    )
+    narrative = models.TextField(blank=True, null=True, help_text=MARKDOWN_HELP_TEXT)
+    replace_event_description = models.BooleanField(
+        default=False,
+        help_text="Show only this custom narrative on the tour slide (keeping the linked event description collapsible)",
+    )
+    image = models.ImageField(
+        upload_to='story_images/',
+        blank=True,
+        null=True,
+        help_text="Optional archival image specific to this stop or chapter slide",
+    )
+    image_caption = models.CharField(max_length=255, blank=True, null=True)
+    map_overlay = models.ForeignKey(
+        'MapOverlay',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='story_steps',
+        help_text="Optional historical map overlay to spotlight on this tour stop",
+    )
+    map_zoom = models.PositiveSmallIntegerField(
+        blank=True,
+        null=True,
+        help_text="Optional map zoom override (1–21, e.g. 17 for street-level Sanborn maps)",
+    )
+
+    def clean(self):
+        super().clean()
+        if not self.event_id and not (self.heading or '').strip() and not (self.narrative or '').strip():
+            raise ValidationError("A story stop must either link to an event or provide a heading/narrative.")
+        if self.map_zoom is not None and not (1 <= int(self.map_zoom) <= 21):
+            raise ValidationError({'map_zoom': 'Map zoom must be between 1 and 21.'})
+
+    def __str__(self):
+        if self.heading and self.event_id:
+            return f"{self.story} #{self.sequence}: {self.heading} ({self.event})"
+        if self.event_id:
+            return f"{self.story} #{self.sequence}: {self.event}"
+        return f"{self.story} #{self.sequence}: {self.heading or 'Narrative Interlude'}"
 
     class Meta:
-        ordering = ['sequence']
-        unique_together = ('story', 'event')
+        ordering = ['sequence', 'id']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['story', 'event'],
+                condition=models.Q(event__isnull=False),
+                name='unique_story_event_when_linked',
+            )
+        ]
 
 
 class EventImage(models.Model):

@@ -1175,10 +1175,32 @@
     return false;
   }
 
+  function renderIntoMap(leafletMap, layerGroup, activeOverlayIds, annotationsList) {
+    if (!leafletMap || !layerGroup || typeof L === 'undefined') return;
+    if (!leafletMap.getPane('twMapAnnotations')) {
+      const pane = leafletMap.createPane('twMapAnnotations');
+      pane.style.zIndex = '460';
+    }
+    const cid = leafletMap.getContainer ? leafletMap.getContainer().id : '';
+    if (cid) _wireMapDelegatedClicks(cid, leafletMap);
+
+    layerGroup.clearLayers();
+    const activeSet = activeOverlayIds instanceof Set
+      ? activeOverlayIds
+      : new Set((activeOverlayIds || []).map(Number));
+    const list = Array.isArray(annotationsList) ? annotationsList : annotations;
+    list.forEach(ann => {
+      if (ann.overlay_id && !activeSet.has(Number(ann.overlay_id))) return;
+      _renderAnnotationIntoGroup(ann, layerGroup, leafletMap, cid || 'm-tour-map', false);
+    });
+  }
+
   window.TW.mapMarkup = {
     loadForActiveTimelines,
     onMapRendered,
     syncVisibility,
+    renderIntoMap,
+    getAnnotations: () => annotations.slice(),
     startDraw,
     startReshape,
     openEditModal,

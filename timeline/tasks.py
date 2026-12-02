@@ -61,7 +61,6 @@ def run_full_deep_copy(timeline_id, user_id):
         desc_sources_list = list(original_event.description_sources.all())
         attachments_list = list(original_event.attachments.all())
         additional_imgs = list(original_event.additional_images.all())
-        old_story_events = list(StoryEvent.objects.filter(event_id=old_event_pk).select_related('story'))
 
         new_event = TimelineEvent.objects.get(pk=old_event_pk)
         new_event.pk = None
@@ -91,16 +90,6 @@ def run_full_deep_copy(timeline_id, user_id):
             img.event = new_event
             img.save()
 
-        # Link new event to the new cloned stories
-        for old_se in old_story_events:
-            new_story = story_map.get(old_se.story_id)
-            if new_story:
-                StoryEvent.objects.create(
-                    story=new_story,
-                    event=new_event,
-                    sequence=old_se.sequence
-                )
-
     overlay_map = {}  # old_overlay_id -> new_overlay
     for orig_overlay in MapOverlay.objects.filter(timeline=original_timeline):
         orig_ov_pk = orig_overlay.pk
@@ -110,6 +99,24 @@ def run_full_deep_copy(timeline_id, user_id):
         new_ov.owner = user
         new_ov.save()
         overlay_map[orig_ov_pk] = new_ov
+
+    # Reconstruct Story steps (including narrative-only stops & pinned MapOverlays)
+    for old_story_id, new_story in story_map.items():
+        for old_se in StoryEvent.objects.filter(story_id=old_story_id).order_by('sequence', 'id'):
+            if old_se.event_id and old_se.event_id not in event_map:
+                continue
+            StoryEvent.objects.create(
+                story=new_story,
+                event=event_map.get(old_se.event_id) if old_se.event_id else None,
+                sequence=old_se.sequence,
+                heading=old_se.heading,
+                narrative=old_se.narrative,
+                replace_event_description=old_se.replace_event_description,
+                image=old_se.image,
+                image_caption=old_se.image_caption,
+                map_overlay=overlay_map.get(old_se.map_overlay_id) if old_se.map_overlay_id else None,
+                map_zoom=old_se.map_zoom,
+            )
 
     for orig_ann in MapAnnotation.objects.filter(timeline=original_timeline).prefetch_related('people'):
         orig_people = list(orig_ann.people.all())

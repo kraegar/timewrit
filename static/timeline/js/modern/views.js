@@ -370,154 +370,667 @@
   }
 
   // -------------------------------------------------------------------------
-  // 6. Guided Story Tour Mode (Editorial Slides + Map FlyTo)
+  // 6. Guided Story Tour Mode (Cover, Narrative Interludes, Overlays & Citations)
   // -------------------------------------------------------------------------
-  let tourStops = [];
+  let tourDeck = [];
   let tourIndex = 0;
+  let tourStoryId = null;
+  let tourStoryMeta = null;
+  let tourSources = [];
+  let tourSourcesById = {};
+  let tourOverlays = [];
+  let tourAnnotations = [];
   let tourMap = null;
   let tourLayer = null;
+  let tourOverlayLayerGroup = null;
+  let tourMarkupLayerGroup = null;
+  let tourManualOverlayHidden = false;
+  let tourOverlayOpacity = null;
   let tourWired = false;
+
+  function _resolveTourSource(ref) {
+    if (!ref) return null;
+    if (typeof ref === 'object') {
+      return tourSourcesById[ref.id] || window.TW.state.sourcesById[ref.id] || ref;
+    }
+    return tourSourcesById[ref] || window.TW.state.sourcesById[ref] || null;
+  }
+
+  function _collectEventSources(ev) {
+    if (!ev) return [];
+    const seen = new Set();
+    const out = [];
+    const raw = [
+      ev.start_date_source,
+      ev.end_date_source,
+      ev.location_source,
+      ev.end_location_source,
+      ...(ev.description_sources || []),
+    ];
+    raw.forEach(item => {
+      const s = _resolveTourSource(item);
+      if (s && s.id && !seen.has(s.id)) {
+        seen.add(s.id);
+        out.push(s);
+      }
+    });
+    return out;
+  }
+
+  function _renderTourDisputesHtml(disputedMap) {
+    if (!disputedMap) return '';
+    const { renderDisputedFacts } = window.TW.utils;
+    return ['start_date', 'end_date', 'location', 'description']
+      .map(f => renderDisputedFacts(disputedMap, f))
+      .filter(Boolean)
+      .join('');
+  }
+
+  function _resolveOverlaysForSlide(slide) {
+    if (!tourOverlays.length) return [];
+    if (slide?.slideKind === 'step' && slide.step?.map_overlay) {
+      return [slide.step.map_overlay];
+    }
+    const wsActive = window.TW.mapOverlays?.getActiveOverlayIds?.() || new Set();
+    const activeMatches = tourOverlays.filter(ov => wsActive.has(Number(ov.id)));
+    if (activeMatches.length) return activeMatches;
+
+    const ev = slide?.step?.event;
+    if (ev && ev.location) {
+      const coords = _parseCoords(ev.location.coordinates);
+      if (coords && window.TW.mapOverlays?.getOverlayBounds) {
+        const nearby = tourOverlays.filter(ov => {
+          const b = window.TW.mapOverlays.getOverlayBounds(ov);
+          return b && b.pad(0.35).contains(coords);
+        });
+        if (nearby.length) {
+          const evDate = String(ev.start_date || ev.start || '').slice(0, 10);
+          const dated = nearby.filter(o => o.map_date);
+          if (evDate && dated.length) {
+            const evMs = new Date(evDate).getTime();
+            const sorted = dated.slice().sort((a, b) =>
+              Math.abs(new Date(a.map_date).getTime() - evMs) - Math.abs(new Date(b.map_date).getTime() - evMs)
+            );
+            return [sorted[0]];
+          }
+          return [nearby[0]];
+        }
+      }
+    }
+    return [];
+  }
+
+  function _renderTourOverlayBar(candidateOverlays) {
+    const bar = document.getElementById('m-tour-overlay-bar');
+    if (!bar) return;
+    if (!candidateOverlays || !candidateOverlays.length) {
+      bar.classList.add('hidden');
+      bar.innerHTML = '';
+      return;
+    }
+    const { escapeHtml } = window.TW.utils;
+    const primary = candidateOverlays[0];
+    const opVal = Math.round((tourOverlayOpacity !== null ? tourOverlayOpacity : (primary.default_opacity ?? 0.75)) * 100);
+    const label = candidateOverlays.length > 1
+      ? `${primary.title} (+${candidateOverlays.length - 1})`
+      : (primary.map_date_label ? `${primary.title} (${primary.map_date_label})` : primary.title);
+
+    bar.innerHTML = `
+      <i class="fa-solid fa-map" style="color:var(--accent);"></i>
+      <span style="font-weight:700;max-width:210px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(label)}</span>
+      <button type="button" id="m-tour-ov-toggle" class="tw-btn ${tourManualOverlayHidden ? '' : 'tw-btn-soft'}" style="padding:2px 8px;font-size:11px;">
+        ${tourManualOverlayHidden ? 'Show Map' : 'Hide Map'}
+      </button>
+      ${!tourManualOverlayHidden ? `
+        <input type="range" id="m-tour-ov-opacity" min="10" max="100" value="${opVal}" style="width:74px;accent-color:var(--accent);" title="Overlay opacity">
+        <span style="font-family:var(--font-mono);font-size:10.5px;">${opVal}%</span>
+      ` : ''}`;
+    bar.classList.remove('hidden');
+
+    document.getElementById('m-tour-ov-toggle')?.addEventListener('click', () => {
+      tourManualOverlayHidden = !tourManualOverlayHidden;
+      _syncTourMap(tourDeck[tourIndex]);
+    });
+    document.getElementById('m-tour-ov-opacity')?.addEventListener('input', (e) => {
+      tourOverlayOpacity = Number(e.target.value) / 100;
+      _syncTourMap(tourDeck[tourIndex], { skipFly: true });
+    });
+  }
+
+  function _syncTourMap(slide, opts = {}) {
+    const noCoordsEl = document.getElementById('m-tour-no-coords');
+    if (typeof L === 'undefined' || !document.getElementById('m-tour-map')) return;
+
+    if (!tourMap) {
+      tourMap = L.map('m-tour-map', { maxZoom: 21 }).setView([36, -98], 5);
+      const { defaultLayer, layers } = _createBaseLayers();
+      defaultLayer.addTo(tourMap);
+      L.control.layers(layers, null, { position: 'topright' }).addTo(tourMap);
+      tourOverlayLayerGroup = L.layerGroup().addTo(tourMap);
+      tourMarkupLayerGroup = L.layerGroup().addTo(tourMap);
+      tourLayer = L.layerGroup().addTo(tourMap);
+    }
+
+    tourLayer.clearLayers();
+    tourOverlayLayerGroup.clearLayers();
+
+    const routePts = [];
+    const allStopBounds = [];
+    let currentEvIdx = 0;
+
+    tourDeck.forEach((d, deckIdx) => {
+      const ev = d.slideKind === 'step' ? d.step?.event : null;
+      if (!ev) return;
+      const c = ev.location && _parseCoords(ev.location.coordinates);
+      const endC = ev.end_location && _parseCoords(ev.end_location.coordinates);
+      if (c) allStopBounds.push(c);
+      if (endC) allStopBounds.push(endC);
+      if (!c) return;
+      routePts.push(c);
+      const isCurrent = deckIdx === tourIndex;
+      currentEvIdx += 1;
+      const marker = L.circleMarker(c, {
+        radius: isCurrent ? 10 : 5,
+        color: isCurrent ? '#1d4ed8' : '#64748b',
+        fillColor: isCurrent ? '#3b82f6' : '#cbd5e1',
+        fillOpacity: isCurrent ? 0.95 : 0.7,
+        weight: isCurrent ? 3 : 1.5,
+      }).bindTooltip(`${currentEvIdx}. ${ev.event_title || ev.content}`);
+      marker.on('click', () => { tourIndex = deckIdx; _renderTourStep(); });
+      marker.addTo(tourLayer);
+    });
+
+    if (routePts.length > 1) {
+      L.polyline(routePts, { color: '#3b82f6', weight: 2, dashArray: '5, 6', opacity: 0.55 }).addTo(tourLayer);
+    }
+
+    const ev = slide?.slideKind === 'step' ? slide.step?.event : null;
+    const startCoords = ev && ev.location && _parseCoords(ev.location.coordinates);
+    const endCoords = ev && ev.end_location && _parseCoords(ev.end_location.coordinates);
+    if (startCoords && endCoords) {
+      L.polyline([startCoords, endCoords], { color: '#059669', weight: 3.5, opacity: 0.9 }).addTo(tourLayer);
+    }
+
+    // Historical Map Overlays & Tactical Annotations
+    const candidateOverlays = _resolveOverlaysForSlide(slide);
+    _renderTourOverlayBar(candidateOverlays);
+
+    const activeOverlayIds = new Set();
+    let pinnedOverlayBounds = null;
+    if (!tourManualOverlayHidden && window.TW.mapOverlays?.createOverlayLayer) {
+      candidateOverlays.forEach(ov => {
+        const layer = window.TW.mapOverlays.createOverlayLayer(ov, tourOverlayOpacity);
+        if (layer) {
+          layer.addTo(tourOverlayLayerGroup);
+          activeOverlayIds.add(Number(ov.id));
+          const b = window.TW.mapOverlays.getOverlayBounds(ov);
+          if (b) {
+            pinnedOverlayBounds = pinnedOverlayBounds ? pinnedOverlayBounds.extend(b) : L.latLngBounds(b.getSouthWest(), b.getNorthEast());
+          }
+        }
+      });
+    }
+
+    if (window.TW.mapMarkup?.renderIntoMap) {
+      window.TW.mapMarkup.renderIntoMap(tourMap, tourMarkupLayerGroup, activeOverlayIds, tourAnnotations);
+    }
+
+    if (opts.skipFly) return;
+
+    setTimeout(() => {
+      if (!tourMap) return;
+      tourMap.invalidateSize();
+
+      if (slide?.slideKind === 'cover' || slide?.slideKind === 'bibliography') {
+        const overviewBounds = allStopBounds.length ? L.latLngBounds(allStopBounds) : null;
+        if (overviewBounds && pinnedOverlayBounds) overviewBounds.extend(pinnedOverlayBounds);
+        const fitTarget = overviewBounds || pinnedOverlayBounds;
+        if (fitTarget) {
+          noCoordsEl?.classList.add('hidden');
+          tourMap.fitBounds(fitTarget, { padding: [36, 36], maxZoom: 16 });
+        } else {
+          noCoordsEl?.classList.add('hidden');
+        }
+        return;
+      }
+
+      const explicitZoom = slide?.step?.map_zoom ? Number(slide.step.map_zoom) : null;
+      if (explicitZoom && (startCoords || pinnedOverlayBounds)) {
+        noCoordsEl?.classList.add('hidden');
+        const target = startCoords || pinnedOverlayBounds.getCenter();
+        tourMap.flyTo(target, explicitZoom, { duration: 1.0 });
+        return;
+      }
+
+      if (startCoords && endCoords) {
+        noCoordsEl?.classList.add('hidden');
+        tourMap.fitBounds(L.latLngBounds([startCoords, endCoords]), { padding: [55, 55], maxZoom: 15, duration: 0.9 });
+        return;
+      }
+
+      if (startCoords) {
+        noCoordsEl?.classList.add('hidden');
+        if (pinnedOverlayBounds && pinnedOverlayBounds.pad(0.5).contains(startCoords)) {
+          tourMap.flyTo(startCoords, 17, { duration: 1.0 });
+          return;
+        }
+        let smartZoom = 12;
+        if (allStopBounds.length > 1) {
+          const b = L.latLngBounds(allStopBounds);
+          const span = Math.max(Math.abs(b.getNorth() - b.getSouth()), Math.abs(b.getEast() - b.getWest()));
+          if (span < 0.05) smartZoom = 16;
+          else if (span < 1.5) smartZoom = 12;
+          else smartZoom = 10;
+        } else if (allStopBounds.length === 1) {
+          smartZoom = 14;
+        }
+        tourMap.flyTo(startCoords, smartZoom, { duration: 1.0 });
+        return;
+      }
+
+      if (pinnedOverlayBounds) {
+        noCoordsEl?.classList.add('hidden');
+        tourMap.fitBounds(pinnedOverlayBounds, { padding: [24, 24], maxZoom: 18 });
+        return;
+      }
+
+      if (slide?.step?.is_narrative_only) {
+        if (allStopBounds.length) {
+          tourMap.fitBounds(L.latLngBounds(allStopBounds), { padding: [40, 40], maxZoom: 15 });
+        }
+        if (noCoordsEl) {
+          noCoordsEl.innerHTML = '<i class="fa-solid fa-book-open"></i> Narrative interlude';
+          noCoordsEl.classList.remove('hidden');
+        }
+      } else if (noCoordsEl) {
+        noCoordsEl.innerHTML = '<i class="fa-solid fa-location-crosshairs"></i> No map coordinates recorded for this stop';
+        noCoordsEl.classList.remove('hidden');
+      }
+    }, 60);
+  }
+
+  function _populateTourJump() {
+    const sel = document.getElementById('m-tour-jump');
+    if (!sel) return;
+    sel.innerHTML = tourDeck.map((d, idx) => {
+      let label = `Slide ${idx + 1}`;
+      if (d.slideKind === 'cover') label = `Intro: ${tourStoryMeta?.title || 'Story'}`;
+      else if (d.slideKind === 'bibliography') label = 'Conclusion & Sources';
+      else if (d.step) {
+        const title = d.step.event ? (d.step.event.event_title || d.step.event.content) : (d.step.heading || 'Narrative Interlude');
+        label = `${d.stopLabel ? `${d.stopLabel}. ` : ''}${title}`;
+      }
+      return `<option value="${idx}" ${idx === tourIndex ? 'selected' : ''}>${window.TW.utils.escapeHtml(label)}</option>`;
+    }).join('');
+  }
 
   function _renderTourStep() {
     const slideEl = document.getElementById('m-tour-slide');
     const progEl = document.getElementById('m-tour-progress');
     const prevBtn = document.getElementById('m-tour-prev');
     const nextBtn = document.getElementById('m-tour-next');
-    const noCoordsEl = document.getElementById('m-tour-no-coords');
-    if (!slideEl || !tourStops.length) return;
+    const jumpEl = document.getElementById('m-tour-jump');
+    if (!slideEl || !tourDeck.length) return;
 
-    const ev = tourStops[tourIndex];
-    const { escapeHtml, formatDate, renderMarkdown, renderStatusBadge } = window.TW.utils;
-    const startStr = formatDate(ev.start_date || ev.start, ev.start_date_precision, ev.start_date_granularity);
-    const endStr = ev.end_date ? ` — ${formatDate(ev.end_date, ev.end_date_precision, ev.end_date_granularity)}` : '';
+    const slide = tourDeck[tourIndex];
+    const { escapeHtml, formatDate, renderMarkdown, renderStatusBadge, renderSourceTierBadge } = window.TW.utils;
 
-    progEl.textContent = `Step ${tourIndex + 1} of ${tourStops.length}`;
+    progEl.textContent = `Slide ${tourIndex + 1} of ${tourDeck.length}`;
     if (prevBtn) prevBtn.disabled = tourIndex === 0;
-    if (nextBtn) nextBtn.disabled = tourIndex >= tourStops.length - 1;
+    if (nextBtn) nextBtn.disabled = tourIndex >= tourDeck.length - 1;
+    if (jumpEl) jumpEl.value = String(tourIndex);
+    slideEl.scrollTop = 0;
 
-    const photo = (ev.images && ev.images.length)
-      ? `<img src="${escapeHtml(ev.images[0].url)}" alt="" style="width:100%;max-height:240px;object-fit:cover;border-radius:10px;border:1px solid var(--border-subtle);">`
-      : '';
-    const locBadge = ev.location_name
-      ? `<span class="tw-chip"><i class="fa-solid fa-location-dot" style="color:var(--amber);"></i> ${escapeHtml(ev.location_name)}${ev.end_location_name ? ` &rarr; ${escapeHtml(ev.end_location_name)}` : ''}</span>`
-      : '';
-    const peopleHtml = (ev.people && ev.people.length)
-      ? `<div style="display:flex;flex-wrap:wrap;gap:6px;">${ev.people.map(n => `<span class="tw-chip"><i class="fa-solid fa-user" style="color:var(--emerald);font-size:10px;"></i> ${escapeHtml(n)}</span>`).join('')}</div>`
-      : '';
-    const linksHtml = (ev.wikipedia_url || ev.link) ? `
-      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:4px;">
+    if (slide.slideKind === 'cover') {
+      const stopEvents = tourDeck.filter(d => d.slideKind === 'step' && d.step?.event).map(d => d.step.event);
+      const stopCount = tourDeck.filter(d => d.slideKind === 'step').length;
+      let spanLabel = '';
+      if (stopEvents.length) {
+        const firstD = formatDate(stopEvents[0].start_date || stopEvents[0].start, stopEvents[0].start_date_precision, stopEvents[0].start_date_granularity);
+        const lastEv = stopEvents[stopEvents.length - 1];
+        const lastD = formatDate(lastEv.start_date || lastEv.start, lastEv.start_date_precision, lastEv.start_date_granularity);
+        spanLabel = firstD && lastD && firstD !== lastD ? `${firstD} – ${lastD}` : firstD;
+      }
+      const coverImg = tourStoryMeta?.cover_image
+        ? `<img src="${escapeHtml(tourStoryMeta.cover_image)}" alt="${escapeHtml(tourStoryMeta.title || '')}" data-lightbox-src="${escapeHtml(tourStoryMeta.cover_image)}" style="width:100%;max-height:260px;object-fit:cover;border-radius:12px;border:1px solid var(--border-subtle);cursor:zoom-in;">`
+        : '';
+      slideEl.innerHTML = `
+        <div class="tw-tour-chapter">Story Overview</div>
+        <h2 style="margin:0;font-family:var(--font-serif);font-size:28px;line-height:1.18;">${escapeHtml(tourStoryMeta?.title || 'Story Tour')}</h2>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <span class="tw-chip"><i class="fa-solid fa-route" style="color:var(--emerald);"></i> ${stopCount} Stop${stopCount === 1 ? '' : 's'}</span>
+          ${spanLabel ? `<span class="tw-chip"><i class="fa-regular fa-calendar" style="color:var(--accent);"></i> ${escapeHtml(spanLabel)}</span>` : ''}
+          ${tourSources.length ? `<span class="tw-chip"><i class="fa-solid fa-book" style="color:var(--purple);"></i> ${tourSources.length} Source${tourSources.length === 1 ? '' : 's'}</span>` : ''}
+        </div>
+        ${coverImg}
+        <div class="tw-prose">${renderMarkdown(tourStoryMeta?.description || '<em>Explore each stop along the interactive map.</em>')}</div>
+        ${tourDeck.length > 1 ? `
+          <div style="padding-top:6px;">
+            <button type="button" class="tw-btn tw-btn-primary" data-tour-goto="1">Begin Tour <i class="fa-solid fa-arrow-right"></i></button>
+          </div>` : ''}`;
+      _syncTourMap(slide);
+      return;
+    }
+
+    if (slide.slideKind === 'bibliography') {
+      const bibHtml = tourSources.length ? `
+        <div>
+          <div class="tw-section-label">Sources Cited in This Tour (${tourSources.length})</div>
+          <ol style="margin:0;padding-left:18px;font-size:13px;line-height:1.55;color:var(--text-secondary);">
+            ${tourSources.map(s => {
+              const meta = [s.author, s.publication_date].filter(Boolean).join(', ');
+              const tierBadge = renderSourceTierBadge(s.source_tier, s.source_tier_label);
+              const ext = s.url ? ` <a href="${escapeHtml(s.url)}" target="_blank" rel="noopener" style="color:var(--accent-text);" title="Open external source"><i class="fa-solid fa-arrow-up-right-from-square" style="font-size:10px;"></i></a>` : '';
+              return `<li style="margin-bottom:8px;"><a href="/sources/${s.id}/" style="font-weight:700;color:var(--text-primary);">${escapeHtml(s.title)}</a>${meta ? ` (${escapeHtml(meta)})` : ''} ${tierBadge}${ext}</li>`;
+            }).join('')}
+          </ol>
+        </div>` : '';
+      slideEl.innerHTML = `
+        <div class="tw-tour-chapter">Closing Notes &amp; Bibliography</div>
+        <h2 style="margin:0;font-family:var(--font-serif);font-size:26px;line-height:1.2;">${escapeHtml(tourStoryMeta?.conclusion ? 'Conclusion & Sources' : 'Sources Cited')}</h2>
+        ${tourStoryMeta?.conclusion ? `<div class="tw-prose">${renderMarkdown(tourStoryMeta.conclusion)}</div>` : ''}
+        ${bibHtml}
+        <div style="display:flex;gap:8px;flex-wrap:wrap;padding-top:6px;">
+          <button type="button" class="tw-btn" data-tour-goto="0"><i class="fa-solid fa-rotate-left"></i> Restart Tour</button>
+          <button type="button" class="tw-btn tw-btn-primary" data-tour-exit="1">Back to Workspace</button>
+        </div>`;
+      _syncTourMap(slide);
+      return;
+    }
+
+    // Step slide (Event or Narrative Interlude)
+    const step = slide.step || {};
+    const ev = step.event || null;
+    const chapterHtml = step.heading
+      ? `<div class="tw-tour-chapter">${escapeHtml(step.heading)}</div>`
+      : (!ev ? '<div class="tw-tour-chapter">Narrative Interlude</div>' : '');
+
+    let dateRowHtml = '';
+    if (ev) {
+      const startStr = formatDate(ev.start_date || ev.start, ev.start_date_precision, ev.start_date_granularity);
+      const endStr = ev.end_date ? ` — ${formatDate(ev.end_date, ev.end_date_precision, ev.end_date_granularity)}` : '';
+      dateRowHtml = `
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span class="tw-reading-date" style="margin:0;">${escapeHtml(startStr + endStr)}</span>
+          ${renderStatusBadge(ev.status)}
+        </div>`;
+    }
+
+    const titleText = ev ? (ev.event_title || ev.content) : (step.heading || 'Narrative Interlude');
+    const locBadge = (ev && ev.location_name) ? (
+      ev.location?.id
+        ? `<button type="button" class="tw-chip tw-chip-btn" data-tour-open-location="${ev.location.id}" title="Inspect Location"><i class="fa-solid fa-location-dot" style="color:var(--amber);"></i> ${escapeHtml(ev.location_name)}${ev.end_location_name ? ` &rarr; ${escapeHtml(ev.end_location_name)}` : ''}</button>`
+        : `<span class="tw-chip"><i class="fa-solid fa-location-dot" style="color:var(--amber);"></i> ${escapeHtml(ev.location_name)}${ev.end_location_name ? ` &rarr; ${escapeHtml(ev.end_location_name)}` : ''}</span>`
+    ) : '';
+
+    const photos = [];
+    if (step.image) photos.push({ url: step.image, caption: step.image_caption || step.heading || '' });
+    if (ev && Array.isArray(ev.images)) {
+      ev.images.forEach(img => {
+        if (img && img.url && img.url !== step.image) photos.push(img);
+      });
+    }
+    const photoHtml = photos.length ? `
+      <figure style="margin:0;">
+        <img id="m-tour-hero-img" src="${escapeHtml(photos[0].url)}" alt="${escapeHtml(photos[0].caption || titleText)}" data-lightbox-src="${escapeHtml(photos[0].url)}" style="width:100%;max-height:260px;object-fit:cover;border-radius:10px;border:1px solid var(--border-subtle);cursor:zoom-in;">
+        <figcaption id="m-tour-hero-cap" style="font-size:11px;color:var(--text-muted);margin-top:4px;${photos[0].caption ? '' : 'display:none;'}">${escapeHtml(photos[0].caption || '')}</figcaption>
+        ${photos.length > 1 ? `
+          <div class="tw-tour-thumbs">
+            ${photos.map((ph, idx) => `
+              <button type="button" class="tw-tour-thumb ${idx === 0 ? 'active' : ''}" data-tour-thumb="${idx}" data-url="${escapeHtml(ph.url)}" data-cap="${escapeHtml(ph.caption || '')}" title="${escapeHtml(ph.caption || `Image ${idx + 1}`)}">
+                <img src="${escapeHtml(ph.url)}" alt="">
+              </button>`).join('')}
+          </div>` : ''}
+      </figure>` : '';
+
+    const customNarrativeHtml = step.narrative ? `<div class="tw-prose">${renderMarkdown(step.narrative)}</div>` : '';
+    let eventBodyHtml = '';
+    if (ev) {
+      if (step.replace_event_description && step.narrative) {
+        if (ev.description) {
+          eventBodyHtml = `
+            <details class="tw-tour-hist-box">
+              <summary><span><i class="fa-regular fa-file-lines" style="margin-right:6px;"></i>Full Research Event Summary</span><i class="fa-solid fa-chevron-down" style="font-size:10px;"></i></summary>
+              <div class="tw-prose" style="margin-top:8px;">${renderMarkdown(ev.description)}</div>
+            </details>`;
+        }
+      } else {
+        eventBodyHtml = `<div class="tw-prose">${renderMarkdown(ev.description || (step.narrative ? '' : '<em>No narrative description recorded.</em>'))}</div>`;
+      }
+    }
+
+    let peopleHtml = '';
+    if (ev) {
+      const pDetails = (ev.people_details && ev.people_details.length)
+        ? ev.people_details
+        : (ev.people || []).map(name => {
+            const match = (window.TW.state.entities.people || []).find(p => p.name === name);
+            return match ? { id: match.id, name } : { id: null, name };
+          });
+      if (pDetails.length) {
+        peopleHtml = `<div style="display:flex;flex-wrap:wrap;gap:6px;">${pDetails.map(p => (
+          p.id
+            ? `<button type="button" class="tw-chip tw-chip-btn" data-tour-open-person="${p.id}" title="Inspect ${escapeHtml(p.name)}"><i class="fa-solid fa-user" style="color:var(--emerald);font-size:10px;"></i> ${escapeHtml(p.name)}</button>`
+            : `<span class="tw-chip"><i class="fa-solid fa-user" style="color:var(--emerald);font-size:10px;"></i> ${escapeHtml(p.name)}</span>`
+        )).join('')}</div>`;
+      }
+    }
+
+    const linksHtml = ev ? `
+      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:2px;">
+        <button type="button" class="tw-btn tw-btn-soft" data-tour-open-event="${ev.id}"><i class="fa-solid fa-up-right-from-square"></i> Full Event Record</button>
         ${ev.wikipedia_url ? `<a href="${escapeHtml(ev.wikipedia_url)}" target="_blank" rel="noopener" class="tw-btn"><i class="fa-brands fa-wikipedia-w"></i> Wikipedia</a>` : ''}
-        ${ev.link ? `<a href="${escapeHtml(ev.link)}" target="_blank" rel="noopener" class="tw-btn tw-btn-soft"><i class="fa-solid fa-arrow-up-right-from-square"></i> Reference</a>` : ''}
+        ${ev.link ? `<a href="${escapeHtml(ev.link)}" target="_blank" rel="noopener" class="tw-btn"><i class="fa-solid fa-link"></i> Reference</a>` : ''}
       </div>` : '';
 
+    let histBoxHtml = '';
+    if (ev) {
+      const evSources = _collectEventSources(ev);
+      const disputesHtml = _renderTourDisputesHtml(ev.disputed_facts);
+      const disputeCount = ['start_date', 'end_date', 'location', 'description']
+        .reduce((acc, f) => acc + (ev.disputed_facts && ev.disputed_facts[f] ? ev.disputed_facts[f].length : 0), 0);
+      if (evSources.length || disputesHtml) {
+        const srcList = evSources.length ? `
+          <ul style="margin:8px 0 0;padding-left:18px;display:flex;flex-direction:column;gap:4px;">
+            ${evSources.map(s => `
+              <li>
+                <a href="/sources/${s.id}/" style="font-weight:700;color:var(--text-primary);">${escapeHtml(s.title)}</a>
+                ${renderSourceTierBadge(s.source_tier, s.source_tier_label)}
+              </li>`).join('')}
+          </ul>` : '';
+        histBoxHtml = `
+          <details class="tw-tour-hist-box">
+            <summary>
+              <span><i class="fa-solid fa-scale-balanced" style="color:var(--accent);margin-right:6px;"></i>Sources (${evSources.length})${disputeCount ? ` &middot; Competing Accounts (${disputeCount})` : ''}</span>
+              <i class="fa-solid fa-chevron-down" style="font-size:10px;"></i>
+            </summary>
+            ${srcList}
+            ${disputesHtml}
+          </details>`;
+      }
+    }
+
     slideEl.innerHTML = `
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-        <span class="tw-reading-date" style="margin:0;">${escapeHtml(startStr + endStr)}</span>
-        ${renderStatusBadge(ev.status)}
-      </div>
-      <h2 style="margin:0;font-family:var(--font-serif);font-size:26px;line-height:1.2;">${escapeHtml(ev.event_title || ev.content)}</h2>
+      ${chapterHtml}
+      ${dateRowHtml}
+      <h2 style="margin:0;font-family:var(--font-serif);font-size:25px;line-height:1.2;">${escapeHtml(titleText)}</h2>
       ${locBadge ? `<div>${locBadge}</div>` : ''}
-      ${photo}
-      <div class="tw-prose">${renderMarkdown(ev.description || '<em>No narrative description recorded.</em>')}</div>
+      ${photoHtml}
+      ${customNarrativeHtml}
+      ${eventBodyHtml}
       ${peopleHtml}
-      ${linksHtml}`;
+      ${linksHtml}
+      ${histBoxHtml}`;
 
-    // Sync Tour Map
-    if (!tourMap && typeof L !== 'undefined') {
-      tourMap = L.map('m-tour-map', { maxZoom: 21 }).setView([36, -98], 5);
-      const { defaultLayer, layers } = _createBaseLayers();
-      defaultLayer.addTo(tourMap);
-      L.control.layers(layers, null, { position: 'topright' }).addTo(tourMap);
-      tourLayer = L.layerGroup().addTo(tourMap);
-    }
-    if (tourMap && tourLayer) {
-      tourLayer.clearLayers();
-      const routePts = [];
-      tourStops.forEach((st, idx) => {
-        const c = st.location && _parseCoords(st.location.coordinates);
-        if (!c) return;
-        routePts.push(c);
-        const isCurrent = idx === tourIndex;
-        const marker = L.circleMarker(c, {
-          radius: isCurrent ? 10 : 5,
-          color: isCurrent ? '#1d4ed8' : '#64748b',
-          fillColor: isCurrent ? '#3b82f6' : '#cbd5e1',
-          fillOpacity: isCurrent ? 0.95 : 0.7,
-          weight: isCurrent ? 3 : 1.5,
-        }).bindTooltip(`${idx + 1}. ${st.event_title || st.content}`);
-        marker.on('click', () => { tourIndex = idx; _renderTourStep(); });
-        marker.addTo(tourLayer);
-      });
-      if (routePts.length > 1) {
-        L.polyline(routePts, { color: '#3b82f6', weight: 2, dashArray: '5, 6', opacity: 0.55 }).addTo(tourLayer);
-      }
-
-      const startCoords = ev.location && _parseCoords(ev.location.coordinates);
-      const endCoords = ev.end_location && _parseCoords(ev.end_location.coordinates);
-      if (startCoords && endCoords) {
-        L.polyline([startCoords, endCoords], { color: '#059669', weight: 3.5, opacity: 0.9 }).addTo(tourLayer);
-      }
-
-      setTimeout(() => {
-        tourMap.invalidateSize();
-        if (startCoords) {
-          noCoordsEl?.classList.add('hidden');
-          tourMap.flyTo(startCoords, 11, { duration: 1.1 });
-        } else {
-          noCoordsEl?.classList.remove('hidden');
-        }
-      }, 60);
-    }
+    _syncTourMap(slide);
   }
 
-  function openStoryTour(storyId = null) {
+  function _wireTourHandlers() {
+    if (tourWired) return;
+    tourWired = true;
+    const overlay = document.getElementById('m-tour-overlay');
+
+    document.getElementById('m-tour-prev')?.addEventListener('click', () => {
+      if (tourIndex > 0) { tourIndex--; _renderTourStep(); }
+    });
+    document.getElementById('m-tour-next')?.addEventListener('click', () => {
+      if (tourIndex < tourDeck.length - 1) { tourIndex++; _renderTourStep(); }
+    });
+    document.getElementById('m-tour-close')?.addEventListener('click', closeStoryTour);
+    document.getElementById('m-tour-jump')?.addEventListener('change', (e) => {
+      const idx = Number(e.target.value);
+      if (!Number.isNaN(idx) && idx >= 0 && idx < tourDeck.length) {
+        tourIndex = idx;
+        _renderTourStep();
+      }
+    });
+    document.getElementById('m-tour-share')?.addEventListener('click', async () => {
+      const u = new URL(window.location.href);
+      u.searchParams.set('tour', tourStoryId ? `story:${tourStoryId}` : 'visible');
+      const link = u.toString();
+      try {
+        await navigator.clipboard.writeText(link);
+        window.TW.editor?.showToast('Story Tour link copied to clipboard!');
+      } catch {
+        window.prompt('Copy Story Tour link:', link);
+      }
+    });
+
+    document.getElementById('m-tour-slide')?.addEventListener('click', (e) => {
+      const thumb = e.target.closest('[data-tour-thumb]');
+      if (thumb) {
+        const hero = document.getElementById('m-tour-hero-img');
+        const capEl = document.getElementById('m-tour-hero-cap');
+        if (hero) {
+          hero.src = thumb.dataset.url;
+          hero.dataset.lightboxSrc = thumb.dataset.url;
+        }
+        if (capEl) {
+          capEl.textContent = thumb.dataset.cap || '';
+          capEl.style.display = thumb.dataset.cap ? '' : 'none';
+        }
+        document.querySelectorAll('.tw-tour-thumb').forEach(b => b.classList.toggle('active', b === thumb));
+        return;
+      }
+      const lbEl = e.target.closest('[data-lightbox-src]');
+      if (lbEl) {
+        const lb = document.getElementById('m-lightbox');
+        const img = document.getElementById('m-lightbox-img');
+        if (lb && img) {
+          img.src = lbEl.dataset.lightboxSrc;
+          lb.classList.remove('hidden');
+        }
+        return;
+      }
+      const pBtn = e.target.closest('[data-tour-open-person]');
+      if (pBtn) {
+        window.TW.inspector.openPerson(Number(pBtn.dataset.tourOpenPerson));
+        return;
+      }
+      const locBtn = e.target.closest('[data-tour-open-location]');
+      if (locBtn) {
+        window.TW.inspector.openLocation(Number(locBtn.dataset.tourOpenLocation));
+        return;
+      }
+      const evBtn = e.target.closest('[data-tour-open-event]');
+      if (evBtn) {
+        window.TW.inspector.openEvent(Number(evBtn.dataset.tourOpenEvent));
+        return;
+      }
+      const gotoBtn = e.target.closest('[data-tour-goto]');
+      if (gotoBtn) {
+        const targetIdx = Number(gotoBtn.dataset.tourGoto);
+        if (!Number.isNaN(targetIdx) && targetIdx >= 0 && targetIdx < tourDeck.length) {
+          tourIndex = targetIdx;
+          _renderTourStep();
+        }
+        return;
+      }
+      if (e.target.closest('[data-tour-exit]')) {
+        closeStoryTour();
+      }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (!overlay || overlay.classList.contains('hidden')) return;
+      const inInput = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
+      if (inInput) return;
+      if (e.key === 'ArrowRight' && tourIndex < tourDeck.length - 1) { tourIndex++; _renderTourStep(); }
+      else if (e.key === 'ArrowLeft' && tourIndex > 0) { tourIndex--; _renderTourStep(); }
+    });
+  }
+
+  async function openStoryTour(storyId = null) {
     const overlay = document.getElementById('m-tour-overlay');
     const titleEl = document.getElementById('m-tour-title');
     if (!overlay) return;
 
-    const allEvents = window.TW.state.events || [];
-    if (storyId) {
-      const sid = Number(storyId);
-      const matched = allEvents
-        .filter(ev => (ev.stories || []).some(s => Number(s.id) === sid))
-        .sort((a, b) => {
-          const sa = (a.stories.find(s => Number(s.id) === sid)?.sequence) ?? 0;
-          const sb = (b.stories.find(s => Number(s.id) === sid)?.sequence) ?? 0;
-          return sa !== sb ? sa - sb : String(a.start).localeCompare(String(b.start));
-        });
-      const storyObj = window.TW.state.storiesById[sid];
-      titleEl.textContent = storyObj ? storyObj.title : 'Story Tour';
-      tourStops = matched;
-    } else {
-      titleEl.textContent = 'Guided Timeline Tour';
-      tourStops = allEvents.filter(e => !e.is_auto_generated);
-      if (!tourStops.length) tourStops = allEvents.slice();
-    }
+    tourManualOverlayHidden = false;
+    tourOverlayOpacity = null;
+    tourStoryId = storyId ? Number(storyId) : null;
+    tourDeck = [];
+    tourSources = [];
+    tourSourcesById = {};
+    tourOverlays = [];
+    tourAnnotations = [];
 
-    if (!tourStops.length) {
-      if (window.TW.editor) window.TW.editor.showToast('No events found for this tour in the active timelines.', true);
-      return;
+    if (tourStoryId) {
+      try {
+        const resp = await fetch(`/api/stories/${tourStoryId}/tour/`);
+        if (!resp.ok) throw new Error('Unable to load Story Tour');
+        const data = await resp.json();
+        tourStoryMeta = data.story || { id: tourStoryId, title: 'Story Tour' };
+        tourSources = data.sources || [];
+        tourSources.forEach(s => { tourSourcesById[s.id] = s; });
+        tourOverlays = data.overlays || [];
+        tourAnnotations = data.annotations || [];
+        titleEl.textContent = tourStoryMeta.title || 'Story Tour';
+
+        const steps = data.steps || [];
+        if (!steps.length && !tourStoryMeta.description) {
+          window.TW.editor?.showToast('No story stops recorded yet.', true);
+          return;
+        }
+        tourDeck.push({ slideKind: 'cover' });
+        steps.forEach((step, i) => {
+          tourDeck.push({ slideKind: 'step', step, stopLabel: i + 1 });
+        });
+        if (tourStoryMeta.conclusion || tourSources.length) {
+          tourDeck.push({ slideKind: 'bibliography' });
+        }
+      } catch (err) {
+        window.TW.editor?.showToast(err.message || 'Could not load Story Tour.', true);
+        return;
+      }
+    } else {
+      const allEvents = window.TW.state.events || [];
+      let visibleStops = allEvents.filter(e => !e.is_auto_generated);
+      if (!visibleStops.length) visibleStops = allEvents.slice();
+      if (!visibleStops.length) {
+        window.TW.editor?.showToast('No events found for this tour in the active timelines.', true);
+        return;
+      }
+      tourStoryMeta = { title: 'Guided Timeline Tour', description: '', conclusion: '' };
+      titleEl.textContent = 'Guided Timeline Tour';
+
+      const srcSeen = new Map();
+      visibleStops.forEach((ev, i) => {
+        tourDeck.push({ slideKind: 'step', step: { event: ev, is_narrative_only: false }, stopLabel: i + 1 });
+        _collectEventSources(ev).forEach(s => srcSeen.set(s.id, s));
+      });
+      tourSources = Array.from(srcSeen.values()).sort((a, b) => String(a.title).localeCompare(String(b.title)));
+      tourSources.forEach(s => { tourSourcesById[s.id] = s; });
+      tourOverlays = window.TW.mapOverlays?.getOverlays?.() || [];
+      tourAnnotations = window.TW.mapMarkup?.getAnnotations?.() || [];
+      if (tourSources.length) {
+        tourDeck.push({ slideKind: 'bibliography' });
+      }
     }
 
     tourIndex = 0;
     overlay.classList.remove('hidden');
-
-    if (!tourWired) {
-      tourWired = true;
-      document.getElementById('m-tour-prev')?.addEventListener('click', () => {
-        if (tourIndex > 0) { tourIndex--; _renderTourStep(); }
-      });
-      document.getElementById('m-tour-next')?.addEventListener('click', () => {
-        if (tourIndex < tourStops.length - 1) { tourIndex++; _renderTourStep(); }
-      });
-      document.getElementById('m-tour-close')?.addEventListener('click', closeStoryTour);
-      document.addEventListener('keydown', (e) => {
-        if (overlay.classList.contains('hidden')) return;
-        if (e.key === 'ArrowRight' && tourIndex < tourStops.length - 1) { tourIndex++; _renderTourStep(); }
-        else if (e.key === 'ArrowLeft' && tourIndex > 0) { tourIndex--; _renderTourStep(); }
-      });
-    }
-
+    _wireTourHandlers();
+    _populateTourJump();
     _renderTourStep();
   }
 
