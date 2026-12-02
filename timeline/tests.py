@@ -624,3 +624,50 @@ class SecurityPrivacyAndRegressionTests(TestCase):
             content_type='application/json',
         )
         self.assertEqual(resp_cycle.status_code, 400)
+
+    def test_wikipedia_url_saved_and_serialized_across_entities(self):
+        import json
+
+        self.client.login(username='staff1', password='pw')
+        tl = Timeline.objects.create(name="Wiki TL", owner=self.staff_user)
+
+        resp_loc = self.client.post(
+            reverse('save_location_json'),
+            data=json.dumps({
+                'name': 'Tombstone',
+                'wikipedia_url': 'https://en.wikipedia.org/wiki/Tombstone,_Arizona',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_loc.status_code, 200)
+        loc_id = resp_loc.json()['id']
+        loc_detail = self.client.get(reverse('location_detail_json', args=[loc_id])).json()['location']
+        self.assertEqual(loc_detail['wikipedia_url'], 'https://en.wikipedia.org/wiki/Tombstone,_Arizona')
+
+        resp_p = self.client.post(
+            reverse('save_person_json'),
+            data=json.dumps({
+                'name': 'Wyatt Earp',
+                'wikipedia_url': 'https://en.wikipedia.org/wiki/Wyatt_Earp',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_p.status_code, 200)
+        p_id = resp_p.json()['id']
+        p_detail = self.client.get(reverse('person_detail_json', args=[p_id])).json()['person']
+        self.assertEqual(p_detail['wikipedia_url'], 'https://en.wikipedia.org/wiki/Wyatt_Earp')
+
+        resp_ev = self.client.post(
+            reverse('save_event_json'),
+            data=json.dumps({
+                'title': 'Gunfight at the O.K. Corral',
+                'start_date': '1881-10-26',
+                'timeline_ids': [tl.id],
+                'wikipedia_url': 'https://en.wikipedia.org/wiki/Gunfight_at_the_O.K._Corral',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_ev.status_code, 200)
+        ev_id = resp_ev.json()['id']
+        ev_detail = self.client.get(reverse('event_detail_json', args=[ev_id])).json()['event']
+        self.assertEqual(ev_detail['wikipedia_url'], 'https://en.wikipedia.org/wiki/Gunfight_at_the_O.K._Corral')

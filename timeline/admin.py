@@ -267,7 +267,7 @@ class LocationAdmin(SimpleHistoryAdmin, OwnedAdmin):
 
     fieldsets = (
         ('Basic Information', {
-            'fields': ('name', 'parent', 'status', 'is_private', 'image', 'link', 'description', 'description_sources', 'tags')
+            'fields': ('name', 'parent', 'status', 'is_private', 'image', 'link', 'wikipedia_url', 'description', 'description_sources', 'tags')
         }),
         ('Geography', {
             'fields': (
@@ -318,7 +318,7 @@ class PersonAdmin(SimpleHistoryAdmin, OwnedAdmin):
 
     fieldsets = (
         ('Basic Information', {
-            'fields': (('name', 'gender', 'gender_custom'), 'status', 'is_private', 'disambiguation', 'image', 'link', 'description', 'description_sources', 'tags')
+            'fields': (('name', 'gender', 'gender_custom'), 'status', 'is_private', 'disambiguation', 'image', 'link', 'wikipedia_url', 'description', 'description_sources', 'tags')
         }),
         ('Birth', {
             'fields': (
@@ -397,7 +397,7 @@ class TimelineEventAdmin(SimpleHistoryAdmin, OwnedAdmin):
 
     fieldsets = (
         ('Core Event details', {
-            'fields': ('title', 'status', 'is_private', 'image', 'link', 'description', 'description_sources', 'tags')
+            'fields': ('title', 'status', 'is_private', 'image', 'link', 'wikipedia_url', 'description', 'description_sources', 'tags')
         }),
         ('Start Date', {
             'fields': (
