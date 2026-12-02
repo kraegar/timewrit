@@ -11,6 +11,10 @@
     if (window.TW.state.activeView && window.TW.state.activeView !== 'timeline') {
       params.set('view', window.TW.state.activeView);
     }
+    if (window.TW.state.activeView === 'snapshot') {
+      const snapDate = document.getElementById('m-snapshot-date')?.value;
+      if (snapDate) params.set('snapshot_date', snapDate);
+    }
     if (window.TW.state.splitMap) {
       params.set('split_map', '1');
     }
@@ -108,6 +112,7 @@
     else if (view === 'graph') window.TW.views.renderGraph();
     else if (view === 'people') window.TW.views.renderPeople(document.getElementById('m-people-search')?.value || '');
     else if (view === 'places') window.TW.views.renderPlaces(document.getElementById('m-places-search')?.value || '');
+    else if (view === 'snapshot') window.TW.views.renderSnapshot();
   }
 
   async function refresh(opts = {}) {
@@ -131,7 +136,7 @@
     document.querySelectorAll('.tw-view-tab').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.view === viewName);
     });
-    ['timeline', 'map', 'read', 'graph', 'people', 'places'].forEach(v => {
+    ['timeline', 'map', 'read', 'graph', 'people', 'places', 'snapshot'].forEach(v => {
       document.getElementById(`m-view-${v}`)?.classList.toggle('hidden', v !== viewName);
     });
     document.getElementById('m-timeline-only-controls')?.classList.toggle('hidden', viewName !== 'timeline');
@@ -145,6 +150,12 @@
     }
     syncUrlState();
     renderActiveView();
+  }
+
+  function openSnapshotAtDate(isoDate) {
+    const inp = document.getElementById('m-snapshot-date');
+    if (inp && isoDate) inp.value = String(isoDate).split('T')[0];
+    switchView('snapshot');
   }
 
   function renderGlobalSearchPopover(results) {
@@ -482,9 +493,25 @@
       window.TW.timeline.applyPlaybackAt(e.target.value);
     });
 
-    // 9. Directory Search Inputs
+    // 9. Directory Search Inputs + Time-Slice Snapshot Controls
     document.getElementById('m-people-search')?.addEventListener('input', (e) => window.TW.views.renderPeople(e.target.value));
     document.getElementById('m-places-search')?.addEventListener('input', (e) => window.TW.views.renderPlaces(e.target.value));
+
+    const snapDateInput = document.getElementById('m-snapshot-date');
+    const snapWinSelect = document.getElementById('m-snapshot-window');
+    snapDateInput?.addEventListener('change', () => window.TW.views.renderSnapshot());
+    snapWinSelect?.addEventListener('change', () => window.TW.views.renderSnapshot());
+    document.querySelectorAll('[data-snap-step]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (!snapDateInput || !snapDateInput.value) return;
+        const deltaDays = Number(btn.dataset.snapStep);
+        const dt = new Date(snapDateInput.value + 'T00:00:00Z');
+        if (Number.isNaN(dt.getTime())) return;
+        dt.setUTCDate(dt.getUTCDate() + deltaDays);
+        snapDateInput.value = dt.toISOString().split('T')[0];
+        window.TW.views.renderSnapshot();
+      });
+    });
 
     // 10. Share Link + Unified Exports
     document.getElementById('m-share-btn')?.addEventListener('click', async () => {
@@ -552,11 +579,15 @@
 
     // 12. Initial Load + Restore View/SplitMap/Deep-Link from URL
     const initialView = urlParams.get('view');
-    const validViews = new Set(['timeline', 'map', 'read', 'graph', 'people', 'places']);
+    const validViews = new Set(['timeline', 'map', 'read', 'graph', 'people', 'places', 'snapshot']);
+    const initialSnapDate = urlParams.get('snapshot_date');
+    if (initialSnapDate && snapDateInput) {
+      snapDateInput.value = initialSnapDate;
+    }
     if (initialView && validViews.has(initialView)) {
       window.TW.state.activeView = initialView;
       document.querySelectorAll('.tw-view-tab').forEach(btn => btn.classList.toggle('active', btn.dataset.view === initialView));
-      ['timeline', 'map', 'read', 'graph', 'people', 'places'].forEach(v => {
+      ['timeline', 'map', 'read', 'graph', 'people', 'places', 'snapshot'].forEach(v => {
         document.getElementById(`m-view-${v}`)?.classList.toggle('hidden', v !== initialView);
       });
       document.getElementById('m-timeline-only-controls')?.classList.toggle('hidden', initialView !== 'timeline');
@@ -581,6 +612,6 @@
     });
   }
 
-  window.TW.app = { refresh, switchView, syncUrlState, setOpenUrlParam };
+  window.TW.app = { refresh, switchView, syncUrlState, setOpenUrlParam, openSnapshotAtDate };
   document.addEventListener('DOMContentLoaded', init);
 })();

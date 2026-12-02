@@ -4,6 +4,7 @@ from . import views, admin_views
 urlpatterns = [
     path('', views.index, name='index'),
     path('api/events/', views.events_json, name='events_json'),
+    path('api/timeslice/', views.timeslice_json, name='timeslice_json'),
     path('api/events/<int:event_id>/', views.event_detail_json, name='event_detail_json'),
     path('api/events/<int:event_id>/clone-diff/', views.event_clone_diff_json, name='event_clone_diff_json'),
     path('api/events/<int:event_id>/sync-clone/', views.sync_event_clone_json, name='sync_event_clone_json'),

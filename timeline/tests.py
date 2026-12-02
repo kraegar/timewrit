@@ -877,3 +877,119 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         resp_staff_del = self.client.post(reverse('delete_disputed_fact_json', args=[df_id]))
         self.assertEqual(resp_staff_del.status_code, 200)
         self.assertFalse(DisputedFact.objects.filter(pk=df_id).exists())
+
+    def test_timeslice_snapshot_api(self):
+        from .models import LocationAlias
+
+        tl_active = Timeline.objects.create(name="Active Slice TL", owner=self.staff_user)
+        tl_other = Timeline.objects.create(name="Other Slice TL", owner=self.staff_user)
+
+        loc_town = Location.objects.create(
+            name="Tombstone",
+            established_date=date(1877, 1, 1),
+            owner=self.staff_user,
+        )
+        LocationAlias.objects.create(
+            location=loc_town,
+            name="Goose Flats",
+            valid_from=date(1877, 1, 1),
+            valid_to=date(1879, 12, 31),
+        )
+        loc_future = Location.objects.create(
+            name="Future Town",
+            established_date=date(1890, 1, 1),
+            owner=self.staff_user,
+        )
+
+        # Alive on 1879-06-15 (age 31)
+        wyatt = Person.objects.create(
+            name="Wyatt Earp",
+            birth_date=date(1848, 3, 19),
+            death_date=date(1929, 1, 13),
+            owner=self.staff_user,
+        )
+        # Already deceased by 1879-06-15
+        deceased = Person.objects.create(
+            name="Old Timer",
+            birth_date=date(1800, 1, 1),
+            death_date=date(1875, 5, 1),
+            owner=self.staff_user,
+        )
+        # Not yet born on 1879-06-15
+        unborn = Person.objects.create(
+            name="Future Kid",
+            birth_date=date(1885, 1, 1),
+            owner=self.staff_user,
+        )
+        # Private person
+        secret_person = Person.objects.create(
+            name="Secret Agent",
+            birth_date=date(1850, 1, 1),
+            is_private=True,
+            owner=self.staff_user,
+        )
+        # Person in another timeline
+        other_person = Person.objects.create(
+            name="Outsider",
+            birth_date=date(1850, 1, 1),
+            owner=self.staff_user,
+        )
+
+        ev_prior = TimelineEvent.objects.create(
+            title="Arrival at Camp",
+            start_date=date(1879, 5, 1),
+            location=loc_town,
+            owner=self.staff_user,
+        )
+        ev_prior.timelines.add(tl_active)
+        ev_prior.people.add(wyatt, deceased, unborn, secret_person)
+
+        ev_far = TimelineEvent.objects.create(
+            title="Much Later Event",
+            start_date=date(1895, 1, 1),
+            location=loc_future,
+            owner=self.staff_user,
+        )
+        ev_far.timelines.add(tl_active)
+
+        ev_other = TimelineEvent.objects.create(
+            title="Other Timeline Event",
+            start_date=date(1879, 6, 15),
+            owner=self.staff_user,
+        )
+        ev_other.timelines.add(tl_other)
+        ev_other.people.add(other_person)
+
+        # Public request for 1879-06-15 within tl_active
+        self.client.logout()
+        resp = self.client.get(reverse('timeslice_json'), {
+            'timeline': [tl_active.id],
+            'date': '1879-06-15',
+            'window_days': 90,
+        })
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+
+        # Only Wyatt should be alive & public in tl_active
+        people_names = [p['name'] for p in data['people']]
+        self.assertEqual(people_names, ['Wyatt Earp'])
+        self.assertEqual(data['people'][0]['age'], 31)
+        self.assertEqual(data['people'][0]['last_known']['location_name'], 'Goose Flats')
+
+        # Active locations: Goose Flats alias for Tombstone; Future Town excluded
+        self.assertEqual(len(data['locations']), 1)
+        self.assertEqual(data['locations'][0]['period_name'], 'Goose Flats')
+        self.assertTrue(data['locations'][0]['is_alias'])
+        self.assertEqual(data['locations'][0]['name'], 'Tombstone')
+
+        # Nearby events: ev_prior (+45d ago -> -45) included; ev_far & ev_other excluded
+        ev_titles = [e['title'] for e in data['events']]
+        self.assertEqual(ev_titles, ['Arrival at Camp'])
+        self.assertEqual(data['events'][0]['diff_days'], -45)
+
+        # Invalid date returns 400
+        resp_bad = self.client.get(reverse('timeslice_json'), {
+            'timeline': [tl_active.id],
+            'date': 'not-a-date',
+        })
+        self.assertEqual(resp_bad.status_code, 400)
