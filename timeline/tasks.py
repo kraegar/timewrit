@@ -10,7 +10,7 @@ def run_full_deep_copy(timeline_id, user_id):
     M2M relations (people, tags, description_sources, attachments),
     and additional images inside a single atomic transaction.
     """
-    from timeline.models import Story, StoryEvent, Timeline, TimelineEvent
+    from timeline.models import MapOverlay, Story, StoryEvent, Timeline, TimelineEvent
 
     User = get_user_model()
     try:
@@ -98,6 +98,13 @@ def run_full_deep_copy(timeline_id, user_id):
                     event=new_event,
                     sequence=old_se.sequence
                 )
+
+    for orig_overlay in MapOverlay.objects.filter(timeline=original_timeline):
+        new_ov = MapOverlay.objects.get(pk=orig_overlay.pk)
+        new_ov.pk = None
+        new_ov.timeline = new_timeline
+        new_ov.owner = user
+        new_ov.save()
 
     return new_timeline
 

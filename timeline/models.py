@@ -1022,6 +1022,68 @@ class HelpImage(models.Model):
         return f"Image for {self.topic.title}"
 
 
+MAP_TYPE_CHOICES = [
+    ('survey', 'Survey / Platted Map'),
+    ('sketch', 'Hand-Drawn Sketch (Approx.)'),
+]
+
+
+class MapOverlay(models.Model):
+    """
+    A georeferenced historical map or sketch image overlaid onto the Leaflet map
+    via a 3-point affine transform (top-left, top-right, bottom-left lat/lng corners).
+    """
+    title = models.CharField(max_length=255)
+    description = models.TextField(blank=True, null=True)
+    map_type = models.CharField(max_length=20, choices=MAP_TYPE_CHOICES, default='survey')
+    timeline = models.ForeignKey(
+        Timeline,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='map_overlays',
+    )
+    source = models.ForeignKey(
+        'Source',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='map_overlays',
+    )
+    map_date = models.DateField(blank=True, null=True, help_text="Date or year depicted by this map")
+    map_date_granularity = models.CharField(
+        max_length=10,
+        choices=DATE_GRANULARITY_CHOICES,
+        default='year',
+        blank=True,
+        null=True,
+    )
+    image = models.ImageField(upload_to='map_overlays/')
+    corners = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text='Affine control corners: {"tl": [lat, lng], "tr": [lat, lng], "bl": [lat, lng]}',
+    )
+    default_opacity = models.FloatField(default=0.75)
+    z_order = models.IntegerField(default=0)
+    owner = models.ForeignKey(User, on_delete=models.CASCADE, related_name='map_overlays', null=True, blank=True)
+    is_private = models.BooleanField(default=False, help_text="Check to hide this map overlay from public view")
+    created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
+
+    def format_map_date(self):
+        if not self.map_date:
+            return ''
+        return _fmt_date(self.map_date, self.map_date_granularity or 'year')
+
+    def __str__(self):
+        label = self.format_map_date()
+        return f"{self.title} ({label})" if label else self.title
+
+    class Meta:
+        ordering = ['z_order', 'map_date', 'title']
+
+
 class UserPreference(models.Model):
     """
     Stores per-user workspace preferences such as default active timelines.

@@ -1,18 +1,21 @@
 import io
+import json
+import math
+import re
 from django.shortcuts import render, redirect, get_object_or_404
 from django.http import JsonResponse, HttpResponse, FileResponse
 from django.db import models
 from django.db.models import Q
 from fpdf import FPDF
 from fpdf.enums import XPos, YPos
-from .models import TimelineEvent, Location, Person, Timeline, PersonRelationship, Source, Tag, Story, StoryEvent, format_date_with_precision, PublicComment, Attachment, HelpCategory, HelpTopic, UserPreference, DisputedFact, SOURCE_TIER_CHOICES
+from .models import TimelineEvent, Location, Person, Timeline, PersonRelationship, Source, Tag, Story, StoryEvent, format_date_with_precision, PublicComment, Attachment, HelpCategory, HelpTopic, UserPreference, DisputedFact, MapOverlay, MAP_TYPE_CHOICES, SOURCE_TIER_CHOICES
 from .importers.csv_importer import EventImporter, PersonImporter, LocationImporter
 from .serializers import serialize_event, serialize_person, serialize_story, serialize_location
 from django_ratelimit.decorators import ratelimit
 from django.contrib.contenttypes.models import ContentType
 from django.contrib import messages
 from django.utils.text import slugify
-from datetime import datetime
+from datetime import date as date_cls, datetime
 from django.views.decorators.cache import cache_page
 from django.views.decorators.vary import vary_on_cookie
 from collections import defaultdict
@@ -827,6 +830,218 @@ def save_default_timelines_json(request):
         'status': 'ok',
         'default_timeline_ids': list(pref.default_timelines.values_list('id', flat=True)),
     })
+
+
+def _parse_flexible_map_date(raw_val):
+    """
+    Parses YYYY, YYYY-MM, or YYYY-MM-DD into (date, granularity).
+    Returns (None, 'year') for blank input. Raises ValueError on malformed dates.
+    """
+    s = str(raw_val or '').strip()
+    if not s:
+        return None, 'year'
+    if re.fullmatch(r'\d{4}', s):
+        yr = int(s)
+        if yr < 1 or yr > 9999:
+            raise ValueError('Year out of valid range.')
+        return date_cls(yr, 1, 1), 'year'
+    if re.fullmatch(r'\d{4}-\d{2}', s):
+        d = _parse_iso_date_or_none(f'{s}-01')
+        if not d:
+            raise ValueError('Invalid YYYY-MM map date.')
+        return d, 'month'
+    d = _parse_iso_date_or_none(s)
+    if not d:
+        raise ValueError('Use YYYY, YYYY-MM, or YYYY-MM-DD for map date.')
+    return d, 'day'
+
+
+def _validate_overlay_corners(raw_corners):
+    """Validates and normalizes {'tl': [lat, lng], 'tr': [lat, lng], 'bl': [lat, lng]}."""
+    if not isinstance(raw_corners, dict):
+        raise ValueError('Corners must be a JSON object with tl, tr, and bl points.')
+    cleaned = {}
+    for key in ('tl', 'tr', 'bl'):
+        pt = raw_corners.get(key)
+        if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+            raise ValueError(f"Corner '{key}' must be a [lat, lng] pair.")
+        lat_raw, lng_raw = pt[0], pt[1]
+        if isinstance(lat_raw, bool) or isinstance(lng_raw, bool):
+            raise ValueError(f"Corner '{key}' coordinates must be numbers.")
+        try:
+            lat = float(lat_raw)
+            lng = float(lng_raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"Corner '{key}' coordinates must be numeric.")
+        if not (math.isfinite(lat) and math.isfinite(lng)):
+            raise ValueError(f"Corner '{key}' coordinates must be finite numbers.")
+        if lat < -90 or lat > 90 or lng < -180 or lng > 180:
+            raise ValueError(f"Corner '{key}' coordinates out of bounds.")
+        cleaned[key] = [lat, lng]
+    return cleaned
+
+
+def _serialize_map_overlay(ov, user):
+    src = ov.source
+    if src and src.is_private and not (user and user.is_authenticated and (user.is_superuser or src.owner_id == user.id)):
+        src = None
+    return {
+        'id': ov.id,
+        'title': ov.title,
+        'description': ov.description or '',
+        'map_type': ov.map_type,
+        'timeline_id': ov.timeline_id,
+        'timeline_name': str(ov.timeline) if ov.timeline_id else '',
+        'source_id': src.id if src else None,
+        'source_title': str(src) if src else '',
+        'source_tier': src.source_tier if src else '',
+        'map_date': ov.map_date.isoformat() if ov.map_date else '',
+        'map_date_granularity': ov.map_date_granularity or 'year',
+        'map_date_label': ov.format_map_date(),
+        'image_url': ov.image.url if ov.image else '',
+        'corners': ov.corners or {},
+        'default_opacity': ov.default_opacity,
+        'z_order': ov.z_order,
+        'is_private': ov.is_private,
+        'can_edit': _can_edit_entity(user, ov),
+    }
+
+
+def map_overlays_json(request):
+    """Returns historical MapOverlay records scoped to the active timeline selection."""
+    tl_ids = [int(x) for x in request.GET.getlist('timeline') if str(x).isdigit()]
+    if not tl_ids:
+        return JsonResponse({'overlays': []})
+
+    qs = MapOverlay.objects.select_related('timeline', 'source').filter(timeline_id__in=tl_ids)
+    if not request.user.is_authenticated:
+        qs = qs.filter(is_private=False).filter(Q(timeline__isnull=True) | Q(timeline__is_private=False))
+    elif not request.user.is_superuser:
+        qs = qs.filter(Q(is_private=False) | Q(owner=request.user)).filter(
+            Q(timeline__isnull=True) | Q(timeline__is_private=False) | Q(timeline__owner=request.user)
+        )
+
+    overlays = sorted(
+        qs,
+        key=lambda o: (o.map_date is None, o.map_date or date_cls.max, o.z_order, (o.title or '').lower()),
+    )
+    return JsonResponse({'overlays': [_serialize_map_overlay(o, request.user) for o in overlays]})
+
+
+def save_map_overlay_json(request):
+    """Staff-only create/update endpoint for georeferenced MapOverlay records."""
+    from PIL import Image
+
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not _can_edit_entity(request.user):
+        return JsonResponse({'error': 'Staff access required'}, status=403)
+
+    try:
+        payload = _parse_save_payload(request)
+    except Exception:
+        return JsonResponse({'error': 'Invalid request payload'}, status=400)
+
+    ov_id = payload.get('id')
+    if ov_id:
+        ov = get_object_or_404(MapOverlay, pk=ov_id)
+        if not _can_edit_entity(request.user, ov):
+            return JsonResponse({'error': 'Permission denied'}, status=403)
+        creating = False
+    else:
+        ov = MapOverlay(owner=request.user)
+        creating = True
+
+    if creating or 'title' in payload:
+        title = (payload.get('title') or '').strip()
+        if not title:
+            return JsonResponse({'error': 'Map overlay title is required.'}, status=400)
+        ov.title = title
+
+    uploaded = request.FILES.get('image')
+    if creating and not uploaded:
+        return JsonResponse({'error': 'A map image file is required.'}, status=400)
+
+    if uploaded:
+        if uploaded.size > 25 * 1024 * 1024:
+            return JsonResponse({'error': 'Map image exceeds 25 MB limit.'}, status=400)
+        try:
+            with Image.open(uploaded) as img:
+                img.verify()
+            uploaded.seek(0)
+        except Exception:
+            return JsonResponse({'error': 'Invalid image file.'}, status=400)
+        ov.image = uploaded
+
+    if creating or 'description' in payload:
+        ov.description = (payload.get('description') or '').strip() or None
+
+    valid_types = {c[0] for c in MAP_TYPE_CHOICES}
+    if creating or 'map_type' in payload:
+        mtype = (payload.get('map_type') or 'survey').strip()
+        ov.map_type = mtype if mtype in valid_types else 'survey'
+
+    if creating or 'timeline_id' in payload:
+        tid = payload.get('timeline_id')
+        ov.timeline = Timeline.objects.filter(pk=int(tid)).first() if tid and str(tid).isdigit() else None
+
+    if creating or 'source_id' in payload:
+        sid = payload.get('source_id')
+        ov.source = Source.objects.filter(pk=int(sid)).first() if sid and str(sid).isdigit() else None
+
+    if creating or 'map_date' in payload:
+        try:
+            parsed_date, inferred_gran = _parse_flexible_map_date(payload.get('map_date', ''))
+        except ValueError as exc:
+            return JsonResponse({'error': str(exc)}, status=400)
+        ov.map_date = parsed_date
+        explicit_gran = payload.get('map_date_granularity')
+        if parsed_date and explicit_gran in {'day', 'month', 'year'}:
+            ov.map_date_granularity = explicit_gran
+        else:
+            ov.map_date_granularity = inferred_gran
+
+    if creating or 'default_opacity' in payload:
+        try:
+            raw_op = float(payload.get('default_opacity', 0.75))
+            if not math.isfinite(raw_op):
+                raw_op = 0.75
+        except (TypeError, ValueError):
+            raw_op = 0.75
+        ov.default_opacity = max(0.05, min(1.0, raw_op))
+
+    if creating or 'z_order' in payload:
+        try:
+            ov.z_order = int(payload.get('z_order') or 0)
+        except (TypeError, ValueError):
+            ov.z_order = 0
+
+    if creating or 'is_private' in payload:
+        ov.is_private = bool(payload.get('is_private'))
+
+    if 'corners' in payload and payload.get('corners'):
+        try:
+            ov.corners = _validate_overlay_corners(payload['corners'])
+        except ValueError as exc:
+            return JsonResponse({'error': str(exc)}, status=400)
+
+    ov.save()
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({'status': 'ok', 'overlay': _serialize_map_overlay(ov, request.user)})
+
+
+def delete_map_overlay_json(request, overlay_id):
+    """Staff-only delete endpoint for MapOverlay records."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    ov = get_object_or_404(MapOverlay, pk=overlay_id)
+    if not _can_edit_entity(request.user, ov):
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+    ov.delete()
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({'status': 'ok'})
 
 
 def person_detail_json(request, person_id):

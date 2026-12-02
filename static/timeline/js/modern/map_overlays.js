@@ -1,0 +1,1742 @@
+(function () {
+  'use strict';
+
+  window.TW = window.TW || {};
+
+  const REF_ZOOM = 18;
+  let TWRotatedImageOverlay = null;
+
+  function _getOverlayClass() {
+    if (TWRotatedImageOverlay || typeof L === 'undefined') return TWRotatedImageOverlay;
+
+    TWRotatedImageOverlay = L.Layer.extend({
+      initialize: function (url, tl, tr, bl, options) {
+        this._url = url;
+        this._tl = L.latLng(tl);
+        this._tr = L.latLng(tr);
+        this._bl = L.latLng(bl);
+        this._opacity = options && typeof options.opacity === 'number' ? options.opacity : 0.75;
+        this._zIndex = options && typeof options.zIndex === 'number' ? options.zIndex : 0;
+        this._natW = 0;
+        this._natH = 0;
+        this._img = null;
+      },
+
+      onAdd: function (map) {
+        this._map = map;
+        let pane = map.getPane('twMapOverlays');
+        if (!pane) {
+          pane = map.createPane('twMapOverlays');
+          pane.style.zIndex = '350';
+          pane.style.pointerEvents = 'none';
+        }
+
+        if (!this._img) {
+          const img = document.createElement('img');
+          img.alt = '';
+          img.decoding = 'async';
+          if (map.options && map.options.zoomAnimation) {
+            img.classList.add('leaflet-zoom-animated');
+          }
+          img.style.cssText =
+            'position:absolute;left:0;top:0;transform-origin:0 0;' +
+            'pointer-events:none;user-select:none;max-width:none;max-height:none;' +
+            `opacity:${this._opacity};z-index:${this._zIndex};`;
+          img.onload = () => {
+            this._natW = img.naturalWidth || 1000;
+            this._natH = img.naturalHeight || 1000;
+            img.style.width = `${this._natW}px`;
+            img.style.height = `${this._natH}px`;
+            this._reset();
+            this.fire('load');
+          };
+          img.src = this._url;
+          this._img = img;
+        }
+
+        pane.appendChild(this._img);
+        if (this._natW && this._natH) {
+          this._reset();
+        }
+      },
+
+      onRemove: function () {
+        if (this._img && this._img.parentNode) {
+          this._img.parentNode.removeChild(this._img);
+        }
+      },
+
+      getEvents: function () {
+        return {
+          viewreset: this._reset,
+          zoom: this._reset,
+          zoomend: this._reset,
+          zoomanim: this._animateZoom,
+        };
+      },
+
+      _applyMatrix: function (pTL, pTR, pBL) {
+        if (!this._img || !this._natW || !this._natH) return;
+        const W = this._natW;
+        const H = this._natH;
+        const a = (pTR.x - pTL.x) / W;
+        const b = (pTR.y - pTL.y) / W;
+        const c = (pBL.x - pTL.x) / H;
+        const d = (pBL.y - pTL.y) / H;
+        const e = pTL.x;
+        const f = pTL.y;
+        this._img.style.transform =
+          `matrix(${a.toFixed(6)},${b.toFixed(6)},${c.toFixed(6)},${d.toFixed(6)},${e.toFixed(3)},${f.toFixed(3)})`;
+      },
+
+      _reset: function () {
+        if (!this._map || !this._img || !this._natW) return;
+        const pTL = this._map.latLngToLayerPoint(this._tl);
+        const pTR = this._map.latLngToLayerPoint(this._tr);
+        const pBL = this._map.latLngToLayerPoint(this._bl);
+        this._applyMatrix(pTL, pTR, pBL);
+      },
+
+      _animateZoom: function (ev) {
+        if (!this._map || !this._img || !this._natW || typeof this._map._latLngToNewLayerPoint !== 'function') return;
+        const pTL = this._map._latLngToNewLayerPoint(this._tl, ev.zoom, ev.center);
+        const pTR = this._map._latLngToNewLayerPoint(this._tr, ev.zoom, ev.center);
+        const pBL = this._map._latLngToNewLayerPoint(this._bl, ev.zoom, ev.center);
+        this._applyMatrix(pTL, pTR, pBL);
+      },
+
+      setCorners: function (tl, tr, bl) {
+        this._tl = L.latLng(tl);
+        this._tr = L.latLng(tr);
+        this._bl = L.latLng(bl);
+        this._reset();
+        return this;
+      },
+
+      getCorners: function () {
+        return {
+          tl: [this._tl.lat, this._tl.lng],
+          tr: [this._tr.lat, this._tr.lng],
+          bl: [this._bl.lat, this._bl.lng],
+        };
+      },
+
+      setOpacity: function (val) {
+        this._opacity = val;
+        if (this._img) this._img.style.opacity = String(val);
+        return this;
+      },
+
+      setZIndex: function (z) {
+        this._zIndex = z;
+        if (this._img) this._img.style.zIndex = String(z);
+        return this;
+      },
+
+      setUrl: function (newUrl) {
+        if (!newUrl || newUrl === this._url) return this;
+        this._url = newUrl;
+        this._natW = 0;
+        this._natH = 0;
+        if (this._img) {
+          this._img.style.width = '';
+          this._img.style.height = '';
+          this._img.src = newUrl;
+        }
+        return this;
+      },
+
+      getNaturalSize: function () {
+        return { w: this._natW || 1000, h: this._natH || 1000 };
+      },
+
+      getBounds: function () {
+        const br = [
+          this._tr.lat + this._bl.lat - this._tl.lat,
+          this._tr.lng + this._bl.lng - this._tl.lng,
+        ];
+        return L.latLngBounds([this._tl, this._tr, this._bl, br]);
+      },
+    });
+
+    return TWRotatedImageOverlay;
+  }
+
+  // -------------------------------------------------------------------------
+  // State & Storage
+  // -------------------------------------------------------------------------
+  let overlays = [];
+  const activeIds = new Set();
+  const opacities = {}; // overlayId -> 0.05..1.0
+  const zOrders = {};   // overlayId -> int
+  let maxZ = 10;
+
+  const registeredMaps = {}; // elementId -> L.Map
+  const mapLayers = {
+    'm-map-canvas': new Map(),
+    'm-split-map-canvas': new Map(),
+  };
+
+  let panelWired = false;
+  let modalWired = false;
+  let calWired = false;
+
+  let editingOverlayId = null;
+  let cropperInstance = null;
+  let cropObjectUrl = null;
+  let cropBaseRot90 = 0;
+  let cropStraightenDeg = 0;
+  let currentFileMime = '';
+
+  let calState = null;
+
+  // -------------------------------------------------------------------------
+  // Projected Geometry Helpers (Web Mercator pixel space at REF_ZOOM)
+  // -------------------------------------------------------------------------
+  function _cornersValid(c) {
+    return Boolean(
+      c &&
+      Array.isArray(c.tl) && c.tl.length === 2 &&
+      Array.isArray(c.tr) && c.tr.length === 2 &&
+      Array.isArray(c.bl) && c.bl.length === 2
+    );
+  }
+
+  function _cloneCorners(c) {
+    return {
+      tl: [Number(c.tl[0]), Number(c.tl[1])],
+      tr: [Number(c.tr[0]), Number(c.tr[1])],
+      bl: [Number(c.bl[0]), Number(c.bl[1])],
+    };
+  }
+
+  function computeDefaultViewportCorners(map, imgW, imgH) {
+    if (!map) {
+      return {
+        tl: [31.7145, -110.070],
+        tr: [31.7145, -110.065],
+        bl: [31.7105, -110.070],
+      };
+    }
+    const size = map.getSize();
+    const zoom = map.getZoom();
+    const scaleFactor = Math.pow(2, REF_ZOOM - zoom);
+    const vpW = (size.x || 900) * scaleFactor;
+    const vpH = (size.y || 550) * scaleFactor;
+    const ratio = (imgW > 0 && imgH > 0) ? (imgW / imgH) : 1.3333;
+
+    const maxH = vpH * 0.60;
+    const maxW = vpW * 0.60;
+    let boxW = maxW;
+    let boxH = boxW / ratio;
+    if (boxH > maxH) {
+      boxH = maxH;
+      boxW = boxH * ratio;
+    }
+
+    const cPt = map.project(map.getCenter(), REF_ZOOM);
+    const toLL = (p) => {
+      const g = map.unproject(p, REF_ZOOM);
+      return [g.lat, g.lng];
+    };
+    return {
+      tl: toLL(L.point(cPt.x - boxW / 2, cPt.y - boxH / 2)),
+      tr: toLL(L.point(cPt.x + boxW / 2, cPt.y - boxH / 2)),
+      bl: toLL(L.point(cPt.x - boxW / 2, cPt.y + boxH / 2)),
+    };
+  }
+
+  function _projectCorners(map, corners) {
+    return {
+      tl: map.project(corners.tl, REF_ZOOM),
+      tr: map.project(corners.tr, REF_ZOOM),
+      bl: map.project(corners.bl, REF_ZOOM),
+    };
+  }
+
+  function _unprojectCorners(map, proj) {
+    const ll = (p) => {
+      const g = map.unproject(p, REF_ZOOM);
+      return [g.lat, g.lng];
+    };
+    return {
+      tl: ll(proj.tl),
+      tr: ll(proj.tr),
+      bl: ll(proj.bl),
+    };
+  }
+
+  function _centerProjected(proj) {
+    return L.point(
+      (proj.tr.x + proj.bl.x) / 2,
+      (proj.tr.y + proj.bl.y) / 2
+    );
+  }
+
+  function _brProjected(proj) {
+    return L.point(
+      proj.tr.x + proj.bl.x - proj.tl.x,
+      proj.tr.y + proj.bl.y - proj.tl.y
+    );
+  }
+
+  function _rotatePt(pt, center, rad) {
+    const dx = pt.x - center.x;
+    const dy = pt.y - center.y;
+    const c = Math.cos(rad);
+    const s = Math.sin(rad);
+    return L.point(center.x + dx * c - dy * s, center.y + dx * s + dy * c);
+  }
+
+  function _scalePt(pt, center, factor) {
+    return L.point(
+      center.x + (pt.x - center.x) * factor,
+      center.y + (pt.y - center.y) * factor
+    );
+  }
+
+  function _getAngleDeg(map, corners) {
+    if (!map || !_cornersValid(corners)) return 0;
+    const pTL = map.project(corners.tl, REF_ZOOM);
+    const pTR = map.project(corners.tr, REF_ZOOM);
+    let deg = Math.atan2(pTR.y - pTL.y, pTR.x - pTL.x) * (180 / Math.PI);
+    while (deg > 180) deg -= 360;
+    while (deg < -180) deg += 360;
+    return deg;
+  }
+
+  function _invertAffineUV(pTL, pTR, pBL, pt) {
+    const vx = pTR.x - pTL.x;
+    const vy = pTR.y - pTL.y;
+    const wx = pBL.x - pTL.x;
+    const wy = pBL.y - pTL.y;
+    const rx = pt.x - pTL.x;
+    const ry = pt.y - pTL.y;
+    const det = vx * wy - vy * wx;
+    if (Math.abs(det) < 1e-9) return null;
+    return {
+      u: (rx * wy - ry * wx) / det,
+      v: (vx * ry - vy * rx) / det,
+    };
+  }
+
+  function _overlayLatLngBounds(corners) {
+    if (!_cornersValid(corners) || typeof L === 'undefined') return null;
+    const br = [
+      corners.tr[0] + corners.bl[0] - corners.tl[0],
+      corners.tr[1] + corners.bl[1] - corners.tl[1],
+    ];
+    return L.latLngBounds([corners.tl, corners.tr, corners.bl, br]);
+  }
+
+  // -------------------------------------------------------------------------
+  // Map Layer Syncing (Lazy Image Loading — only instantiated when active)
+  // -------------------------------------------------------------------------
+  function _getEffectiveCorners(ov) {
+    if (calState && Number(calState.overlayId) === Number(ov.id)) {
+      return calState.draftCorners;
+    }
+    if (_cornersValid(ov.corners)) return ov.corners;
+    const mainMap = registeredMaps['m-map-canvas'];
+    return computeDefaultViewportCorners(mainMap, 1200, 900);
+  }
+
+  function _syncMapLayers(elementId) {
+    const map = registeredMaps[elementId];
+    const layerMap = mapLayers[elementId];
+    const Cls = _getOverlayClass();
+    if (!map || !layerMap || !Cls) return;
+
+    const byId = new Map(overlays.map(o => [Number(o.id), o]));
+
+    // Remove deactivated or deleted layers
+    Array.from(layerMap.entries()).forEach(([id, layer]) => {
+      if (!activeIds.has(id) || !byId.has(id)) {
+        map.removeLayer(layer);
+        layerMap.delete(id);
+      }
+    });
+
+    // Add or update active layers
+    activeIds.forEach(id => {
+      const ov = byId.get(id);
+      if (!ov || !ov.image_url) return;
+      const corners = _getEffectiveCorners(ov);
+      const op = opacities[id] ?? ov.default_opacity ?? 0.75;
+      const z = zOrders[id] ?? ov.z_order ?? 0;
+
+      let layer = layerMap.get(id);
+      if (!layer) {
+        layer = new Cls(ov.image_url, corners.tl, corners.tr, corners.bl, {
+          opacity: op,
+          zIndex: z,
+        });
+        layer.addTo(map);
+        layerMap.set(id, layer);
+      } else {
+        layer.setUrl(ov.image_url);
+        layer.setCorners(corners.tl, corners.tr, corners.bl);
+        layer.setOpacity(op);
+        layer.setZIndex(z);
+      }
+    });
+  }
+
+  function syncAllMaps() {
+    _syncMapLayers('m-map-canvas');
+    _syncMapLayers('m-split-map-canvas');
+  }
+
+  function onMapRendered(elementId, leafletMap) {
+    if (elementId !== 'm-map-canvas' && elementId !== 'm-split-map-canvas') return;
+    registeredMaps[elementId] = leafletMap;
+    _syncMapLayers(elementId);
+    _wirePanelUI();
+    _renderPanel();
+    _renderCompareStrip();
+  }
+
+  // -------------------------------------------------------------------------
+  // Data Fetching
+  // -------------------------------------------------------------------------
+  async function loadForActiveTimelines() {
+    const url = window.TIMEWRIT_CONFIG?.urls?.mapOverlays;
+    if (!url) return;
+    const tlIds = window.TW.api.getSelectedTimelines();
+    const params = new URLSearchParams();
+    tlIds.forEach(id => params.append('timeline', id));
+
+    try {
+      const resp = await fetch(`${url}?${params.toString()}`);
+      if (!resp.ok) return;
+      const data = await resp.json();
+      overlays = data.overlays || [];
+
+      const validIds = new Set(overlays.map(o => Number(o.id)));
+      Array.from(activeIds).forEach(id => {
+        if (!validIds.has(id)) activeIds.delete(id);
+      });
+      if (calState && !validIds.has(Number(calState.overlayId))) {
+        _teardownCalibration();
+      }
+
+      overlays.forEach(o => {
+        const oid = Number(o.id);
+        if (!(oid in opacities)) opacities[oid] = o.default_opacity ?? 0.75;
+        if (!(oid in zOrders)) {
+          zOrders[oid] = o.z_order ?? 0;
+          if (zOrders[oid] > maxZ) maxZ = zOrders[oid];
+        }
+      });
+
+      _wirePanelUI();
+      _renderPanel();
+      _renderCompareStrip();
+      syncAllMaps();
+    } catch (err) {
+      console.error('Failed to load map overlays:', err);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Floating Historical Maps Panel & Quick-Compare Strip
+  // -------------------------------------------------------------------------
+  function _zoomToOverlay(id) {
+    const ov = overlays.find(o => Number(o.id) === Number(id));
+    if (!ov) return;
+    const oid = Number(ov.id);
+    if (!activeIds.has(oid)) {
+      activeIds.add(oid);
+      _renderPanel();
+      _renderCompareStrip();
+      syncAllMaps();
+    }
+    const map = registeredMaps['m-map-canvas'];
+    if (map && _cornersValid(ov.corners)) {
+      const bounds = _overlayLatLngBounds(ov.corners);
+      if (bounds) map.fitBounds(bounds, { padding: [36, 36], maxZoom: 19 });
+    }
+  }
+
+  function _bringToFront(id) {
+    const oid = Number(id);
+    zOrders[oid] = ++maxZ;
+    syncAllMaps();
+    window.TW.editor?.showToast('Moved map overlay to front of stack.');
+  }
+
+  function _renderCompareStrip() {
+    const strip = document.getElementById('m-overlays-strip');
+    if (!strip) return;
+    if (overlays.length < 2 || calState) {
+      strip.classList.add('hidden');
+      strip.innerHTML = '';
+      return;
+    }
+
+    const { escapeHtml } = window.TW.utils;
+    const allOff = activeIds.size === 0;
+    const pills = [
+      `<button type="button" class="tw-strip-btn ${allOff ? 'active' : ''}" data-strip-id="none">Base Only</button>`,
+      ...overlays.map(ov => {
+        const oid = Number(ov.id);
+        const label = ov.map_date_label
+          ? `${ov.map_date_label} · ${ov.title}`
+          : ov.title;
+        const shortLabel = label.length > 28 ? `${label.slice(0, 26)}…` : label;
+        const isSoloActive = activeIds.has(oid) && activeIds.size === 1;
+        return `<button type="button" class="tw-strip-btn ${isSoloActive ? 'active' : ''}" data-strip-id="${oid}" title="${escapeHtml(label)}">${escapeHtml(shortLabel)}</button>`;
+      }),
+    ];
+
+    strip.innerHTML = pills.join('');
+    strip.classList.remove('hidden');
+  }
+
+  function _renderPanel() {
+    const wrap = document.getElementById('m-overlays-wrap');
+    const countEl = document.getElementById('m-overlays-count');
+    const listEl = document.getElementById('m-overlays-list');
+    if (!wrap || !listEl) return;
+
+    const isStaff = Boolean(window.TIMEWRIT_CONFIG?.isStaff);
+    if (!overlays.length && !isStaff) {
+      wrap.classList.add('hidden');
+      return;
+    }
+    wrap.classList.remove('hidden');
+
+    if (countEl) {
+      countEl.textContent = activeIds.size
+        ? `${activeIds.size}/${overlays.length}`
+        : String(overlays.length);
+    }
+
+    if (!overlays.length) {
+      listEl.innerHTML = `<div style="padding:14px;font-size:12px;color:var(--text-muted);line-height:1.45;">
+        No historical map overlays for the selected timeline yet.${isStaff ? ' Click <strong>Add Map</strong> to upload &amp; crop a Sanborn sheet or sketch.' : ''}
+      </div>`;
+      return;
+    }
+
+    const { escapeHtml } = window.TW.utils;
+    listEl.innerHTML = overlays.map(ov => {
+      const oid = Number(ov.id);
+      const checked = activeIds.has(oid);
+      const opPct = Math.round((opacities[oid] ?? ov.default_opacity ?? 0.75) * 100);
+      const yearBadge = ov.map_date_label
+        ? `<span class="tw-ov-year">${escapeHtml(ov.map_date_label)}</span>`
+        : '';
+      const sketchBadge = ov.map_type === 'sketch'
+        ? `<span class="tw-ov-sketch">Sketch</span>`
+        : '';
+      const privIcon = ov.is_private
+        ? `<i class="fa-solid fa-lock" title="Private overlay" style="font-size:10px;color:var(--rose);"></i>`
+        : '';
+      const srcLink = ov.source_id
+        ? `<a href="/sources/${ov.source_id}/" target="_blank" rel="noopener" class="tw-ov-src-link" title="${escapeHtml(ov.source_title)}"><i class="fa-solid fa-book-open"></i> ${escapeHtml(ov.source_title)}</a>`
+        : '';
+
+      return `
+        <div class="tw-ov-item ${checked ? 'active' : ''}" data-ov-id="${oid}">
+          <div class="tw-ov-row">
+            <label class="tw-ov-check">
+              <input type="checkbox" class="m-ov-toggle-cb" data-ov-toggle="${oid}" ${checked ? 'checked' : ''}>
+              <span class="tw-ov-title-wrap">
+                ${yearBadge}
+                <span class="tw-ov-title">${escapeHtml(ov.title)}</span>
+                ${sketchBadge}
+                ${privIcon}
+              </span>
+            </label>
+            <div class="tw-ov-actions">
+              <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon m-ov-act" data-ov-focus="${oid}" title="Focus / Zoom to Map"><i class="fa-solid fa-crosshairs"></i></button>
+              <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon m-ov-act" data-ov-front="${oid}" title="Bring to Front"><i class="fa-solid fa-arrow-up-from-bracket"></i></button>
+              ${ov.can_edit ? `
+                <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon m-ov-act" data-ov-calibrate="${oid}" title="Calibrate Alignment on Map"><i class="fa-solid fa-compass-drafting"></i></button>
+                <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon m-ov-act" data-ov-edit="${oid}" title="Edit Details / Replace Image"><i class="fa-solid fa-pen"></i></button>
+              ` : ''}
+            </div>
+          </div>
+          ${checked ? `
+            <div class="tw-ov-details">
+              <div class="tw-ov-slider-row">
+                <i class="fa-solid fa-droplet" style="font-size:10px;color:var(--text-muted);"></i>
+                <input type="range" class="m-ov-opacity-slider" data-ov-opacity="${oid}" min="5" max="100" value="${opPct}" style="flex:1;accent-color:var(--accent);">
+                <span class="tw-cal-mono" style="min-width:34px;text-align:right;">${opPct}%</span>
+              </div>
+              ${srcLink}
+            </div>
+          ` : ''}
+        </div>`;
+    }).join('');
+  }
+
+  function _wirePanelUI() {
+    if (panelWired) return;
+    panelWired = true;
+
+    const toggleBtn = document.getElementById('m-overlays-toggle');
+    const panel = document.getElementById('m-overlays-panel');
+    const addBtn = document.getElementById('m-overlays-add-btn');
+    const listEl = document.getElementById('m-overlays-list');
+    const stripEl = document.getElementById('m-overlays-strip');
+
+    toggleBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      panel?.classList.toggle('hidden');
+    });
+
+    addBtn?.addEventListener('click', () => {
+      panel?.classList.add('hidden');
+      openCreateModal();
+    });
+
+    listEl?.addEventListener('change', (e) => {
+      const cb = e.target.closest('.m-ov-toggle-cb');
+      if (cb) {
+        const oid = Number(cb.dataset.ovToggle);
+        if (cb.checked) activeIds.add(oid);
+        else {
+          activeIds.delete(oid);
+          if (calState && Number(calState.overlayId) === oid) {
+            cancelCalibration();
+          }
+        }
+        _renderPanel();
+        _renderCompareStrip();
+        syncAllMaps();
+      }
+    });
+
+    listEl?.addEventListener('input', (e) => {
+      const slider = e.target.closest('.m-ov-opacity-slider');
+      if (!slider) return;
+      const oid = Number(slider.dataset.ovOpacity);
+      const val = Math.max(0.05, Math.min(1, Number(slider.value) / 100));
+      opacities[oid] = val;
+      const readout = slider.nextElementSibling;
+      if (readout) readout.textContent = `${Math.round(val * 100)}%`;
+      ['m-map-canvas', 'm-split-map-canvas'].forEach(eid => {
+        const layer = mapLayers[eid]?.get(oid);
+        if (layer) layer.setOpacity(val);
+      });
+      if (calState && Number(calState.overlayId) === oid) {
+        const calSlider = document.getElementById('m-cal-opacity');
+        const calVal = document.getElementById('m-cal-opacity-val');
+        if (calSlider) calSlider.value = String(Math.round(val * 100));
+        if (calVal) calVal.textContent = `${Math.round(val * 100)}%`;
+      }
+    });
+
+    listEl?.addEventListener('click', (e) => {
+      const focusBtn = e.target.closest('[data-ov-focus]');
+      if (focusBtn) {
+        _zoomToOverlay(Number(focusBtn.dataset.ovFocus));
+        return;
+      }
+      const frontBtn = e.target.closest('[data-ov-front]');
+      if (frontBtn) {
+        _bringToFront(Number(frontBtn.dataset.ovFront));
+        return;
+      }
+      const calBtn = e.target.closest('[data-ov-calibrate]');
+      if (calBtn) {
+        panel?.classList.add('hidden');
+        startCalibration(Number(calBtn.dataset.ovCalibrate));
+        return;
+      }
+      const editBtn = e.target.closest('[data-ov-edit]');
+      if (editBtn) {
+        panel?.classList.add('hidden');
+        openEditModal(Number(editBtn.dataset.ovEdit));
+      }
+    });
+
+    stripEl?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-strip-id]');
+      if (!btn) return;
+      const target = btn.dataset.stripId;
+      activeIds.clear();
+      if (target !== 'none') {
+        const oid = Number(target);
+        activeIds.add(oid);
+        const ov = overlays.find(o => Number(o.id) === oid);
+        const map = registeredMaps['m-map-canvas'];
+        if (map && ov && _cornersValid(ov.corners)) {
+          const ovBounds = _overlayLatLngBounds(ov.corners);
+          if (ovBounds && !map.getBounds().intersects(ovBounds)) {
+            map.fitBounds(ovBounds, { padding: [36, 36], maxZoom: 19 });
+          }
+        }
+      }
+      _renderPanel();
+      _renderCompareStrip();
+      syncAllMaps();
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Add / Edit Modal + Client-Side Cropper (Cropper.js)
+  // -------------------------------------------------------------------------
+  function _destroyCropper() {
+    if (cropperInstance) {
+      try { cropperInstance.destroy(); } catch { /* ignore */ }
+      cropperInstance = null;
+    }
+    if (cropObjectUrl) {
+      URL.revokeObjectURL(cropObjectUrl);
+      cropObjectUrl = null;
+    }
+    cropBaseRot90 = 0;
+    cropStraightenDeg = 0;
+    currentFileMime = '';
+  }
+
+  function _resetCropStageUI(existingImageUrl = '') {
+    const emptyEl = document.getElementById('m-ov-crop-empty');
+    const existingEl = document.getElementById('m-ov-existing-preview');
+    const cropBox = document.getElementById('m-ov-crop-box');
+    const cropImg = document.getElementById('m-ov-crop-img');
+    const toolsEl = document.getElementById('m-ov-crop-tools');
+    const dimsEl = document.getElementById('m-ov-crop-dims');
+    const straightInp = document.getElementById('m-ov-straighten');
+    const straightVal = document.getElementById('m-ov-straighten-val');
+
+    _destroyCropper();
+    cropBox?.classList.add('hidden');
+    if (cropImg) {
+      cropImg.classList.add('hidden');
+      cropImg.removeAttribute('src');
+    }
+    toolsEl?.classList.add('hidden');
+    if (dimsEl) dimsEl.textContent = '';
+    if (straightInp) straightInp.value = '0';
+    if (straightVal) straightVal.textContent = '0.0°';
+
+    if (existingImageUrl && existingEl) {
+      existingEl.src = existingImageUrl;
+      existingEl.classList.remove('hidden');
+      emptyEl?.classList.add('hidden');
+    } else {
+      existingEl?.classList.add('hidden');
+      existingEl?.removeAttribute('src');
+      emptyEl?.classList.remove('hidden');
+    }
+  }
+
+  function _loadFileIntoCropper(file) {
+    const emptyEl = document.getElementById('m-ov-crop-empty');
+    const existingEl = document.getElementById('m-ov-existing-preview');
+    const cropBox = document.getElementById('m-ov-crop-box');
+    const cropImg = document.getElementById('m-ov-crop-img');
+    const toolsEl = document.getElementById('m-ov-crop-tools');
+    const dimsEl = document.getElementById('m-ov-crop-dims');
+    const straightInp = document.getElementById('m-ov-straighten');
+    const straightVal = document.getElementById('m-ov-straighten-val');
+    if (!cropImg || !file) return;
+
+    _destroyCropper();
+    currentFileMime = file.type || '';
+    if (straightInp) straightInp.value = '0';
+    if (straightVal) straightVal.textContent = '0.0°';
+
+    emptyEl?.classList.add('hidden');
+    existingEl?.classList.add('hidden');
+    cropBox?.classList.remove('hidden');
+    cropImg.classList.remove('hidden');
+    toolsEl?.classList.remove('hidden');
+
+    cropObjectUrl = URL.createObjectURL(file);
+    cropImg.onload = () => {
+      if (typeof Cropper === 'undefined') {
+        if (dimsEl) dimsEl.textContent = `Original: ${cropImg.naturalWidth} × ${cropImg.naturalHeight} px`;
+        return;
+      }
+      cropperInstance = new Cropper(cropImg, {
+        viewMode: 1,
+        autoCropArea: 0.98,
+        responsive: true,
+        background: false,
+        rotatable: true,
+        scalable: false,
+        zoomable: true,
+        crop: (event) => {
+          if (!dimsEl) return;
+          const cw = Math.max(1, Math.round(event.detail.width || 0));
+          const ch = Math.max(1, Math.round(event.detail.height || 0));
+          const capped = Math.max(cw, ch) > 4096 ? ' (scaled to ≤4096px max)' : '';
+          dimsEl.textContent = `Output: ${cw} × ${ch} px${capped}`;
+        },
+      });
+    };
+    cropImg.src = cropObjectUrl;
+  }
+
+  function closeModal() {
+    const modal = document.getElementById('m-overlay-modal');
+    if (modal) modal.classList.add('hidden');
+    _destroyCropper();
+    editingOverlayId = null;
+  }
+
+  async function _openModal(overlayObj = null) {
+    const modal = document.getElementById('m-overlay-modal');
+    if (!modal) return;
+    _wireModal();
+
+    if (typeof L !== 'undefined' && !registeredMaps['m-map-canvas'] && window.TW.views?.renderMap) {
+      window.TW.views.renderMap();
+    }
+
+    let opts = { timelines: [], sources: [] };
+    try {
+      opts = await window.TW.editor.loadEditorOptions();
+    } catch (err) {
+      window.TW.editor?.showToast(err.message, true);
+      return;
+    }
+
+    editingOverlayId = overlayObj ? Number(overlayObj.id) : null;
+    const isNew = !editingOverlayId;
+
+    const titleHead = document.getElementById('m-ov-modal-title');
+    const fileLabel = document.getElementById('m-ov-file-label');
+    const fileInp = document.getElementById('m-ov-file');
+    const errEl = document.getElementById('m-ov-error');
+    const delBtn = document.getElementById('m-ov-delete');
+    const subBtn = document.getElementById('m-ov-submit');
+
+    if (titleHead) {
+      titleHead.innerHTML = isNew
+        ? '<i class="fa-solid fa-map" style="color:var(--accent);margin-right:8px;"></i>Add Historical Map Overlay'
+        : '<i class="fa-solid fa-pen" style="color:var(--accent);margin-right:8px;"></i>Edit Historical Map Overlay';
+    }
+    if (fileLabel) {
+      fileLabel.textContent = isNew
+        ? 'Map Image File (JPG, PNG, WebP) *'
+        : 'Replace Map Image (Optional — leave empty to keep current)';
+    }
+    if (fileInp) fileInp.value = '';
+    errEl?.classList.add('hidden');
+    delBtn?.classList.toggle('hidden', isNew);
+    if (subBtn) {
+      subBtn.disabled = false;
+      subBtn.innerHTML = isNew
+        ? '<i class="fa-solid fa-crop-simple"></i> Crop &amp; Place on Map'
+        : '<i class="fa-solid fa-check"></i> Save Changes';
+    }
+
+    const activeTls = window.TW.api.getSelectedTimelines();
+    const defaultTl = overlayObj ? overlayObj.timeline_id : (activeTls.length ? Number(activeTls[0]) : null);
+
+    const tlSel = document.getElementById('m-ov-timeline');
+    const srcSel = document.getElementById('m-ov-source');
+    if (tlSel && window.TW.editor?.buildEntityOptionsHtml) {
+      tlSel.innerHTML = window.TW.editor.buildEntityOptionsHtml(
+        opts.timelines, defaultTl, '— No Timeline —', '+ Add New Timeline…'
+      );
+      tlSel.dataset.prevValue = tlSel.value || '';
+      window.TW.editor.wireQuickCreateSelect(tlSel, 'timeline');
+    }
+    if (srcSel && window.TW.editor?.buildEntityOptionsHtml) {
+      srcSel.innerHTML = window.TW.editor.buildEntityOptionsHtml(
+        opts.sources, overlayObj?.source_id || null, '— None (Optional) —', '+ Add New Source…'
+      );
+      srcSel.dataset.prevValue = srcSel.value || '';
+      window.TW.editor.wireQuickCreateSelect(srcSel, 'source');
+    }
+
+    document.getElementById('m-ov-title').value = overlayObj ? (overlayObj.title || '') : '';
+    document.getElementById('m-ov-type').value = overlayObj ? (overlayObj.map_type || 'survey') : 'survey';
+    document.getElementById('m-ov-desc').value = overlayObj ? (overlayObj.description || '') : '';
+    document.getElementById('m-ov-private').checked = Boolean(overlayObj?.is_private);
+
+    const dateInp = document.getElementById('m-ov-date');
+    if (dateInp) {
+      if (overlayObj && overlayObj.map_date) {
+        if (overlayObj.map_date_granularity === 'year') dateInp.value = overlayObj.map_date.slice(0, 4);
+        else if (overlayObj.map_date_granularity === 'month') dateInp.value = overlayObj.map_date.slice(0, 7);
+        else dateInp.value = overlayObj.map_date;
+      } else {
+        dateInp.value = '';
+      }
+    }
+
+    const opPct = Math.round(((overlayObj?.default_opacity ?? 0.75)) * 100);
+    const opInp = document.getElementById('m-ov-opacity');
+    const opVal = document.getElementById('m-ov-opacity-val');
+    if (opInp) opInp.value = String(opPct);
+    if (opVal) opVal.textContent = `${opPct}%`;
+
+    _resetCropStageUI(overlayObj?.image_url || '');
+    modal.classList.remove('hidden');
+    document.getElementById('m-ov-title')?.focus();
+  }
+
+  function openCreateModal() {
+    _openModal(null);
+  }
+
+  function openEditModal(overlayId) {
+    const ov = overlays.find(o => Number(o.id) === Number(overlayId));
+    if (ov) _openModal(ov);
+  }
+
+  function _exportCroppedBlob() {
+    return new Promise((resolve, reject) => {
+      const fileInp = document.getElementById('m-ov-file');
+      const rawFile = fileInp?.files?.[0] || null;
+      if (!rawFile) {
+        resolve(null);
+        return;
+      }
+      if (!cropperInstance) {
+        resolve({ blob: rawFile, width: 1200, height: 900, filename: rawFile.name });
+        return;
+      }
+
+      const canvas = cropperInstance.getCroppedCanvas({
+        maxWidth: 4096,
+        maxHeight: 4096,
+        imageSmoothingEnabled: true,
+        imageSmoothingQuality: 'high',
+      });
+      if (!canvas) {
+        reject(new Error('Could not crop selected image.'));
+        return;
+      }
+
+      const needsAlpha =
+        currentFileMime === 'image/png' ||
+        currentFileMime === 'image/webp' ||
+        Math.abs(cropStraightenDeg) > 0.01;
+      const outMime = needsAlpha ? 'image/png' : 'image/jpeg';
+      const ext = needsAlpha ? 'png' : 'jpg';
+      const baseName = (rawFile.name || 'map_overlay').replace(/\.[^.]+$/, '');
+
+      canvas.toBlob((blob) => {
+        if (!blob) {
+          reject(new Error('Failed to encode cropped map image.'));
+          return;
+        }
+        resolve({
+          blob,
+          width: canvas.width,
+          height: canvas.height,
+          filename: `${baseName}_cropped.${ext}`,
+        });
+      }, outMime, 0.90);
+    });
+  }
+
+  function _wireModal() {
+    if (modalWired) return;
+    modalWired = true;
+
+    const modal = document.getElementById('m-overlay-modal');
+    const form = document.getElementById('m-ov-form');
+    const fileInp = document.getElementById('m-ov-file');
+    const opInp = document.getElementById('m-ov-opacity');
+    const opVal = document.getElementById('m-ov-opacity-val');
+    const straightInp = document.getElementById('m-ov-straighten');
+    const straightVal = document.getElementById('m-ov-straighten-val');
+    const errEl = document.getElementById('m-ov-error');
+    const subBtn = document.getElementById('m-ov-submit');
+    const delBtn = document.getElementById('m-ov-delete');
+
+    document.getElementById('m-ov-close')?.addEventListener('click', closeModal);
+    document.getElementById('m-ov-cancel')?.addEventListener('click', closeModal);
+    modal?.addEventListener('click', (e) => {
+      if (e.target === modal) closeModal();
+    });
+
+    fileInp?.addEventListener('change', () => {
+      const f = fileInp.files?.[0];
+      if (!f) return;
+      _loadFileIntoCropper(f);
+      const titleInp = document.getElementById('m-ov-title');
+      if (titleInp && !titleInp.value.trim()) {
+        titleInp.value = f.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ');
+      }
+    });
+
+    opInp?.addEventListener('input', () => {
+      if (opVal) opVal.textContent = `${opInp.value}%`;
+    });
+
+    const applyCropRotation = () => {
+      if (straightVal) straightVal.textContent = `${cropStraightenDeg.toFixed(1)}°`;
+      cropperInstance?.rotateTo(cropBaseRot90 + cropStraightenDeg);
+    };
+
+    document.getElementById('m-ov-rot-ccw')?.addEventListener('click', () => {
+      cropBaseRot90 -= 90;
+      applyCropRotation();
+    });
+    document.getElementById('m-ov-rot-cw')?.addEventListener('click', () => {
+      cropBaseRot90 += 90;
+      applyCropRotation();
+    });
+    straightInp?.addEventListener('input', () => {
+      cropStraightenDeg = Number(straightInp.value) || 0;
+      applyCropRotation();
+    });
+    document.getElementById('m-ov-straighten-zero')?.addEventListener('click', () => {
+      cropStraightenDeg = 0;
+      if (straightInp) straightInp.value = '0';
+      applyCropRotation();
+    });
+    document.getElementById('m-ov-zoom-in')?.addEventListener('click', () => cropperInstance?.zoom(0.15));
+    document.getElementById('m-ov-zoom-out')?.addEventListener('click', () => cropperInstance?.zoom(-0.15));
+    document.getElementById('m-ov-crop-full')?.addEventListener('click', () => {
+      if (!cropperInstance) return;
+      cropBaseRot90 = 0;
+      cropStraightenDeg = 0;
+      if (straightInp) straightInp.value = '0';
+      if (straightVal) straightVal.textContent = '0.0°';
+      cropperInstance.reset();
+      const canvasData = cropperInstance.getCanvasData();
+      if (canvasData && canvasData.width && canvasData.height) {
+        cropperInstance.setCropBoxData({
+          left: canvasData.left,
+          top: canvasData.top,
+          width: canvasData.width,
+          height: canvasData.height,
+        });
+      }
+    });
+
+    delBtn?.addEventListener('click', async () => {
+      if (!editingOverlayId) return;
+      if (!window.confirm('Delete this historical map overlay permanently?')) return;
+      delBtn.disabled = true;
+      try {
+        const resp = await fetch(`/api/map-overlays/${editingOverlayId}/delete/`, {
+          method: 'POST',
+          headers: { 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || 'Could not delete overlay');
+        const deletedId = editingOverlayId;
+        if (calState && Number(calState.overlayId) === deletedId) _teardownCalibration();
+        activeIds.delete(deletedId);
+        overlays = overlays.filter(o => Number(o.id) !== deletedId);
+        closeModal();
+        _renderPanel();
+        _renderCompareStrip();
+        syncAllMaps();
+        window.TW.editor?.showToast('Historical map overlay deleted.');
+      } catch (err) {
+        if (errEl) {
+          errEl.textContent = err.message;
+          errEl.classList.remove('hidden');
+        }
+      } finally {
+        delBtn.disabled = false;
+      }
+    });
+
+    form?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      errEl?.classList.add('hidden');
+      const saveUrl = window.TIMEWRIT_CONFIG?.urls?.saveMapOverlay;
+      if (!saveUrl) return;
+
+      const isNew = !editingOverlayId;
+      const fileSelected = Boolean(fileInp?.files?.[0]);
+      if (isNew && !fileSelected) {
+        if (errEl) {
+          errEl.textContent = 'Please select a map image file first.';
+          errEl.classList.remove('hidden');
+        }
+        return;
+      }
+
+      if (subBtn) subBtn.disabled = true;
+      try {
+        const cropped = await _exportCroppedBlob();
+        const payload = {
+          title: document.getElementById('m-ov-title').value.trim(),
+          timeline_id: document.getElementById('m-ov-timeline').value
+            ? Number(document.getElementById('m-ov-timeline').value)
+            : null,
+          map_date: document.getElementById('m-ov-date').value.trim(),
+          map_type: document.getElementById('m-ov-type').value,
+          source_id: document.getElementById('m-ov-source').value
+            ? Number(document.getElementById('m-ov-source').value)
+            : null,
+          default_opacity: Number(opInp?.value || 75) / 100,
+          description: document.getElementById('m-ov-desc').value,
+          is_private: Boolean(document.getElementById('m-ov-private').checked),
+        };
+        if (editingOverlayId) payload.id = editingOverlayId;
+
+        const mainMap = registeredMaps['m-map-canvas'];
+        if (isNew) {
+          payload.corners = computeDefaultViewportCorners(
+            mainMap,
+            cropped?.width || 1200,
+            cropped?.height || 900
+          );
+        } else if (cropped && !_cornersValid(overlays.find(o => Number(o.id) === editingOverlayId)?.corners)) {
+          payload.corners = computeDefaultViewportCorners(mainMap, cropped.width, cropped.height);
+        }
+
+        let resp;
+        if (cropped) {
+          const fd = new FormData();
+          fd.append('payload', JSON.stringify(payload));
+          fd.append('image', cropped.blob, cropped.filename);
+          resp = await fetch(saveUrl, {
+            method: 'POST',
+            headers: { 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+            body: fd,
+          });
+        } else {
+          resp = await fetch(saveUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+            body: JSON.stringify(payload),
+          });
+        }
+
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || 'Could not save map overlay');
+        const saved = data.overlay;
+        const oid = Number(saved.id);
+
+        const idx = overlays.findIndex(o => Number(o.id) === oid);
+        if (idx >= 0) overlays[idx] = saved;
+        else overlays.push(saved);
+
+        opacities[oid] = saved.default_opacity ?? 0.75;
+        closeModal();
+        _renderPanel();
+        _renderCompareStrip();
+
+        if (isNew) {
+          activeIds.add(oid);
+          _renderPanel();
+          _renderCompareStrip();
+          syncAllMaps();
+          startCalibration(oid);
+          window.TW.editor?.showToast('Map uploaded! Drag handles or use Snap 2 Landmarks to align.');
+        } else {
+          syncAllMaps();
+          window.TW.editor?.showToast('Historical map overlay updated!');
+        }
+      } catch (err) {
+        if (errEl) {
+          errEl.textContent = err.message;
+          errEl.classList.remove('hidden');
+        }
+      } finally {
+        if (subBtn) subBtn.disabled = false;
+      }
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Live On-Map Calibration Mode (Move / Scale / Rotate + 2-Pin Snap + 3-Corner)
+  // -------------------------------------------------------------------------
+  function isCalibrating() {
+    return Boolean(calState);
+  }
+
+  function _clearSnapMode() {
+    if (!calState) return;
+    const map = registeredMaps['m-map-canvas'];
+    if (map) {
+      map.off('click', _onSnapClick);
+      map.getContainer().style.cursor = '';
+    }
+    calState.snapStep = 0;
+    calState.snapData = {};
+    calState.snapGroup?.clearLayers();
+
+    const banner = document.getElementById('m-cal-snap-banner');
+    const snapBtn = document.getElementById('m-cal-snap-btn');
+    banner?.classList.add('hidden');
+    if (banner) banner.textContent = '';
+    if (snapBtn) {
+      snapBtn.classList.remove('tw-btn-primary');
+      snapBtn.classList.add('tw-btn-soft');
+      snapBtn.innerHTML = '<i class="fa-solid fa-bullseye"></i> Snap 2 Landmarks';
+    }
+  }
+
+  function _teardownCalibration() {
+    if (!calState) return;
+    _clearSnapMode();
+    const map = registeredMaps['m-map-canvas'];
+    if (map) {
+      if (calState.handleGroup) map.removeLayer(calState.handleGroup);
+      if (calState.snapGroup) map.removeLayer(calState.snapGroup);
+    }
+    calState = null;
+    document.getElementById('m-cal-bar')?.classList.add('hidden');
+    _renderCompareStrip();
+  }
+
+  function _syncCalibrationLayerVisuals() {
+    if (!calState) return;
+    const oid = Number(calState.overlayId);
+    const layer = mapLayers['m-map-canvas']?.get(oid);
+    if (layer) {
+      layer.setCorners(calState.draftCorners.tl, calState.draftCorners.tr, calState.draftCorners.bl);
+    }
+    if (calState.outlinePoly) {
+      const c = calState.draftCorners;
+      const br = [c.tr[0] + c.bl[0] - c.tl[0], c.tr[1] + c.bl[1] - c.tl[1]];
+      calState.outlinePoly.setLatLngs([c.tl, c.tr, br, c.bl]);
+    }
+  }
+
+  function _syncCalDockReadouts() {
+    if (!calState) return;
+    const map = registeredMaps['m-map-canvas'];
+    const deg = _getAngleDeg(map, calState.draftCorners);
+    const rotSlider = document.getElementById('m-cal-rotate');
+    const rotVal = document.getElementById('m-cal-rotate-val');
+    if (rotSlider) rotSlider.value = String(Math.round(deg * 2) / 2);
+    if (rotVal) rotVal.textContent = `${deg.toFixed(1)}°`;
+
+    const opPct = Math.round((opacities[Number(calState.overlayId)] ?? 0.75) * 100);
+    const opSlider = document.getElementById('m-cal-opacity');
+    const opVal = document.getElementById('m-cal-opacity-val');
+    if (opSlider) opSlider.value = String(opPct);
+    if (opVal) opVal.textContent = `${opPct}%`;
+
+    const freeBtn = document.getElementById('m-cal-free-btn');
+    if (freeBtn) {
+      freeBtn.classList.toggle('tw-btn-primary', Boolean(calState.freeStretch));
+    }
+  }
+
+  function _makeHandleIcon(html, title) {
+    return L.divIcon({
+      className: 'tw-cal-handle-wrap',
+      iconSize: [28, 28],
+      iconAnchor: [14, 14],
+      html: `<div class="tw-cal-handle" title="${title}">${html}</div>`,
+    });
+  }
+
+  function _redrawCalHandles() {
+    if (!calState) return;
+    const map = registeredMaps['m-map-canvas'];
+    if (!map || !calState.handleGroup) return;
+
+    calState.handleGroup.clearLayers();
+    const c = calState.draftCorners;
+    const br = [c.tr[0] + c.bl[0] - c.tl[0], c.tr[1] + c.bl[1] - c.tl[1]];
+    calState.outlinePoly = L.polygon([c.tl, c.tr, br, c.bl], {
+      color: '#2563eb',
+      weight: 2,
+      dashArray: '6, 5',
+      fill: false,
+      interactive: false,
+    }).addTo(calState.handleGroup);
+
+    if (calState.snapStep > 0) return;
+
+    if (calState.freeStretch) {
+      [['tl', 'TL'], ['tr', 'TR'], ['bl', 'BL']].forEach(([key, label]) => {
+        const m = L.marker(c[key], {
+          draggable: true,
+          icon: _makeHandleIcon(`<span style="font-size:10px;font-weight:800;">${label}</span>`, `Drag ${label} corner`),
+        }).addTo(calState.handleGroup);
+
+        m.on('drag', (ev) => {
+          const ll = ev.target.getLatLng();
+          calState.draftCorners[key] = [ll.lat, ll.lng];
+          _syncCalibrationLayerVisuals();
+          _syncCalDockReadouts();
+        });
+        m.on('dragend', () => _redrawCalHandles());
+      });
+      return;
+    }
+
+    // Standard locked-aspect handles: Center Move, BR Scale, Top Rotate
+    const proj = _projectCorners(map, c);
+    const centerPt = _centerProjected(proj);
+    const centerLL = map.unproject(centerPt, REF_ZOOM);
+    const brPt = _brProjected(proj);
+    const brLL = map.unproject(brPt, REF_ZOOM);
+
+    // Outward top midpoint handle for rotation
+    const topMid = L.point((proj.tl.x + proj.tr.x) / 2, (proj.tl.y + proj.tr.y) / 2);
+    const leftEdgeVec = L.point(proj.tl.x - proj.bl.x, proj.tl.y - proj.bl.y);
+    const leftLen = Math.hypot(leftEdgeVec.x, leftEdgeVec.y) || 1;
+    const scaleOffset = Math.max(16, leftLen * 0.14);
+    const rotPt = L.point(
+      topMid.x + (leftEdgeVec.x / leftLen) * scaleOffset,
+      topMid.y + (leftEdgeVec.y / leftLen) * scaleOffset
+    );
+    const rotLL = map.unproject(rotPt, REF_ZOOM);
+
+    const moveMarker = L.marker(centerLL, {
+      draggable: true,
+      icon: _makeHandleIcon('<i class="fa-solid fa-arrows-up-down-left-right"></i>', 'Drag to move overlay'),
+    }).addTo(calState.handleGroup);
+
+    const scaleMarker = L.marker(brLL, {
+      draggable: true,
+      icon: _makeHandleIcon('<i class="fa-solid fa-up-right-and-down-left-from-center"></i>', 'Drag to scale uniformly'),
+    }).addTo(calState.handleGroup);
+
+    const rotMarker = L.marker(rotLL, {
+      draggable: true,
+      icon: _makeHandleIcon('<i class="fa-solid fa-rotate-right"></i>', 'Drag to rotate overlay'),
+    }).addTo(calState.handleGroup);
+
+    let dragSnap = null;
+
+    moveMarker.on('dragstart', () => {
+      const p = _projectCorners(map, calState.draftCorners);
+      dragSnap = { startCenter: _centerProjected(p), corners: p };
+    });
+    moveMarker.on('drag', (ev) => {
+      if (!dragSnap) return;
+      const curPt = map.project(ev.target.getLatLng(), REF_ZOOM);
+      const delta = curPt.subtract(dragSnap.startCenter);
+      calState.draftCorners = _unprojectCorners(map, {
+        tl: dragSnap.corners.tl.add(delta),
+        tr: dragSnap.corners.tr.add(delta),
+        bl: dragSnap.corners.bl.add(delta),
+      });
+      _syncCalibrationLayerVisuals();
+      const np = _projectCorners(map, calState.draftCorners);
+      scaleMarker.setLatLng(map.unproject(_brProjected(np), REF_ZOOM));
+      const tm = L.point((np.tl.x + np.tr.x) / 2, (np.tl.y + np.tr.y) / 2);
+      const le = L.point(np.tl.x - np.bl.x, np.tl.y - np.bl.y);
+      const llLen = Math.hypot(le.x, le.y) || 1;
+      const off = Math.max(16, llLen * 0.14);
+      rotMarker.setLatLng(map.unproject(L.point(tm.x + (le.x / llLen) * off, tm.y + (le.y / llLen) * off), REF_ZOOM));
+    });
+    moveMarker.on('dragend', () => { dragSnap = null; _redrawCalHandles(); });
+
+    scaleMarker.on('dragstart', () => {
+      const p = _projectCorners(map, calState.draftCorners);
+      const ctr = _centerProjected(p);
+      const brP = _brProjected(p);
+      dragSnap = { center: ctr, startDist: Math.max(1, ctr.distanceTo(brP)), corners: p };
+    });
+    scaleMarker.on('drag', (ev) => {
+      if (!dragSnap) return;
+      const curPt = map.project(ev.target.getLatLng(), REF_ZOOM);
+      const k = Math.max(0.1, Math.min(10, dragSnap.center.distanceTo(curPt) / dragSnap.startDist));
+      calState.draftCorners = _unprojectCorners(map, {
+        tl: _scalePt(dragSnap.corners.tl, dragSnap.center, k),
+        tr: _scalePt(dragSnap.corners.tr, dragSnap.center, k),
+        bl: _scalePt(dragSnap.corners.bl, dragSnap.center, k),
+      });
+      _syncCalibrationLayerVisuals();
+      const np = _projectCorners(map, calState.draftCorners);
+      const tm = L.point((np.tl.x + np.tr.x) / 2, (np.tl.y + np.tr.y) / 2);
+      const le = L.point(np.tl.x - np.bl.x, np.tl.y - np.bl.y);
+      const llLen = Math.hypot(le.x, le.y) || 1;
+      const off = Math.max(16, llLen * 0.14);
+      rotMarker.setLatLng(map.unproject(L.point(tm.x + (le.x / llLen) * off, tm.y + (le.y / llLen) * off), REF_ZOOM));
+    });
+    scaleMarker.on('dragend', () => { dragSnap = null; _redrawCalHandles(); });
+
+    rotMarker.on('dragstart', () => {
+      const p = _projectCorners(map, calState.draftCorners);
+      const ctr = _centerProjected(p);
+      const hPt = map.project(rotMarker.getLatLng(), REF_ZOOM);
+      dragSnap = {
+        center: ctr,
+        startAngle: Math.atan2(hPt.y - ctr.y, hPt.x - ctr.x),
+        corners: p,
+      };
+    });
+    rotMarker.on('drag', (ev) => {
+      if (!dragSnap) return;
+      const curPt = map.project(ev.target.getLatLng(), REF_ZOOM);
+      const curAngle = Math.atan2(curPt.y - dragSnap.center.y, curPt.x - dragSnap.center.x);
+      const deltaRad = curAngle - dragSnap.startAngle;
+      calState.draftCorners = _unprojectCorners(map, {
+        tl: _rotatePt(dragSnap.corners.tl, dragSnap.center, deltaRad),
+        tr: _rotatePt(dragSnap.corners.tr, dragSnap.center, deltaRad),
+        bl: _rotatePt(dragSnap.corners.bl, dragSnap.center, deltaRad),
+      });
+      _syncCalibrationLayerVisuals();
+      const np = _projectCorners(map, calState.draftCorners);
+      scaleMarker.setLatLng(map.unproject(_brProjected(np), REF_ZOOM));
+      _syncCalDockReadouts();
+    });
+    rotMarker.on('dragend', () => { dragSnap = null; _redrawCalHandles(); });
+  }
+
+  function _setTempSnapOpacity(opacityVal) {
+    if (!calState) return;
+    const layer = mapLayers['m-map-canvas']?.get(Number(calState.overlayId));
+    if (layer) layer.setOpacity(opacityVal);
+  }
+
+  function _dropSnapMarker(latlng, label, bg) {
+    if (!calState || !calState.snapGroup) return;
+    L.marker(latlng, {
+      interactive: false,
+      icon: L.divIcon({
+        className: 'tw-cal-snap-pin-wrap',
+        iconSize: [24, 24],
+        iconAnchor: [12, 12],
+        html: `<div class="tw-cal-snap-pin" style="background:${bg};">${label}</div>`,
+      }),
+    }).addTo(calState.snapGroup);
+  }
+
+  function _onSnapClick(ev) {
+    if (!calState || calState.snapStep === 0) return;
+    const map = registeredMaps['m-map-canvas'];
+    const layer = mapLayers['m-map-canvas']?.get(Number(calState.overlayId));
+    if (!map || !layer) return;
+
+    const banner = document.getElementById('m-cal-snap-banner');
+    const pt = map.project(ev.latlng, REF_ZOOM);
+
+    if (calState.snapStep === 1) {
+      const p = _projectCorners(map, calState.draftCorners);
+      const uv = _invertAffineUV(p.tl, p.tr, p.bl, pt);
+      if (!uv) {
+        window.TW.editor?.showToast('Overlay geometry collapsed — click Reset Fit first.', true);
+        return;
+      }
+      calState.snapData.u1 = uv.u;
+      calState.snapData.v1 = uv.v;
+      _dropSnapMarker(ev.latlng, '1M', '#2563eb');
+      calState.snapStep = 2;
+      _setTempSnapOpacity(0.22);
+      if (banner) banner.textContent = 'Step 2/4: Now click that SAME Landmark #1 on the real basemap';
+      return;
+    }
+
+    if (calState.snapStep === 2) {
+      calState.snapData.t1 = pt;
+      _dropSnapMarker(ev.latlng, '1R', '#059669');
+      calState.snapStep = 3;
+      _setTempSnapOpacity(0.85);
+      if (banner) banner.textContent = 'Step 3/4: Click Landmark #2 across the historical map';
+      return;
+    }
+
+    if (calState.snapStep === 3) {
+      const p = _projectCorners(map, calState.draftCorners);
+      const uv = _invertAffineUV(p.tl, p.tr, p.bl, pt);
+      if (!uv) return;
+      calState.snapData.u2 = uv.u;
+      calState.snapData.v2 = uv.v;
+      _dropSnapMarker(ev.latlng, '2M', '#2563eb');
+      calState.snapStep = 4;
+      _setTempSnapOpacity(0.22);
+      if (banner) banner.textContent = 'Step 4/4: Now click that SAME Landmark #2 on the real basemap';
+      return;
+    }
+
+    if (calState.snapStep === 4) {
+      const { u1, v1, t1, u2, v2 } = calState.snapData;
+      const t2 = pt;
+      const { w: natW, h: natH } = layer.getNaturalSize();
+      const q1x = u1 * natW;
+      const q1y = v1 * natH;
+      const q2x = u2 * natW;
+      const q2y = v2 * natH;
+
+      const dqx = q2x - q1x;
+      const dqy = q2y - q1y;
+      const denom = dqx * dqx + dqy * dqy;
+      if (denom < 25) {
+        window.TW.editor?.showToast('Landmarks on historical map are too close together — pick two points farther apart.', true);
+        return;
+      }
+
+      const dtx = t2.x - t1.x;
+      const dty = t2.y - t1.y;
+      if (dtx * dtx + dty * dty < 4) {
+        window.TW.editor?.showToast('Target points on basemap are too close — try again.', true);
+        return;
+      }
+
+      const A = (dqx * dtx + dqy * dty) / denom;
+      const B = (dqx * dty - dqy * dtx) / denom;
+      const mapPt = (x, y) => L.point(
+        t1.x + A * (x - q1x) - B * (y - q1y),
+        t1.y + B * (x - q1x) + A * (y - q1y)
+      );
+
+      calState.draftCorners = {
+        tl: (() => { const g = map.unproject(mapPt(0, 0), REF_ZOOM); return [g.lat, g.lng]; })(),
+        tr: (() => { const g = map.unproject(mapPt(natW, 0), REF_ZOOM); return [g.lat, g.lng]; })(),
+        bl: (() => { const g = map.unproject(mapPt(0, natH), REF_ZOOM); return [g.lat, g.lng]; })(),
+      };
+
+      const savedOp = opacities[Number(calState.overlayId)] ?? 0.75;
+      _setTempSnapOpacity(savedOp);
+      _clearSnapMode();
+      _syncCalibrationLayerVisuals();
+      _redrawCalHandles();
+      _syncCalDockReadouts();
+
+      const bounds = _overlayLatLngBounds(calState.draftCorners);
+      if (bounds) map.fitBounds(bounds, { padding: [48, 48], maxZoom: 20 });
+      window.TW.editor?.showToast('Aligned via 2 landmarks! Fine-tune if needed, then click Save Alignment.');
+    }
+  }
+
+  function _startSnapMode() {
+    if (!calState) return;
+    if (calState.snapStep > 0) {
+      const savedOp = opacities[Number(calState.overlayId)] ?? 0.75;
+      _setTempSnapOpacity(savedOp);
+      _clearSnapMode();
+      _redrawCalHandles();
+      return;
+    }
+    const map = registeredMaps['m-map-canvas'];
+    if (!map) return;
+
+    calState.snapStep = 1;
+    calState.snapData = {};
+    if (!calState.snapGroup) calState.snapGroup = L.layerGroup().addTo(map);
+    else calState.snapGroup.clearLayers();
+
+    _redrawCalHandles(); // hide normal drag handles during snap clicking
+    _setTempSnapOpacity(0.85);
+    map.getContainer().style.cursor = 'crosshair';
+    map.on('click', _onSnapClick);
+
+    const banner = document.getElementById('m-cal-snap-banner');
+    const snapBtn = document.getElementById('m-cal-snap-btn');
+    if (banner) {
+      banner.textContent = 'Step 1/4: Click Landmark #1 on the historical map';
+      banner.classList.remove('hidden');
+    }
+    if (snapBtn) {
+      snapBtn.classList.remove('tw-btn-soft');
+      snapBtn.classList.add('tw-btn-primary');
+      snapBtn.innerHTML = '<i class="fa-solid fa-xmark"></i> Exit Snap';
+    }
+  }
+
+  function _rotateCalibrationByDelta(deltaDeg) {
+    if (!calState) return;
+    const map = registeredMaps['m-map-canvas'];
+    if (!map) return;
+    const proj = _projectCorners(map, calState.draftCorners);
+    const ctr = _centerProjected(proj);
+    const rad = deltaDeg * (Math.PI / 180);
+    calState.draftCorners = _unprojectCorners(map, {
+      tl: _rotatePt(proj.tl, ctr, rad),
+      tr: _rotatePt(proj.tr, ctr, rad),
+      bl: _rotatePt(proj.bl, ctr, rad),
+    });
+    _syncCalibrationLayerVisuals();
+    _redrawCalHandles();
+    _syncCalDockReadouts();
+  }
+
+  function _rotateCalibrationToDeg(targetDeg) {
+    if (!calState) return;
+    const map = registeredMaps['m-map-canvas'];
+    if (!map) return;
+    const curDeg = _getAngleDeg(map, calState.draftCorners);
+    _rotateCalibrationByDelta(targetDeg - curDeg);
+  }
+
+  function _scaleCalibrationByFactor(factor) {
+    if (!calState) return;
+    const map = registeredMaps['m-map-canvas'];
+    if (!map) return;
+    const proj = _projectCorners(map, calState.draftCorners);
+    const ctr = _centerProjected(proj);
+    calState.draftCorners = _unprojectCorners(map, {
+      tl: _scalePt(proj.tl, ctr, factor),
+      tr: _scalePt(proj.tr, ctr, factor),
+      bl: _scalePt(proj.bl, ctr, factor),
+    });
+    _syncCalibrationLayerVisuals();
+    _redrawCalHandles();
+  }
+
+  function _wireCalDock() {
+    if (calWired) return;
+    calWired = true;
+
+    document.getElementById('m-cal-cancel')?.addEventListener('click', cancelCalibration);
+    document.getElementById('m-cal-save')?.addEventListener('click', saveCalibration);
+
+    document.getElementById('m-cal-opacity')?.addEventListener('input', (e) => {
+      if (!calState) return;
+      const val = Math.max(0.05, Math.min(1, Number(e.target.value) / 100));
+      const oid = Number(calState.overlayId);
+      opacities[oid] = val;
+      const layer = mapLayers['m-map-canvas']?.get(oid);
+      if (layer) layer.setOpacity(val);
+      const ovVal = document.getElementById('m-cal-opacity-val');
+      if (ovVal) ovVal.textContent = `${Math.round(val * 100)}%`;
+      _renderPanel();
+    });
+
+    document.getElementById('m-cal-rotate')?.addEventListener('input', (e) => {
+      _rotateCalibrationToDeg(Number(e.target.value) || 0);
+    });
+    document.getElementById('m-cal-rot-dec')?.addEventListener('click', () => _rotateCalibrationByDelta(-0.5));
+    document.getElementById('m-cal-rot-inc')?.addEventListener('click', () => _rotateCalibrationByDelta(0.5));
+    document.getElementById('m-cal-scale-down')?.addEventListener('click', () => _scaleCalibrationByFactor(0.98));
+    document.getElementById('m-cal-scale-up')?.addEventListener('click', () => _scaleCalibrationByFactor(1.02));
+    document.getElementById('m-cal-snap-btn')?.addEventListener('click', _startSnapMode);
+
+    document.getElementById('m-cal-free-btn')?.addEventListener('click', () => {
+      if (!calState) return;
+      calState.freeStretch = !calState.freeStretch;
+      if (calState.snapStep > 0) _clearSnapMode();
+      _redrawCalHandles();
+      _syncCalDockReadouts();
+    });
+
+    document.getElementById('m-cal-reset-btn')?.addEventListener('click', () => {
+      if (!calState) return;
+      const map = registeredMaps['m-map-canvas'];
+      const layer = mapLayers['m-map-canvas']?.get(Number(calState.overlayId));
+      if (!map || !layer) return;
+      const { w, h } = layer.getNaturalSize();
+      calState.draftCorners = computeDefaultViewportCorners(map, w, h);
+      if (calState.snapStep > 0) _clearSnapMode();
+      _syncCalibrationLayerVisuals();
+      _redrawCalHandles();
+      _syncCalDockReadouts();
+    });
+  }
+
+  function startCalibration(overlayId) {
+    const ov = overlays.find(o => Number(o.id) === Number(overlayId));
+    if (!ov) return;
+    if (calState) cancelCalibration();
+
+    _wireCalDock();
+    if (window.TW.state.activeView !== 'map' && window.TW.app?.switchView) {
+      window.TW.app.switchView('map');
+    }
+
+    const oid = Number(ov.id);
+    if (!activeIds.has(oid)) activeIds.add(oid);
+
+    const map = registeredMaps['m-map-canvas'];
+    const initialCorners = _cornersValid(ov.corners)
+      ? _cloneCorners(ov.corners)
+      : computeDefaultViewportCorners(map, 1200, 900);
+
+    calState = {
+      overlayId: oid,
+      originalCorners: _cloneCorners(initialCorners),
+      draftCorners: _cloneCorners(initialCorners),
+      originalOpacity: opacities[oid] ?? ov.default_opacity ?? 0.75,
+      freeStretch: false,
+      snapStep: 0,
+      snapData: {},
+      handleGroup: map ? L.layerGroup().addTo(map) : null,
+      snapGroup: map ? L.layerGroup().addTo(map) : null,
+      outlinePoly: null,
+    };
+
+    syncAllMaps();
+    if (map) {
+      if (_cornersValid(ov.corners)) {
+        const b = _overlayLatLngBounds(ov.corners);
+        if (b && !map.getBounds().intersects(b)) {
+          map.fitBounds(b, { padding: [48, 48], maxZoom: 19 });
+        }
+      }
+      _redrawCalHandles();
+    }
+
+    const titleEl = document.getElementById('m-cal-title');
+    if (titleEl) titleEl.textContent = `Calibrating: ${ov.title}`;
+    document.getElementById('m-cal-bar')?.classList.remove('hidden');
+    _syncCalDockReadouts();
+    _renderPanel();
+    _renderCompareStrip();
+  }
+
+  function cancelCalibration() {
+    if (!calState) return;
+    const oid = Number(calState.overlayId);
+    const origCorners = calState.originalCorners;
+    const origOp = calState.originalOpacity;
+    _teardownCalibration();
+    opacities[oid] = origOp;
+    const ov = overlays.find(o => Number(o.id) === oid);
+    if (ov && _cornersValid(origCorners)) {
+      ov.corners = _cloneCorners(origCorners);
+    }
+    _renderPanel();
+    syncAllMaps();
+  }
+
+  async function saveCalibration() {
+    if (!calState) return;
+    const saveUrl = window.TIMEWRIT_CONFIG?.urls?.saveMapOverlay;
+    if (!saveUrl) return;
+    const saveBtn = document.getElementById('m-cal-save');
+    const oid = Number(calState.overlayId);
+    const cornersToSave = _cloneCorners(calState.draftCorners);
+    const opToSave = opacities[oid] ?? 0.75;
+
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      const resp = await fetch(saveUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+        body: JSON.stringify({
+          id: oid,
+          corners: cornersToSave,
+          default_opacity: opToSave,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Could not save alignment');
+
+      const saved = data.overlay;
+      const idx = overlays.findIndex(o => Number(o.id) === oid);
+      if (idx >= 0) overlays[idx] = saved;
+      _teardownCalibration();
+      _renderPanel();
+      _renderCompareStrip();
+      syncAllMaps();
+      window.TW.editor?.showToast('Map alignment saved!');
+    } catch (err) {
+      window.TW.editor?.showToast(err.message, true);
+    } finally {
+      if (saveBtn) saveBtn.disabled = false;
+    }
+  }
+
+  function handleEscape() {
+    if (calState && calState.snapStep > 0) {
+      const savedOp = opacities[Number(calState.overlayId)] ?? 0.75;
+      _setTempSnapOpacity(savedOp);
+      _clearSnapMode();
+      _redrawCalHandles();
+      window.TW.editor?.showToast('2-Pin Landmark Snap canceled.');
+      return true;
+    }
+    return false;
+  }
+
+  window.TW.mapOverlays = {
+    loadForActiveTimelines,
+    onMapRendered,
+    openCreateModal,
+    openEditModal,
+    closeModal,
+    startCalibration,
+    cancelCalibration,
+    saveCalibration,
+    isCalibrating,
+    handleEscape,
+  };
+})();

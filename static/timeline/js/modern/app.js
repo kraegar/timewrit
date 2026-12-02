@@ -127,6 +127,7 @@
         window.TW.timeline.populateCompareTargets(2);
       }
       renderActiveView(opts);
+      window.TW.mapOverlays?.loadForActiveTimelines();
     } catch (err) {
       console.error('TimeWrit refresh error:', err);
     }
@@ -565,6 +566,14 @@
           window.TW.editor?.closeQuickCreateModal(true);
           return;
         }
+        const ovModal = document.getElementById('m-overlay-modal');
+        if (ovModal && !ovModal.classList.contains('hidden')) {
+          window.TW.mapOverlays?.closeModal();
+          return;
+        }
+        if (window.TW.mapOverlays?.handleEscape()) {
+          return;
+        }
         window.TW.inspector.closeDrawer();
         window.TW.views.closeStoryTour();
         ['m-tree-modal', 'm-history-modal', 'm-pdf-modal', 'm-clone-diff-modal', 'm-bulk-modal', 'm-lightbox'].forEach(id => {
@@ -585,6 +594,10 @@
         else if (kind === 'bulk') window.TW.editor.openBulkEntryModal();
         else if (kind === 'person') window.TW.editor.openPersonEditor(null);
         else if (kind === 'location') window.TW.editor.openLocationEditor(null);
+        else if (kind === 'map_overlay') {
+          switchView('map');
+          window.TW.mapOverlays?.openCreateModal();
+        }
       });
     });
 

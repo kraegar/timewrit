@@ -1255,3 +1255,162 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         src_data = resp_s.json()['source']
         self.assertIn('Coroner Inquest 1881', src_data['name'])
         self.assertEqual(Source.objects.get(pk=src_data['id']).source_tier, 'primary')
+
+    def test_map_overlays_crud_privacy_scaling_and_cloning(self):
+        import json
+        import tempfile
+        from PIL import Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.test import override_settings
+        from .models import MapOverlay, Source
+        from .tasks import run_full_deep_copy
+
+        def _make_png(w, h, name='map.png'):
+            buf = io.BytesIO()
+            Image.new('RGB', (w, h), color=(210, 195, 160)).save(buf, format='PNG')
+            buf.seek(0)
+            return SimpleUploadedFile(name, buf.read(), content_type='image/png')
+
+        with tempfile.TemporaryDirectory() as tmp_media:
+            with override_settings(MEDIA_ROOT=tmp_media):
+                tl_pub = Timeline.objects.create(name="Tombstone Public", owner=self.staff_user, is_private=False)
+                tl_priv = Timeline.objects.create(name="Tombstone Private", owner=self.staff_user, is_private=True)
+                src_priv = Source.objects.create(
+                    title="Private Ledger 1882", source_tier='primary', owner=self.staff_user, is_private=True
+                )
+
+                # 1. Anonymous user gets 403 on save & delete
+                self.client.logout()
+                resp_anon_save = self.client.post(
+                    reverse('save_map_overlay_json'),
+                    data=json.dumps({'title': 'Blocked'}),
+                    content_type='application/json',
+                )
+                self.assertEqual(resp_anon_save.status_code, 403)
+
+                # 2. Staff multipart create with 2200x1400 PNG (>1600px, <=4096px) preserves full resolution
+                self.client.force_login(self.staff_user)
+                corners = {
+                    'tl': [31.7145, -110.070],
+                    'tr': [31.7145, -110.065],
+                    'bl': [31.7105, -110.070],
+                }
+                resp_create = self.client.post(
+                    reverse('save_map_overlay_json'),
+                    data={
+                        'payload': json.dumps({
+                            'title': 'Sanborn Sheet 2',
+                            'map_date': '1882',
+                            'map_type': 'survey',
+                            'timeline_id': tl_pub.id,
+                            'source_id': src_priv.id,
+                            'default_opacity': 0.8,
+                            'corners': corners,
+                            'is_private': False,
+                        }),
+                        'image': _make_png(2200, 1400, 'sanborn_1882.png'),
+                    },
+                )
+                self.assertEqual(resp_create.status_code, 200)
+                ov_data = resp_create.json()['overlay']
+                self.assertEqual(ov_data['title'], 'Sanborn Sheet 2')
+                self.assertEqual(ov_data['map_date'], '1882-01-01')
+                self.assertEqual(ov_data['map_date_granularity'], 'year')
+                self.assertEqual(ov_data['map_date_label'], '1882')
+                self.assertEqual(ov_data['corners'], corners)
+
+                ov = MapOverlay.objects.get(pk=ov_data['id'])
+                with ov.image.open('rb') as f:
+                    saved_img = Image.open(f)
+                    self.assertEqual(saved_img.size, (2200, 1400))
+
+                # 3. Oversized > 4096px image downscales to <= 4096px (NOT 1600px)
+                resp_big = self.client.post(
+                    reverse('save_map_overlay_json'),
+                    data={
+                        'payload': json.dumps({
+                            'title': 'Oversized Sanborn',
+                            'map_date': '1886-05',
+                            'timeline_id': tl_pub.id,
+                            'is_private': True,
+                            'corners': corners,
+                        }),
+                        'image': _make_png(4500, 2000, 'big_sanborn.png'),
+                    },
+                )
+                self.assertEqual(resp_big.status_code, 200)
+                ov_big = MapOverlay.objects.get(pk=resp_big.json()['overlay']['id'])
+                with ov_big.image.open('rb') as f:
+                    big_img = Image.open(f)
+                    self.assertEqual(max(big_img.size), 4096)
+
+                # Overlay on private timeline
+                MapOverlay.objects.create(
+                    title='Priv TL Sheet',
+                    timeline=tl_priv,
+                    image=_make_png(400, 300, 'priv_tl.png'),
+                    corners=corners,
+                    owner=self.staff_user,
+                    is_private=False,
+                )
+
+                # 4. Privacy isolation: anonymous user sees only public overlay on public timeline,
+                #    and private source metadata is stripped
+                self.client.logout()
+                resp_pub_list = self.client.get(
+                    reverse('map_overlays_json'),
+                    {'timeline': [tl_pub.id, tl_priv.id]},
+                )
+                self.assertEqual(resp_pub_list.status_code, 200)
+                pub_list = resp_pub_list.json()['overlays']
+                self.assertEqual(len(pub_list), 1)
+                self.assertEqual(pub_list[0]['id'], ov.id)
+                self.assertIsNone(pub_list[0]['source_id'])
+                self.assertEqual(pub_list[0]['source_title'], '')
+
+                # Owner sees all 3 + private source
+                self.client.force_login(self.staff_user)
+                resp_owner_list = self.client.get(
+                    reverse('map_overlays_json'),
+                    {'timeline': [tl_pub.id, tl_priv.id]},
+                )
+                self.assertEqual(resp_owner_list.status_code, 200)
+                self.assertEqual(len(resp_owner_list.json()['overlays']), 3)
+                ov_owner = next(o for o in resp_owner_list.json()['overlays'] if o['id'] == ov.id)
+                self.assertEqual(ov_owner['source_id'], src_priv.id)
+
+                # 5. Calibration JSON-only update keeps image and title intact while updating corners & opacity
+                rotated_corners = {
+                    'tl': [31.7150, -110.071],
+                    'tr': [31.7140, -110.064],
+                    'bl': [31.7100, -110.070],
+                }
+                resp_cal = self.client.post(
+                    reverse('save_map_overlay_json'),
+                    data=json.dumps({
+                        'id': ov.id,
+                        'corners': rotated_corners,
+                        'default_opacity': 0.55,
+                    }),
+                    content_type='application/json',
+                )
+                self.assertEqual(resp_cal.status_code, 200)
+                ov.refresh_from_db()
+                self.assertEqual(ov.title, 'Sanborn Sheet 2')
+                self.assertEqual(ov.corners, rotated_corners)
+                self.assertAlmostEqual(ov.default_opacity, 0.55)
+
+                # 6. Deep copy clones MapOverlay onto cloned timeline
+                cloned_tl = run_full_deep_copy(tl_pub.id, self.other_user.id)
+                self.assertIsNotNone(cloned_tl)
+                self.assertEqual(MapOverlay.objects.filter(timeline=cloned_tl).count(), 2)
+
+                # 7. Delete works for owner and returns 403 for non-owner
+                self.client.force_login(self.other_user)
+                resp_forbidden_del = self.client.post(reverse('delete_map_overlay_json', args=[ov.id]))
+                self.assertEqual(resp_forbidden_del.status_code, 403)
+
+                self.client.force_login(self.staff_user)
+                resp_del = self.client.post(reverse('delete_map_overlay_json', args=[ov_big.id]))
+                self.assertEqual(resp_del.status_code, 200)
+                self.assertFalse(MapOverlay.objects.filter(pk=ov_big.id).exists())
