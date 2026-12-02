@@ -27,6 +27,7 @@ urlpatterns = [
     path('api/locations/<int:location_id>/', views.location_detail_json, name='location_detail_json'),
     path('api/export-markdown/', views.export_markdown, name='export_markdown'),
     path('sources/', views.sources_library, name='sources_library'),
+    path('sources/<int:source_id>/', views.source_detail_view, name='source_detail'),
     path('admin/import/', admin_views.import_data, name='import_data'),
     path('admin/import-gedcom/', admin_views.gedcom_import_view, name='import_gedcom'),
     path('admin/cloning-guide/', admin_views.cloning_guide, name='cloning_guide'),

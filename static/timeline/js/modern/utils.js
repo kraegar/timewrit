@@ -133,9 +133,12 @@
       const meta = [src.author, src.publication_date].filter(Boolean).join(', ');
       const tierBadge = renderSourceTierBadge(src.source_tier, src.source_tier_label);
       const link = src.url
-        ? ` <a href="${escapeHtml(src.url)}" target="_blank" rel="noopener" style="color:var(--accent-text);"><i class="fa-solid fa-arrow-up-right-from-square" style="font-size:10px;"></i></a>`
+        ? ` <a href="${escapeHtml(src.url)}" target="_blank" rel="noopener" style="color:var(--accent-text);" title="External link"><i class="fa-solid fa-arrow-up-right-from-square" style="font-size:10px;"></i></a>`
         : '';
-      items.push(`<li style="margin-bottom:5px;"><strong>${escapeHtml(src.title)}</strong>${meta ? ` (${escapeHtml(meta)})` : ''} ${tierBadge}${link}</li>`);
+      const titleHtml = src.id
+        ? `<a href="/sources/${src.id}/" style="color:var(--text-primary);font-weight:700;" title="Cross-examine this source">${escapeHtml(src.title)}</a>`
+        : `<strong>${escapeHtml(src.title)}</strong>`;
+      items.push(`<li style="margin-bottom:5px;">${titleHtml}${meta ? ` (${escapeHtml(meta)})` : ''} ${tierBadge}${link}</li>`);
     });
     if (!items.length) return '';
     return `

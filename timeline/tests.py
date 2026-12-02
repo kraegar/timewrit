@@ -1114,3 +1114,57 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         )
         self.assertEqual(resp_l_df.status_code, 200)
         self.assertEqual(DisputedFact.objects.count(), 2)
+
+    def test_source_cross_examination_and_evidence_lens(self):
+        from django.contrib.contenttypes.models import ContentType
+        from .models import Source, DisputedFact
+
+        tl = Timeline.objects.create(name="Evidence TL", owner=self.staff_user)
+        src_primary = Source.objects.create(title="Court Transcript 1881", source_tier='primary', owner=self.staff_user)
+        src_memoir = Source.objects.create(title="Late Memoir 1931", source_tier='memoir', owner=self.staff_user)
+        src_private = Source.objects.create(title="Private Notebook", source_tier='secondary', is_private=True, owner=self.staff_user)
+
+        ev_uncited = TimelineEvent.objects.create(title="Uncited Event", start_date=date(1881, 1, 1), owner=self.staff_user)
+        ev_single_memoir = TimelineEvent.objects.create(title="Memoir Only Event", start_date=date(1881, 2, 1), owner=self.staff_user)
+        ev_single_memoir.description_sources.add(src_memoir)
+
+        ev_multi_primary = TimelineEvent.objects.create(title="Corroborated Event", start_date=date(1881, 3, 1), owner=self.staff_user)
+        ev_multi_primary.description_sources.add(src_primary, src_memoir)
+
+        for ev in (ev_uncited, ev_single_memoir, ev_multi_primary):
+            ev.timelines.add(tl)
+
+        # Add a competing account from src_memoir disputing ev_multi_primary
+        DisputedFact.objects.create(
+            content_type=ContentType.objects.get_for_model(TimelineEvent),
+            object_id=ev_multi_primary.id,
+            field_name='description',
+            alternative_value='Memoir remembers a different sequence.',
+            source=src_memoir,
+            owner=self.staff_user,
+        )
+
+        # 1. Test Evidence Strength Lens filters via events_json
+        self.client.logout()
+        def get_titles(ev_filter):
+            r = self.client.get(reverse('events_json'), {'timeline': [tl.id], 'evidence': ev_filter})
+            self.assertEqual(r.status_code, 200)
+            return [e['event_title'] for e in r.json()['events']]
+
+        self.assertEqual(get_titles('uncited'), ['Uncited Event'])
+        self.assertEqual(get_titles('single'), ['Memoir Only Event'])
+        self.assertEqual(get_titles('multi'), ['Corroborated Event'])
+        self.assertEqual(get_titles('primary_tier'), ['Corroborated Event'])
+
+        # 2. Test Source Cross-Examination page (/sources/<id>/)
+        resp_pub = self.client.get(reverse('source_detail', args=[src_primary.id]))
+        self.assertEqual(resp_pub.status_code, 200)
+        chron = resp_pub.context['chronology']
+        self.assertEqual(len(chron), 1)
+        self.assertEqual(chron[0]['event'].id, ev_multi_primary.id)
+        self.assertEqual([s.id for s in chron[0]['corroborating_sources']], [src_memoir.id])
+        self.assertEqual(len(chron[0]['other_source_disputes']), 1)
+
+        # 3. Private source returns 403 for anonymous visitors
+        resp_priv = self.client.get(reverse('source_detail', args=[src_private.id]))
+        self.assertEqual(resp_priv.status_code, 403)

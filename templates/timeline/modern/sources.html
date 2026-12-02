@@ -47,6 +47,9 @@
             </div>
           </div>
           <div style="display:flex;align-items:center;gap:14px;flex-shrink:0;">
+            <a href="{% url 'source_detail' stat.obj.id %}" class="tw-btn tw-btn-soft" style="padding:5px 10px;font-size:11.5px;" onclick="event.stopPropagation()" title="View chronological claims, corroborations &amp; disputes">
+              <i class="fa-solid fa-scale-balanced"></i> Cross-Examine
+            </a>
             <div style="text-align:center;">
               <div style="font-size:18px;font-weight:800;line-height:1;color:var(--text-primary);">{{ stat.total_usages }}</div>
               <div style="font-size:10px;text-transform:uppercase;letter-spacing:.06em;color:var(--text-muted);">Citations</div>
