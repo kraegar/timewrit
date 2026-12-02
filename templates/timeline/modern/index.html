@@ -38,6 +38,9 @@
     <button type="button" class="tw-view-tab" data-view="places" title="Locations Directory">
       <i class="fa-solid fa-location-dot"></i><span>Places</span>
     </button>
+    <button type="button" class="tw-view-tab" data-view="snapshot" title="Time-Slice Snapshot">
+      <i class="fa-solid fa-hourglass-half"></i><span>Snapshot</span>
+    </button>
   </nav>
 {% endblock %}
 
@@ -368,6 +371,34 @@
         <div id="m-places-grid" class="tw-card-grid"></div>
       </div>
     </section>
+
+    <!-- 7. Time-Slice Snapshot View -->
+    <section id="m-view-snapshot" class="tw-view-pane hidden">
+      <div class="tw-scroll-pane">
+        <div class="tw-dir-header" style="flex-wrap:wrap;gap:14px;">
+          <div>
+            <h2 style="margin:0;font-family:var(--font-serif);font-size:22px;display:flex;align-items:center;gap:8px;">
+              <i class="fa-solid fa-hourglass-half" style="color:var(--purple);font-size:18px;"></i>
+              <span>Time-Slice Snapshot</span>
+            </h2>
+            <p id="m-snapshot-bounds" style="margin:2px 0 0;font-size:12.5px;color:var(--text-muted);">Pick any date to see who was alive, period place names, and nearby events within your selected timelines.</p>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="tw-btn tw-btn-ghost" data-snap-step="-365" title="Back 1 Year" style="padding:5px 8px;font-size:11.5px;">-1y</button>
+            <button type="button" class="tw-btn tw-btn-ghost" data-snap-step="-30" title="Back 30 Days" style="padding:5px 8px;font-size:11.5px;">-30d</button>
+            <input type="date" id="m-snapshot-date" class="tw-input" style="width:155px;padding:5px 8px;font-size:12.5px;font-weight:600;">
+            <button type="button" class="tw-btn tw-btn-ghost" data-snap-step="30" title="Forward 30 Days" style="padding:5px 8px;font-size:11.5px;">+30d</button>
+            <button type="button" class="tw-btn tw-btn-ghost" data-snap-step="365" title="Forward 1 Year" style="padding:5px 8px;font-size:11.5px;">+1y</button>
+            <select id="m-snapshot-window" class="tw-select" title="Nearby Event Window">
+              <option value="30">Window: ±30 days</option>
+              <option value="90" selected>Window: ±90 days</option>
+              <option value="365">Window: ±1 year</option>
+            </select>
+          </div>
+        </div>
+        <div id="m-snapshot-content" style="max-width:1280px;margin:0 auto;padding:0 24px 36px;"></div>
+      </div>
+    </section>
   </main>
 
   <!-- Slide-Over Detail Inspector Drawer (Event / Person / Location) -->
@@ -537,6 +568,7 @@
       userDefaultTimelineIds: {{ user_default_timeline_ids_json|safe }},
       urls: {
         eventsJson: "{% url 'events_json' %}",
+        timeslice: "{% url 'timeslice_json' %}",
         editorOptions: "{% url 'editor_options_json' %}",
         saveEvent: "{% url 'save_event_json' %}",
         savePerson: "{% url 'save_person_json' %}",

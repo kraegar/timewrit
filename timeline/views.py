@@ -2432,3 +2432,235 @@ def global_search_json(request):
                 if len(results['attachments']) >= 10: break
 
     return JsonResponse({'results': results})
+
+
+def _resolve_period_location_name(location, target_date):
+    """Returns (period_name, is_alias) for a Location on target_date using LocationAlias."""
+    if not location:
+        return None, False
+    best_alias = None
+    for alias in location.aliases.all():
+        if alias.valid_from and alias.valid_from > target_date:
+            continue
+        if alias.valid_to and alias.valid_to < target_date:
+            continue
+        if best_alias is None or (alias.valid_from and not best_alias.valid_from):
+            best_alias = alias
+    if best_alias and best_alias.name:
+        return best_alias.name, (best_alias.name != location.name)
+    return location.name, False
+
+
+def timeslice_json(request):
+    """
+    Time-Slice Snapshot API scoped strictly to the selected timelines.
+    Returns:
+      - people alive on `date` (with exact age + last known location on/before `date`)
+      - active locations on `date` (with period-accurate LocationAlias names)
+      - events occurring within ±window_days (default 90) or ongoing on `date`
+    """
+    from datetime import date as date_cls, timedelta
+
+    is_public = not request.user.is_authenticated
+    timeline_ids = request.GET.getlist('timeline')
+    expanded_ids = _get_expanded_timelines(timeline_ids)
+
+    try:
+        window_days = int(request.GET.get('window_days', 90))
+    except (TypeError, ValueError):
+        window_days = 90
+    window_days = max(0, min(window_days, 365))
+
+    if not expanded_ids:
+        return JsonResponse({
+            'date': request.GET.get('date') or None,
+            'window_days': window_days,
+            'min_date': None,
+            'max_date': None,
+            'people': [],
+            'locations': [],
+            'events': [],
+        })
+
+    events_in_scope = TimelineEvent.objects.filter(
+        timelines__id__in=expanded_ids
+    ).distinct()
+    if is_public:
+        events_in_scope = events_in_scope.exclude(is_private=True)
+
+    # Determine date bounds across the selected timelines (prefer real non-auto events)
+    real_events = events_in_scope.filter(is_auto_generated=False)
+    bounds_qs = real_events if real_events.exists() else events_in_scope
+    bounds = bounds_qs.aggregate(min_d=models.Min('start_date'), max_d=models.Max('start_date'))
+    min_d = bounds['min_d']
+    max_d = bounds['max_d']
+
+    raw_date = (request.GET.get('date') or '').strip()
+    if raw_date:
+        try:
+            target_date = date_cls.fromisoformat(raw_date[:10])
+        except ValueError:
+            return JsonResponse({'error': 'Invalid date format. Expected YYYY-MM-DD.'}, status=400)
+    else:
+        # Default to the midpoint or first event date in the selected timelines
+        if min_d and max_d:
+            target_date = min_d + (max_d - min_d) // 2
+        elif min_d:
+            target_date = min_d
+        else:
+            target_date = date_cls.today()
+
+    # 1. Active Locations in selected timelines + period-accurate LocationAlias
+    locations_qs = Location.objects.filter(
+        Q(events__in=events_in_scope) | Q(events_ending_here__in=events_in_scope)
+    ).distinct().select_related('parent').prefetch_related('aliases')
+    if is_public:
+        locations_qs = locations_qs.exclude(is_private=True)
+
+    active_locations = []
+    period_name_by_loc_id = {}
+    for loc in locations_qs.order_by('name'):
+        period_name, is_alias = _resolve_period_location_name(loc, target_date)
+        period_name_by_loc_id[loc.id] = period_name
+        if loc.established_date and loc.established_date > target_date:
+            continue
+        if loc.ceased_date and loc.ceased_date < target_date:
+            continue
+        active_locations.append({
+            'id': loc.id,
+            'name': loc.name,
+            'period_name': period_name,
+            'is_alias': is_alias,
+            'parent_name': loc.parent.name if loc.parent else None,
+            'coordinates': loc.coordinates,
+            'established_date': loc.established_date.isoformat() if loc.established_date else None,
+            'ceased_date': loc.ceased_date.isoformat() if loc.ceased_date else None,
+            'image': loc.image.url if loc.image else None,
+            'status': loc.status,
+        })
+
+    # 2. Last known location per person on or before target_date (within selected timelines)
+    prior_events = events_in_scope.filter(
+        start_date__lte=target_date
+    ).select_related('location', 'end_location').prefetch_related(
+        'people', 'location__aliases', 'end_location__aliases'
+    ).order_by('-start_date', '-id')
+
+    last_known_by_pid = {}
+    for ev in prior_events:
+        # If event has an end_location and finished by target_date, prefer end_location
+        if ev.end_location and ev.end_date and ev.end_date <= target_date:
+            chosen_loc = ev.end_location
+        else:
+            chosen_loc = ev.location or ev.end_location
+        if not chosen_loc:
+            continue
+        if is_public and chosen_loc.is_private:
+            continue
+        if chosen_loc.id not in period_name_by_loc_id:
+            p_name, _ = _resolve_period_location_name(chosen_loc, target_date)
+            period_name_by_loc_id[chosen_loc.id] = p_name
+        loc_display = period_name_by_loc_id[chosen_loc.id]
+        for p in ev.people.all():
+            if p.id not in last_known_by_pid:
+                last_known_by_pid[p.id] = {
+                    'location_id': chosen_loc.id,
+                    'location_name': loc_display,
+                    'event_id': ev.id,
+                    'event_title': ev.title,
+                    'event_date': ev.start_date.isoformat() if ev.start_date else None,
+                }
+
+    # 3. People Alive on target_date (scoped to selected timelines)
+    people_qs = Person.objects.filter(
+        events__in=events_in_scope
+    ).distinct().select_related('birth_location').prefetch_related('birth_location__aliases')
+    if is_public:
+        people_qs = people_qs.exclude(is_private=True)
+
+    alive_people = []
+    for p in people_qs.order_by('name'):
+        if p.birth_date and p.birth_date > target_date:
+            continue
+        if p.death_date and p.death_date < target_date:
+            continue
+        age = None
+        if p.birth_date:
+            age = target_date.year - p.birth_date.year - (
+                (target_date.month, target_date.day) < (p.birth_date.month, p.birth_date.day)
+            )
+            if age < 0:
+                continue
+
+        last_known = last_known_by_pid.get(p.id)
+        if not last_known and p.birth_location and not (is_public and p.birth_location.is_private):
+            b_name, _ = _resolve_period_location_name(p.birth_location, target_date)
+            last_known = {
+                'location_id': p.birth_location.id,
+                'location_name': b_name,
+                'event_id': None,
+                'event_title': 'Birthplace',
+                'event_date': p.birth_date.isoformat() if p.birth_date else None,
+            }
+
+        alive_people.append({
+            'id': p.id,
+            'name': p.name,
+            'disambiguation': p.disambiguation,
+            'age': age,
+            'birth_date': p.birth_date.isoformat() if p.birth_date else None,
+            'death_date': p.death_date.isoformat() if p.death_date else None,
+            'image': p.image.url if p.image else None,
+            'status': p.status,
+            'last_known': last_known,
+        })
+
+    # 4. Events within ±window_days OR ongoing across target_date
+    win_start = target_date - timedelta(days=window_days)
+    win_end = target_date + timedelta(days=window_days)
+    nearby_qs = events_in_scope.filter(
+        Q(start_date__gte=win_start, start_date__lte=win_end) |
+        Q(start_date__lte=target_date, end_date__gte=target_date)
+    ).select_related('location').prefetch_related('people', 'location__aliases').order_by('start_date', 'id')
+
+    nearby_events = []
+    for ev in nearby_qs:
+        diff_days = (ev.start_date - target_date).days if ev.start_date else 0
+        is_ongoing = bool(ev.start_date and ev.end_date and ev.start_date <= target_date <= ev.end_date)
+        loc_display = None
+        loc_id = None
+        if ev.location and not (is_public and ev.location.is_private):
+            loc_id = ev.location.id
+            loc_display = period_name_by_loc_id.get(ev.location.id)
+            if loc_display is None:
+                loc_display, _ = _resolve_period_location_name(ev.location, target_date)
+                period_name_by_loc_id[ev.location.id] = loc_display
+
+        ev_people = [
+            p.name for p in ev.people.all()
+            if not (is_public and p.is_private)
+        ]
+        nearby_events.append({
+            'id': ev.id,
+            'title': ev.title,
+            'start_date': ev.start_date.isoformat() if ev.start_date else None,
+            'end_date': ev.end_date.isoformat() if ev.end_date else None,
+            'start_date_precision': ev.start_date_precision,
+            'start_date_granularity': ev.start_date_granularity,
+            'status': ev.status,
+            'diff_days': diff_days,
+            'is_ongoing': is_ongoing,
+            'location_id': loc_id,
+            'location_name': loc_display,
+            'people': ev_people,
+        })
+
+    return JsonResponse({
+        'date': target_date.isoformat(),
+        'window_days': window_days,
+        'min_date': min_d.isoformat() if min_d else None,
+        'max_date': max_d.isoformat() if max_d else None,
+        'people': alive_people,
+        'locations': active_locations,
+        'events': nearby_events,
+    })

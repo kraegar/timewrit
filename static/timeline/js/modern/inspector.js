@@ -336,9 +336,12 @@
 
     const bodyHtml = `
       ${parentBanner}
-      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
-        ${renderStatusBadge(ev.status)}
-        <span style="font-size:13px;font-weight:700;color:var(--text-primary);"><i class="fa-regular fa-calendar" style="margin-right:5px;color:var(--accent);"></i>${escapeHtml(startStr + endStr)}</span>
+      <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+          ${renderStatusBadge(ev.status)}
+          <span style="font-size:13px;font-weight:700;color:var(--text-primary);"><i class="fa-regular fa-calendar" style="margin-right:5px;color:var(--accent);"></i>${escapeHtml(startStr + endStr)}</span>
+        </div>
+        ${evIsoDate ? `<button type="button" class="tw-btn tw-btn-ghost" data-snapshot-date="${escapeHtml(String(evIsoDate).split('T')[0])}" title="Open Time-Slice Snapshot for this date" style="padding:3px 8px;font-size:11px;color:var(--purple);"><i class="fa-solid fa-hourglass-half"></i> Snapshot</button>` : ''}
       </div>
       ${staleBanner}
       ${renderDisputedFacts(ev.disputed_facts, 'start_date')}
@@ -426,6 +429,15 @@
       if (window.TW.app) await window.TW.app.refresh({ preserveWindow: true });
       openEvent(ev.id);
     });
+
+    const snapBtn = document.querySelector('#m-inspector-body [data-snapshot-date]');
+    if (snapBtn && window.TW.app && window.TW.app.openSnapshotAtDate) {
+      snapBtn.onclick = () => {
+        const d = snapBtn.dataset.snapshotDate;
+        closeDrawer();
+        window.TW.app.openSnapshotAtDate(d);
+      };
+    }
   }
 
   // -------------------------------------------------------------------------

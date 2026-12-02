@@ -514,6 +514,205 @@
     document.getElementById('m-tour-overlay')?.classList.add('hidden');
   }
 
+  // -------------------------------------------------------------------------
+  // 7. Time-Slice Snapshot View (Scoped to Selected Timelines)
+  // -------------------------------------------------------------------------
+  let lastSnapshotData = null;
+  let snapshotPeopleSort = 'name'; // 'name' | 'age'
+
+  function _renderSnapshotCards(data) {
+    const container = document.getElementById('m-snapshot-content');
+    const boundsEl = document.getElementById('m-snapshot-bounds');
+    if (!container) return;
+    const { escapeHtml, formatDate } = window.TW.utils;
+
+    if (boundsEl) {
+      if (data.min_date && data.max_date) {
+        boundsEl.innerHTML = `World state on <strong>${escapeHtml(formatDate(data.date))}</strong> · Active timeline span: ${escapeHtml(formatDate(data.min_date))} – ${escapeHtml(formatDate(data.max_date))}`;
+      } else {
+        boundsEl.textContent = 'Select at least one timeline with dated events to explore a Time-Slice Snapshot.';
+      }
+    }
+
+    const people = [...(data.people || [])];
+    if (snapshotPeopleSort === 'age') {
+      people.sort((a, b) => {
+        if (a.age === null && b.age === null) return a.name.localeCompare(b.name);
+        if (a.age === null) return 1;
+        if (b.age === null) return -1;
+        return b.age - a.age;
+      });
+    } else {
+      people.sort((a, b) => a.name.localeCompare(b.name));
+    }
+
+    const locations = data.locations || [];
+    const events = data.events || [];
+
+    const peopleListHtml = people.length ? people.map(p => {
+      const avatar = p.image
+        ? `<img src="${escapeHtml(p.image)}" alt="" style="width:36px;height:36px;border-radius:8px;object-fit:cover;flex-shrink:0;border:1px solid var(--border-subtle);">`
+        : `<div style="width:36px;height:36px;border-radius:8px;background:var(--emerald-soft);color:var(--emerald);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px;flex-shrink:0;">${escapeHtml(p.name.charAt(0).toUpperCase())}</div>`;
+      const agePill = p.age !== null
+        ? `<span class="tw-chip" style="font-size:11px;font-weight:700;color:var(--emerald);background:var(--emerald-soft);border-color:rgba(16,185,129,.3);">Age ${p.age}</span>`
+        : `<span class="tw-chip" style="font-size:10.5px;color:var(--text-muted);">Age ?</span>`;
+      const locLine = p.last_known
+        ? `<div style="font-size:11.5px;color:var(--text-secondary);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${escapeHtml(p.last_known.event_title || '')}">
+             <i class="fa-solid fa-location-dot" style="color:var(--amber);font-size:10px;margin-right:3px;"></i>
+             <strong>${escapeHtml(p.last_known.location_name)}</strong>
+             ${p.last_known.event_date ? `<span style="color:var(--text-muted);"> · ${escapeHtml(formatDate(p.last_known.event_date))}</span>` : ''}
+           </div>`
+        : `<div style="font-size:11px;color:var(--text-muted);font-style:italic;margin-top:3px;">Last location unknown</div>`;
+      return `
+        <button type="button" class="tw-card" data-snap-person="${p.id}" style="padding:10px 12px;display:flex;align-items:center;gap:10px;text-align:left;cursor:pointer;width:100%;border:1px solid var(--border-subtle);background:var(--bg-surface);">
+          ${avatar}
+          <div style="min-width:0;flex:1;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+              <span style="font-weight:700;font-size:13px;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(p.name)}</span>
+              ${agePill}
+            </div>
+            ${locLine}
+          </div>
+        </button>`;
+    }).join('') : `<p style="margin:0;font-size:12.5px;color:var(--text-muted);font-style:italic;">No people recorded as alive on this date in the active timelines.</p>`;
+
+    const locsListHtml = locations.length ? locations.map(l => {
+      const aliasTag = l.is_alias
+        ? `<span class="tw-chip" style="font-size:10px;color:var(--purple);background:var(--purple-soft);border-color:rgba(124,58,237,.3);">Period Name</span>`
+        : '';
+      const modernNote = l.is_alias
+        ? `<div style="font-size:11px;color:var(--text-muted);margin-top:2px;">Modern name: ${escapeHtml(l.name)}</div>`
+        : (l.parent_name ? `<div style="font-size:11px;color:var(--text-muted);margin-top:2px;">${escapeHtml(l.parent_name)}</div>` : '');
+      return `
+        <button type="button" class="tw-card" data-snap-location="${l.id}" style="padding:10px 12px;display:flex;align-items:center;gap:10px;text-align:left;cursor:pointer;width:100%;border:1px solid var(--border-subtle);background:var(--bg-surface);">
+          <div style="width:32px;height:32px;border-radius:8px;background:var(--amber-soft);color:var(--amber);display:flex;align-items:center;justify-content:center;flex-shrink:0;">
+            <i class="fa-solid fa-location-dot"></i>
+          </div>
+          <div style="min-width:0;flex:1;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span style="font-weight:700;font-size:13px;color:var(--text-primary);">${escapeHtml(l.period_name || l.name)}</span>
+              ${aliasTag}
+            </div>
+            ${modernNote}
+          </div>
+        </button>`;
+    }).join('') : `<p style="margin:0;font-size:12.5px;color:var(--text-muted);font-style:italic;">No active locations recorded on this date in the active timelines.</p>`;
+
+    const eventsListHtml = events.length ? events.map(ev => {
+      let badgeText = '';
+      let badgeStyle = 'color:var(--accent-text);background:var(--accent-soft);';
+      if (ev.is_ongoing && ev.diff_days < 0) {
+        badgeText = 'Ongoing';
+        badgeStyle = 'color:var(--purple);background:var(--purple-soft);';
+      } else if (ev.diff_days === 0) {
+        badgeText = 'Same day';
+        badgeStyle = 'color:var(--emerald);background:var(--emerald-soft);';
+      } else {
+        badgeText = ev.diff_days > 0 ? `+${ev.diff_days}d` : `${ev.diff_days}d`;
+      }
+      return `
+        <button type="button" class="tw-card" data-snap-event="${ev.id}" style="padding:10px 12px;display:flex;flex-direction:column;gap:4px;text-align:left;cursor:pointer;width:100%;border:1px solid var(--border-subtle);background:var(--bg-surface);">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;">
+            <span style="font-size:11px;font-weight:700;color:var(--text-muted);">${escapeHtml(formatDate(ev.start_date, ev.start_date_precision, ev.start_date_granularity))}</span>
+            <span class="tw-chip" style="font-size:10.5px;font-weight:700;${badgeStyle}">${badgeText}</span>
+          </div>
+          <div style="font-weight:700;font-size:13px;color:var(--text-primary);">${escapeHtml(ev.title)}</div>
+          ${ev.location_name ? `<div style="font-size:11.5px;color:var(--text-secondary);"><i class="fa-solid fa-location-dot" style="color:var(--amber);font-size:10px;margin-right:4px;"></i>${escapeHtml(ev.location_name)}</div>` : ''}
+        </button>`;
+    }).join('') : `<p style="margin:0;font-size:12.5px;color:var(--text-muted);font-style:italic;">No events within ±${data.window_days} days of this date.</p>`;
+
+    container.innerHTML = `
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:18px;align-items:start;">
+        <div class="tw-card" style="padding:16px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px;">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <i class="fa-solid fa-users" style="color:var(--emerald);"></i>
+              <strong style="font-size:14px;">Alive on This Date</strong>
+              <span class="tw-chip" style="font-size:11px;">${people.length}</span>
+            </div>
+            <button type="button" id="m-snap-sort-people" class="tw-btn tw-btn-ghost" style="padding:3px 7px;font-size:11px;">
+              Sort: ${snapshotPeopleSort === 'name' ? 'A–Z' : 'Age'}
+            </button>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px;max-height:62vh;overflow-y:auto;padding-right:2px;">
+            ${peopleListHtml}
+          </div>
+        </div>
+
+        <div class="tw-card" style="padding:16px;">
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:12px;">
+            <i class="fa-solid fa-map-pin" style="color:var(--amber);"></i>
+            <strong style="font-size:14px;">Active Locations</strong>
+            <span class="tw-chip" style="font-size:11px;">${locations.length}</span>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px;max-height:62vh;overflow-y:auto;padding-right:2px;">
+            ${locsListHtml}
+          </div>
+        </div>
+
+        <div class="tw-card" style="padding:16px;">
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:12px;">
+            <i class="fa-solid fa-calendar-days" style="color:var(--accent);"></i>
+            <strong style="font-size:14px;">Events (±${data.window_days} days)</strong>
+            <span class="tw-chip" style="font-size:11px;">${events.length}</span>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px;max-height:62vh;overflow-y:auto;padding-right:2px;">
+            ${eventsListHtml}
+          </div>
+        </div>
+      </div>`;
+
+    document.getElementById('m-snap-sort-people')?.addEventListener('click', () => {
+      snapshotPeopleSort = snapshotPeopleSort === 'name' ? 'age' : 'name';
+      if (lastSnapshotData) _renderSnapshotCards(lastSnapshotData);
+    });
+
+    container.onclick = (e) => {
+      const pBtn = e.target.closest('[data-snap-person]');
+      if (pBtn) { window.TW.inspector.openPerson(Number(pBtn.dataset.snapPerson)); return; }
+      const lBtn = e.target.closest('[data-snap-location]');
+      if (lBtn) { window.TW.inspector.openLocation(Number(lBtn.dataset.snapLocation)); return; }
+      const evBtn = e.target.closest('[data-snap-event]');
+      if (evBtn) { window.TW.inspector.openEvent(Number(evBtn.dataset.snapEvent)); return; }
+    };
+  }
+
+  async function renderSnapshot(explicitDate = null) {
+    const container = document.getElementById('m-snapshot-content');
+    const dateInput = document.getElementById('m-snapshot-date');
+    const winSelect = document.getElementById('m-snapshot-window');
+    if (!container) return;
+
+    const tlIds = window.TW.api.getSelectedTimelines();
+    if (!tlIds.length) {
+      container.innerHTML = `<div class="tw-card" style="padding:36px;text-align:center;color:var(--text-muted);">Select one or more timelines to generate a Time-Slice Snapshot.</div>`;
+      return;
+    }
+
+    const params = new URLSearchParams();
+    tlIds.forEach(id => params.append('timeline', id));
+    const chosenDate = explicitDate || (dateInput ? dateInput.value : '');
+    if (chosenDate) params.set('date', chosenDate);
+    if (winSelect && winSelect.value) params.set('window_days', winSelect.value);
+
+    container.innerHTML = `<div style="text-align:center;padding:40px;color:var(--text-muted);"><i class="fa-solid fa-spinner fa-spin"></i> Computing historical snapshot...</div>`;
+    try {
+      const resp = await fetch(`${window.TIMEWRIT_CONFIG.urls.timeslice}?${params.toString()}`);
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Could not load snapshot');
+      lastSnapshotData = data;
+      if (dateInput && data.date && dateInput.value !== data.date) {
+        dateInput.value = data.date;
+      }
+      if (window.TW.app && window.TW.app.syncUrlState) {
+        window.TW.app.syncUrlState();
+      }
+      _renderSnapshotCards(data);
+    } catch (err) {
+      container.innerHTML = `<div class="tw-card" style="padding:24px;color:var(--rose);">${window.TW.utils.escapeHtml(err.message)}</div>`;
+    }
+  }
+
   window.TW.views = {
     renderMap,
     renderSplitMap,
@@ -522,6 +721,7 @@
     renderGraph,
     renderPeople,
     renderPlaces,
+    renderSnapshot,
     openStoryTour,
     closeStoryTour,
   };
