@@ -1168,3 +1168,26 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         # 3. Private source returns 403 for anonymous visitors
         resp_priv = self.client.get(reverse('source_detail', args=[src_private.id]))
         self.assertEqual(resp_priv.status_code, 403)
+
+    def test_help_center_content_and_retired_stubs(self):
+        import json
+        from pathlib import Path
+        from .models import HelpTopic
+
+        resp_idx = self.client.get(reverse('help_index'))
+        self.assertEqual(resp_idx.status_code, 200)
+
+        for slug in ('intro', 'navigating', 'bulk-entry', 'timeslice-snapshot', 'sources', 'disputes', 'bulk-actions'):
+            self.assertTrue(HelpTopic.objects.filter(slug=slug, is_published=True).exists(), f"Missing HelpTopic: {slug}")
+            resp_detail = self.client.get(reverse('help_topic_detail', args=[slug]))
+            self.assertEqual(resp_detail.status_code, 200, f"Help detail failed for slug={slug}")
+
+        for retired in ('people', 'locations', 'storytelling', 'cloning'):
+            self.assertFalse(HelpTopic.objects.filter(slug=retired).exists(), f"Retired stub still present: {retired}")
+
+        json_path = Path(__file__).resolve().parent / 'help_assets' / 'help_data.json'
+        data = json.loads(json_path.read_text(encoding='utf-8'))
+        for topic in data.get('topics', []):
+            content = topic.get('content', '')
+            for forbidden in ('[!TIP]', '[!NOTE]', '[!IMPORTANT]', '/media/help_images/'):
+                self.assertNotIn(forbidden, content, f"Forbidden token {forbidden} in topic {topic.get('slug')}")
