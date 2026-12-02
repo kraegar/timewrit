@@ -5,7 +5,7 @@ from django.db import models
 from django.db.models import Q
 from fpdf import FPDF
 from fpdf.enums import XPos, YPos
-from .models import TimelineEvent, Location, Person, Timeline, PersonRelationship, Source, Tag, Story, StoryEvent, format_date_with_precision, PublicComment, Attachment, HelpCategory, HelpTopic, UserPreference
+from .models import TimelineEvent, Location, Person, Timeline, PersonRelationship, Source, Tag, Story, StoryEvent, format_date_with_precision, PublicComment, Attachment, HelpCategory, HelpTopic, UserPreference, DisputedFact, SOURCE_TIER_CHOICES
 from .importers.csv_importer import EventImporter, PersonImporter, LocationImporter
 from .serializers import serialize_event, serialize_person, serialize_story, serialize_location
 from django_ratelimit.decorators import ratelimit
@@ -416,8 +416,14 @@ def save_source_json(request):
     if not title:
         return JsonResponse({'error': 'Source title is required.'}, status=400)
 
+    valid_tiers = {c[0] for c in SOURCE_TIER_CHOICES}
+    tier = payload.get('source_tier') or 'unspecified'
+    if tier not in valid_tiers:
+        tier = 'unspecified'
+
     src = Source.objects.create(
         title=title,
+        source_tier=tier,
         author=(payload.get('author') or '').strip() or None,
         publication_date=(payload.get('publication_date') or '').strip() or None,
         url=(payload.get('url') or '').strip() or None,
@@ -425,8 +431,76 @@ def save_source_json(request):
     )
     return JsonResponse({
         'status': 'ok',
-        'source': {'id': src.id, 'name': str(src), 'title': src.title},
+        'source': {
+            'id': src.id,
+            'name': str(src),
+            'title': src.title,
+            'source_tier': src.source_tier,
+            'source_tier_label': src.get_source_tier_display(),
+        },
     })
+
+
+def save_disputed_fact_json(request):
+    """Staff-only inline create endpoint for competing accounts / DisputedFact."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not _can_edit_entity(request.user):
+        return JsonResponse({'error': 'Staff access required'}, status=403)
+
+    try:
+        payload = json.loads(request.body.decode('utf-8'))
+    except Exception:
+        return JsonResponse({'error': 'Invalid JSON'}, status=400)
+
+    model_map = {
+        'timelineevent': TimelineEvent,
+        'person': Person,
+        'location': Location,
+    }
+    entity_type = (payload.get('entity_type') or '').strip().lower()
+    entity_id = payload.get('entity_id')
+    field_name = (payload.get('field_name') or 'description').strip()
+    alt_value = (payload.get('alternative_value') or '').strip()
+    valid_fields = {c[0] for c in DisputedFact.DISPUTED_FIELD_CHOICES}
+
+    ModelClass = model_map.get(entity_type)
+    if not ModelClass or not entity_id or not alt_value or field_name not in valid_fields:
+        return JsonResponse({'error': 'Valid entity, field, and competing account text are required.'}, status=400)
+
+    obj = get_object_or_404(ModelClass, pk=entity_id)
+    if not _can_edit_entity(request.user, obj):
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+
+    source_id = payload.get('source_id') or None
+    source_obj = Source.objects.filter(pk=source_id).first() if source_id else None
+
+    df = DisputedFact.objects.create(
+        content_type=ContentType.objects.get_for_model(ModelClass),
+        object_id=obj.pk,
+        field_name=field_name,
+        alternative_value=alt_value,
+        source=source_obj,
+        notes=(payload.get('notes') or '').strip() or None,
+        owner=request.user,
+    )
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({'status': 'ok', 'id': df.id})
+
+
+def delete_disputed_fact_json(request, fact_id):
+    """Staff-only inline delete endpoint for DisputedFact."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    df = get_object_or_404(DisputedFact, pk=fact_id)
+    target = df.content_object
+    if not (_can_edit_entity(request.user, df) or (target and _can_edit_entity(request.user, target))):
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+    df.delete()
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({'status': 'ok'})
 
 
 def save_relationship_json(request):
@@ -1244,6 +1318,7 @@ def sources_library(request):
         models.Q(start_date_source__isnull=False) |
         models.Q(end_date_source__isnull=False) |
         models.Q(location_source__isnull=False) |
+        models.Q(end_location_source__isnull=False) |
         models.Q(description_sources__isnull=False)
     ).distinct()
     if is_public:
@@ -1254,13 +1329,14 @@ def sources_library(request):
         if event.start_date_source_id: used_sources.add(event.start_date_source_id)
         if event.end_date_source_id: used_sources.add(event.end_date_source_id)
         if event.location_source_id: used_sources.add(event.location_source_id)
+        if event.end_location_source_id: used_sources.add(event.end_location_source_id)
         for ds in event.description_sources.all():
             used_sources.add(ds.id)
             
         for sid in used_sources:
             if sid in source_stats:
                 source_stats[sid].event_count += 1
-                source_stats[sid].usages.append({'type': 'Event', 'title': event.title, 'id': event.id, 'link': f'/admin/timeline/timelineevent/{event.id}/change/'})
+                source_stats[sid].usages.append({'type': 'Event', 'open_kind': 'event', 'title': event.title, 'id': event.id, 'link': f'/admin/timeline/timelineevent/{event.id}/change/'})
                 
     # Persons
     people = Person.objects.prefetch_related('description_sources').filter(
@@ -1268,6 +1344,7 @@ def sources_library(request):
         models.Q(birth_location_source__isnull=False) |
         models.Q(death_date_source__isnull=False) |
         models.Q(death_location_source__isnull=False) |
+        models.Q(burial_location_source__isnull=False) |
         models.Q(description_sources__isnull=False)
     ).distinct()
     if is_public:
@@ -1279,13 +1356,14 @@ def sources_library(request):
         if person.birth_location_source_id: used_sources.add(person.birth_location_source_id)
         if person.death_date_source_id: used_sources.add(person.death_date_source_id)
         if person.death_location_source_id: used_sources.add(person.death_location_source_id)
+        if person.burial_location_source_id: used_sources.add(person.burial_location_source_id)
         for ds in person.description_sources.all():
             used_sources.add(ds.id)
             
         for sid in used_sources:
             if sid in source_stats:
                 source_stats[sid].person_count += 1
-                source_stats[sid].usages.append({'type': 'Person', 'title': person.name, 'id': person.id, 'link': f'/admin/timeline/person/{person.id}/change/'})
+                source_stats[sid].usages.append({'type': 'Person', 'open_kind': 'person', 'title': person.name, 'id': person.id, 'link': f'/admin/timeline/person/{person.id}/change/'})
                 
     # Locations
     locations = Location.objects.prefetch_related('description_sources').filter(
@@ -1308,7 +1386,30 @@ def sources_library(request):
         for sid in used_sources:
             if sid in source_stats:
                 source_stats[sid].loc_count += 1
-                source_stats[sid].usages.append({'type': 'Location', 'title': loc.name, 'id': loc.id, 'link': f'/admin/timeline/location/{loc.id}/change/'})
+                source_stats[sid].usages.append({'type': 'Location', 'open_kind': 'location', 'title': loc.name, 'id': loc.id, 'link': f'/admin/timeline/location/{loc.id}/change/'})
+
+    # Disputed Facts / Competing Accounts (credits sources behind conflicting claims!)
+    disputed_qs = DisputedFact.objects.select_related('content_type', 'source').filter(source__isnull=False)
+    for df in disputed_qs:
+        sid = df.source_id
+        if sid not in source_stats:
+            continue
+        target = df.content_object
+        if not target:
+            continue
+        if is_public and getattr(target, 'is_private', False):
+            continue
+        model_name = df.content_type.model
+        open_kind = 'event' if model_name == 'timelineevent' else model_name
+        target_label = getattr(target, 'title', None) or getattr(target, 'name', str(target))
+        source_stats[sid].event_count += 1
+        source_stats[sid].usages.append({
+            'type': 'Disputed Claim',
+            'open_kind': open_kind,
+            'title': f"{target_label} ({df.get_field_name_display()})",
+            'id': target.pk,
+            'link': f'/admin/timeline/{model_name}/{target.pk}/change/',
+        })
                 
     # Prepare list for template
     library_data = []
@@ -1319,7 +1420,10 @@ def sources_library(request):
         
     library_data.sort(key=lambda x: str(x.obj))
     
-    return render(request, 'timeline/modern/sources.html', {'sources': library_data})
+    return render(request, 'timeline/modern/sources.html', {
+        'sources': library_data,
+        'source_tiers': SOURCE_TIER_CHOICES,
+    })
 
 def get_history(request, model_name, obj_id):
     model_map = {'TimelineEvent': TimelineEvent, 'Person': Person, 'Location': Location}

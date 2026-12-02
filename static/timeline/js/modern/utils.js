@@ -64,15 +64,59 @@
     return `<span class="tw-status-pill ${cls}"><i class="fa-solid ${icon}"></i>${label}</span>`;
   }
 
+  function computeAgeAtDate(birthIso, eventIso) {
+    if (!birthIso || !eventIso) return null;
+    const bParts = String(birthIso).split('T')[0].split('-').map(n => parseInt(n, 10));
+    const eParts = String(eventIso).split('T')[0].split('-').map(n => parseInt(n, 10));
+    if (bParts.length < 3 || eParts.length < 3) return null;
+    if (bParts.some(Number.isNaN) || eParts.some(Number.isNaN)) return null;
+    let age = eParts[0] - bParts[0];
+    if (eParts[1] < bParts[1] || (eParts[1] === bParts[1] && eParts[2] < bParts[2])) {
+      age -= 1;
+    }
+    return age >= 0 ? age : null;
+  }
+
+  function renderSourceTierBadge(tier, label) {
+    if (!tier || tier === 'unspecified') return '';
+    const styles = {
+      primary:      ['Primary',      '#047857', 'rgba(16,185,129,.14)', 'rgba(16,185,129,.35)'],
+      contemporary: ['Contemporary', '#1d4ed8', 'rgba(37,99,235,.12)',  'rgba(37,99,235,.32)'],
+      memoir:       ['Memoir',       '#b45309', 'rgba(217,119,6,.13)',  'rgba(217,119,6,.34)'],
+      secondary:    ['Secondary',    '#475569', 'rgba(100,116,139,.13)','rgba(100,116,139,.32)'],
+      folklore:     ['Folklore',     '#be123c', 'rgba(225,29,72,.12)',  'rgba(225,29,72,.32)'],
+    };
+    const [fallbackLabel, fg, bg, border] = styles[tier] || styles.secondary;
+    const text = label || fallbackLabel;
+    return `<span style="display:inline-flex;align-items:center;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:700;letter-spacing:.02em;color:${fg};background:${bg};border:1px solid ${border};vertical-align:middle;">${escapeHtml(text)}</span>`;
+  }
+
   function renderDisputedFacts(disputedMap, fieldName) {
     if (!disputedMap || !disputedMap[fieldName] || !disputedMap[fieldName].length) return '';
+    const canDelete = !!(window.TIMEWRIT_CONFIG && window.TIMEWRIT_CONFIG.isStaff);
     return disputedMap[fieldName].map(d => {
-      const src = d.source && d.source.title ? ` — <em>${escapeHtml(d.source.title)}</em>` : '';
-      const notes = d.notes ? `<div style="margin-top:3px;opacity:.85;">${escapeHtml(d.notes)}</div>` : '';
+      const srcObj = d.source && typeof d.source === 'object' ? d.source : null;
+      const srcTitle = srcObj && srcObj.title ? escapeHtml(srcObj.title) : 'Attributed Account';
+      const tierBadge = srcObj ? renderSourceTierBadge(srcObj.source_tier, srcObj.source_tier_label) : '';
+      const srcLink = srcObj && srcObj.url
+        ? ` <a href="${escapeHtml(srcObj.url)}" target="_blank" rel="noopener" style="color:var(--accent-text);" title="Open source"><i class="fa-solid fa-arrow-up-right-from-square" style="font-size:10px;"></i></a>`
+        : '';
+      const delBtn = canDelete && d.id
+        ? `<button type="button" data-delete-disputed-fact="${d.id}" title="Remove competing account" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:0 4px;font-size:13px;line-height:1;">&times;</button>`
+        : '';
+      const notes = d.notes ? `<div style="margin-top:4px;font-size:11.5px;color:var(--text-secondary);font-style:italic;">${escapeHtml(d.notes)}</div>` : '';
       return `
-        <div class="tw-dispute-box">
-          <strong><i class="fa-solid fa-scale-unbalanced" style="color:var(--rose);margin-right:4px;"></i>Disputed:</strong>
-          ${escapeHtml(d.alternative_value)}${src}${notes}
+        <div class="tw-dispute-box" style="margin-top:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11.5px;">
+              <i class="fa-solid fa-scale-unbalanced" style="color:var(--rose);"></i>
+              <strong>${srcTitle}</strong>${srcLink}
+              ${tierBadge}
+            </div>
+            ${delBtn}
+          </div>
+          <div style="font-size:12.5px;line-height:1.5;">${escapeHtml(d.alternative_value)}</div>
+          ${notes}
         </div>`;
     }).join('');
   }
@@ -87,10 +131,11 @@
       const src = window.TW.state.sourcesById[id] || (typeof ref === 'object' ? ref : null);
       if (!src) return;
       const meta = [src.author, src.publication_date].filter(Boolean).join(', ');
+      const tierBadge = renderSourceTierBadge(src.source_tier, src.source_tier_label);
       const link = src.url
         ? ` <a href="${escapeHtml(src.url)}" target="_blank" rel="noopener" style="color:var(--accent-text);"><i class="fa-solid fa-arrow-up-right-from-square" style="font-size:10px;"></i></a>`
         : '';
-      items.push(`<li style="margin-bottom:4px;"><strong>${escapeHtml(src.title)}</strong>${meta ? ` (${escapeHtml(meta)})` : ''}${link}</li>`);
+      items.push(`<li style="margin-bottom:5px;"><strong>${escapeHtml(src.title)}</strong>${meta ? ` (${escapeHtml(meta)})` : ''} ${tierBadge}${link}</li>`);
     });
     if (!items.length) return '';
     return `
@@ -110,7 +155,9 @@
     escapeHtml,
     renderMarkdown,
     formatDate,
+    computeAgeAtDate,
     renderStatusBadge,
+    renderSourceTierBadge,
     renderDisputedFacts,
     renderSourcesList,
     getCsrfToken,

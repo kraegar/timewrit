@@ -10,7 +10,13 @@
       <h1 class="tw-page-title">Citation Library</h1>
       <p style="margin:0;color:var(--text-secondary);font-size:14px;">Browse bibliography sources and explore every event, person, and place that cites them.</p>
     </div>
-    <div style="display:flex;align-items:center;gap:10px;">
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+      <select id="source-tier-filter" class="tw-select" title="Filter by Source Reliability Tier">
+        <option value="">All Source Tiers</option>
+        {% for val, label in source_tiers %}
+        <option value="{{ val }}">{{ label }}</option>
+        {% endfor %}
+      </select>
       <input type="text" id="source-filter-input" class="tw-input" style="width:240px;" placeholder="Filter sources by title or author...">
       <a href="/" class="tw-btn"><i class="fa-solid fa-arrow-left"></i> Workspace</a>
     </div>
@@ -18,13 +24,16 @@
 
   <div id="sources-list" style="display:flex;flex-direction:column;gap:12px;">
     {% for stat in sources %}
-    <div class="tw-card source-item" data-search="{{ stat.obj.title|lower }} {{ stat.obj.author|default:''|lower }}">
+    <div class="tw-card source-item" data-search="{{ stat.obj.title|lower }} {{ stat.obj.author|default:''|lower }}" data-tier="{{ stat.obj.source_tier }}">
       <details>
         <summary style="list-style:none;cursor:pointer;padding:16px 20px;display:flex;justify-content:space-between;align-items:center;gap:16px;">
           <div style="min-width:0;flex:1;">
-            <div style="font-size:16px;font-weight:700;display:flex;align-items:center;gap:10px;color:var(--text-primary);">
+            <div style="font-size:16px;font-weight:700;display:flex;align-items:center;gap:10px;flex-wrap:wrap;color:var(--text-primary);">
               <i class="fa-solid fa-book" style="color:var(--accent);"></i>
               <span>{{ stat.obj.title }}</span>
+              {% if stat.obj.source_tier != 'unspecified' %}
+              <span class="tw-chip" style="font-size:10.5px;font-weight:700;{% if stat.obj.source_tier == 'primary' %}color:#047857;background:rgba(16,185,129,.14);border-color:rgba(16,185,129,.35);{% elif stat.obj.source_tier == 'contemporary' %}color:#1d4ed8;background:rgba(37,99,235,.12);border-color:rgba(37,99,235,.32);{% elif stat.obj.source_tier == 'memoir' %}color:#b45309;background:rgba(217,119,6,.13);border-color:rgba(217,119,6,.34);{% elif stat.obj.source_tier == 'folklore' %}color:#be123c;background:rgba(225,29,72,.12);border-color:rgba(225,29,72,.32);{% endif %}">{{ stat.obj.get_source_tier_display }}</span>
+              {% endif %}
             </div>
             <div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:14px;font-size:12.5px;color:var(--text-secondary);">
               {% if stat.obj.author %}<span><i class="fa-solid fa-user-pen"></i> {{ stat.obj.author }}</span>{% endif %}
@@ -52,11 +61,13 @@
           <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px;">
             {% for usage in stat.usages %}
             <div class="tw-card" style="padding:10px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;">
-              <a href="/?open={{ usage.type|lower }}:{{ usage.id }}" style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
+              <a href="/?open={{ usage.open_kind }}:{{ usage.id }}" style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
                 {% if usage.type == 'Event' %}
                 <i class="fa-solid fa-calendar-day" style="color:var(--accent);"></i>
                 {% elif usage.type == 'Person' %}
                 <i class="fa-solid fa-user" style="color:var(--emerald);"></i>
+                {% elif usage.type == 'Disputed Claim' %}
+                <i class="fa-solid fa-scale-unbalanced" style="color:var(--rose);"></i>
                 {% else %}
                 <i class="fa-solid fa-location-dot" style="color:var(--amber);"></i>
                 {% endif %}
@@ -94,13 +105,17 @@
 {% block scripts %}
 <script>
   const filterInput = document.getElementById('source-filter-input');
-  if (filterInput) {
-    filterInput.addEventListener('input', (e) => {
-      const q = e.target.value.trim().toLowerCase();
-      document.querySelectorAll('.source-item').forEach(el => {
-        el.style.display = !q || el.dataset.search.includes(q) ? '' : 'none';
-      });
+  const tierSelect = document.getElementById('source-tier-filter');
+  function applySourceFilters() {
+    const q = (filterInput ? filterInput.value : '').trim().toLowerCase();
+    const tier = tierSelect ? tierSelect.value : '';
+    document.querySelectorAll('.source-item').forEach(el => {
+      const matchText = !q || el.dataset.search.includes(q);
+      const matchTier = !tier || el.dataset.tier === tier;
+      el.style.display = (matchText && matchTier) ? '' : 'none';
     });
   }
+  if (filterInput) filterInput.addEventListener('input', applySourceFilters);
+  if (tierSelect) tierSelect.addEventListener('change', applySourceFilters);
 </script>
 {% endblock %}

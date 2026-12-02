@@ -106,6 +106,7 @@ class JsonEventImporter:
                 title=s_data['title'],
                 owner=self.user,
                 defaults={
+                    'source_tier': s_data.get('source_tier', 'unspecified'),
                     'author': s_data.get('author', ''),
                     'publication_date': s_data.get('publication_date'),
                     'url': s_data.get('url'),

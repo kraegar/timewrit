@@ -152,9 +152,26 @@ class Tag(models.Model):
     class Meta:
         ordering = ['name']
 
+SOURCE_TIER_CHOICES = [
+    ('primary', 'Primary / Eyewitness'),
+    ('contemporary', 'Contemporary Press'),
+    ('memoir', 'Late Memoir / Retrospective'),
+    ('secondary', 'Secondary Book / Study'),
+    ('folklore', 'Folklore / Legend'),
+    ('unspecified', 'Unspecified'),
+]
+
+
 class Source(models.Model):
     title = models.CharField(max_length=255)
     parent = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='children', help_text="Optional parent source (e.g. the book this page is in)")
+    source_tier = models.CharField(
+        max_length=20,
+        choices=SOURCE_TIER_CHOICES,
+        default='unspecified',
+        db_index=True,
+        help_text="Historiographical reliability/proximity tier of this source",
+    )
     url = models.URLField(blank=True, null=True, help_text="Link to the source online")
     author = models.CharField(max_length=255, blank=True, null=True)
     publication_date = models.CharField(max_length=255, blank=True, null=True)
