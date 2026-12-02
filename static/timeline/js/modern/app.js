@@ -66,6 +66,7 @@
     if (document.getElementById('m-start-date')?.value) activeCount++;
     if (document.getElementById('m-end-date')?.value) activeCount++;
     if (document.getElementById('m-certainty-select')?.value) activeCount++;
+    if (document.getElementById('m-evidence-select')?.value) activeCount++;
     if (document.getElementById('m-show-births-deaths')?.checked === false) activeCount++;
 
     const fBadge = document.getElementById('m-filters-badge');
@@ -282,6 +283,9 @@
     if (urlParams.get('certainty') && document.getElementById('m-certainty-select')) {
       document.getElementById('m-certainty-select').value = urlParams.get('certainty');
     }
+    if (urlParams.get('evidence') && document.getElementById('m-evidence-select')) {
+      document.getElementById('m-evidence-select').value = urlParams.get('evidence');
+    }
     if (urlParams.get('show_births_deaths') === 'false' && document.getElementById('m-show-births-deaths')) {
       document.getElementById('m-show-births-deaths').checked = false;
     }
@@ -421,6 +425,7 @@
       if (document.getElementById('m-start-date')) document.getElementById('m-start-date').value = '';
       if (document.getElementById('m-end-date')) document.getElementById('m-end-date').value = '';
       if (document.getElementById('m-certainty-select')) document.getElementById('m-certainty-select').value = '';
+      if (document.getElementById('m-evidence-select')) document.getElementById('m-evidence-select').value = '';
       if (document.getElementById('m-show-births-deaths')) document.getElementById('m-show-births-deaths').checked = true;
       refresh();
     });

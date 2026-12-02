@@ -1,0 +1,190 @@
+{% extends 'timeline/modern/base_modern.html' %}
+
+{% block title %}{{ source.title }} — Source Cross-Examination — TimeWrit{% endblock %}
+{% block body_class %}tw-scrollable{% endblock %}
+
+{% block content %}
+<main class="tw-page-container">
+  <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:22px;padding-bottom:18px;border-bottom:1px solid var(--border-subtle);">
+    <div style="min-width:0;flex:1;">
+      <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:var(--accent-text);margin-bottom:6px;">
+        <i class="fa-solid fa-scale-balanced"></i> Source Cross-Examination
+      </div>
+      <h1 class="tw-page-title" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <span>{{ source.title }}</span>
+        {% if source.source_tier != 'unspecified' %}
+        <span class="tw-chip" style="font-size:11.5px;font-weight:700;{% if source.source_tier == 'primary' %}color:#047857;background:rgba(16,185,129,.14);border-color:rgba(16,185,129,.35);{% elif source.source_tier == 'contemporary' %}color:#1d4ed8;background:rgba(37,99,235,.12);border-color:rgba(37,99,235,.32);{% elif source.source_tier == 'memoir' %}color:#b45309;background:rgba(217,119,6,.13);border-color:rgba(217,119,6,.34);{% elif source.source_tier == 'folklore' %}color:#be123c;background:rgba(225,29,72,.12);border-color:rgba(225,29,72,.32);{% endif %}">{{ source.get_source_tier_display }}</span>
+        {% endif %}
+      </h1>
+      <div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:16px;font-size:13px;color:var(--text-secondary);">
+        {% if source.author %}<span><i class="fa-solid fa-user-pen"></i> {{ source.author }}</span>{% endif %}
+        {% if source.publication_date %}<span><i class="fa-solid fa-calendar"></i> {{ source.publication_date }}</span>{% endif %}
+        {% if source.parent %}
+        <span><i class="fa-solid fa-layer-group"></i> Part of: <a href="{% url 'source_detail' source.parent.id %}" style="color:var(--accent-text);font-weight:600;">{{ source.parent.title }}</a></span>
+        {% endif %}
+        {% if source.url %}
+        <a href="{{ source.url }}" target="_blank" rel="noopener" style="color:var(--accent-text);font-weight:600;">
+          <i class="fa-solid fa-arrow-up-right-from-square"></i> External Source
+        </a>
+        {% endif %}
+      </div>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+      <a href="{% url 'sources_library' %}" class="tw-btn"><i class="fa-solid fa-arrow-left"></i> Citation Library</a>
+      <a href="/" class="tw-btn tw-btn-soft"><i class="fa-solid fa-timeline"></i> Workspace</a>
+      {% if user.is_authenticated and user.is_staff %}
+      <a href="/admin/timeline/source/{{ source.id }}/change/" target="_blank" class="tw-btn tw-btn-ghost" title="Edit Source in Admin"><i class="fa-solid fa-pen-to-square"></i></a>
+      {% endif %}
+    </div>
+  </div>
+
+  <!-- Summary KPIs -->
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:24px;">
+    <div class="tw-card" style="padding:14px 16px;">
+      <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);">Events Cited</div>
+      <div style="font-size:24px;font-weight:800;color:var(--text-primary);margin-top:2px;">{{ stats.events_count }}</div>
+    </div>
+    <div class="tw-card" style="padding:14px 16px;">
+      <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--emerald);">Corroborated</div>
+      <div style="font-size:24px;font-weight:800;color:var(--emerald);margin-top:2px;">{{ stats.corroborated_count }}</div>
+    </div>
+    <div class="tw-card" style="padding:14px 16px;">
+      <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--rose);">Disputed Claims</div>
+      <div style="font-size:24px;font-weight:800;color:var(--rose);margin-top:2px;">{{ stats.disputed_claims_count }}</div>
+    </div>
+    <div class="tw-card" style="padding:14px 16px;">
+      <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);">People &amp; Places</div>
+      <div style="font-size:24px;font-weight:800;color:var(--text-primary);margin-top:2px;">{{ stats.entities_count }}</div>
+    </div>
+  </div>
+
+  <!-- Chronological Event Claims -->
+  <div style="margin-bottom:28px;">
+    <div class="tw-section-label" style="margin-bottom:12px;">Chronological Claims &amp; Cross-Examination</div>
+    {% if chronology %}
+    <div style="display:flex;flex-direction:column;gap:14px;">
+      {% for item in chronology %}
+      <article class="tw-card" style="padding:16px 20px;">
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:8px;">
+          <div>
+            <div style="font-size:11.5px;font-weight:700;color:var(--accent-text);margin-bottom:2px;">
+              {{ item.event.start_date|date:"F j, Y" }}
+              {% if item.event.location %} · <span style="color:var(--text-muted);">{{ item.event.location.name }}</span>{% endif %}
+            </div>
+            <a href="/?open=event:{{ item.event.id }}" style="font-family:var(--font-serif);font-size:18px;font-weight:700;color:var(--text-primary);">
+              {{ item.event.title }}
+            </a>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            {% if item.is_direct %}
+            <span class="tw-chip" style="font-size:10.5px;color:var(--accent-text);background:var(--accent-soft);">Cited Source</span>
+            {% endif %}
+            {% if item.this_source_claims %}
+            <span class="tw-chip" style="font-size:10.5px;color:var(--rose);background:var(--rose-soft);"><i class="fa-solid fa-scale-unbalanced"></i> Competing Account</span>
+            {% endif %}
+            <a href="/?open=event:{{ item.event.id }}" class="tw-btn tw-btn-ghost" style="padding:3px 8px;font-size:11px;">Open Event &rarr;</a>
+          </div>
+        </div>
+
+        {% if item.event.description and item.is_direct %}
+        <p style="margin:6px 0 10px;font-size:13px;line-height:1.6;color:var(--text-secondary);">
+          {{ item.event.description|truncatewords:55 }}
+        </p>
+        {% endif %}
+
+        {% if item.this_source_claims %}
+        <div style="display:flex;flex-direction:column;gap:6px;margin:8px 0;">
+          {% for df in item.this_source_claims %}
+          <div class="tw-dispute-box" style="margin:0;">
+            <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--rose);margin-bottom:3px;">
+              This Source's Competing Claim ({{ df.get_field_name_display }})
+            </div>
+            <div style="font-size:13px;">{{ df.alternative_value }}</div>
+            {% if df.notes %}<div style="font-size:11.5px;color:var(--text-secondary);font-style:italic;margin-top:3px;">{{ df.notes }}</div>{% endif %}
+          </div>
+          {% endfor %}
+        </div>
+        {% endif %}
+
+        <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border-subtle);display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;">
+            <strong style="color:var(--emerald);font-size:11px;text-transform:uppercase;letter-spacing:.04em;">
+              <i class="fa-solid fa-circle-check"></i> Corroborated by:
+            </strong>
+            {% if item.corroborating_sources %}
+              {% for other in item.corroborating_sources %}
+              <a href="{% url 'source_detail' other.id %}" class="tw-chip tw-chip-btn" style="font-size:11.5px;">
+                <i class="fa-solid fa-book" style="color:var(--emerald);font-size:10px;"></i>
+                <span>{{ other.title }}</span>
+                {% if other.source_tier != 'unspecified' %}<span style="opacity:.7;font-size:10px;">({{ other.get_source_tier_display }})</span>{% endif %}
+              </a>
+              {% endfor %}
+            {% else %}
+              <span style="color:var(--text-muted);font-style:italic;font-size:12px;">Single-source event (no other sources currently linked)</span>
+            {% endif %}
+          </div>
+
+          {% if item.other_source_disputes %}
+          <div style="display:flex;flex-direction:column;gap:6px;">
+            <strong style="color:var(--rose);font-size:11px;text-transform:uppercase;letter-spacing:.04em;">
+              <i class="fa-solid fa-scale-unbalanced"></i> Disputed by Other Sources:
+            </strong>
+            {% for od in item.other_source_disputes %}
+            <div style="padding:8px 10px;border-radius:6px;background:var(--bg-subtle);border-left:3px solid var(--rose);font-size:12.5px;">
+              <div style="font-weight:700;font-size:11.5px;margin-bottom:2px;">
+                {% if od.source %}
+                <a href="{% url 'source_detail' od.source.id %}" style="color:var(--accent-text);">{{ od.source.title }}</a>
+                {% if od.source.source_tier != 'unspecified' %}<span style="color:var(--text-muted);font-weight:500;"> · {{ od.source.get_source_tier_display }}</span>{% endif %}
+                {% else %}
+                <span>Other Account</span>
+                {% endif %}
+                <span style="color:var(--text-muted);font-weight:500;"> ({{ od.get_field_name_display }})</span>
+              </div>
+              <div>{{ od.alternative_value }}</div>
+              {% if od.notes %}<div style="font-size:11.5px;color:var(--text-muted);font-style:italic;margin-top:2px;">{{ od.notes }}</div>{% endif %}
+            </div>
+            {% endfor %}
+          </div>
+          {% endif %}
+        </div>
+      </article>
+      {% endfor %}
+    </div>
+    {% else %}
+    <div class="tw-card" style="padding:28px;text-align:center;color:var(--text-muted);font-size:13px;">
+      No events currently cite this source.
+    </div>
+    {% endif %}
+  </div>
+
+  {% if cited_people or cited_locations %}
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;">
+    {% if cited_people %}
+    <div class="tw-card" style="padding:16px;">
+      <div class="tw-section-label">People Citing This Source ({{ cited_people|length }})</div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;">
+        {% for p in cited_people %}
+        <a href="/?open=person:{{ p.id }}" class="tw-chip tw-chip-btn">
+          <i class="fa-solid fa-user" style="color:var(--emerald);font-size:10px;"></i> {{ p.name }}
+        </a>
+        {% endfor %}
+      </div>
+    </div>
+    {% endif %}
+
+    {% if cited_locations %}
+    <div class="tw-card" style="padding:16px;">
+      <div class="tw-section-label">Locations Citing This Source ({{ cited_locations|length }})</div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;">
+        {% for l in cited_locations %}
+        <a href="/?open=location:{{ l.id }}" class="tw-chip tw-chip-btn">
+          <i class="fa-solid fa-location-dot" style="color:var(--amber);font-size:10px;"></i> {{ l.name }}
+        </a>
+        {% endfor %}
+      </div>
+    </div>
+    {% endif %}
+  </div>
+  {% endif %}
+</main>
+{% endblock %}

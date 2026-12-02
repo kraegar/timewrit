@@ -1076,6 +1076,39 @@ def _get_filtered_events(request):
     elif certainty == 'uncertain':
         events = events.filter(start_date_precision__in=UNCERTAIN_PRECISIONS)
 
+    # 2.8 Evidence Strength Lens (Opt-in historiography filter)
+    evidence = (request.GET.get('evidence') or '').strip()
+    if evidence in ('multi', 'primary_tier', 'single', 'uncited'):
+        matched_ids = []
+        for ev in events:
+            cited_sources = {}
+            for s in (
+                ev.start_date_source,
+                ev.end_date_source,
+                ev.location_source,
+                ev.end_location_source,
+            ):
+                if s:
+                    cited_sources[s.id] = s
+            for s in ev.description_sources.all():
+                cited_sources[s.id] = s
+            for df in ev.disputed_facts.all():
+                if df.source_id and df.source:
+                    cited_sources[df.source_id] = df.source
+
+            count = len(cited_sources)
+            if evidence == 'uncited' and count == 0:
+                matched_ids.append(ev.id)
+            elif evidence == 'single' and count == 1:
+                matched_ids.append(ev.id)
+            elif evidence == 'multi' and count >= 2:
+                matched_ids.append(ev.id)
+            elif evidence == 'primary_tier' and any(
+                s.source_tier in ('primary', 'contemporary') for s in cited_sources.values()
+            ):
+                matched_ids.append(ev.id)
+        events = events.filter(pk__in=matched_ids)
+
     return events.order_by('start_date', 'title')
 @cache_page(60)  # Cache for 60 seconds
 @vary_on_cookie
@@ -1593,6 +1626,119 @@ def sources_library(request):
     return render(request, 'timeline/modern/sources.html', {
         'sources': library_data,
         'source_tiers': SOURCE_TIER_CHOICES,
+    })
+
+
+def source_detail_view(request, source_id):
+    """
+    Source Cross-Examination Chronology:
+    Displays every event and disputed claim attributed to a specific Source in
+    chronological order, side-by-side with corroborating sources and competing
+    accounts from other sources.
+    """
+    is_public = not request.user.is_authenticated
+    source = get_object_or_404(Source.objects.select_related('parent'), pk=source_id)
+    if source.is_private and is_public:
+        return HttpResponse("Private source", status=403)
+
+    events_qs = TimelineEvent.objects.filter(
+        Q(start_date_source=source) |
+        Q(end_date_source=source) |
+        Q(location_source=source) |
+        Q(end_location_source=source) |
+        Q(description_sources=source)
+    ).distinct().select_related(
+        'location', 'start_date_source', 'end_date_source', 'location_source', 'end_location_source'
+    ).prefetch_related('description_sources', 'disputed_facts__source')
+    if is_public:
+        events_qs = events_qs.exclude(is_private=True)
+
+    # Also gather events referenced ONLY via a DisputedFact attributed to this source
+    event_ct = ContentType.objects.get_for_model(TimelineEvent)
+    person_ct = ContentType.objects.get_for_model(Person)
+    loc_ct = ContentType.objects.get_for_model(Location)
+
+    disputed_by_this_source = list(
+        DisputedFact.objects.filter(source=source).select_related('content_type')
+    )
+    disputed_event_ids = {df.object_id for df in disputed_by_this_source if df.content_type_id == event_ct.id}
+    direct_event_ids = set(events_qs.values_list('id', flat=True))
+    extra_event_ids = disputed_event_ids - direct_event_ids
+
+    all_events_qs = TimelineEvent.objects.filter(
+        pk__in=(direct_event_ids | extra_event_ids)
+    ).select_related(
+        'location', 'start_date_source', 'end_date_source', 'location_source', 'end_location_source'
+    ).prefetch_related('description_sources', 'disputed_facts__source').order_by('start_date', 'title')
+    if is_public:
+        all_events_qs = all_events_qs.exclude(is_private=True)
+
+    chronology = []
+    corroborated_count = 0
+    disputed_claims_count = 0
+
+    for ev in all_events_qs:
+        # Collect all other sources citing this event (corroboration)
+        other_sources = {}
+        for s in (ev.start_date_source, ev.end_date_source, ev.location_source, ev.end_location_source):
+            if s and s.id != source.id and not (is_public and s.is_private):
+                other_sources[s.id] = s
+        for s in ev.description_sources.all():
+            if s.id != source.id and not (is_public and s.is_private):
+                other_sources[s.id] = s
+
+        this_source_claims = []
+        other_source_disputes = []
+        for df in ev.disputed_facts.all():
+            if df.source_id == source.id:
+                this_source_claims.append(df)
+            else:
+                if df.source and is_public and df.source.is_private:
+                    continue
+                other_source_disputes.append(df)
+
+        is_direct = ev.id in direct_event_ids
+        if other_sources:
+            corroborated_count += 1
+        disputed_claims_count += len(this_source_claims)
+
+        chronology.append({
+            'event': ev,
+            'is_direct': is_direct,
+            'this_source_claims': this_source_claims,
+            'corroborating_sources': sorted(other_sources.values(), key=lambda s: s.title.lower()),
+            'other_source_disputes': other_source_disputes,
+        })
+
+    # Cited People & Locations
+    cited_people_qs = Person.objects.filter(
+        Q(birth_date_source=source) | Q(birth_location_source=source) |
+        Q(death_date_source=source) | Q(death_location_source=source) |
+        Q(burial_location_source=source) | Q(description_sources=source) |
+        Q(pk__in=[df.object_id for df in disputed_by_this_source if df.content_type_id == person_ct.id])
+    ).distinct().order_by('name')
+    if is_public:
+        cited_people_qs = cited_people_qs.exclude(is_private=True)
+
+    cited_locations_qs = Location.objects.filter(
+        Q(coordinates_source=source) | Q(established_date_source=source) |
+        Q(ceased_date_source=source) | Q(description_sources=source) |
+        Q(pk__in=[df.object_id for df in disputed_by_this_source if df.content_type_id == loc_ct.id])
+    ).distinct().order_by('name')
+    if is_public:
+        cited_locations_qs = cited_locations_qs.exclude(is_private=True)
+
+    return render(request, 'timeline/modern/source_detail.html', {
+        'source': source,
+        'chronology': chronology,
+        'cited_people': list(cited_people_qs),
+        'cited_locations': list(cited_locations_qs),
+        'stats': {
+            'events_count': len(chronology),
+            'corroborated_count': corroborated_count,
+            'disputed_claims_count': disputed_claims_count,
+            'entities_count': cited_people_qs.count() + cited_locations_qs.count(),
+        },
     })
 
 def get_history(request, model_name, obj_id):
