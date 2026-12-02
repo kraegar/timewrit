@@ -60,16 +60,20 @@
     ).join('');
   }
 
-  function _entitySelect(list, selectedId, blankLabel = '— None —') {
+  function _entitySelect(list, selectedId, blankLabel = '— None —', addNewLabel = null) {
     const { escapeHtml } = window.TW.utils;
     const opts = [`<option value="">${escapeHtml(blankLabel)}</option>`];
+    if (addNewLabel && window.TIMEWRIT_CONFIG && window.TIMEWRIT_CONFIG.isStaff) {
+      opts.push(`<option value="__new__">${escapeHtml(addNewLabel)}</option>`);
+      opts.push('<option value="" disabled>────────────</option>');
+    }
     (list || []).forEach(item => {
       opts.push(`<option value="${item.id}" ${Number(item.id) === Number(selectedId) ? 'selected' : ''}>${escapeHtml(item.name)}</option>`);
     });
     return opts.join('');
   }
 
-  function _multiChecklist(name, list, selectedIds, searchable = false) {
+  function _multiChecklist(name, list, selectedIds, searchable = false, qcKind = null) {
     const { escapeHtml } = window.TW.utils;
     const selSet = new Set((selectedIds || []).map(Number));
     const searchHtml = searchable
@@ -80,7 +84,8 @@
         <input type="checkbox" name="${name}" value="${item.id}" ${selSet.has(Number(item.id)) ? 'checked' : ''}>
         <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(item.name)}</span>
       </label>`).join('');
-    return `${searchHtml}<div class="tw-filter-scroll" style="max-height:130px;background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:6px;padding:4px;">${rows || '<span style="font-size:11.5px;color:var(--text-muted);padding:4px;">None available</span>'}</div>`;
+    const qcAttrs = qcKind ? ` data-qc-checklist="${escapeHtml(qcKind)}" data-qc-input-name="${escapeHtml(name)}"` : '';
+    return `${searchHtml}<div class="tw-filter-scroll"${qcAttrs} style="max-height:130px;background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:6px;padding:4px;">${rows || '<span class="m-cl-empty" style="font-size:11.5px;color:var(--text-muted);padding:4px;">None available</span>'}</div>`;
   }
 
   function _wireChecklistFilters(container) {
@@ -188,7 +193,7 @@
             <button type="button" class="tw-btn tw-btn-primary m-qs-save" style="padding:5px 10px;font-size:11.5px;">Add Source</button>
           </div>
         </div>
-        ${_multiChecklist('description_source_ids', sourcesList, selectedIds, true)}
+        ${_multiChecklist('description_source_ids', sourcesList, selectedIds, true, 'source')}
       </div>`;
   }
 
@@ -219,20 +224,13 @@
         const data = await resp.json();
         if (!resp.ok) throw new Error(data.error || 'Could not create source');
         const src = data.source;
-        if (optionsCache && optionsCache.sources) optionsCache.sources.unshift(src);
+        _syncCreatedEntityAcrossUI('source', { id: src.id, name: src.name });
 
-        // Prepend checked row directly into the sources checklist
+        // Ensure checked in the triggering checklist
         const listEl = box.parentElement.querySelector('.tw-filter-scroll');
-        if (listEl) {
-          const { escapeHtml } = window.TW.utils;
-          const lbl = document.createElement('label');
-          lbl.className = 'tw-check-row m-cl-row';
-          lbl.dataset.clGroup = 'description_source_ids';
-          lbl.dataset.clLabel = src.name.toLowerCase();
-          lbl.style.cssText = 'padding:3px 6px;font-size:12px;';
-          lbl.innerHTML = `<input type="checkbox" name="description_source_ids" value="${src.id}" checked><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(src.name)}</span>`;
-          listEl.prepend(lbl);
-        }
+        const cb = listEl?.querySelector(`input[value="${src.id}"]`);
+        if (cb) cb.checked = true;
+
         titleInp.value = '';
         box.querySelector('.m-qs-author').value = '';
         box.querySelector('.m-qs-date').value = '';
@@ -270,6 +268,28 @@
     _wireChecklistFilters(body);
     _wireImagePreview(body);
     _wireQuickSourceAdd(body);
+    body.querySelectorAll('select[data-qc-kind]').forEach(sel => {
+      wireQuickCreateSelect(sel, sel.dataset.qcKind);
+    });
+    body.querySelectorAll('[data-qc-add-checklist]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const kind = btn.dataset.qcAddChecklist;
+        const targetName = btn.dataset.qcTarget;
+        const box = body.querySelector(`[data-qc-checklist="${kind}"][data-qc-input-name="${targetName}"]`);
+        const searchInp = body.querySelector(`.m-checklist-search[data-target="${targetName}"]`);
+        openQuickCreateModal(kind, {
+          initialName: searchInp ? searchInp.value.trim() : '',
+          onCreated: (item) => {
+            const cb = box?.querySelector(`input[value="${item.id}"]`);
+            if (cb) cb.checked = true;
+            if (searchInp && searchInp.value) {
+              searchInp.value = '';
+              searchInp.dispatchEvent(new Event('input'));
+            }
+          },
+        });
+      });
+    });
 
     backdrop.classList.remove('hidden');
     drawer.classList.add('open');
@@ -372,11 +392,11 @@
           <div class="tw-form-row">
             <div class="tw-form-field">
               <label>Location</label>
-              <select name="location_id" class="tw-select" style="width:100%;">${_entitySelect(opts.locations, ev.location_id)}</select>
+              <select name="location_id" data-qc-kind="location" class="tw-select" style="width:100%;">${_entitySelect(opts.locations, ev.location_id, '— None —', '+ Add New Location…')}</select>
             </div>
             <div class="tw-form-field">
               <label>Destination (Journey)</label>
-              <select name="end_location_id" class="tw-select" style="width:100%;">${_entitySelect(opts.locations, ev.end_location_id)}</select>
+              <select name="end_location_id" data-qc-kind="location" class="tw-select" style="width:100%;">${_entitySelect(opts.locations, ev.end_location_id, '— None —', '+ Add New Location…')}</select>
             </div>
           </div>
 
@@ -407,12 +427,18 @@
 
           <div class="tw-form-row">
             <div class="tw-form-field">
-              <label>Timelines</label>
-              ${_multiChecklist('timeline_ids', opts.timelines, ev.timeline_ids)}
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <label>Timelines</label>
+                <button type="button" class="tw-btn tw-btn-ghost" data-qc-add-checklist="timeline" data-qc-target="timeline_ids" style="padding:2px 6px;font-size:11px;color:var(--accent-text);">+ New Timeline</button>
+              </div>
+              ${_multiChecklist('timeline_ids', opts.timelines, ev.timeline_ids, false, 'timeline')}
             </div>
             <div class="tw-form-field">
-              <label>People Involved</label>
-              ${_multiChecklist('person_ids', opts.people, ev.person_ids, true)}
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <label>People Involved</label>
+                <button type="button" class="tw-btn tw-btn-ghost" data-qc-add-checklist="person" data-qc-target="person_ids" style="padding:2px 6px;font-size:11px;color:var(--accent-text);">+ New Person</button>
+              </div>
+              ${_multiChecklist('person_ids', opts.people, ev.person_ids, true, 'person')}
             </div>
           </div>
 
@@ -632,7 +658,7 @@
 
           <div class="tw-form-field">
             <label>Birth Location</label>
-            <select name="birth_location_id" class="tw-select" style="width:100%;">${_entitySelect(opts.locations, p.birth_location_id)}</select>
+            <select name="birth_location_id" data-qc-kind="location" class="tw-select" style="width:100%;">${_entitySelect(opts.locations, p.birth_location_id, '— None —', '+ Add New Location…')}</select>
           </div>
 
           <div class="tw-form-row-3">
@@ -653,7 +679,7 @@
           <div class="tw-form-row">
             <div class="tw-form-field">
               <label>Death Location</label>
-              <select name="death_location_id" class="tw-select" style="width:100%;">${_entitySelect(opts.locations, p.death_location_id)}</select>
+              <select name="death_location_id" data-qc-kind="location" class="tw-select" style="width:100%;">${_entitySelect(opts.locations, p.death_location_id, '— None —', '+ Add New Location…')}</select>
             </div>
             <div class="tw-form-field">
               <label>Burial Site</label>
@@ -781,7 +807,7 @@
             </div>
             <div class="tw-form-field">
               <label>Parent Region</label>
-              <select name="parent_id" class="tw-select" style="width:100%;">${_entitySelect(parentChoices, loc.parent_id)}</select>
+              <select name="parent_id" data-qc-kind="location" class="tw-select" style="width:100%;">${_entitySelect(parentChoices, loc.parent_id, '— None —', '+ Add New Location…')}</select>
             </div>
           </div>
 
@@ -920,6 +946,331 @@
   }
 
   // -------------------------------------------------------------------------
+  // Shared Quick-Create Mini-Modal (Source / Location / Person / Timeline)
+  // -------------------------------------------------------------------------
+  let qcWired = false;
+  let qcCallbacks = null;
+  let qcActiveKind = null;
+
+  const QC_META = {
+    source:   { label: 'Source',   cacheKey: 'sources',   icon: 'fa-book-medical', color: 'var(--purple)' },
+    location: { label: 'Location', cacheKey: 'locations', icon: 'fa-location-dot', color: 'var(--amber)' },
+    person:   { label: 'Person',   cacheKey: 'people',    icon: 'fa-user-plus',    color: 'var(--emerald)' },
+    timeline: { label: 'Timeline', cacheKey: 'timelines', icon: 'fa-layer-group',  color: 'var(--accent)' },
+  };
+
+  function closeQuickCreateModal(triggerCancel = true) {
+    const modal = document.getElementById('m-quick-create-modal');
+    if (modal) modal.classList.add('hidden');
+    const cancelCb = triggerCancel && qcCallbacks ? qcCallbacks.onCancel : null;
+    qcCallbacks = null;
+    qcActiveKind = null;
+    if (cancelCb) cancelCb();
+  }
+
+  function _syncCreatedEntityAcrossUI(kind, item) {
+    const meta = QC_META[kind];
+    if (!meta || !item || !item.id) return;
+    const { escapeHtml } = window.TW.utils;
+    const entry = { id: item.id, name: item.name };
+
+    // 1. Update in-memory caches
+    [optionsCache, bulkOptions].forEach(cacheObj => {
+      if (cacheObj && Array.isArray(cacheObj[meta.cacheKey])) {
+        if (!cacheObj[meta.cacheKey].some(x => Number(x.id) === Number(entry.id))) {
+          cacheObj[meta.cacheKey].unshift(entry);
+        }
+      }
+    });
+
+    // 2. Inject into every matching <select data-qc-kind="..."> in DOM
+    document.querySelectorAll(`select[data-qc-kind="${kind}"]`).forEach(sel => {
+      if (Array.from(sel.options).some(o => String(o.value) === String(entry.id))) return;
+      const opt = document.createElement('option');
+      opt.value = String(entry.id);
+      opt.textContent = entry.name;
+      const divider = Array.from(sel.options).find(o => o.disabled);
+      if (divider && divider.nextSibling) {
+        sel.insertBefore(opt, divider.nextSibling);
+      } else if (divider) {
+        sel.appendChild(opt);
+      } else if (sel.options.length > 1) {
+        sel.insertBefore(opt, sel.options[1]);
+      } else {
+        sel.appendChild(opt);
+      }
+    });
+
+    // 3. Inject into every matching checklist [data-qc-checklist="..."] in DOM
+    document.querySelectorAll(`[data-qc-checklist="${kind}"]`).forEach(box => {
+      if (box.querySelector(`input[value="${entry.id}"]`)) return;
+      box.querySelector('.m-cl-empty')?.remove();
+      const inputName = box.dataset.qcInputName;
+      const inputClass = box.dataset.qcInputClass;
+      const lbl = document.createElement('label');
+      if (inputName) {
+        lbl.className = 'tw-check-row m-cl-row';
+        lbl.dataset.clGroup = inputName;
+        lbl.dataset.clLabel = entry.name.toLowerCase();
+        lbl.style.cssText = 'padding:3px 6px;font-size:12px;';
+        lbl.innerHTML = `<input type="checkbox" name="${escapeHtml(inputName)}" value="${entry.id}"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(entry.name)}</span>`;
+      } else {
+        lbl.className = 'tw-check-row m-bk-p-row';
+        lbl.dataset.pLabel = entry.name.toLowerCase();
+        lbl.style.cssText = 'padding:2px 4px;font-size:11.5px;';
+        lbl.innerHTML = `<input type="checkbox" class="${escapeHtml(inputClass || 'm-bk-p-cb')}" value="${entry.id}"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(entry.name)}</span>`;
+      }
+      box.prepend(lbl);
+    });
+
+    // 4. For newly created Timelines, update toolbar picker + timelinesMeta live
+    if (kind === 'timeline' && item.raw) {
+      const rawTl = item.raw;
+      const rawName = rawTl.raw_name || rawTl.name;
+      const tlMetaList = window.TIMEWRIT_CONFIG && window.TIMEWRIT_CONFIG.timelinesMeta;
+      if (Array.isArray(tlMetaList) && !tlMetaList.some(t => Number(t.id) === Number(rawTl.id))) {
+        tlMetaList.push({
+          id: rawTl.id,
+          name: rawName,
+          description: rawTl.description || '',
+          owner: rawTl.owner || '',
+          can_edit: true,
+        });
+      }
+      const tlList = document.getElementById('m-timelines-list');
+      if (tlList && !tlList.querySelector(`[data-tl-row="${rawTl.id}"]`)) {
+        const emptyMsg = tlList.querySelector('div');
+        if (emptyMsg && !emptyMsg.dataset.tlRow) emptyMsg.remove();
+        const row = document.createElement('label');
+        row.className = 'tw-check-row';
+        row.dataset.tlRow = String(rawTl.id);
+        row.innerHTML = `
+          <input type="checkbox" class="m-timeline-cb" value="${rawTl.id}" data-name="${escapeHtml(rawName)}" data-is-default="False">
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+            <strong style="color:var(--accent-text);font-size:11px;">[${escapeHtml(rawTl.owner || 'Public')}]</strong>
+            <span class="m-tl-label-name">${escapeHtml(rawName)}</span>
+          </span>`;
+        tlList.appendChild(row);
+      }
+    }
+  }
+
+  async function openQuickCreateModal(kind, opts = {}) {
+    const meta = QC_META[kind];
+    const modal = document.getElementById('m-quick-create-modal');
+    const titleEl = document.getElementById('m-qc-title');
+    const fieldsEl = document.getElementById('m-qc-fields');
+    const form = document.getElementById('m-qc-form');
+    const errEl = document.getElementById('m-qc-error');
+    const submitBtn = document.getElementById('m-qc-submit');
+    if (!meta || !modal || !fieldsEl || !form) return;
+
+    if (kind === 'location' && !optionsCache && !bulkOptions) {
+      await loadEditorOptions().catch(() => null);
+    }
+
+    const { escapeHtml } = window.TW.utils;
+    const initialName = opts.initialName || '';
+    qcCallbacks = { onCreated: opts.onCreated || null, onCancel: opts.onCancel || null };
+    qcActiveKind = kind;
+
+    titleEl.innerHTML = `<i class="fa-solid ${meta.icon}" style="color:${meta.color};margin-right:8px;"></i>New ${meta.label}`;
+    errEl?.classList.add('hidden');
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.innerHTML = `<i class="fa-solid fa-plus"></i> Create ${meta.label}`;
+    }
+
+    if (kind === 'source') {
+      fieldsEl.innerHTML = `
+        <div class="tw-form-field">
+          <label>Source Title *</label>
+          <input type="text" name="title" class="tw-input" value="${escapeHtml(initialName)}" placeholder="e.g. Tombstone Epitaph, Oct 27, 1881" required>
+        </div>
+        <div class="tw-form-row">
+          <div class="tw-form-field">
+            <label>Author</label>
+            <input type="text" name="author" class="tw-input" placeholder="Optional">
+          </div>
+          <div class="tw-form-field">
+            <label>Publication Date</label>
+            <input type="text" name="publication_date" class="tw-input" placeholder="e.g. 1881">
+          </div>
+        </div>
+        <div class="tw-form-field">
+          <label>Source Reliability Tier</label>
+          <select name="source_tier" class="tw-select" style="width:100%;">
+            <option value="unspecified">Unspecified</option>
+            <option value="primary">Primary Record (Official / Eyewitness)</option>
+            <option value="contemporary">Contemporary Press / Letter</option>
+            <option value="memoir">Later Memoir / Recollection</option>
+            <option value="secondary">Secondary History / Biography</option>
+            <option value="folklore">Folklore / Unverified Legend</option>
+          </select>
+        </div>
+        <div class="tw-form-field">
+          <label>URL</label>
+          <input type="url" name="url" class="tw-input" placeholder="https://... (optional)">
+        </div>`;
+    } else if (kind === 'location') {
+      const locs = (optionsCache && optionsCache.locations) || (bulkOptions && bulkOptions.locations) || [];
+      fieldsEl.innerHTML = `
+        <div class="tw-form-field">
+          <label>Location Name *</label>
+          <input type="text" name="name" class="tw-input" value="${escapeHtml(initialName)}" placeholder="e.g. Tombstone" required>
+        </div>
+        <div class="tw-form-field">
+          <label>Parent Region</label>
+          <select name="parent_id" class="tw-select" style="width:100%;">${_entitySelect(locs, null, '— None —', null)}</select>
+        </div>
+        <div class="tw-form-field">
+          <label>Coordinates (lat, lng)</label>
+          <input type="text" name="coordinates" class="tw-input" placeholder="e.g. 31.7126, -110.0676 (optional)">
+        </div>`;
+    } else if (kind === 'person') {
+      fieldsEl.innerHTML = `
+        <div class="tw-form-field">
+          <label>Full Name *</label>
+          <input type="text" name="name" class="tw-input" value="${escapeHtml(initialName)}" placeholder="e.g. John Behan" required>
+        </div>
+        <div class="tw-form-row">
+          <div class="tw-form-field">
+            <label>Birth Date</label>
+            <input type="date" name="birth_date" class="tw-input">
+          </div>
+          <div class="tw-form-field">
+            <label>Death Date</label>
+            <input type="date" name="death_date" class="tw-input">
+          </div>
+        </div>`;
+    } else if (kind === 'timeline') {
+      fieldsEl.innerHTML = `
+        <div class="tw-form-field">
+          <label>Timeline Name *</label>
+          <input type="text" name="name" class="tw-input" value="${escapeHtml(initialName)}" placeholder="e.g. Lincoln County War" required>
+        </div>
+        <div class="tw-form-field">
+          <label>Description</label>
+          <textarea name="description" rows="2" class="tw-textarea" placeholder="Optional scope or research summary"></textarea>
+        </div>`;
+    }
+
+    if (!qcWired) {
+      qcWired = true;
+      document.getElementById('m-qc-close')?.addEventListener('click', () => closeQuickCreateModal(true));
+      document.getElementById('m-qc-cancel')?.addEventListener('click', () => closeQuickCreateModal(true));
+      modal.addEventListener('click', (e) => {
+        if (e.target === modal) closeQuickCreateModal(true);
+      });
+
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const k = qcActiveKind;
+        const m = QC_META[k];
+        if (!k || !m) return;
+        if (errEl) errEl.classList.add('hidden');
+        if (submitBtn) submitBtn.disabled = true;
+
+        try {
+          let url = '';
+          let bodyPayload = {};
+          if (k === 'source') {
+            url = window.TIMEWRIT_CONFIG.urls.saveSource;
+            bodyPayload = {
+              title: form.title.value.trim(),
+              author: form.author.value.trim(),
+              publication_date: form.publication_date.value.trim(),
+              source_tier: form.source_tier.value,
+              url: form.url.value.trim(),
+            };
+          } else if (k === 'location') {
+            url = window.TIMEWRIT_CONFIG.urls.saveLocation;
+            bodyPayload = {
+              name: form.name.value.trim(),
+              parent_id: form.parent_id.value ? Number(form.parent_id.value) : null,
+              coordinates: form.coordinates.value.trim(),
+            };
+          } else if (k === 'person') {
+            url = window.TIMEWRIT_CONFIG.urls.savePerson;
+            bodyPayload = {
+              name: form.name.value.trim(),
+              birth_date: form.birth_date.value || null,
+              death_date: form.death_date.value || null,
+            };
+          } else if (k === 'timeline') {
+            url = window.TIMEWRIT_CONFIG.urls.createTimeline;
+            bodyPayload = {
+              name: form.name.value.trim(),
+              description: form.description.value,
+            };
+          }
+
+          const resp = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+            body: JSON.stringify(bodyPayload),
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.error || `Could not create ${m.label.toLowerCase()}`);
+
+          let createdItem;
+          if (k === 'source') {
+            createdItem = { id: data.source.id, name: data.source.name };
+          } else if (k === 'timeline') {
+            createdItem = { id: data.timeline.id, name: data.timeline.name, raw: data.timeline };
+          } else {
+            createdItem = { id: data.id, name: data.name || bodyPayload.name };
+          }
+
+          const cb = qcCallbacks ? qcCallbacks.onCreated : null;
+          _syncCreatedEntityAcrossUI(k, createdItem);
+          closeQuickCreateModal(false);
+          if (cb) cb(createdItem);
+          showToast(`Created ${m.label}: ${createdItem.name}`);
+        } catch (err) {
+          if (errEl) {
+            errEl.textContent = err.message;
+            errEl.classList.remove('hidden');
+          }
+          if (submitBtn) submitBtn.disabled = false;
+        }
+      });
+    }
+
+    modal.classList.remove('hidden');
+    fieldsEl.querySelector('input, textarea')?.focus();
+  }
+
+  function wireQuickCreateSelect(selectEl, kind) {
+    if (!selectEl || selectEl.dataset.qcWired === '1') return;
+    selectEl.dataset.qcWired = '1';
+    selectEl.dataset.qcKind = kind;
+    selectEl.dataset.prevValue = selectEl.value !== '__new__' ? (selectEl.value || '') : '';
+
+    selectEl.addEventListener('focus', () => {
+      if (selectEl.value !== '__new__') {
+        selectEl.dataset.prevValue = selectEl.value || '';
+      }
+    });
+
+    selectEl.addEventListener('change', () => {
+      if (selectEl.value === '__new__') {
+        openQuickCreateModal(kind, {
+          onCreated: (item) => {
+            selectEl.value = String(item.id);
+            selectEl.dataset.prevValue = String(item.id);
+          },
+          onCancel: () => {
+            selectEl.value = selectEl.dataset.prevValue || '';
+          },
+        });
+      } else {
+        selectEl.dataset.prevValue = selectEl.value || '';
+      }
+    });
+  }
+
+  // -------------------------------------------------------------------------
   // Spreadsheet-Style Bulk Event Entry Modal
   // -------------------------------------------------------------------------
   let bulkWired = false;
@@ -948,24 +1299,27 @@
       <td style="padding:4px;"><input type="text" class="tw-input m-bk-title" value="${escapeHtml(seed.title || '')}" placeholder="Event title" style="padding:5px 7px;font-size:12px;"></td>
       <td style="padding:4px;"><input type="date" class="tw-input m-bk-start" value="${escapeHtml(seed.start_date || '')}" style="padding:5px 6px;font-size:11.5px;"></td>
       <td style="padding:4px;"><input type="date" class="tw-input m-bk-end" value="${escapeHtml(seed.end_date || '')}" style="padding:5px 6px;font-size:11.5px;"></td>
-      <td style="padding:4px;"><select class="tw-select m-bk-loc" style="width:100%;font-size:11.5px;">${_entitySelect(bulkOptions.locations, seed.location_id, '— Location —')}</select></td>
+      <td style="padding:4px;"><select class="tw-select m-bk-loc" data-qc-kind="location" style="width:100%;font-size:11.5px;">${_entitySelect(bulkOptions.locations, seed.location_id, '— Location —', '+ Add New Location…')}</select></td>
       <td style="padding:4px;position:relative;">
         <button type="button" class="tw-btn m-bk-people-btn" style="width:100%;justify-content:space-between;padding:5px 7px;font-size:11.5px;">
           <span class="m-bk-people-lbl">${selectedPeople.size ? `${selectedPeople.size} selected` : 'People...'}</span>
           <i class="fa-solid fa-chevron-down" style="font-size:9px;opacity:.6;"></i>
         </button>
-        <div class="m-bk-people-pop hidden" style="position:absolute;top:100%;left:4px;z-index:40;width:210px;background:var(--bg-surface);border:1px solid var(--border-default);border-radius:8px;box-shadow:var(--shadow-lg);padding:6px;">
+        <div class="m-bk-people-pop hidden" style="position:absolute;top:100%;left:4px;z-index:40;width:220px;background:var(--bg-surface);border:1px solid var(--border-default);border-radius:8px;box-shadow:var(--shadow-lg);padding:6px;">
           <input type="text" class="tw-input m-bk-people-search" placeholder="Filter people..." style="padding:4px 7px;font-size:11px;margin-bottom:4px;">
-          <div style="max-height:150px;overflow-y:auto;display:flex;flex-direction:column;gap:2px;">
+          <div data-qc-checklist="person" data-qc-input-class="m-bk-p-cb" style="max-height:150px;overflow-y:auto;display:flex;flex-direction:column;gap:2px;">
             ${(bulkOptions.people || []).map(p => `
               <label class="tw-check-row m-bk-p-row" data-p-label="${escapeHtml(p.name.toLowerCase())}" style="padding:2px 4px;font-size:11.5px;">
                 <input type="checkbox" class="m-bk-p-cb" value="${p.id}" ${selectedPeople.has(Number(p.id)) ? 'checked' : ''}>
                 <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(p.name)}</span>
-              </label>`).join('') || '<span style="font-size:11px;color:var(--text-muted);padding:4px;">No people</span>'}
+              </label>`).join('') || '<span class="m-cl-empty" style="font-size:11px;color:var(--text-muted);padding:4px;">No people</span>'}
           </div>
+          <button type="button" class="tw-btn tw-btn-ghost m-bk-add-person" style="width:100%;margin-top:4px;padding:4px 6px;font-size:11px;color:var(--accent-text);justify-content:flex-start;border-top:1px solid var(--border-subtle);border-radius:0;">
+            <i class="fa-solid fa-plus"></i> New Person…
+          </button>
         </div>
       </td>
-      <td style="padding:4px;"><select class="tw-select m-bk-src" style="width:100%;font-size:11.5px;">${_entitySelect(bulkOptions.sources, seed.source_id, '— Default —')}</select></td>
+      <td style="padding:4px;"><select class="tw-select m-bk-src" data-qc-kind="source" style="width:100%;font-size:11.5px;">${_entitySelect(bulkOptions.sources, seed.source_id, '— Default —', '+ Add New Source…')}</select></td>
       <td style="padding:4px;"><select class="tw-select m-bk-status" style="width:100%;font-size:11.5px;">${_selectOpts(STATUSES, seed.status || 'unverified')}</select></td>
       <td style="padding:4px;"><input type="text" class="tw-input m-bk-desc" value="${escapeHtml(seed.description || '')}" placeholder="Short account..." style="padding:5px 7px;font-size:12px;"></td>
       <td style="padding:4px;white-space:nowrap;text-align:right;">
@@ -973,10 +1327,19 @@
         <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon m-bk-del" title="Remove row" style="width:24px;height:24px;color:var(--rose);"><i class="fa-solid fa-trash" style="font-size:10px;"></i></button>
       </td>`;
 
+    wireQuickCreateSelect(tr.querySelector('.m-bk-loc'), 'location');
+    wireQuickCreateSelect(tr.querySelector('.m-bk-src'), 'source');
+
     const pBtn = tr.querySelector('.m-bk-people-btn');
     const pPop = tr.querySelector('.m-bk-people-pop');
     const pLbl = tr.querySelector('.m-bk-people-lbl');
     const pSearch = tr.querySelector('.m-bk-people-search');
+    const addPersonBtn = tr.querySelector('.m-bk-add-person');
+
+    function updatePeopleLabel() {
+      const cnt = pPop.querySelectorAll('.m-bk-p-cb:checked').length;
+      pLbl.textContent = cnt ? `${cnt} selected` : 'People...';
+    }
 
     pBtn.onclick = (e) => {
       e.stopPropagation();
@@ -994,9 +1357,22 @@
         r.style.display = !q || r.dataset.pLabel.includes(q) ? '' : 'none';
       });
     });
-    pPop.addEventListener('change', () => {
-      const cnt = pPop.querySelectorAll('.m-bk-p-cb:checked').length;
-      pLbl.textContent = cnt ? `${cnt} selected` : 'People...';
+    pPop.addEventListener('change', updatePeopleLabel);
+
+    addPersonBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openQuickCreateModal('person', {
+        initialName: pSearch ? pSearch.value.trim() : '',
+        onCreated: (item) => {
+          const cb = pPop.querySelector(`.m-bk-p-cb[value="${item.id}"]`);
+          if (cb) cb.checked = true;
+          if (pSearch) {
+            pSearch.value = '';
+            pPop.querySelectorAll('.m-bk-p-row').forEach(r => { r.style.display = ''; });
+          }
+          updatePeopleLabel();
+        },
+      });
     });
 
     tr.querySelector('.m-bk-dup').onclick = () => {
@@ -1037,8 +1413,14 @@
 
     const activeTls = window.TW.api.getSelectedTimelines();
     const defaultTl = activeTls.length ? Number(activeTls[0]) : null;
-    tlSel.innerHTML = _entitySelect(bulkOptions.timelines, defaultTl, '— No Timeline —');
-    srcSel.innerHTML = _entitySelect(bulkOptions.sources, null, '— None (Optional) —');
+    tlSel.innerHTML = _entitySelect(bulkOptions.timelines, defaultTl, '— No Timeline —', '+ Add New Timeline…');
+    srcSel.innerHTML = _entitySelect(bulkOptions.sources, null, '— None (Optional) —', '+ Add New Source…');
+    tlSel.dataset.qcKind = 'timeline';
+    srcSel.dataset.qcKind = 'source';
+    tlSel.dataset.prevValue = tlSel.value || '';
+    srcSel.dataset.prevValue = srcSel.value || '';
+    wireQuickCreateSelect(tlSel, 'timeline');
+    wireQuickCreateSelect(srcSel, 'source');
 
     tbody.innerHTML = '';
     errEl?.classList.add('hidden');
@@ -1114,6 +1496,10 @@
     openPersonEditor,
     openLocationEditor,
     openBulkEntryModal,
+    openQuickCreateModal,
+    closeQuickCreateModal,
+    wireQuickCreateSelect,
+    buildEntityOptionsHtml: _entitySelect,
     loadEditorOptions,
     showToast,
   };

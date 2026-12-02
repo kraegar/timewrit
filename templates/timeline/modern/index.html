@@ -580,6 +580,24 @@
     </div>
   </div>
 
+  <!-- Quick-Create Entity Mini-Modal (Source / Location / Person / Timeline) -->
+  <div id="m-quick-create-modal" class="tw-modal-overlay hidden" style="z-index:140;">
+    <div class="tw-modal" style="max-width:440px;">
+      <div class="tw-modal-header">
+        <strong id="m-qc-title" style="font-size:15px;">Quick Create</strong>
+        <button type="button" id="m-qc-close" class="tw-btn tw-btn-ghost tw-btn-icon"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <form id="m-qc-form">
+        <div id="m-qc-fields" class="tw-modal-body" style="display:flex;flex-direction:column;gap:10px;"></div>
+        <div id="m-qc-error" class="hidden" style="padding:0 18px 8px;color:var(--rose);font-size:12px;font-weight:600;"></div>
+        <div class="tw-modal-footer">
+          <button type="button" id="m-qc-cancel" class="tw-btn">Cancel</button>
+          <button type="submit" id="m-qc-submit" class="tw-btn tw-btn-primary"><i class="fa-solid fa-plus"></i> Create</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Image Lightbox -->
   <div id="m-lightbox" class="tw-modal-overlay hidden" style="z-index:120;cursor:zoom-out;">
     <img id="m-lightbox-img" src="" alt="" style="max-width:92vw;max-height:88vh;border-radius:var(--radius-md);box-shadow:var(--shadow-lg);">
@@ -637,6 +655,7 @@
         saveSource: "{% url 'save_source_json' %}",
         saveRelationship: "{% url 'save_relationship_json' %}",
         saveDisputedFact: "{% url 'save_disputed_fact_json' %}",
+        createTimeline: "{% url 'create_timeline_json' %}",
         saveDefaultTimelines: "{% url 'save_default_timelines_json' %}",
         networkGraph: "{% url 'network_graph_api' %}",
         globalSearch: "{% url 'global_search_json' %}",

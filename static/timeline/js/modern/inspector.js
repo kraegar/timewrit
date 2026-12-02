@@ -182,8 +182,8 @@
         const sel = document.getElementById('m-dispute-source-select');
         try {
           const opts = await window.TW.editor.loadEditorOptions();
-          sel.innerHTML = '<option value="">— Optional Source —</option>' +
-            (opts.sources || []).map(s => `<option value="${s.id}">${escapeHtml(s.name)}</option>`).join('');
+          sel.innerHTML = window.TW.editor.buildEntityOptionsHtml(opts.sources || [], null, '— Optional Source —', '+ Add New Source…');
+          window.TW.editor.wireQuickCreateSelect(sel, 'source');
         } catch {
           sel.innerHTML = '<option value="">Failed to load sources</option>';
         }
@@ -600,8 +600,8 @@
             try {
               const opts = await window.TW.editor.loadEditorOptions();
               const others = (opts.people || []).filter(op => Number(op.id) !== Number(p.id));
-              sel.innerHTML = '<option value="">Select person...</option>' +
-                others.map(op => `<option value="${op.id}">${escapeHtml(op.name)}</option>`).join('');
+              sel.innerHTML = window.TW.editor.buildEntityOptionsHtml(others, null, 'Select person...', '+ Add New Person…');
+              window.TW.editor.wireQuickCreateSelect(sel, 'person');
             } catch {
               sel.innerHTML = '<option value="">Failed to load people</option>';
             }
