@@ -309,9 +309,15 @@
             </div>
           </div>
 
-          <div class="tw-form-field">
-            <label>External Reference URL</label>
-            <input type="url" name="link" class="tw-input" value="${escapeHtml(ev.link || '')}" placeholder="https://...">
+          <div class="tw-form-row">
+            <div class="tw-form-field">
+              <label>Wikipedia URL</label>
+              <input type="url" name="wikipedia_url" class="tw-input" value="${escapeHtml(ev.wikipedia_url || '')}" placeholder="https://en.wikipedia.org/wiki/...">
+            </div>
+            <div class="tw-form-field">
+              <label>External Reference URL</label>
+              <input type="url" name="link" class="tw-input" value="${escapeHtml(ev.link || '')}" placeholder="https://...">
+            </div>
           </div>
 
           <div class="tw-form-field">
@@ -359,6 +365,7 @@
           end_location_id: form.end_location_id.value ? Number(form.end_location_id.value) : null,
           description: form.description.value,
           link: form.link.value,
+          wikipedia_url: form.wikipedia_url.value,
           researcher_notes: form.researcher_notes.value,
           timeline_ids: Array.from(form.querySelectorAll('input[name="timeline_ids"]:checked')).map(c => Number(c.value)),
           person_ids: Array.from(form.querySelectorAll('input[name="person_ids"]:checked')).map(c => Number(c.value)),
@@ -483,9 +490,15 @@
             <textarea name="description" rows="4" class="tw-textarea">${escapeHtml(p.description || '')}</textarea>
           </div>
 
-          <div class="tw-form-field">
-            <label>External Reference URL</label>
-            <input type="url" name="link" class="tw-input" value="${escapeHtml(p.link || '')}" placeholder="https://...">
+          <div class="tw-form-row">
+            <div class="tw-form-field">
+              <label>Wikipedia URL</label>
+              <input type="url" name="wikipedia_url" class="tw-input" value="${escapeHtml(p.wikipedia_url || '')}" placeholder="https://en.wikipedia.org/wiki/...">
+            </div>
+            <div class="tw-form-field">
+              <label>External Reference URL</label>
+              <input type="url" name="link" class="tw-input" value="${escapeHtml(p.link || '')}" placeholder="https://...">
+            </div>
           </div>
 
           <div class="tw-form-field">
@@ -535,6 +548,7 @@
           burial_location: form.burial_location.value,
           description: form.description.value,
           link: form.link.value,
+          wikipedia_url: form.wikipedia_url.value,
           researcher_notes: form.researcher_notes.value,
         };
 
@@ -643,9 +657,15 @@
             <textarea name="description" rows="4" class="tw-textarea">${escapeHtml(loc.description || '')}</textarea>
           </div>
 
-          <div class="tw-form-field">
-            <label>External Reference URL</label>
-            <input type="url" name="link" class="tw-input" value="${escapeHtml(loc.link || '')}" placeholder="https://...">
+          <div class="tw-form-row">
+            <div class="tw-form-field">
+              <label>Wikipedia URL</label>
+              <input type="url" name="wikipedia_url" class="tw-input" value="${escapeHtml(loc.wikipedia_url || '')}" placeholder="https://en.wikipedia.org/wiki/...">
+            </div>
+            <div class="tw-form-field">
+              <label>External Reference URL</label>
+              <input type="url" name="link" class="tw-input" value="${escapeHtml(loc.link || '')}" placeholder="https://...">
+            </div>
           </div>
 
           <div class="tw-form-field">
@@ -692,6 +712,7 @@
           ceased_date_granularity: form.ceased_date_granularity.value,
           description: form.description.value,
           link: form.link.value,
+          wikipedia_url: form.wikipedia_url.value,
           researcher_notes: form.researcher_notes.value,
         };
 

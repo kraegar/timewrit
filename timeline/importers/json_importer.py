@@ -149,6 +149,7 @@ class JsonEventImporter:
                     'description': loc_data.get('description', ''),
                     'image': self._safe_relative_image(loc_data),
                     'link': loc_data.get('link'),
+                    'wikipedia_url': loc_data.get('wikipedia_url'),
                     'established_date': parse_date(loc_data['established_date']) if loc_data.get('established_date') else None,
                     'established_date_precision': loc_data.get('established_date_precision', 'exact'),
                     'established_date_granularity': loc_data.get('established_date_granularity', 'day'),
@@ -220,6 +221,7 @@ class JsonEventImporter:
                     'description': p.get('description', ''),
                     'image': self._safe_relative_image(p),
                     'link': p.get('link'),
+                    'wikipedia_url': p.get('wikipedia_url'),
                     'birth_date': parse_date(p['birth_date']) if p.get('birth_date') else None,
                     'birth_date_precision': p.get('birth_date_precision', 'exact'),
                     'birth_date_granularity': p.get('birth_date_granularity', 'day'),
@@ -299,6 +301,7 @@ class JsonEventImporter:
                         'researcher_notes': e.get('researcher_notes', ''),
                         'needs_research': e.get('needs_research', False),
                         'link': e.get('link'),
+                        'wikipedia_url': e.get('wikipedia_url'),
                         'image': self._safe_relative_image(e)
                     }
                 )

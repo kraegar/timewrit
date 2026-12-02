@@ -92,6 +92,7 @@ CLONE_SYNC_FIELDS = [
     ('end_location', 'Destination Location'),
     ('status', 'Status'),
     ('link', 'External Link'),
+    ('wikipedia_url', 'Wikipedia Link'),
 ]
 
 
@@ -254,6 +255,7 @@ def save_event_json(request):
     event.status = payload.get('status') or 'unverified'
     event.is_private = bool(payload.get('is_private', False))
     event.link = (payload.get('link') or '').strip() or None
+    event.wikipedia_url = (payload.get('wikipedia_url') or '').strip() or None
     event.researcher_notes = payload.get('researcher_notes') or ''
     event.needs_research = bool(payload.get('needs_research', False))
     _apply_primary_image(event, request, payload)
@@ -318,6 +320,7 @@ def save_person_json(request):
     person.death_location_id = payload.get('death_location_id') or None
     person.burial_location = (payload.get('burial_location') or '').strip() or None
     person.link = (payload.get('link') or '').strip() or None
+    person.wikipedia_url = (payload.get('wikipedia_url') or '').strip() or None
     person.researcher_notes = payload.get('researcher_notes') or ''
     person.needs_research = bool(payload.get('needs_research', False))
     _apply_primary_image(person, request, payload)
@@ -368,6 +371,7 @@ def save_location_json(request):
     loc.ceased_date_precision = payload.get('ceased_date_precision') or 'exact'
     loc.ceased_date_granularity = payload.get('ceased_date_granularity') or 'day'
     loc.link = (payload.get('link') or '').strip() or None
+    loc.wikipedia_url = (payload.get('wikipedia_url') or '').strip() or None
     loc.researcher_notes = payload.get('researcher_notes') or ''
     loc.needs_research = bool(payload.get('needs_research', False))
     _apply_primary_image(loc, request, payload)

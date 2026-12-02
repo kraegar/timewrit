@@ -190,6 +190,7 @@ def serialize_location(location, sources_cache=None, event_date=None, request_us
         'description_sources': [serialize_source(s, sources_cache, include_private)['id'] for s in location.description_sources.all()],
         'image': image_url,
         'link': location.link,
+        'wikipedia_url': location.wikipedia_url,
         'established_date': location.established_date.isoformat() if location.established_date else None,
         'established_date_precision': location.established_date_precision,
         'established_date_granularity': location.established_date_granularity,
@@ -261,6 +262,7 @@ def serialize_person(person, sources_cache=None, include_details=True, relations
             'description_sources': [serialize_source(s, sources_cache, include_private)['id'] for s in person.description_sources.all()],
             'image': _safe_image_url(person.image),
             'link': person.link,
+            'wikipedia_url': person.wikipedia_url,
             'birth_date': person.birth_date.isoformat() if person.birth_date else None,
             'birth_date_precision': person.birth_date_precision,
             'birth_date_granularity': person.birth_date_granularity,
@@ -423,6 +425,7 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
         'disputed_facts': serialize_disputed_facts(event.disputed_facts, sources_cache),
         'images': images,
         'link': event.link,
+        'wikipedia_url': event.wikipedia_url,
         'stories': [], # Filled by view
     }
 

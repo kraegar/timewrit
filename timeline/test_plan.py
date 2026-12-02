@@ -171,8 +171,14 @@ class ComprehensiveTestPlan(TestCase):
         self.assertTrue(StoryEvent.objects.filter(story=cloned_story, event=cloned_event_v2).exists())
         
         # The test plan asks to modify original event and verify `is_stale`.
+        from datetime import timedelta
         from django.core.cache import cache
+        from django.utils import timezone
         cache.clear()
+        # Ensure deterministic timestamp separation on fast CPUs / coarse clocks
+        TimelineEvent.objects.filter(pk=cloned_event_v2.pk).update(
+            updated_at=timezone.now() - timedelta(seconds=5)
+        )
         user2_event.title = "User2 Event Modified"
         user2_event.save()
         

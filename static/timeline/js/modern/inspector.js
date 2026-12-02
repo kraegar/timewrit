@@ -244,7 +244,11 @@
         <div class="tw-section-label">Historical Account</div>
         <div class="tw-prose">${renderMarkdown(ev.description || '<em>No description provided.</em>')}</div>
         ${renderDisputedFacts(ev.disputed_facts, 'description')}
-        ${ev.link ? `<a href="${escapeHtml(ev.link)}" target="_blank" rel="noopener" class="tw-btn tw-btn-soft" style="margin-top:8px;"><i class="fa-solid fa-arrow-up-right-from-square"></i> External Reference</a>` : ''}
+        ${(ev.link || ev.wikipedia_url) ? `
+          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
+            ${ev.wikipedia_url ? `<a href="${escapeHtml(ev.wikipedia_url)}" target="_blank" rel="noopener" class="tw-btn"><i class="fa-brands fa-wikipedia-w"></i> Wikipedia</a>` : ''}
+            ${ev.link ? `<a href="${escapeHtml(ev.link)}" target="_blank" rel="noopener" class="tw-btn tw-btn-soft"><i class="fa-solid fa-arrow-up-right-from-square"></i> External Reference</a>` : ''}
+          </div>` : ''}
       </div>
       ${subEventsHtml}
       ${peopleHtml}
@@ -332,7 +336,11 @@
           <div class="tw-section-label">Biography</div>
           <div class="tw-prose">${renderMarkdown(p.description || '<em>No biography recorded.</em>')}</div>
           ${renderDisputedFacts(p.disputed_facts, 'description')}
-          ${p.link ? `<a href="${escapeHtml(p.link)}" target="_blank" rel="noopener" class="tw-btn tw-btn-soft" style="margin-top:8px;"><i class="fa-solid fa-arrow-up-right-from-square"></i> External Reference</a>` : ''}
+          ${(p.link || p.wikipedia_url) ? `
+            <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
+              ${p.wikipedia_url ? `<a href="${escapeHtml(p.wikipedia_url)}" target="_blank" rel="noopener" class="tw-btn"><i class="fa-brands fa-wikipedia-w"></i> Wikipedia</a>` : ''}
+              ${p.link ? `<a href="${escapeHtml(p.link)}" target="_blank" rel="noopener" class="tw-btn tw-btn-soft"><i class="fa-solid fa-arrow-up-right-from-square"></i> External Reference</a>` : ''}
+            </div>` : ''}
         </div>
         ${relsHtml}
         ${miniEventsHtml}
@@ -416,7 +424,11 @@
           <div class="tw-section-label">Description</div>
           <div class="tw-prose">${renderMarkdown(loc.description || '<em>No description recorded.</em>')}</div>
           ${renderDisputedFacts(loc.disputed_facts, 'description')}
-          ${loc.link ? `<a href="${escapeHtml(loc.link)}" target="_blank" rel="noopener" class="tw-btn tw-btn-soft" style="margin-top:8px;"><i class="fa-solid fa-arrow-up-right-from-square"></i> External Reference</a>` : ''}
+          ${(loc.link || loc.wikipedia_url) ? `
+            <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
+              ${loc.wikipedia_url ? `<a href="${escapeHtml(loc.wikipedia_url)}" target="_blank" rel="noopener" class="tw-btn"><i class="fa-brands fa-wikipedia-w"></i> Wikipedia</a>` : ''}
+              ${loc.link ? `<a href="${escapeHtml(loc.link)}" target="_blank" rel="noopener" class="tw-btn tw-btn-soft"><i class="fa-solid fa-arrow-up-right-from-square"></i> External Reference</a>` : ''}
+            </div>` : ''}
         </div>
         ${miniEventsHtml}
         ${_renderTagsAndAttachments(loc.tags, loc.attachments)}
