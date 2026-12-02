@@ -560,6 +560,11 @@
         searchInput?.focus();
         searchInput?.select();
       } else if (e.key === 'Escape') {
+        const qcModal = document.getElementById('m-quick-create-modal');
+        if (qcModal && !qcModal.classList.contains('hidden')) {
+          window.TW.editor?.closeQuickCreateModal(true);
+          return;
+        }
         window.TW.inspector.closeDrawer();
         window.TW.views.closeStoryTour();
         ['m-tree-modal', 'm-history-modal', 'm-pdf-modal', 'm-clone-diff-modal', 'm-bulk-modal', 'm-lightbox'].forEach(id => {

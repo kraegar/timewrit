@@ -20,6 +20,7 @@ urlpatterns = [
     path('api/relationships/save/', views.save_relationship_json, name='save_relationship_json'),
     path('api/relationships/<int:rel_id>/delete/', views.delete_relationship_json, name='delete_relationship_json'),
     path('api/timelines/<int:timeline_id>/save/', views.save_timeline_json, name='save_timeline_json'),
+    path('api/timelines/create/', views.create_timeline_json, name='create_timeline_json'),
     path('api/preferences/default-timelines/', views.save_default_timelines_json, name='save_default_timelines_json'),
     path('api/editor-options/', views.editor_options_json, name='editor_options_json'),
     path('api/comments/', views.submit_comment, name='submit_comment'),

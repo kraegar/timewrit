@@ -345,7 +345,7 @@ def save_person_json(request):
 
     from django.core.cache import cache
     cache.clear()
-    return JsonResponse({'status': 'ok', 'id': person.id})
+    return JsonResponse({'status': 'ok', 'id': person.id, 'name': person.name})
 
 
 def save_location_json(request):
@@ -405,7 +405,7 @@ def save_location_json(request):
 
     from django.core.cache import cache
     cache.clear()
-    return JsonResponse({'status': 'ok', 'id': loc.id})
+    return JsonResponse({'status': 'ok', 'id': loc.id, 'name': str(loc)})
 
 
 def save_source_json(request):
@@ -437,6 +437,8 @@ def save_source_json(request):
         url=(payload.get('url') or '').strip() or None,
         owner=request.user,
     )
+    from django.core.cache import cache
+    cache.clear()
     return JsonResponse({
         'status': 'ok',
         'source': {
@@ -761,6 +763,42 @@ def save_timeline_json(request, timeline_id):
             'id': timeline.id,
             'name': timeline.name,
             'description': timeline.description or '',
+        },
+    })
+
+
+def create_timeline_json(request):
+    """Staff-only inline quick-create endpoint for Timelines."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not _can_edit_entity(request.user):
+        return JsonResponse({'error': 'Staff access required'}, status=403)
+
+    try:
+        payload = json.loads(request.body.decode('utf-8'))
+    except Exception:
+        return JsonResponse({'error': 'Invalid JSON'}, status=400)
+
+    name = (payload.get('name') or '').strip()
+    if not name:
+        return JsonResponse({'error': 'Timeline name is required.'}, status=400)
+
+    tl = Timeline.objects.create(
+        name=name,
+        description=(payload.get('description') or ''),
+        owner=request.user,
+    )
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({
+        'status': 'ok',
+        'timeline': {
+            'id': tl.id,
+            'name': str(tl),
+            'raw_name': tl.name,
+            'description': tl.description or '',
+            'owner': request.user.username,
+            'can_edit': True,
         },
     })
 

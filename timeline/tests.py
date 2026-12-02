@@ -1191,3 +1191,67 @@ class SecurityPrivacyAndRegressionTests(TestCase):
             content = topic.get('content', '')
             for forbidden in ('[!TIP]', '[!NOTE]', '[!IMPORTANT]', '/media/help_images/'):
                 self.assertNotIn(forbidden, content, f"Forbidden token {forbidden} in topic {topic.get('slug')}")
+
+    def test_quick_create_timeline_and_entity_endpoints(self):
+        import json
+        from .models import Source
+
+        # 1. Anonymous user rejected from create_timeline_json
+        self.client.logout()
+        resp_anon = self.client.post(
+            reverse('create_timeline_json'),
+            data=json.dumps({'name': 'Unauthorized TL'}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_anon.status_code, 403)
+
+        self.client.force_login(self.staff_user)
+
+        # 2. Blank timeline name rejected
+        resp_blank = self.client.post(
+            reverse('create_timeline_json'),
+            data=json.dumps({'name': '   '}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_blank.status_code, 400)
+
+        # 3. Valid quick-create Timeline returns metadata for live UI sync
+        resp_tl = self.client.post(
+            reverse('create_timeline_json'),
+            data=json.dumps({'name': 'Lincoln County War', 'description': '1878 range war.'}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_tl.status_code, 200)
+        tl_data = resp_tl.json()['timeline']
+        self.assertEqual(tl_data['name'], 'Lincoln County War')
+        self.assertTrue(tl_data['can_edit'])
+        self.assertTrue(Timeline.objects.filter(pk=tl_data['id'], owner=self.staff_user).exists())
+
+        # 4. save_person_json returns name alongside id
+        resp_p = self.client.post(
+            reverse('save_person_json'),
+            data=json.dumps({'name': 'John Behan'}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_p.status_code, 200)
+        self.assertEqual(resp_p.json()['name'], 'John Behan')
+
+        # 5. save_location_json returns name alongside id
+        resp_l = self.client.post(
+            reverse('save_location_json'),
+            data=json.dumps({'name': 'Contention City', 'coordinates': '31.76,-110.17'}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_l.status_code, 200)
+        self.assertEqual(resp_l.json()['name'], 'Contention City')
+
+        # 6. save_source_json creates Source with source_tier and returns source id & name
+        resp_s = self.client.post(
+            reverse('save_source_json'),
+            data=json.dumps({'title': 'Coroner Inquest 1881', 'source_tier': 'primary'}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_s.status_code, 200)
+        src_data = resp_s.json()['source']
+        self.assertIn('Coroner Inquest 1881', src_data['name'])
+        self.assertEqual(Source.objects.get(pk=src_data['id']).source_tier, 'primary')
