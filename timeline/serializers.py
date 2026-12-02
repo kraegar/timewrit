@@ -44,6 +44,7 @@ def serialize_disputed_facts(disputed_facts_manager, sources_cache=None):
     for df in disputed_facts_manager.all():
         if not df.is_resolved:
             disputes[df.field_name].append({
+                'id': df.id,
                 'alternative_value': df.alternative_value,
                 'source': serialize_source(df.source, sources_cache),
                 'notes': df.notes
@@ -86,6 +87,8 @@ def serialize_source(source, sources_cache=None, include_private=False, request_
         data = {
             'id': source.id,
             'title': source.title,
+            'source_tier': source.source_tier,
+            'source_tier_label': source.get_source_tier_display(),
             'author': source.author,
             'url': source.url,
             'publication_date': source.publication_date,
@@ -103,7 +106,12 @@ def serialize_source(source, sources_cache=None, include_private=False, request_
             })
         sources_cache[source.id] = data
     
-    return {'id': source.id, 'title': source.title}
+    return {
+        'id': source.id,
+        'title': source.title,
+        'source_tier': source.source_tier,
+        'source_tier_label': source.get_source_tier_display(),
+    }
 
 def resolve_location_name(location, event_date=None):
     if not location:

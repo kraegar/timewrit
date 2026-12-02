@@ -173,9 +173,19 @@
             <input type="text" class="tw-input m-qs-author" placeholder="Author (optional)" style="padding:5px 8px;font-size:12px;">
             <input type="text" class="tw-input m-qs-date" placeholder="Pub. Date (optional)" style="padding:5px 8px;font-size:12px;">
           </div>
-          <div style="display:flex;gap:6px;align-items:center;">
-            <input type="url" class="tw-input m-qs-url" placeholder="URL (optional)" style="padding:5px 8px;font-size:12px;flex:1;">
-            <button type="button" class="tw-btn tw-btn-primary m-qs-save" style="padding:5px 10px;font-size:11.5px;">Add</button>
+          <div class="tw-form-row">
+            <select class="tw-select m-qs-tier" style="width:100%;font-size:12px;" title="Source Reliability Tier">
+              <option value="unspecified">Tier: Unspecified</option>
+              <option value="primary">Primary Record (Official / Eyewitness)</option>
+              <option value="contemporary">Contemporary Press / Letter</option>
+              <option value="memoir">Later Memoir / Recollection</option>
+              <option value="secondary">Secondary History / Biography</option>
+              <option value="folklore">Folklore / Unverified Legend</option>
+            </select>
+            <input type="url" class="tw-input m-qs-url" placeholder="URL (optional)" style="padding:5px 8px;font-size:12px;">
+          </div>
+          <div style="display:flex;justify-content:flex-end;">
+            <button type="button" class="tw-btn tw-btn-primary m-qs-save" style="padding:5px 10px;font-size:11.5px;">Add Source</button>
           </div>
         </div>
         ${_multiChecklist('description_source_ids', sourcesList, selectedIds, true)}
@@ -202,6 +212,7 @@
             title,
             author: box.querySelector('.m-qs-author').value.trim(),
             publication_date: box.querySelector('.m-qs-date').value.trim(),
+            source_tier: box.querySelector('.m-qs-tier').value,
             url: box.querySelector('.m-qs-url').value.trim(),
           }),
         });
@@ -225,6 +236,7 @@
         titleInp.value = '';
         box.querySelector('.m-qs-author').value = '';
         box.querySelector('.m-qs-date').value = '';
+        box.querySelector('.m-qs-tier').value = 'unspecified';
         box.querySelector('.m-qs-url').value = '';
         box.classList.add('hidden');
         showToast('Source created & attached!');

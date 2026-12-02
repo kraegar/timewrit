@@ -185,9 +185,9 @@ class SuperuserOnlyMixin:
 @admin.register(Source)
 class SourceAdmin(OwnedAdmin):
     list_select_related = ('owner', 'parent')
-    list_display = ('title', 'parent', 'author', 'publication_date', 'needs_research', 'is_private', 'owner_display')
+    list_display = ('title', 'source_tier', 'parent', 'author', 'publication_date', 'needs_research', 'is_private', 'owner_display')
     search_fields = ('title', 'author', 'url', 'owner__username')
-    list_filter = (DiscoveryFilter, 'owner', 'needs_research', 'is_private', 'tags')
+    list_filter = (DiscoveryFilter, 'source_tier', 'owner', 'needs_research', 'is_private', 'tags')
     autocomplete_fields = ('parent',)
     filter_horizontal = ('tags',)
     actions = ['clone_to_my_collection']

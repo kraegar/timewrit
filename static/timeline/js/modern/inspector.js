@@ -142,6 +142,28 @@
       </div>`;
   }
 
+  function _wireDisputedFactDeletes(onDeleted) {
+    document.querySelectorAll('[data-delete-disputed-fact]').forEach(delBtn => {
+      delBtn.onclick = async (e) => {
+        e.stopPropagation();
+        const factId = Number(delBtn.dataset.deleteDisputedFact);
+        if (!window.confirm('Remove this competing account?')) return;
+        try {
+          const resp = await fetch(`/api/disputed-facts/${factId}/delete/`, {
+            method: 'POST',
+            headers: { 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) throw new Error(data.error || 'Could not remove competing account');
+          if (window.TW.editor) window.TW.editor.showToast('Competing account removed.');
+          if (onDeleted) await onDeleted();
+        } catch (err) {
+          if (window.TW.editor) window.TW.editor.showToast(err.message, true);
+        }
+      };
+    });
+  }
+
   // -------------------------------------------------------------------------
   // Event Inspector
   // -------------------------------------------------------------------------
@@ -149,16 +171,24 @@
     const ev = (window.TW.state.events || []).find(e => Number(e.id) === Number(eventId));
     if (!ev) return;
 
-    const { escapeHtml, formatDate, renderMarkdown, renderStatusBadge, renderDisputedFacts, renderSourcesList } = window.TW.utils;
-    const startStr = formatDate(ev.start_date || ev.start, ev.start_date_precision, ev.start_date_granularity);
+    const { escapeHtml, formatDate, computeAgeAtDate, renderMarkdown, renderStatusBadge, renderDisputedFacts, renderSourcesList } = window.TW.utils;
+    const evIsoDate = ev.start_date || ev.start;
+    const startStr = formatDate(evIsoDate, ev.start_date_precision, ev.start_date_granularity);
     const endStr = ev.end_date ? ` — ${formatDate(ev.end_date, ev.end_date_precision, ev.end_date_granularity)}` : '';
 
+    const disputedSources = [];
+    if (ev.disputed_facts) {
+      Object.values(ev.disputed_facts).forEach(list => {
+        (list || []).forEach(d => { if (d && d.source) disputedSources.push(d.source); });
+      });
+    }
     const sourceRefs = [
       ev.start_date_source,
       ev.end_date_source,
       ev.location_source,
       ev.end_location_source,
       ...(ev.description_sources || []),
+      ...disputedSources,
     ].filter(Boolean);
 
     const galleryHtml = (ev.images && ev.images.length) ? `
@@ -175,11 +205,86 @@
         <div style="display:flex;flex-wrap:wrap;gap:6px;">
           ${ev.people.map(name => {
             const p = window.TW.state.peopleByName[name];
+            const age = p ? computeAgeAtDate(p.birth_date, evIsoDate) : null;
+            const ageTag = age !== null ? ` <span style="opacity:.7;font-weight:500;">(${age})</span>` : '';
             return p
-              ? `<button type="button" class="tw-chip tw-chip-btn" data-open-person="${p.id}"><i class="fa-solid fa-user" style="color:var(--emerald);font-size:10px;"></i>${escapeHtml(name)}</button>`
+              ? `<button type="button" class="tw-chip tw-chip-btn" data-open-person="${p.id}" title="${age !== null ? `${escapeHtml(name)} was ${age} years old` : escapeHtml(name)}"><i class="fa-solid fa-user" style="color:var(--emerald);font-size:10px;"></i>${escapeHtml(name)}${ageTag}</button>`
               : `<span class="tw-chip">${escapeHtml(name)}</span>`;
           }).join('')}
         </div>
+      </div>` : '';
+
+    // Collapsible "Also Happening Nearby (±30 days)" within active timeline events
+    let nearbyHtml = '';
+    const evTime = evIsoDate ? Date.parse(String(evIsoDate).split('T')[0] + 'T00:00:00Z') : NaN;
+    if (!Number.isNaN(evTime)) {
+      const DAY_MS = 86400000;
+      const nearby = (window.TW.state.events || [])
+        .filter(other => {
+          if (Number(other.id) === Number(ev.id)) return false;
+          const oIso = other.start_date || other.start;
+          if (!oIso) return false;
+          const oTime = Date.parse(String(oIso).split('T')[0] + 'T00:00:00Z');
+          return !Number.isNaN(oTime) && Math.abs(oTime - evTime) <= 30 * DAY_MS;
+        })
+        .map(other => {
+          const oIso = other.start_date || other.start;
+          const oTime = Date.parse(String(oIso).split('T')[0] + 'T00:00:00Z');
+          const diffDays = Math.round((oTime - evTime) / DAY_MS);
+          return { other, oTime, diffDays };
+        })
+        .sort((a, b) => a.oTime - b.oTime);
+
+      if (nearby.length) {
+        nearbyHtml = `
+          <details style="border:1px solid var(--border-subtle);border-radius:8px;padding:8px 12px;background:var(--bg-subtle);">
+            <summary style="cursor:pointer;font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--text-secondary);display:flex;align-items:center;justify-content:space-between;">
+              <span><i class="fa-solid fa-clock" style="color:var(--accent);margin-right:6px;"></i>Also Happening Nearby (±30 days)</span>
+              <span class="tw-chip" style="font-size:10.5px;">${nearby.length}</span>
+            </summary>
+            <div style="display:flex;flex-direction:column;gap:6px;margin-top:10px;">
+              ${nearby.map(({ other, diffDays }) => {
+                const offsetLabel = diffDays === 0 ? 'Same day' : (diffDays > 0 ? `+${diffDays}d` : `${diffDays}d`);
+                return `
+                  <button type="button" class="tw-card" data-open-event="${other.id}" style="padding:7px 10px;text-align:left;cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px;border:1px solid var(--border-subtle);background:var(--bg-surface);">
+                    <span style="font-size:12.5px;font-weight:600;color:var(--text-primary);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(other.event_title || other.content)}</span>
+                    <span style="font-size:11px;color:var(--text-muted);white-space:nowrap;flex-shrink:0;">
+                      ${escapeHtml(formatDate(other.start_date || other.start, other.start_date_precision, other.start_date_granularity))}
+                      <strong style="margin-left:4px;color:var(--accent-text);">(${offsetLabel})</strong>
+                    </span>
+                  </button>`;
+              }).join('')}
+            </div>
+          </details>`;
+      }
+    }
+
+    const canAddDispute = !!(window.TIMEWRIT_CONFIG && window.TIMEWRIT_CONFIG.isStaff);
+    const addDisputeHtml = canAddDispute ? `
+      <div style="margin-top:8px;">
+        <button type="button" class="tw-btn tw-btn-ghost" id="m-toggle-add-dispute" style="padding:3px 8px;font-size:11.5px;color:var(--rose);">
+          <i class="fa-solid fa-scale-unbalanced"></i> + Add Competing Account
+        </button>
+        <form id="m-add-dispute-form" class="hidden" style="margin-top:8px;padding:10px;background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:8px;display:flex;flex-direction:column;gap:8px;">
+          <div style="font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase;">Record Conflicting Source Account</div>
+          <div class="tw-form-row">
+            <select name="field_name" class="tw-select" style="width:100%;font-size:12px;">
+              <option value="description">Historical Account</option>
+              <option value="start_date">Start Date</option>
+              <option value="end_date">End Date</option>
+              <option value="location">Location</option>
+            </select>
+            <select name="source_id" id="m-dispute-source-select" class="tw-select" style="width:100%;font-size:12px;">
+              <option value="">Loading sources...</option>
+            </select>
+          </div>
+          <textarea name="alternative_value" rows="3" class="tw-textarea" placeholder="What does this source claim happened? *" required style="font-size:12.5px;"></textarea>
+          <input type="text" name="notes" class="tw-input" placeholder="Historiography note (optional — e.g. partisan paper, written 20 years later)" style="padding:5px 8px;font-size:12px;">
+          <div style="display:flex;justify-content:flex-end;gap:6px;">
+            <button type="button" id="m-add-dispute-cancel" class="tw-btn" style="padding:4px 9px;font-size:11.5px;">Cancel</button>
+            <button type="submit" class="tw-btn tw-btn-primary" style="padding:4px 10px;font-size:11.5px;">Save Account</button>
+          </div>
+        </form>
       </div>` : '';
 
     const locChips = [];
@@ -244,6 +349,7 @@
         <div class="tw-section-label">Historical Account</div>
         <div class="tw-prose">${renderMarkdown(ev.description || '<em>No description provided.</em>')}</div>
         ${renderDisputedFacts(ev.disputed_facts, 'description')}
+        ${addDisputeHtml}
         ${(ev.link || ev.wikipedia_url) ? `
           <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
             ${ev.wikipedia_url ? `<a href="${escapeHtml(ev.wikipedia_url)}" target="_blank" rel="noopener" class="tw-btn"><i class="fa-brands fa-wikipedia-w"></i> Wikipedia</a>` : ''}
@@ -252,6 +358,7 @@
       </div>
       ${subEventsHtml}
       ${peopleHtml}
+      ${nearbyHtml}
       ${storiesHtml}
       ${_renderTagsAndAttachments(ev.tags, ev.attachments)}
       ${renderSourcesList(sourceRefs)}
@@ -267,6 +374,58 @@
       bodyHtml,
       { type: 'event', id: ev.id }
     );
+
+    // Wire inline Competing Account add/delete for staff
+    const addDisputeBtn = document.getElementById('m-toggle-add-dispute');
+    const addDisputeForm = document.getElementById('m-add-dispute-form');
+    if (addDisputeBtn && addDisputeForm) {
+      addDisputeBtn.onclick = async () => {
+        addDisputeForm.classList.toggle('hidden');
+        if (!addDisputeForm.classList.contains('hidden')) {
+          const sel = document.getElementById('m-dispute-source-select');
+          try {
+            const opts = await window.TW.editor.loadEditorOptions();
+            sel.innerHTML = '<option value="">— Optional Source —</option>' +
+              (opts.sources || []).map(s => `<option value="${s.id}">${escapeHtml(s.name)}</option>`).join('');
+          } catch {
+            sel.innerHTML = '<option value="">Failed to load sources</option>';
+          }
+        }
+      };
+      document.getElementById('m-add-dispute-cancel').onclick = () => addDisputeForm.classList.add('hidden');
+      addDisputeForm.onsubmit = async (e) => {
+        e.preventDefault();
+        const btn = addDisputeForm.querySelector('button[type="submit"]');
+        btn.disabled = true;
+        try {
+          const resp = await fetch(window.TIMEWRIT_CONFIG.urls.saveDisputedFact, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+            body: JSON.stringify({
+              entity_type: 'timelineevent',
+              entity_id: ev.id,
+              field_name: addDisputeForm.field_name.value,
+              source_id: addDisputeForm.source_id.value ? Number(addDisputeForm.source_id.value) : null,
+              alternative_value: addDisputeForm.alternative_value.value,
+              notes: addDisputeForm.notes.value,
+            }),
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.error || 'Could not save competing account');
+          if (window.TW.editor) window.TW.editor.showToast('Competing account recorded!');
+          if (window.TW.app) await window.TW.app.refresh({ preserveWindow: true });
+          openEvent(ev.id);
+        } catch (err) {
+          if (window.TW.editor) window.TW.editor.showToast(err.message, true);
+          btn.disabled = false;
+        }
+      };
+    }
+
+    _wireDisputedFactDeletes(async () => {
+      if (window.TW.app) await window.TW.app.refresh({ preserveWindow: true });
+      openEvent(ev.id);
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -462,6 +621,7 @@
           }
         };
       });
+      _wireDisputedFactDeletes(() => openPerson(p.id));
     } catch (err) {
       _openDrawer('Person', 'Unavailable', null, `<p style="color:var(--rose);">${window.TW.utils.escapeHtml(err.message)}</p>`);
     }
@@ -544,6 +704,7 @@
         bodyHtml,
         { type: 'location', id: loc.id }
       );
+      _wireDisputedFactDeletes(() => openLocation(loc.id));
     } catch (err) {
       _openDrawer('Location', 'Unavailable', null, `<p style="color:var(--rose);">${window.TW.utils.escapeHtml(err.message)}</p>`);
     }

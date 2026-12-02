@@ -774,3 +774,106 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         resp_del = self.client.post(reverse('delete_relationship_json', args=[rel_id]))
         self.assertEqual(resp_del.status_code, 200)
         self.assertFalse(PersonRelationship.objects.filter(pk=rel_id).exists())
+
+    def test_source_tier_and_competing_accounts_and_sources_library(self):
+        import json
+        from .models import Source, DisputedFact
+
+        self.client.force_login(self.staff_user)
+        tl = Timeline.objects.create(name="Kinnear TL", owner=self.staff_user)
+
+        # 1. Create source with explicit source_tier
+        resp_src = self.client.post(
+            reverse('save_source_json'),
+            data=json.dumps({
+                'title': 'Tombstone Daily Nugget',
+                'publication_date': '1881-03-17',
+                'source_tier': 'contemporary',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_src.status_code, 200)
+        src_data = resp_src.json()['source']
+        self.assertEqual(src_data['source_tier'], 'contemporary')
+        nugget_id = src_data['id']
+
+        epitaph = Source.objects.create(
+            title='Tombstone Epitaph',
+            source_tier='contemporary',
+            owner=self.staff_user,
+        )
+
+        # 2. Create public event & private event
+        pub_ev = TimelineEvent.objects.create(
+            title='Kinnear Stage Robbery',
+            start_date='1881-03-15',
+            description='Stagecoach robbed near Contention.',
+            owner=self.staff_user,
+            is_private=False,
+        )
+        pub_ev.timelines.add(tl)
+        priv_ev = TimelineEvent.objects.create(
+            title='Private Kinnear Draft',
+            start_date='1881-03-15',
+            owner=self.staff_user,
+            is_private=True,
+        )
+
+        # 3. Record competing accounts via save_disputed_fact_json
+        resp_df = self.client.post(
+            reverse('save_disputed_fact_json'),
+            data=json.dumps({
+                'entity_type': 'timelineevent',
+                'entity_id': pub_ev.id,
+                'field_name': 'description',
+                'source_id': nugget_id,
+                'alternative_value': 'Claims Doc Holliday rented a horse and returned with it exhausted.',
+                'notes': 'Anti-Earp partisan newspaper.',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_df.status_code, 200)
+        df_id = resp_df.json()['id']
+
+        # Also add a disputed fact on the private event to verify privacy filtering
+        resp_priv_df = self.client.post(
+            reverse('save_disputed_fact_json'),
+            data=json.dumps({
+                'entity_type': 'timelineevent',
+                'entity_id': priv_ev.id,
+                'field_name': 'description',
+                'source_id': epitaph.id,
+                'alternative_value': 'Secret claim.',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_priv_df.status_code, 200)
+
+        # 4. Verify events_json includes disputed_facts with id + source_tier
+        ev_resp = self.client.get(reverse('events_json'), {'timeline': [tl.id]}).json()
+        matched = [e for e in ev_resp['events'] if e['id'] == pub_ev.id]
+        self.assertEqual(len(matched), 1)
+        desc_disputes = matched[0]['disputed_facts'].get('description', [])
+        self.assertEqual(len(desc_disputes), 1)
+        self.assertEqual(desc_disputes[0]['id'], df_id)
+        self.assertEqual(desc_disputes[0]['source']['source_tier'], 'contemporary')
+
+        # 5. Verify sources_library credits DisputedFact.source and hides private events for anon
+        self.client.logout()
+        lib_resp = self.client.get(reverse('sources_library'))
+        self.assertEqual(lib_resp.status_code, 200)
+        self.assertIn('source_tiers', lib_resp.context)
+        sources_by_id = {s.obj.id: s for s in lib_resp.context['sources']}
+        nugget_usages = sources_by_id[nugget_id].usages
+        self.assertTrue(any(u['type'] == 'Disputed Claim' and u['open_kind'] == 'event' and u['id'] == pub_ev.id for u in nugget_usages))
+        epitaph_usages = sources_by_id[epitaph.id].usages
+        self.assertFalse(any(u['id'] == priv_ev.id for u in epitaph_usages))
+
+        # 6. Non-staff cannot delete disputed fact; staff can
+        resp_anon_del = self.client.post(reverse('delete_disputed_fact_json', args=[df_id]))
+        self.assertIn(resp_anon_del.status_code, (302, 403))
+
+        self.client.force_login(self.staff_user)
+        resp_staff_del = self.client.post(reverse('delete_disputed_fact_json', args=[df_id]))
+        self.assertEqual(resp_staff_del.status_code, 200)
+        self.assertFalse(DisputedFact.objects.filter(pk=df_id).exists())
