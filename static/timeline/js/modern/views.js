@@ -20,22 +20,26 @@
     const isDark = document.documentElement.classList.contains('dark');
     const osm = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       attribution: '&copy; OpenStreetMap contributors',
-      maxZoom: 18,
+      maxNativeZoom: 18,
+      maxZoom: 21,
     });
     const terrain = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Shaded_Relief/MapServer/tile/{z}/{y}/{x}', {
       attribution: 'Tiles &copy; Esri — Shaded Relief',
-      maxZoom: 13,
+      maxNativeZoom: 13,
+      maxZoom: 21,
     });
     const satellite = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
       attribution: 'Tiles &copy; Esri — World Imagery',
-      maxZoom: 18,
+      maxNativeZoom: 18,
+      maxZoom: 21,
     });
     const minimalUrl = isDark
       ? 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png'
       : 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png';
     const minimal = L.tileLayer(minimalUrl, {
       attribution: '&copy; OpenStreetMap &copy; CARTO',
-      maxZoom: 19,
+      maxNativeZoom: 19,
+      maxZoom: 21,
     });
     return {
       defaultLayer: osm,
@@ -54,7 +58,7 @@
 
     let entry = maps[elementId];
     if (!entry) {
-      const m = L.map(el).setView([36, -98], 4);
+      const m = L.map(el, { maxZoom: 21 }).setView([36, -98], 4);
       const { defaultLayer, layers } = _createBaseLayers();
       defaultLayer.addTo(m);
       L.control.layers(layers, null, { position: 'topright' }).addTo(m);
@@ -117,7 +121,7 @@
       L.marker(coords).bindPopup(popupHtml).addTo(entry.layerGroup);
     });
 
-    if (!skipFit) {
+    if (!skipFit && !(elementId === 'm-map-canvas' && window.TW.mapOverlays && window.TW.mapOverlays.isCalibrating())) {
       setTimeout(() => {
         entry.map.invalidateSize();
         if (allBounds.length) {
@@ -140,6 +144,10 @@
         window.TW.inspector.openLocation(Number(locLink.dataset.mapLoc));
       }
     };
+
+    if (window.TW.mapOverlays) {
+      window.TW.mapOverlays.onMapRendered(elementId, entry.map);
+    }
   }
 
   function renderMap() {
@@ -413,7 +421,7 @@
 
     // Sync Tour Map
     if (!tourMap && typeof L !== 'undefined') {
-      tourMap = L.map('m-tour-map').setView([36, -98], 5);
+      tourMap = L.map('m-tour-map', { maxZoom: 21 }).setView([36, -98], 5);
       const { defaultLayer, layers } = _createBaseLayers();
       defaultLayer.addTo(tourMap);
       L.control.layers(layers, null, { position: 'topright' }).addTo(tourMap);
@@ -717,6 +725,7 @@
     renderMap,
     renderSplitMap,
     updatePlaybackMap,
+    getMapEntry: (elementId) => maps[elementId] || null,
     renderReading,
     renderGraph,
     renderPeople,

@@ -2,7 +2,7 @@ from django.contrib import admin
 from django.utils.translation import gettext_lazy as _
 from simple_history.admin import SimpleHistoryAdmin
 from django.contrib.contenttypes.admin import GenericTabularInline
-from .models import Location, LocationAlias, Person, TimelineEvent, Timeline, EventImage, PersonRelationship, Source, Tag, Attachment, Story, StoryEvent, DisputedFact, PublicComment, ResearchQuestion, HelpCategory, HelpTopic, HelpImage
+from .models import Location, LocationAlias, MapOverlay, Person, TimelineEvent, Timeline, EventImage, PersonRelationship, Source, Tag, Attachment, Story, StoryEvent, DisputedFact, PublicComment, ResearchQuestion, HelpCategory, HelpTopic, HelpImage
 
 
 @admin.register(Tag)
@@ -514,3 +514,10 @@ class HelpTopicAdmin(SuperuserOnlyMixin, admin.ModelAdmin):
     search_fields = ('title', 'content')
     prepopulated_fields = {'slug': ('title',)}
     inlines = [HelpImageInline]
+
+
+@admin.register(MapOverlay)
+class MapOverlayAdmin(OwnedAdmin):
+    list_display = ('title', 'timeline', 'map_type', 'map_date', 'default_opacity', 'is_private', 'owner')
+    list_filter = ('map_type', 'is_private', 'timeline')
+    search_fields = ('title', 'description')

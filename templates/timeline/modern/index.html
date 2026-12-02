@@ -15,6 +15,9 @@
         integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
           integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/cropperjs@1.6.2/dist/cropper.min.css" crossorigin="anonymous">
+  <script src="https://cdn.jsdelivr.net/npm/cropperjs@1.6.2/dist/cropper.min.js" crossorigin="anonymous"></script>
 {% endblock %}
 
 {% block topbar_center %}
@@ -335,8 +338,77 @@
     </section>
 
     <!-- 2. Map View -->
-    <section id="m-view-map" class="tw-view-pane hidden">
-      <div id="m-map-canvas" style="flex:1;width:100%;height:100%;"></div>
+    <section id="m-view-map" class="tw-view-pane hidden" style="position:relative;isolation:isolate;z-index:1;">
+      <div id="m-map-canvas" style="flex:1;width:100%;height:100%;position:relative;z-index:1;"></div>
+
+      <!-- Floating Historical Maps Layer Switcher (Top-Left, clear of Leaflet +/- controls) -->
+      <div id="m-overlays-wrap" class="tw-map-overlays-wrap hidden">
+        <button type="button" id="m-overlays-toggle" class="tw-btn tw-map-overlays-pill" title="Toggle Historical Map Overlays">
+          <i class="fa-solid fa-map" style="color:var(--accent);"></i>
+          <span>Historical Maps</span>
+          <span id="m-overlays-count" class="tw-badge">0</span>
+          <i class="fa-solid fa-chevron-down" style="font-size:9px;opacity:.6;"></i>
+        </button>
+        <div id="m-overlays-panel" class="tw-map-overlays-card hidden">
+          <div class="tw-map-overlays-header">
+            <strong>Historical Map Overlays</strong>
+            {% if user.is_authenticated and user.is_staff %}
+            <button type="button" id="m-overlays-add-btn" class="tw-btn tw-btn-primary" style="padding:3px 9px;font-size:11px;">
+              <i class="fa-solid fa-plus"></i> Add Map
+            </button>
+            {% endif %}
+          </div>
+          <div id="m-overlays-list" class="tw-map-overlays-list"></div>
+        </div>
+      </div>
+
+      <!-- Quick-Compare Chronological Pill Strip (shown when >=2 overlays exist) -->
+      <div id="m-overlays-strip" class="tw-map-strip hidden"></div>
+
+      <!-- Live On-Map Calibration Dock -->
+      <div id="m-cal-bar" class="tw-cal-bar hidden">
+        <div class="tw-cal-row tw-cal-header-row">
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+            <i class="fa-solid fa-compass-drafting" style="color:var(--accent);"></i>
+            <strong id="m-cal-title" style="font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Calibrating Map</strong>
+            <span id="m-cal-snap-banner" class="tw-cal-snap-banner hidden"></span>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+            <button type="button" id="m-cal-cancel" class="tw-btn" style="padding:4px 10px;font-size:11.5px;">Cancel</button>
+            <button type="button" id="m-cal-save" class="tw-btn tw-btn-primary" style="padding:4px 12px;font-size:11.5px;"><i class="fa-solid fa-check"></i> Save Alignment</button>
+          </div>
+        </div>
+        <div class="tw-cal-row tw-cal-controls-row">
+          <label class="tw-cal-ctrl">
+            <span>Opacity</span>
+            <input type="range" id="m-cal-opacity" min="10" max="100" value="75" style="width:82px;accent-color:var(--accent);">
+            <span id="m-cal-opacity-val" class="tw-cal-mono">75%</span>
+          </label>
+          <label class="tw-cal-ctrl">
+            <span>Rotate</span>
+            <button type="button" id="m-cal-rot-dec" class="tw-btn tw-btn-ghost" style="padding:2px 6px;font-size:11px;" title="Rotate -0.5°">-0.5°</button>
+            <input type="range" id="m-cal-rotate" min="-180" max="180" step="0.5" value="0" style="width:110px;accent-color:var(--accent);">
+            <button type="button" id="m-cal-rot-inc" class="tw-btn tw-btn-ghost" style="padding:2px 6px;font-size:11px;" title="Rotate +0.5°">+0.5°</button>
+            <span id="m-cal-rotate-val" class="tw-cal-mono">0.0°</span>
+          </label>
+          <div class="tw-cal-ctrl">
+            <span>Scale</span>
+            <button type="button" id="m-cal-scale-down" class="tw-btn tw-btn-ghost" style="padding:2px 7px;font-size:11px;" title="Shrink 2%">−</button>
+            <button type="button" id="m-cal-scale-up" class="tw-btn tw-btn-ghost" style="padding:2px 7px;font-size:11px;" title="Grow 2%">+</button>
+          </div>
+          <div class="tw-cal-ctrl" style="margin-left:auto;gap:6px;">
+            <button type="button" id="m-cal-snap-btn" class="tw-btn tw-btn-soft" style="padding:4px 9px;font-size:11.5px;" title="Click 2 known landmarks on the historical map and real basemap to auto-align">
+              <i class="fa-solid fa-bullseye"></i> Snap 2 Landmarks
+            </button>
+            <button type="button" id="m-cal-free-btn" class="tw-btn" style="padding:4px 9px;font-size:11.5px;" title="Unlock independent 3-corner stretching for skewed scans">
+              <i class="fa-solid fa-vector-square"></i> 3-Corner Stretch
+            </button>
+            <button type="button" id="m-cal-reset-btn" class="tw-btn tw-btn-ghost" style="padding:4px 8px;font-size:11.5px;" title="Re-center and restore natural aspect ratio in current viewport">
+              <i class="fa-solid fa-rotate-left"></i> Reset Fit
+            </button>
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- 3. Narrative Reading View -->
@@ -580,6 +652,111 @@
     </div>
   </div>
 
+  <!-- Add / Edit Historical Map Overlay + Client-Side Cropper Modal -->
+  <div id="m-overlay-modal" class="tw-modal-overlay hidden" style="z-index:118;">
+    <div class="tw-modal" style="max-width:1020px;width:96vw;max-height:92vh;display:flex;flex-direction:column;">
+      <div class="tw-modal-header">
+        <strong id="m-ov-modal-title" style="font-size:15px;"><i class="fa-solid fa-map" style="color:var(--accent);margin-right:8px;"></i>Add Historical Map Overlay</strong>
+        <button type="button" id="m-ov-close" class="tw-btn tw-btn-ghost tw-btn-icon"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <form id="m-ov-form" style="display:flex;flex-direction:column;min-height:0;flex:1;">
+        <div class="tw-modal-body" style="flex:1;overflow-y:auto;">
+          <div id="m-ov-error" class="hidden" style="margin-bottom:12px;padding:8px 12px;border-radius:8px;background:var(--rose-soft);color:var(--rose);font-size:12.5px;font-weight:600;"></div>
+          <div class="tw-overlay-modal-grid">
+            <!-- Left Column: Client-Side Cropper Studio -->
+            <div style="display:flex;flex-direction:column;gap:8px;min-width:0;">
+              <div class="tw-form-field">
+                <label id="m-ov-file-label">Map Image File (JPG, PNG, WebP) *</label>
+                <input type="file" id="m-ov-file" accept="image/jpeg,image/png,image/webp,image/gif" style="font-size:12px;">
+                <span style="font-size:11px;color:var(--text-muted);line-height:1.4;">Scroll to zoom and drag the crop box to trim Sanborn margins or isolate an inset map before uploading (output up to 4096px).</span>
+              </div>
+              <div id="m-ov-crop-stage" class="tw-crop-stage">
+                <div id="m-ov-crop-empty" class="tw-crop-empty">
+                  <i class="fa-regular fa-map" style="font-size:28px;opacity:.45;"></i>
+                  <span>Select a historical map or sketch image to crop &amp; prepare it for placement.</span>
+                </div>
+                <img id="m-ov-existing-preview" src="" alt="" class="hidden" style="max-width:100%;max-height:100%;object-fit:contain;display:block;margin:0 auto;">
+                <div id="m-ov-crop-box" class="hidden" style="width:100%;height:100%;">
+                  <img id="m-ov-crop-img" src="" alt="" style="max-width:100%;display:block;">
+                </div>
+              </div>
+              <div id="m-ov-crop-tools" class="tw-crop-tools hidden">
+                <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;">
+                  <div style="display:flex;align-items:center;gap:4px;">
+                    <button type="button" id="m-ov-rot-ccw" class="tw-btn" style="padding:4px 8px;font-size:11px;" title="Rotate -90°"><i class="fa-solid fa-rotate-left"></i> 90°</button>
+                    <button type="button" id="m-ov-rot-cw" class="tw-btn" style="padding:4px 8px;font-size:11px;" title="Rotate +90°"><i class="fa-solid fa-rotate-right"></i> 90°</button>
+                    <button type="button" id="m-ov-zoom-out" class="tw-btn tw-btn-ghost tw-btn-icon" style="width:26px;height:26px;" title="Zoom Out"><i class="fa-solid fa-magnifying-glass-minus"></i></button>
+                    <button type="button" id="m-ov-zoom-in" class="tw-btn tw-btn-ghost tw-btn-icon" style="width:26px;height:26px;" title="Zoom In"><i class="fa-solid fa-magnifying-glass-plus"></i></button>
+                  </div>
+                  <button type="button" id="m-ov-crop-full" class="tw-btn tw-btn-soft" style="padding:4px 9px;font-size:11px;"><i class="fa-solid fa-expand"></i> Full Image</button>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <label style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-secondary);flex:1;min-width:180px;">
+                    <span>Straighten:</span>
+                    <input type="range" id="m-ov-straighten" min="-45" max="45" step="0.5" value="0" style="flex:1;accent-color:var(--accent);">
+                    <span id="m-ov-straighten-val" class="tw-cal-mono">0.0°</span>
+                  </label>
+                  <button type="button" id="m-ov-straighten-zero" class="tw-btn tw-btn-ghost" style="padding:2px 6px;font-size:10.5px;">0°</button>
+                </div>
+                <div id="m-ov-crop-dims" style="font-size:11px;font-family:var(--font-mono);color:var(--text-muted);"></div>
+              </div>
+            </div>
+
+            <!-- Right Column: Overlay Metadata -->
+            <div style="display:flex;flex-direction:column;gap:10px;min-width:0;">
+              <div class="tw-form-field">
+                <label>Title *</label>
+                <input type="text" id="m-ov-title" class="tw-input" placeholder="e.g. Sanborn Sheet 2 (Tombstone) — 1882" required>
+              </div>
+              <div class="tw-form-field">
+                <label>Timeline</label>
+                <select id="m-ov-timeline" class="tw-select" style="width:100%;"></select>
+              </div>
+              <div class="tw-form-row">
+                <div class="tw-form-field">
+                  <label>Map Year / Date</label>
+                  <input type="text" id="m-ov-date" class="tw-input" placeholder="1882, 1882-05, or 1882-05-15">
+                </div>
+                <div class="tw-form-field">
+                  <label>Map Type</label>
+                  <select id="m-ov-type" class="tw-select" style="width:100%;">
+                    <option value="survey">Survey / Platted Map</option>
+                    <option value="sketch">Hand-Drawn Sketch (Approx.)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="tw-form-field">
+                <label>Source Citation</label>
+                <select id="m-ov-source" class="tw-select" style="width:100%;"></select>
+              </div>
+              <div class="tw-form-field">
+                <label>Default Opacity: <span id="m-ov-opacity-val" class="tw-cal-mono">75%</span></label>
+                <input type="range" id="m-ov-opacity" min="10" max="100" value="75" style="width:100%;accent-color:var(--accent);">
+              </div>
+              <div class="tw-form-field">
+                <label>Description / Notes</label>
+                <textarea id="m-ov-desc" rows="3" class="tw-textarea" placeholder="Scope, scale note, or cartographic remarks (optional)"></textarea>
+              </div>
+              <label class="tw-check-row" style="padding:4px 0;font-size:12px;">
+                <input type="checkbox" id="m-ov-private">
+                <span>Private overlay (hidden from public visitors)</span>
+              </label>
+            </div>
+          </div>
+        </div>
+        <div class="tw-modal-footer" style="justify-content:space-between;">
+          <div>
+            <button type="button" id="m-ov-delete" class="tw-btn tw-btn-danger hidden"><i class="fa-solid fa-trash"></i> Delete Overlay</button>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button type="button" id="m-ov-cancel" class="tw-btn">Cancel</button>
+            <button type="submit" id="m-ov-submit" class="tw-btn tw-btn-primary"><i class="fa-solid fa-crop-simple"></i> Crop &amp; Place on Map</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Quick-Create Entity Mini-Modal (Source / Location / Person / Timeline) -->
   <div id="m-quick-create-modal" class="tw-modal-overlay hidden" style="z-index:140;">
     <div class="tw-modal" style="max-width:440px;">
@@ -656,6 +833,8 @@
         saveRelationship: "{% url 'save_relationship_json' %}",
         saveDisputedFact: "{% url 'save_disputed_fact_json' %}",
         createTimeline: "{% url 'create_timeline_json' %}",
+        mapOverlays: "{% url 'map_overlays_json' %}",
+        saveMapOverlay: "{% url 'save_map_overlay_json' %}",
         saveDefaultTimelines: "{% url 'save_default_timelines_json' %}",
         networkGraph: "{% url 'network_graph_api' %}",
         globalSearch: "{% url 'global_search_json' %}",
@@ -674,6 +853,7 @@
   <script src="{% static 'timeline/js/modern/utils.js' %}"></script>
   <script src="{% static 'timeline/js/modern/timeline_view.js' %}"></script>
   <script src="{% static 'timeline/js/modern/views.js' %}"></script>
+  <script src="{% static 'timeline/js/modern/map_overlays.js' %}"></script>
   <script src="{% static 'timeline/js/modern/inspector.js' %}"></script>
   <script src="{% static 'timeline/js/modern/editor.js' %}"></script>
   <script src="{% static 'timeline/js/modern/app.js' %}"></script>
