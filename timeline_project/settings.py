@@ -381,6 +381,7 @@ if os.getenv('USE_GCS', 'False') == 'True':
                 "location": "media",
                 "querystring_auth": True,       # Use signed URLs (required for private bucket)
                 "default_acl": None,            # Uniform bucket-level access — no per-object ACLs
+                "file_overwrite": False,        # Never silently clobber existing GCS blobs on filename collisions
                 "expiration": timedelta(hours=1),
                 "credentials": GS_CREDENTIALS, # Explicit signing identity for Cloud Run
                 "object_parameters": {

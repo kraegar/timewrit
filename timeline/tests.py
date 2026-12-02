@@ -1610,3 +1610,72 @@ class SecurityPrivacyAndRegressionTests(TestCase):
                 resp_del = self.client.post(reverse('delete_map_annotation_json', args=[pin_id]))
                 self.assertEqual(resp_del.status_code, 200)
                 self.assertFalse(MapAnnotation.objects.filter(pk=pin_id).exists())
+
+    def test_map_overlay_long_similar_filenames_do_not_collide(self):
+        import json
+        import tempfile
+        from PIL import Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.test import override_settings
+        from .models import MapOverlay
+
+        def _make_jpg(rgb, name):
+            buf = io.BytesIO()
+            Image.new('RGB', (64, 64), color=rgb).save(buf, format='JPEG', quality=95)
+            buf.seek(0)
+            return SimpleUploadedFile(name, buf.read(), content_type='image/jpeg')
+
+        fn1 = 'Sanborn_Fire_Insurance_Map_from_Bisbee,_Cochise_County,_Arizona._LOC_sanborn00135_001-1_cropped.jpg'
+        fn2 = 'Sanborn_Fire_Insurance_Map_from_Bisbee,_Cochise_County,_Arizona._LOC_sanborn00135_001-2_cropped.jpg'
+
+        with tempfile.TemporaryDirectory() as tmp_media:
+            with override_settings(MEDIA_ROOT=tmp_media):
+                tl = Timeline.objects.create(name='Bisbee', owner=self.staff_user)
+                corners = {'tl': [31.448, -109.928], 'tr': [31.448, -109.920], 'bl': [31.442, -109.928]}
+                self.client.force_login(self.staff_user)
+
+                r1 = self.client.post(
+                    reverse('save_map_overlay_json'),
+                    data={'payload': json.dumps({'title': 'Sheet 1', 'timeline_id': tl.id, 'corners': corners}), 'image': _make_jpg((220, 20, 20), fn1)},
+                )
+                r2 = self.client.post(
+                    reverse('save_map_overlay_json'),
+                    data={'payload': json.dumps({'title': 'Sheet 2', 'timeline_id': tl.id, 'corners': corners}), 'image': _make_jpg((20, 20, 220), fn2)},
+                )
+                r3 = self.client.post(
+                    reverse('save_map_overlay_json'),
+                    data={'payload': json.dumps({'title': 'Sheet 1 Copy', 'timeline_id': tl.id, 'corners': corners}), 'image': _make_jpg((20, 180, 40), fn1)},
+                )
+                self.assertEqual(r1.status_code, 200)
+                self.assertEqual(r2.status_code, 200)
+                self.assertEqual(r3.status_code, 200)
+
+                ov1 = MapOverlay.objects.get(pk=r1.json()['overlay']['id'])
+                ov2 = MapOverlay.objects.get(pk=r2.json()['overlay']['id'])
+                ov3 = MapOverlay.objects.get(pk=r3.json()['overlay']['id'])
+
+                names = [ov1.image.name, ov2.image.name, ov3.image.name]
+                self.assertEqual(len(set(names)), 3)
+                for n in names:
+                    self.assertLessEqual(len(n), 100)
+
+                def _dominant_channel(field_file):
+                    with field_file.open('rb') as f:
+                        px = Image.open(f).getpixel((16, 16))
+                    return max(range(3), key=lambda i: px[i])
+
+                self.assertEqual(_dominant_channel(ov1.image), 0)  # Red
+                self.assertEqual(_dominant_channel(ov2.image), 2)  # Blue
+                self.assertEqual(_dominant_channel(ov3.image), 1)  # Green
+
+                # Replace image on ov2 with fn1 filename; ov1 must remain untouched and red
+                r2_rep = self.client.post(
+                    reverse('save_map_overlay_json'),
+                    data={'payload': json.dumps({'id': ov2.id, 'title': 'Sheet 2 Replaced'}), 'image': _make_jpg((20, 20, 220), fn1)},
+                )
+                self.assertEqual(r2_rep.status_code, 200)
+                ov1.refresh_from_db()
+                ov2.refresh_from_db()
+                self.assertNotEqual(ov1.image.name, ov2.image.name)
+                self.assertTrue(ov1.image.storage.exists(ov1.image.name))
+                self.assertEqual(_dominant_channel(ov1.image), 0)

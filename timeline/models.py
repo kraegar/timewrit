@@ -6,7 +6,9 @@ from django.utils.safestring import mark_safe
 from django.contrib.contenttypes.fields import GenericForeignKey, GenericRelation
 from django.contrib.contenttypes.models import ContentType
 import datetime
+import os
 import re
+import uuid
 
 
 MARKDOWN_HELP_TEXT = mark_safe("""
@@ -1028,6 +1030,24 @@ MAP_TYPE_CHOICES = [
 ]
 
 
+def map_overlay_upload_to(instance, filename):
+    """
+    Generates a short, collision-free media path for MapOverlay images.
+    Preserves both head and tail of long filenames (e.g. Library of Congress
+    sheet suffixes like -1 / -2) and appends a 12-char random hex UUID so
+    repeated crops or long similar filenames never collide.
+    """
+    from django.utils.text import slugify
+    base, ext = os.path.splitext(os.path.basename(filename or 'map'))
+    ext = (ext or '.jpg').lower()
+    if ext not in ('.jpg', '.jpeg', '.png', '.webp', '.gif'):
+        ext = '.jpg'
+    slug = slugify(base) or 'map'
+    if len(slug) > 56:
+        slug = f"{slug[:32]}-{slug[-20:]}"
+    return f"map_overlays/{slug}_{uuid.uuid4().hex[:12]}{ext}"
+
+
 class MapOverlay(models.Model):
     """
     A georeferenced historical map or sketch image overlaid onto the Leaflet map
@@ -1058,7 +1078,7 @@ class MapOverlay(models.Model):
         blank=True,
         null=True,
     )
-    image = models.ImageField(upload_to='map_overlays/')
+    image = models.ImageField(upload_to=map_overlay_upload_to, max_length=255)
     corners = models.JSONField(
         default=dict,
         blank=True,
