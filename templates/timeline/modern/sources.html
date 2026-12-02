@@ -8,10 +8,10 @@
   <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-end;gap:16px;margin-bottom:24px;padding-bottom:16px;border-bottom:1px solid var(--border-subtle);">
     <div>
       <h1 class="tw-page-title">Citation Library</h1>
-      <p style="margin:0;color:var(--text-secondary);font-size:14px;">Browse bibliography sources and explore every event, person, and place that cites them.</p>
+      <p style="margin:0;color:var(--text-secondary);font-size:14px;">Browse bibliography sources and explore every event, person, place, and map record that cites them.</p>
     </div>
     <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-      <select id="source-tier-filter" class="tw-select" title="Filter by Source Reliability Tier">
+      <select id="source-tier-filter" class="tw-select" title="Filter by Source Classification Tier (proximity/type, not automatic truth)">
         <option value="">All Source Tiers</option>
         {% for val, label in source_tiers %}
         <option value="{{ val }}">{{ label }}</option>
@@ -32,13 +32,14 @@
               <i class="fa-solid fa-book" style="color:var(--accent);"></i>
               <span>{{ stat.obj.title }}</span>
               {% if stat.obj.source_tier != 'unspecified' %}
-              <span class="tw-chip" style="font-size:10.5px;font-weight:700;{% if stat.obj.source_tier == 'primary' %}color:#047857;background:rgba(16,185,129,.14);border-color:rgba(16,185,129,.35);{% elif stat.obj.source_tier == 'contemporary' %}color:#1d4ed8;background:rgba(37,99,235,.12);border-color:rgba(37,99,235,.32);{% elif stat.obj.source_tier == 'memoir' %}color:#b45309;background:rgba(217,119,6,.13);border-color:rgba(217,119,6,.34);{% elif stat.obj.source_tier == 'folklore' %}color:#be123c;background:rgba(225,29,72,.12);border-color:rgba(225,29,72,.32);{% endif %}">{{ stat.obj.get_source_tier_display }}</span>
+              <span class="tw-chip" title="{{ stat.tier_tooltip }}" style="cursor:help;font-size:10.5px;font-weight:700;{% if stat.obj.source_tier == 'primary' %}color:#047857;background:rgba(16,185,129,.14);border-color:rgba(16,185,129,.35);{% elif stat.obj.source_tier == 'contemporary' %}color:#1d4ed8;background:rgba(37,99,235,.12);border-color:rgba(37,99,235,.32);{% elif stat.obj.source_tier == 'memoir' %}color:#b45309;background:rgba(217,119,6,.13);border-color:rgba(217,119,6,.34);{% elif stat.obj.source_tier == 'folklore' %}color:#be123c;background:rgba(225,29,72,.12);border-color:rgba(225,29,72,.32);{% endif %}">{{ stat.obj.get_source_tier_display }}</span>
               {% endif %}
             </div>
             <div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:14px;font-size:12.5px;color:var(--text-secondary);">
               {% if stat.obj.author %}<span><i class="fa-solid fa-user-pen"></i> {{ stat.obj.author }}</span>{% endif %}
               {% if stat.obj.publication_date %}<span><i class="fa-solid fa-calendar"></i> {{ stat.obj.publication_date }}</span>{% endif %}
-              {% if stat.obj.parent %}<span><i class="fa-solid fa-layer-group"></i> In: {{ stat.obj.parent.title }}</span>{% endif %}
+              {% if stat.visible_parent %}<span><i class="fa-solid fa-layer-group"></i> In: {{ stat.visible_parent.title }}</span>{% endif %}
+              {% if stat.child_sources %}<span><i class="fa-solid fa-sitemap"></i> {{ stat.child_sources|length }} child excerpt{{ stat.child_sources|length|pluralize }}</span>{% endif %}
               {% if stat.obj.url %}
               <a href="{{ stat.obj.url }}" target="_blank" rel="noopener" style="color:var(--accent-text);" onclick="event.stopPropagation()">
                 <i class="fa-solid fa-arrow-up-right-from-square"></i> External Link
@@ -50,9 +51,14 @@
             <a href="{% url 'source_detail' stat.obj.id %}" class="tw-btn tw-btn-soft" style="padding:5px 10px;font-size:11.5px;" onclick="event.stopPropagation()" title="View chronological claims, corroborations &amp; disputes">
               <i class="fa-solid fa-scale-balanced"></i> Cross-Examine
             </a>
-            <div style="text-align:center;">
+            <div style="text-align:center;" title="{% if stat.rolled_up_count %}{{ stat.direct_count }} direct + {{ stat.rolled_up_count }} via child excerpts{% else %}Direct citations{% endif %}">
               <div style="font-size:18px;font-weight:800;line-height:1;color:var(--text-primary);">{{ stat.total_usages }}</div>
               <div style="font-size:10px;text-transform:uppercase;letter-spacing:.06em;color:var(--text-muted);">Citations</div>
+              {% if stat.rolled_up_count %}
+              <div style="font-size:9.5px;color:var(--accent-text);font-weight:600;white-space:nowrap;">
+                {% if stat.direct_count %}+{{ stat.rolled_up_count }} via excerpts{% else %}via excerpts{% endif %}
+              </div>
+              {% endif %}
             </div>
             <i class="fa-solid fa-chevron-down" style="color:var(--text-muted);font-size:12px;"></i>
           </div>
@@ -64,19 +70,26 @@
           <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px;">
             {% for usage in stat.usages %}
             <div class="tw-card" style="padding:10px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;">
-              <a href="/?open={{ usage.open_kind }}:{{ usage.id }}" style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
+              <a href="{% if usage.href %}{{ usage.href }}{% else %}/?open={{ usage.open_kind }}:{{ usage.id }}{% endif %}" style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
                 {% if usage.type == 'Event' %}
                 <i class="fa-solid fa-calendar-day" style="color:var(--accent);"></i>
                 {% elif usage.type == 'Person' %}
                 <i class="fa-solid fa-user" style="color:var(--emerald);"></i>
                 {% elif usage.type == 'Disputed Claim' %}
                 <i class="fa-solid fa-scale-unbalanced" style="color:var(--rose);"></i>
+                {% elif usage.type == 'Map Overlay' %}
+                <i class="fa-solid fa-map" style="color:var(--accent);"></i>
+                {% elif usage.type == 'Map Markup' %}
+                <i class="fa-solid fa-map-pin" style="color:var(--purple);"></i>
                 {% else %}
                 <i class="fa-solid fa-location-dot" style="color:var(--amber);"></i>
                 {% endif %}
                 <div style="min-width:0;">
                   <div style="font-size:10px;font-weight:700;text-transform:uppercase;color:var(--text-muted);">{{ usage.type }}</div>
                   <div style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{{ usage.title }}</div>
+                  {% if usage.via_source_title %}
+                  <div style="font-size:10.5px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">via {{ usage.via_source_title }}</div>
+                  {% endif %}
                 </div>
               </a>
               {% if user.is_authenticated and user.is_staff %}

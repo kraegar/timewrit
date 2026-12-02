@@ -728,6 +728,41 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
 }
 .vis-item.tw-auto-event:hover { opacity: 1; }
 
+/* Uncertain / Approximate Date Events (circa, before, after, decade) */
+.vis-item.tw-date-uncertain {
+  border-style: dashed !important;
+}
+.tw-prec-badge {
+  display: inline-block;
+  margin-right: 5px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  font-style: italic;
+  letter-spacing: 0.01em;
+  background: rgba(15, 23, 42, 0.08);
+  color: inherit;
+  opacity: 0.85;
+}
+.dark .tw-prec-badge {
+  background: rgba(255, 255, 255, 0.14);
+}
+.tw-legend-uncertain {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 4px;
+  height: 14px;
+  border: 1px dashed var(--text-muted);
+  border-left-width: 2px;
+  border-radius: 3px;
+  font-size: 9.5px;
+  font-weight: 700;
+  font-style: italic;
+  line-height: 1;
+}
+
 .vis-item.vis-background.lifespan-bar {
   background: rgba(37, 99, 235, 0.08);
   border-left: 2px solid rgba(37, 99, 235, 0.35);

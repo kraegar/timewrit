@@ -878,6 +878,227 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         self.assertEqual(resp_staff_del.status_code, 200)
         self.assertFalse(DisputedFact.objects.filter(pk=df_id).exists())
 
+    def test_exports_historiography_privacy_and_source_rollups(self):
+        import re
+        import tempfile
+        import zlib
+        from PIL import Image
+        from django.contrib.contenttypes.models import ContentType
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.test import override_settings
+        from .models import DisputedFact, MapAnnotation, MapOverlay, Source
+
+        buf = io.BytesIO()
+        Image.new('RGB', (320, 240), color=(215, 205, 180)).save(buf, format='PNG')
+        buf.seek(0)
+
+        with tempfile.TemporaryDirectory() as tmp_media:
+            with override_settings(MEDIA_ROOT=tmp_media):
+                tl = Timeline.objects.create(name="Cochise Export TL", owner=self.staff_user, is_private=False)
+
+                book_src = Source.objects.create(
+                    title="Cochise County Compendium",
+                    source_tier="secondary",
+                    author="Dr. Historian",
+                    owner=self.staff_user,
+                    is_private=False,
+                )
+                page_src = Source.objects.create(
+                    title="Page 42 Sworn Deposition",
+                    parent=book_src,
+                    source_tier="primary",
+                    author="Wyatt Earp",
+                    publication_date="1881",
+                    owner=self.staff_user,
+                    is_private=False,
+                )
+                priv_src = Source.objects.create(
+                    title="Sealed Private Diary",
+                    source_tier="primary",
+                    owner=self.staff_user,
+                    is_private=True,
+                )
+
+                pub_person = Person.objects.create(
+                    name="Virgil Earp",
+                    description="City Marshal of Tombstone.",
+                    owner=self.staff_user,
+                    is_private=False,
+                )
+                priv_person = Person.objects.create(
+                    name="Hidden Informant",
+                    owner=self.staff_user,
+                    is_private=True,
+                )
+                pub_loc = Location.objects.create(
+                    name="Fremont Street",
+                    description="Downtown street near vacant lot.",
+                    owner=self.staff_user,
+                    is_private=False,
+                )
+                priv_loc = Location.objects.create(
+                    name="Secret Safe House",
+                    owner=self.staff_user,
+                    is_private=True,
+                )
+
+                ev = TimelineEvent.objects.create(
+                    title="O.K. Corral Encounter",
+                    start_date=date(1881, 10, 26),
+                    start_date_precision="circa",
+                    description="Thirty-second confrontation.",
+                    start_date_source=page_src,
+                    location=pub_loc,
+                    end_location=priv_loc,
+                    end_location_source=priv_src,
+                    owner=self.staff_user,
+                    is_private=False,
+                )
+                ev.timelines.add(tl)
+                ev.people.add(pub_person, priv_person)
+                ev.description_sources.add(priv_src)
+
+                ev_ct = ContentType.objects.get_for_model(TimelineEvent)
+                person_ct = ContentType.objects.get_for_model(Person)
+                loc_ct = ContentType.objects.get_for_model(Location)
+
+                # Event dispute (public child source) + private-source event dispute
+                DisputedFact.objects.create(
+                    content_type=ev_ct,
+                    object_id=ev.id,
+                    field_name='location',
+                    alternative_value='Allen Street alley entrance',
+                    source=page_src,
+                    notes='Conflicting witness diagram',
+                    owner=self.staff_user,
+                )
+                DisputedFact.objects.create(
+                    content_type=ev_ct,
+                    object_id=ev.id,
+                    field_name='description',
+                    alternative_value='SECRET DISPUTED NOTE MUST NOT LEAK',
+                    source=priv_src,
+                    owner=self.staff_user,
+                )
+                # Unattributed dispute (source=None) must still render in public exports
+                DisputedFact.objects.create(
+                    content_type=person_ct,
+                    object_id=pub_person.id,
+                    field_name='birth_date',
+                    alternative_value='July 18, 1843 alternative register',
+                    source=None,
+                    owner=self.staff_user,
+                )
+                DisputedFact.objects.create(
+                    content_type=loc_ct,
+                    object_id=pub_loc.id,
+                    field_name='name',
+                    alternative_value='Fourth Street Northside',
+                    source=page_src,
+                    owner=self.staff_user,
+                )
+
+                # MapOverlay & MapAnnotation citing child page source (plus a private overlay on book_src)
+                ov_pub = MapOverlay.objects.create(
+                    title="Sanborn 1882 Sheet",
+                    timeline=tl,
+                    source=page_src,
+                    map_date=date(1882, 1, 1),
+                    image=SimpleUploadedFile('pub_sheet.png', buf.getvalue(), content_type='image/png'),
+                    corners={'tl': [31.714, -110.070], 'tr': [31.714, -110.065], 'bl': [31.710, -110.070]},
+                    owner=self.staff_user,
+                    is_private=False,
+                )
+                ov_priv = MapOverlay.objects.create(
+                    title="Private Unreleased Survey",
+                    timeline=tl,
+                    source=book_src,
+                    map_date=date(1883, 1, 1),
+                    image=SimpleUploadedFile('priv_sheet.png', buf.getvalue(), content_type='image/png'),
+                    corners={'tl': [31.714, -110.070], 'tr': [31.714, -110.065], 'bl': [31.710, -110.070]},
+                    owner=self.staff_user,
+                    is_private=True,
+                )
+                ann_pub = MapAnnotation.objects.create(
+                    timeline=tl,
+                    overlay=ov_pub,
+                    kind='pin',
+                    label='Cowboys Fled Here',
+                    geometry={'point': [31.713, -110.068]},
+                    source=page_src,
+                    owner=self.staff_user,
+                    is_private=False,
+                )
+
+                # 1. Anonymous Markdown Export: includes disputes, tiers, unattributed dispute; excludes private entities/sources
+                self.client.logout()
+                md_resp = self.client.get(reverse('export_markdown'), {'timeline': [tl.id]})
+                self.assertEqual(md_resp.status_code, 200)
+                md_text = md_resp.content.decode('utf-8')
+                self.assertIn('Competing Accounts:', md_text)
+                self.assertIn('Allen Street alley entrance', md_text)
+                self.assertIn('July 18, 1843 alternative register', md_text)
+                self.assertIn('Fourth Street Northside', md_text)
+                self.assertIn('[Primary / Eyewitness]', md_text)
+                self.assertNotIn('Hidden Informant', md_text)
+                self.assertNotIn('Secret Safe House', md_text)
+                self.assertNotIn('Sealed Private Diary', md_text)
+                self.assertNotIn('SECRET DISPUTED NOTE MUST NOT LEAK', md_text)
+
+                # 2. Anonymous PDF Export: valid PDF containing disputes & tier labels, and zero private leaks
+                pdf_resp = self.client.get(reverse('export_pdf'), {'timeline': [tl.id]})
+                self.assertEqual(pdf_resp.status_code, 200)
+                self.assertIn('pdf', pdf_resp.get('Content-Type', ''))
+                pdf_bytes = b"".join(pdf_resp.streaming_content)
+                pdf_resp.close()
+                self.assertTrue(pdf_bytes.startswith(b'%PDF-'))
+
+                raw_texts = []
+                for raw_stream in re.findall(rb'stream\r?\n(.*?)\r?\nendstream', pdf_bytes, re.DOTALL):
+                    try:
+                        chunk = zlib.decompress(raw_stream).decode('latin-1', errors='replace')
+                    except zlib.error:
+                        chunk = raw_stream.decode('latin-1', errors='replace')
+                    parts = [
+                        p.replace('\\(', '(').replace('\\)', ')').replace('\\\\', '\\')
+                        for p in re.findall(r'\(((?:\\.|[^\\()])*)\)', chunk)
+                    ]
+                    raw_texts.append("".join(parts))
+                pdf_text = "\n".join(raw_texts)
+                self.assertIn('Competing Accounts:', pdf_text)
+                self.assertIn('Allen Street alley entrance', pdf_text)
+                self.assertIn('July 18, 1843 alternative register', pdf_text)
+                self.assertIn('Primary / Eyewitness', pdf_text)
+                self.assertNotIn('Hidden Informant', pdf_text)
+                self.assertNotIn('Secret Safe House', pdf_text)
+                self.assertNotIn('Sealed Private Diary', pdf_text)
+                self.assertNotIn('SECRET DISPUTED NOTE MUST NOT LEAK', pdf_text)
+
+                # 3. /sources/ counts MapOverlay + MapAnnotation and rolls child citations up to parent book
+                lib_resp = self.client.get(reverse('sources_library'))
+                self.assertEqual(lib_resp.status_code, 200)
+                by_id = {s.obj.id: s for s in lib_resp.context['sources']}
+                self.assertNotIn(priv_src.id, by_id)
+
+                page_stat = by_id[page_src.id]
+                self.assertTrue(any(u['type'] == 'Map Overlay' and u['id'] == ov_pub.id for u in page_stat.usages))
+                self.assertTrue(any(u['type'] == 'Map Markup' and u['id'] == ann_pub.id for u in page_stat.usages))
+
+                book_stat = by_id[book_src.id]
+                self.assertEqual(book_stat.direct_count, 0)
+                self.assertEqual(book_stat.rolled_up_count, page_stat.direct_count)
+                self.assertEqual(book_stat.total_usages, page_stat.direct_count)
+                self.assertFalse(any(u['id'] == ov_priv.id and u['type'] == 'Map Overlay' for u in book_stat.usages))
+                self.assertTrue(any(u.get('via_source_title') == page_src.title for u in book_stat.usages))
+
+                # 4. /sources/<book.id>/ cross-examines child excerpts and shows map overlays/markup (respecting privacy)
+                detail_resp = self.client.get(reverse('source_detail', args=[book_src.id]))
+                self.assertEqual(detail_resp.status_code, 200)
+                self.assertEqual([c.id for c in detail_resp.context['child_sources']], [page_src.id])
+                self.assertEqual([item['event'].id for item in detail_resp.context['chronology']], [ev.id])
+                self.assertEqual([o.id for o in detail_resp.context['cited_overlays']], [ov_pub.id])
+                self.assertEqual([a.id for a in detail_resp.context['cited_annotations']], [ann_pub.id])
+
     def test_timeslice_snapshot_api(self):
         from .models import LocationAlias
 
