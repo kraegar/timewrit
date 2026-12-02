@@ -705,16 +705,34 @@ def save_relationship_json(request):
     if not _can_edit_entity(request.user, from_person):
         return JsonResponse({'error': 'Permission denied'}, status=403)
 
-    rel, _ = PersonRelationship.objects.get_or_create(
+    start_date = _parse_iso_date_or_none(payload.get('start_date'))
+    end_date = _parse_iso_date_or_none(payload.get('end_date'))
+    source_id = payload.get('source_id') or None
+    source_obj = Source.objects.filter(pk=source_id).first() if source_id else None
+    notes = (payload.get('notes') or '').strip() or None
+
+    rel, created = PersonRelationship.objects.get_or_create(
         from_person=from_person,
         to_person=to_person,
         relationship_type=rel_type,
+        start_date=start_date,
+        end_date=end_date,
         defaults={
-            'start_date': _parse_iso_date_or_none(payload.get('start_date')),
-            'end_date': _parse_iso_date_or_none(payload.get('end_date')),
-            'notes': (payload.get('notes') or '').strip() or None,
+            'notes': notes,
+            'source': source_obj,
         },
     )
+    if not created:
+        updated_fields = []
+        if notes and not rel.notes:
+            rel.notes = notes
+            updated_fields.append('notes')
+        if source_obj and not rel.source_id:
+            rel.source = source_obj
+            updated_fields.append('source')
+        if updated_fields:
+            rel.save(update_fields=updated_fields)
+
     from django.core.cache import cache
     cache.clear()
     return JsonResponse({'status': 'ok', 'id': rel.id})
@@ -1452,7 +1470,7 @@ def _get_filtered_events(request):
             'tags',
             'attachments',
             'disputed_facts',
-            models.Prefetch('relationships_from', queryset=PersonRelationship.objects.all().select_related('to_person'))
+            models.Prefetch('relationships_from', queryset=PersonRelationship.objects.all().select_related('to_person', 'source'))
         ))
     )
     
@@ -1609,7 +1627,7 @@ def events_json(request):
     # Structuring as two indexes (by from_person_id and to_person_id) gives
     # O(1) lookup in get_family_tree_data instead of a DB query per person.
     _all_rels = list(
-        PersonRelationship.objects.all().select_related('from_person', 'to_person')
+        PersonRelationship.objects.all().select_related('from_person', 'to_person', 'source')
     )
     relationship_cache = {
         'from': defaultdict(list),
@@ -1880,6 +1898,42 @@ def _render_disputes_pdf(pdf, disputes, tracker):
     pdf.ln(1)
 
 
+def _format_person_relationships(rels, tracker):
+    """Formats familial and historical relationships with optional date spans and source refs."""
+    formatted = []
+    for r in rels:
+        label = r.get('relationship_label') or PersonRelationship.LABEL_MAP.get(
+            r['relationship_type'], r['relationship_type'].replace('_', ' ').title()
+        )
+        entry = f"{label}: {r['to_person'].name}"
+        start_d = r.get('start_date')
+        end_d = r.get('end_date')
+        if start_d or end_d:
+            s_str = (
+                format_date_with_precision(
+                    start_d,
+                    r.get('start_date_precision') or 'exact',
+                    r.get('start_date_granularity') or 'day',
+                )
+                if start_d
+                else '?'
+            )
+            e_str = (
+                format_date_with_precision(
+                    end_d,
+                    r.get('end_date_precision') or 'exact',
+                    r.get('end_date_granularity') or 'day',
+                )
+                if end_d
+                else ''
+            )
+            span = f"{s_str}–{e_str}" if e_str else s_str
+            entry += f" ({span})"
+        entry += tracker.ref(r.get('source'))
+        formatted.append(entry)
+    return formatted
+
+
 def export_markdown(request):
     """
     Generates a Markdown report of the filtered events, including people,
@@ -1994,10 +2048,7 @@ def export_markdown(request):
                     if not (is_public and getattr(r['to_person'], 'is_private', False))
                 ]
                 if rels:
-                    rel_strings = []
-                    for r in rels:
-                        rel_str = f"{r['relationship_type'].title()}: {r['to_person'].name}"
-                        rel_strings.append(rel_str)
+                    rel_strings = _format_person_relationships(rels, tracker)
                     md_content += f"**🔗 Relationships:** {', '.join(rel_strings)}\n\n"
 
                 desc_sources = tracker.multi_ref(person.description_sources.all())
@@ -2273,6 +2324,23 @@ def sources_library(request):
             'link': f'/admin/timeline/mapannotation/{ann.id}/change/',
         })
 
+    # Person Relationships (documented historical or familial connections)
+    rel_sources_qs = PersonRelationship.objects.select_related('from_person', 'to_person').filter(source__isnull=False)
+    if is_public:
+        rel_sources_qs = rel_sources_qs.filter(from_person__is_private=False, to_person__is_private=False)
+    for rel in rel_sources_qs:
+        sid = rel.source_id
+        if sid not in source_stats:
+            continue
+        source_stats[sid].person_count += 1
+        source_stats[sid].usages.append({
+            'type': 'Relationship',
+            'open_kind': 'person',
+            'title': f"{rel.from_person.name} — {rel.get_relationship_type_display()} of {rel.to_person.name}",
+            'id': rel.from_person_id,
+            'link': f'/admin/timeline/person/{rel.from_person_id}/change/',
+        })
+
     # Roll up direct citations from visible child sources into visible ancestor sources (cycle-safe)
     for stat in source_stats.values():
         stat.direct_usages = list(stat.usages)
@@ -2439,11 +2507,20 @@ def source_detail_view(request, source_id):
         })
 
     # Cited People & Locations
+    rel_qs_for_source = PersonRelationship.objects.filter(source_id__in=scope_source_ids)
+    if is_public:
+        rel_qs_for_source = rel_qs_for_source.filter(from_person__is_private=False, to_person__is_private=False)
+    rel_person_ids = set()
+    for fp_id, tp_id in rel_qs_for_source.values_list('from_person_id', 'to_person_id'):
+        rel_person_ids.add(fp_id)
+        rel_person_ids.add(tp_id)
+
     cited_people_qs = Person.objects.filter(
         Q(birth_date_source_id__in=scope_source_ids) | Q(birth_location_source_id__in=scope_source_ids) |
         Q(death_date_source_id__in=scope_source_ids) | Q(death_location_source_id__in=scope_source_ids) |
         Q(burial_location_source_id__in=scope_source_ids) | Q(description_sources__id__in=scope_source_ids) |
-        Q(pk__in=[df.object_id for df in disputed_by_this_source if df.content_type_id == person_ct.id])
+        Q(pk__in=[df.object_id for df in disputed_by_this_source if df.content_type_id == person_ct.id]) |
+        Q(pk__in=rel_person_ids)
     ).distinct().order_by('name')
     if is_public:
         cited_people_qs = cited_people_qs.exclude(is_private=True)
@@ -2611,10 +2688,14 @@ def network_graph_api(request):
             edges.append({'from': events_node_id, 'to': f'story_{se.story_id}', 'label': 'part of story'})
 
     # 2. People
-    people = Person.objects.filter(pk__in=person_ids).prefetch_related('description_sources', 'relationships_from__to_person')
+    people = Person.objects.filter(pk__in=person_ids).prefetch_related(
+        'description_sources', 'relationships_from__to_person', 'relationships_from__source'
+    )
     if is_public:
         people = people.exclude(is_private=True)
-    for p in people:
+    people_list = list(people)
+    visible_person_ids = {p.pk for p in people_list}
+    for p in people_list:
         person_node_id = f'person_{p.pk}'
         nodes.append({
             'id': person_node_id,
@@ -2638,8 +2719,45 @@ def network_graph_api(request):
              edges.append({'from': person_node_id, 'to': f'source_{src.pk}', 'label': 'desc sourced'})
              
         for rel in p.relationships_from.all():
-            if rel.to_person.pk in person_ids:
-                edges.append({'from': person_node_id, 'to': f'person_{rel.to_person.pk}', 'label': rel.get_relationship_type_display()})
+            if rel.to_person_id not in visible_person_ids:
+                continue
+            rtype = rel.relationship_type
+            rlabel = rel.get_relationship_type_display()
+            tip_parts = [f"{p.name} — {rlabel} — {rel.to_person.name}"]
+            if rel.start_date or rel.end_date:
+                s_str = format_date_with_precision(rel.start_date, rel.start_date_precision or 'exact', rel.start_date_granularity or 'day') if rel.start_date else '?'
+                e_str = format_date_with_precision(rel.end_date, rel.end_date_precision or 'exact', rel.end_date_granularity or 'day') if rel.end_date else 'present'
+                tip_parts.append(f"{s_str} – {e_str}")
+            if rel.notes:
+                tip_parts.append(rel.notes)
+            if rel.source and not (is_public and rel.source.is_private):
+                tip_parts.append(f"Source: {rel.source.title}")
+
+            edge = {
+                'from': person_node_id,
+                'to': f'person_{rel.to_person_id}',
+                'label': rlabel,
+                'title': ' | '.join(tip_parts),
+            }
+            if rtype in PersonRelationship.FAMILIAL_TYPES:
+                edge['color'] = {'color': '#10b981', 'highlight': '#059669'}
+                if rtype in ('spouse', 'sibling'):
+                    edge['arrows'] = ''
+            elif rtype == 'rival':
+                edge['color'] = {'color': '#e11d48', 'highlight': '#be123c'}
+                edge['dashes'] = True
+                edge['arrows'] = ''
+            elif rtype in ('business_partner', 'ally', 'associate', 'witness'):
+                edge['color'] = {'color': '#2563eb', 'highlight': '#1d4ed8'}
+                edge['dashes'] = [6, 4]
+                edge['arrows'] = ''
+            elif rtype in ('employer', 'employee', 'commanding_officer', 'subordinate'):
+                edge['color'] = {'color': '#7c3aed', 'highlight': '#6d28d9'}
+            else:
+                edge['color'] = {'color': '#64748b', 'highlight': '#475569'}
+                edge['dashes'] = [3, 3]
+                edge['arrows'] = ''
+            edges.append(edge)
 
     # 3. Locations
     locations = Location.objects.filter(pk__in=location_ids).select_related('parent').prefetch_related('description_sources')
@@ -2729,7 +2847,10 @@ def backup_all_json(request):
     
     # 2. People & Relationships
     people = [serialize_person(p, sources_cache, include_private=True) for p in Person.objects.all()]
-    relationships = [serialize_person_relationship(r) for r in PersonRelationship.objects.all()]
+    relationships = [
+        serialize_person_relationship(r)
+        for r in PersonRelationship.objects.select_related('from_person', 'to_person', 'source').all()
+    ]
     
     # 3. Locations
     locations = [serialize_location(l, sources_cache, include_private=True) for l in Location.objects.all()]
@@ -3275,7 +3396,7 @@ def export_pdf(request):
                     if not (is_public and getattr(r['to_person'], 'is_private', False))
                 ]
                 if rels:
-                    rel_strings = [f"{r['relationship_type'].title()}: {r['to_person'].name}" for r in rels]
+                    rel_strings = _format_person_relationships(rels, tracker)
                     pdf.set_font(pdf.font_name, 'B', 9)
                     pdf.set_x(pdf.l_margin)
                     pdf.multi_cell(pdf.epw, 5, pdf.s(f"Relationships: {', '.join(rel_strings)}"), markdown=False, new_x=XPos.LMARGIN, new_y=YPos.NEXT)

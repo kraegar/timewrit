@@ -1,4 +1,4 @@
-from .models import Tag, Source, Location, Person, Timeline, TimelineEvent, Story, StoryEvent, Attachment, format_date_with_precision
+from .models import Tag, Source, Location, Person, PersonRelationship, Timeline, TimelineEvent, Story, StoryEvent, Attachment, format_date_with_precision
 
 
 
@@ -245,20 +245,36 @@ def serialize_person(person, sources_cache=None, include_details=True, relations
     }
     
     if include_details:
+        is_public = (not include_private) and not (request_user and getattr(request_user, 'is_authenticated', False))
         relationships_data = []
         for r in person.get_relationships(relationship_cache=relationship_cache):
+            to_p = r['to_person']
+            if is_public and getattr(to_p, 'is_private', False):
+                continue
+            rel_src = r.get('source')
+            if rel_src and is_public and getattr(rel_src, 'is_private', False):
+                rel_src = None
             relationships_data.append({
                 'id': r.get('id'),
-                'to_person': r['to_person'].name,
-                'to_person_id': r['to_person'].id,
+                'to_person': to_p.name,
+                'to_person_id': to_p.id,
                 'type': r['relationship_type'],
+                'type_label': r.get('relationship_label') or PersonRelationship.LABEL_MAP.get(
+                    r['relationship_type'], r['relationship_type'].replace('_', ' ').title()
+                ),
+                'is_familial': r.get('is_familial', r['relationship_type'] in PersonRelationship.FAMILIAL_TYPES),
                 # Legacy UI Compatibility
                 'start': r['start_date'].isoformat() if r.get('start_date') else None,
                 'end': r['end_date'].isoformat() if r.get('end_date') else None,
                 # Deep Archive Parity
                 'start_date': r['start_date'].isoformat() if r.get('start_date') else None,
+                'start_date_precision': r.get('start_date_precision', 'exact'),
+                'start_date_granularity': r.get('start_date_granularity', 'day'),
                 'end_date': r['end_date'].isoformat() if r.get('end_date') else None,
+                'end_date_precision': r.get('end_date_precision', 'exact'),
+                'end_date_granularity': r.get('end_date_granularity', 'day'),
                 'notes': r.get('notes'),
+                'source': serialize_source(rel_src, sources_cache, include_private) if rel_src else None,
                 'is_auto': r.get('is_auto', False)
             })
             
@@ -336,6 +352,8 @@ def serialize_person_relationship(rel):
         'end_date_precision': rel.end_date_precision,
         'end_date_granularity': rel.end_date_granularity,
         'notes': rel.notes,
+        'source_id': rel.source_id,
+        'source_title': rel.source.title if rel.source else None,
     }
 
 def serialize_story(story, request_user=None, include_private=False):

@@ -1116,6 +1116,209 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         ):
             self.assertIn(marker, html)
 
+    def test_non_familial_historical_relationships_end_to_end(self):
+        import json
+        import re
+        import zlib
+        from .models import PersonRelationship, Source
+
+        tl = Timeline.objects.create(name="Historical Rels TL", owner=self.staff_user, is_private=False)
+        book = Source.objects.create(
+            title="Tombstone Civic Archives",
+            source_tier="secondary",
+            owner=self.staff_user,
+            is_private=False,
+        )
+        primary_src = Source.objects.create(
+            title="1880 Wells Fargo Ledger",
+            parent=book,
+            source_tier="primary",
+            owner=self.staff_user,
+            is_private=False,
+        )
+        press_src = Source.objects.create(
+            title="Tombstone Nugget Feud Notice",
+            source_tier="contemporary",
+            owner=self.staff_user,
+            is_private=False,
+        )
+        priv_src = Source.objects.create(
+            title="Private Whisper Note",
+            source_tier="primary",
+            owner=self.staff_user,
+            is_private=True,
+        )
+
+        wyatt = Person.objects.create(name="Wyatt Earp", owner=self.staff_user, is_private=False)
+        virgil = Person.objects.create(name="Virgil Earp", owner=self.staff_user, is_private=False)
+        ike = Person.objects.create(name="Ike Clanton", owner=self.staff_user, is_private=False)
+        boss = Person.objects.create(name="Marshal Boss", owner=self.staff_user, is_private=False)
+        morgan = Person.objects.create(name="Morgan Earp", owner=self.staff_user, is_private=False)
+        secret_p = Person.objects.create(name="Private Spy", owner=self.staff_user, is_private=True)
+
+        ev = TimelineEvent.objects.create(
+            title="Fremont Street Meeting",
+            start_date=date(1881, 10, 25),
+            description="Prelude to the confrontation.",
+            owner=self.staff_user,
+            is_private=False,
+        )
+        ev.timelines.add(tl)
+        ev.people.add(wyatt, virgil, ike, boss, morgan, secret_p)
+
+        self.client.force_login(self.staff_user)
+
+        # 1. Create two distinct dated phases between Wyatt and Ike (Business Partner -> Rival)
+        r_partner = self.client.post(
+            reverse('save_relationship_json'),
+            data=json.dumps({
+                'from_person_id': wyatt.id,
+                'to_person_id': ike.id,
+                'relationship_type': 'business_partner',
+                'start_date': '1880-01-01',
+                'end_date': '1881-03-01',
+                'source_id': primary_src.id,
+                'notes': 'Short-lived livestock agreement',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(r_partner.status_code, 200)
+
+        r_rival = self.client.post(
+            reverse('save_relationship_json'),
+            data=json.dumps({
+                'from_person_id': wyatt.id,
+                'to_person_id': ike.id,
+                'relationship_type': 'rival',
+                'start_date': '1881-04-01',
+                'end_date': '1882-03-18',
+                'source_id': press_src.id,
+                'notes': 'Open hostility prior to O.K. Corral',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(r_rival.status_code, 200)
+
+        # 2. Directional relationships: Commanding Officer -> Subordinate & Employer -> Employee
+        r_cmd = self.client.post(
+            reverse('save_relationship_json'),
+            data=json.dumps({
+                'from_person_id': virgil.id,
+                'to_person_id': wyatt.id,
+                'relationship_type': 'commanding_officer',
+                'source_id': priv_src.id,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(r_cmd.status_code, 200)
+
+        r_emp = self.client.post(
+            reverse('save_relationship_json'),
+            data=json.dumps({
+                'from_person_id': boss.id,
+                'to_person_id': morgan.id,
+                'relationship_type': 'employer',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(r_emp.status_code, 200)
+
+        # Private person linked with public primary_src to verify privacy exclusion in /sources/
+        PersonRelationship.objects.create(
+            from_person=secret_p,
+            to_person=wyatt,
+            relationship_type='associate',
+            source=primary_src,
+        )
+
+        # 3. Verify person_detail_json as anonymous: both phases appear, directional inverses work, family_tree stays empty, private source excluded
+        self.client.logout()
+        wyatt_detail = self.client.get(reverse('person_detail_json', args=[wyatt.id])).json()['person']
+        wyatt_rels = {(r['type'], r['to_person_id']): r for r in wyatt_detail['relationships']}
+        self.assertIn(('business_partner', ike.id), wyatt_rels)
+        self.assertIn(('rival', ike.id), wyatt_rels)
+        self.assertIn(('commanding_officer', virgil.id), wyatt_rels)
+        self.assertNotIn(('associate', secret_p.id), wyatt_rels)
+
+        partner_rel = wyatt_rels[('business_partner', ike.id)]
+        self.assertEqual(partner_rel['type_label'], 'Business Partner')
+        self.assertFalse(partner_rel['is_familial'])
+        self.assertEqual(partner_rel['start_date'], '1880-01-01')
+        self.assertEqual(partner_rel['end_date'], '1881-03-01')
+        self.assertEqual(partner_rel['source']['id'], primary_src.id)
+
+        cmd_rel = wyatt_rels[('commanding_officer', virgil.id)]
+        self.assertEqual(cmd_rel['type_label'], 'Commanding Officer')
+        self.assertIsNone(cmd_rel['source'])  # priv_src must not leak anonymously
+
+        # Family tree remains strictly blood/marriage (no non-familial links)
+        self.assertEqual(wyatt_detail['family_tree']['links'], [])
+
+        # Virgil sees Subordinate on Wyatt; Boss sees Employee on Morgan; Morgan sees Employer on Boss
+        virgil_detail = self.client.get(reverse('person_detail_json', args=[virgil.id])).json()['person']
+        self.assertTrue(any(r['type'] == 'subordinate' and r['type_label'] == 'Subordinate' and r['to_person_id'] == wyatt.id for r in virgil_detail['relationships']))
+        boss_detail = self.client.get(reverse('person_detail_json', args=[boss.id])).json()['person']
+        self.assertTrue(any(r['type'] == 'employee' and r['type_label'] == 'Employee' and r['to_person_id'] == morgan.id for r in boss_detail['relationships']))
+        morgan_detail = self.client.get(reverse('person_detail_json', args=[morgan.id])).json()['person']
+        self.assertTrue(any(r['type'] == 'employer' and r['type_label'] == 'Employer' and r['to_person_id'] == boss.id for r in morgan_detail['relationships']))
+
+        # 4. Network graph includes non-familial styled edges and excludes private people
+        graph_resp = self.client.get(reverse('network_graph_api'), {'timeline': [tl.id]}).json()
+        node_ids = {n['id'] for n in graph_resp['nodes']}
+        self.assertNotIn(f'person_{secret_p.id}', node_ids)
+        edge_tuples = {(e['from'], e['to'], e['label']): e for e in graph_resp['edges']}
+        self.assertIn((f'person_{wyatt.id}', f'person_{ike.id}', 'Rival / Enemy'), edge_tuples)
+        self.assertTrue(edge_tuples[(f'person_{wyatt.id}', f'person_{ike.id}', 'Rival / Enemy')].get('dashes'))
+        self.assertIn((f'person_{virgil.id}', f'person_{wyatt.id}', 'Commanding Officer'), edge_tuples)
+        self.assertNotIn((f'person_{secret_p.id}', f'person_{wyatt.id}', 'Associate'), edge_tuples)
+
+        # 5. Markdown & PDF exports render readable labels & relationship sources (no raw underscores)
+        md_resp = self.client.get(reverse('export_markdown'), {'timeline': [tl.id]})
+        self.assertEqual(md_resp.status_code, 200)
+        md_text = md_resp.content.decode('utf-8')
+        self.assertIn('Business Partner: Ike Clanton', md_text)
+        self.assertIn('Rival / Enemy: Ike Clanton', md_text)
+        self.assertIn('1880 Wells Fargo Ledger', md_text)
+        self.assertNotIn('Business_Partner', md_text)
+        self.assertNotIn('Private Whisper Note', md_text)
+
+        pdf_resp = self.client.get(reverse('export_pdf'), {'timeline': [tl.id]})
+        self.assertEqual(pdf_resp.status_code, 200)
+        pdf_bytes = b"".join(pdf_resp.streaming_content)
+        pdf_resp.close()
+        raw_texts = []
+        for raw_stream in re.findall(rb'stream\r?\n(.*?)\r?\nendstream', pdf_bytes, re.DOTALL):
+            try:
+                chunk = zlib.decompress(raw_stream).decode('latin-1', errors='replace')
+            except zlib.error:
+                chunk = raw_stream.decode('latin-1', errors='replace')
+            parts = [
+                p.replace('\\(', '(').replace('\\)', ')').replace('\\\\', '\\')
+                for p in re.findall(r'\(((?:\\.|[^\\()])*)\)', chunk)
+            ]
+            raw_texts.append("".join(parts))
+        pdf_text = "\n".join(raw_texts)
+        self.assertIn('Business Partner: Ike Clanton', pdf_text)
+        self.assertIn('Rival / Enemy: Ike Clanton', pdf_text)
+        self.assertNotIn('Private Whisper Note', pdf_text)
+
+        # 6. /sources/ & /sources/<book.id>/ include public relationship citations and exclude private-person links
+        lib_resp = self.client.get(reverse('sources_library'))
+        self.assertEqual(lib_resp.status_code, 200)
+        by_id = {s.obj.id: s for s in lib_resp.context['sources']}
+        primary_usages = by_id[primary_src.id].usages
+        self.assertTrue(any(u['type'] == 'Relationship' and 'Wyatt Earp' in u['title'] for u in primary_usages))
+        self.assertFalse(any('Private Spy' in u['title'] for u in primary_usages))
+        book_usages = by_id[book.id].usages
+        self.assertTrue(any(u['type'] == 'Relationship' and u.get('via_source_title') == primary_src.title for u in book_usages))
+
+        book_detail = self.client.get(reverse('source_detail', args=[book.id]))
+        self.assertEqual(book_detail.status_code, 200)
+        cited_names = {p.name for p in book_detail.context['cited_people']}
+        self.assertIn('Wyatt Earp', cited_names)
+        self.assertIn('Ike Clanton', cited_names)
+        self.assertNotIn('Private Spy', cited_names)
+
     def test_timeslice_snapshot_api(self):
         from .models import LocationAlias
 
