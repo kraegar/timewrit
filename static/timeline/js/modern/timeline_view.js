@@ -10,6 +10,55 @@
   let playbackMinMs = 0;
   let playbackMaxMs = 0;
 
+  let hoverPreviewEl = null;
+
+  function _getHoverPreview() {
+    if (!hoverPreviewEl) {
+      hoverPreviewEl = document.createElement('div');
+      hoverPreviewEl.id = 'm-timeline-hover-preview';
+      hoverPreviewEl.className = 'tw-hover-preview hidden';
+      document.body.appendChild(hoverPreviewEl);
+    }
+    return hoverPreviewEl;
+  }
+
+  function _hideHoverPreview() {
+    if (hoverPreviewEl) hoverPreviewEl.classList.add('hidden');
+  }
+
+  function _showHoverPreview(item, clientX, clientY) {
+    if (!item || !item.thumbUrl) {
+      _hideHoverPreview();
+      return;
+    }
+    const { escapeHtml } = window.TW.utils;
+    const el = _getHoverPreview();
+    const countBadge = item.thumbCount > 1
+      ? `<span class="tw-hover-preview-count"><i class="fa-solid fa-images" style="margin-right:3px;"></i>${item.thumbCount}</span>`
+      : '';
+    const subParts = [item.dateLabel, item.locationName].filter(Boolean).join(' · ');
+    el.innerHTML = `
+      <div class="tw-hover-preview-img-wrap">
+        <img src="${escapeHtml(item.thumbUrl)}" alt="">
+        ${countBadge}
+      </div>
+      <div class="tw-hover-preview-meta">
+        <div class="tw-hover-preview-title">${escapeHtml(item.labelText || item.content || '')}</div>
+        ${subParts ? `<div class="tw-hover-preview-sub">${escapeHtml(subParts)}</div>` : ''}
+      </div>`;
+    el.classList.remove('hidden');
+
+    const pad = 14;
+    const w = 240;
+    const h = el.offsetHeight || 200;
+    let left = clientX + pad;
+    let top = clientY - h - pad;
+    if (left + w > window.innerWidth - 8) left = Math.max(8, clientX - w - pad);
+    if (top < 8) top = Math.min(window.innerHeight - h - 8, clientY + pad);
+    el.style.left = `${left}px`;
+    el.style.top = `${top}px`;
+  }
+
   function _renderItemTemplate(item) {
     const wrap = document.createElement('span');
     wrap.className = 'tw-vis-label';
@@ -19,6 +68,12 @@
       pre.title = 'Nested sub-event';
       pre.textContent = '↳';
       wrap.appendChild(pre);
+    }
+    if (item.thumbUrl) {
+      const cam = document.createElement('i');
+      cam.className = 'fa-solid fa-camera tw-photo-dot';
+      cam.setAttribute('aria-hidden', 'true');
+      wrap.appendChild(cam);
     }
     const titleSpan = document.createElement('span');
     titleSpan.textContent = item.labelText !== undefined ? item.labelText : (item.content || '');
@@ -130,34 +185,32 @@
     }
 
     const items = [];
+    const { formatDate } = window.TW.utils;
     events.forEach(ev => {
       const m1 = matches(ev, t1, v1);
       const m2 = matches(ev, t2, v2);
+      const thumbUrl = (ev.images && ev.images.length) ? ev.images[0].url : null;
+      const thumbCount = (ev.images && ev.images.length) || 0;
+      const dateLabel = formatDate(ev.start_date || ev.start, ev.start_date_precision, ev.start_date_granularity);
+      const baseFields = {
+        eventId: ev.id,
+        type: _itemType(ev, style),
+        content: ev.event_title || ev.content,
+        labelText: ev.event_title || ev.content,
+        thumbUrl,
+        thumbCount,
+        dateLabel,
+        locationName: ev.location_name || '',
+        start: ev.start,
+        end: ev.end || undefined,
+        title: thumbUrl ? undefined : ev.title,
+        className: _eventClassName(ev),
+      };
       if (m1) {
-        items.push({
-          id: `l1_${ev.id}`,
-          eventId: ev.id,
-          group: 'lane1',
-          type: _itemType(ev, style),
-          content: window.TW.utils.escapeHtml(ev.event_title || ev.content),
-          start: ev.start,
-          end: ev.end || undefined,
-          title: ev.title,
-          className: _eventClassName(ev),
-        });
+        items.push({ id: `l1_${ev.id}`, group: 'lane1', ...baseFields });
       }
       if (m2) {
-        items.push({
-          id: `l2_${ev.id}`,
-          eventId: ev.id,
-          group: 'lane2',
-          type: _itemType(ev, style),
-          content: window.TW.utils.escapeHtml(ev.event_title || ev.content),
-          start: ev.start,
-          end: ev.end || undefined,
-          title: ev.title,
-          className: _eventClassName(ev),
-        });
+        items.push({ id: `l2_${ev.id}`, group: 'lane2', ...baseFields });
       }
     });
 
@@ -189,6 +242,9 @@
           groupMap.set(key, { id: key, content: window.TW.utils.escapeHtml(key) });
         }
         const children = childrenByParent.get(ev.id) || [];
+        const thumbUrl = (ev.images && ev.images.length) ? ev.images[0].url : null;
+        const thumbCount = (ev.images && ev.images.length) || 0;
+        const dateLabel = window.TW.utils.formatDate(ev.start_date || ev.start, ev.start_date_precision, ev.start_date_granularity);
         items.push({
           id: groupBy === 'none' ? ev.id : `${ev.id}_${idx}`,
           eventId: ev.id,
@@ -196,12 +252,16 @@
           type: _itemType(ev, style),
           content: ev.event_title || ev.content,
           labelText: ev.event_title || ev.content,
+          thumbUrl,
+          thumbCount,
+          dateLabel,
+          locationName: ev.location_name || '',
           isSubEvent: isSub,
           childCount: children.length,
           isExpanded: window.TW.state.expandedParents.has(ev.id),
           start: ev.start,
           end: ev.end || undefined,
-          title: ev.title,
+          title: thumbUrl ? undefined : ev.title,
           className: _eventClassName(ev, isSub),
         });
       });
@@ -276,7 +336,19 @@
 
     if (!timelineInstance) {
       timelineInstance = new vis.Timeline(container, itemsDataSet, groupsDataSet, _layoutOptions(style));
+      timelineInstance.on('itemover', (props) => {
+        if (!props || !props.item || !itemsDataSet) return;
+        const raw = itemsDataSet.get(props.item);
+        const evObj = props.event || {};
+        if (raw && raw.thumbUrl) {
+          _showHoverPreview(raw, evObj.clientX || 0, evObj.clientY || 0);
+        }
+      });
+      timelineInstance.on('itemout', _hideHoverPreview);
+      timelineInstance.on('rangechange', _hideHoverPreview);
+      container.addEventListener('mouseleave', _hideHoverPreview);
       timelineInstance.on('select', (props) => {
+        _hideHoverPreview();
         const srcTarget = props.event && props.event.target;
         if (suppressNextSelect || (srcTarget && srcTarget.closest && srcTarget.closest('[data-toggle-parent]'))) {
           return;
