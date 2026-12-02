@@ -10,7 +10,7 @@ def run_full_deep_copy(timeline_id, user_id):
     M2M relations (people, tags, description_sources, attachments),
     and additional images inside a single atomic transaction.
     """
-    from timeline.models import MapOverlay, Story, StoryEvent, Timeline, TimelineEvent
+    from timeline.models import MapAnnotation, MapOverlay, Story, StoryEvent, Timeline, TimelineEvent
 
     User = get_user_model()
     try:
@@ -53,6 +53,7 @@ def run_full_deep_copy(timeline_id, user_id):
                 story_map[old_story.id] = new_story
 
     # 2. Copy all events in this timeline
+    event_map = {}  # old_event_id -> new_event
     for original_event in events_to_copy:
         old_event_pk = original_event.pk
         people_list = list(original_event.people.all())
@@ -69,6 +70,7 @@ def run_full_deep_copy(timeline_id, user_id):
         new_event.researcher_notes = ""
         new_event.needs_research = False
         new_event.save()
+        event_map[old_event_pk] = new_event
 
         # Link to the NEW timeline ONLY
         new_event.timelines.set([new_timeline])
@@ -99,12 +101,27 @@ def run_full_deep_copy(timeline_id, user_id):
                     sequence=old_se.sequence
                 )
 
+    overlay_map = {}  # old_overlay_id -> new_overlay
     for orig_overlay in MapOverlay.objects.filter(timeline=original_timeline):
-        new_ov = MapOverlay.objects.get(pk=orig_overlay.pk)
+        orig_ov_pk = orig_overlay.pk
+        new_ov = MapOverlay.objects.get(pk=orig_ov_pk)
         new_ov.pk = None
         new_ov.timeline = new_timeline
         new_ov.owner = user
         new_ov.save()
+        overlay_map[orig_ov_pk] = new_ov
+
+    for orig_ann in MapAnnotation.objects.filter(timeline=original_timeline).prefetch_related('people'):
+        orig_people = list(orig_ann.people.all())
+        new_ann = MapAnnotation.objects.get(pk=orig_ann.pk)
+        new_ann.pk = None
+        new_ann.timeline = new_timeline
+        new_ann.overlay = overlay_map.get(orig_ann.overlay_id) if orig_ann.overlay_id else None
+        new_ann.event = event_map.get(orig_ann.event_id, orig_ann.event) if orig_ann.event_id else None
+        new_ann.owner = user
+        new_ann.save()
+        if orig_people:
+            new_ann.people.set(orig_people)
 
     return new_timeline
 

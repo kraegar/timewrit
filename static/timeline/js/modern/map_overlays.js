@@ -433,6 +433,7 @@
       _renderPanel();
       _renderCompareStrip();
       syncAllMaps();
+      window.TW.mapMarkup?.syncVisibility();
     } catch (err) {
       console.error('Failed to load map overlays:', err);
     }
@@ -450,6 +451,7 @@
       _renderPanel();
       _renderCompareStrip();
       syncAllMaps();
+      window.TW.mapMarkup?.syncVisibility();
     }
     const map = registeredMaps['m-map-canvas'];
     if (map && _cornersValid(ov.corners)) {
@@ -584,6 +586,7 @@
 
     toggleBtn?.addEventListener('click', (e) => {
       e.stopPropagation();
+      document.getElementById('m-markup-panel')?.classList.add('hidden');
       panel?.classList.toggle('hidden');
     });
 
@@ -606,6 +609,7 @@
         _renderPanel();
         _renderCompareStrip();
         syncAllMaps();
+        window.TW.mapMarkup?.syncVisibility();
       }
     });
 
@@ -673,6 +677,7 @@
       _renderPanel();
       _renderCompareStrip();
       syncAllMaps();
+      window.TW.mapMarkup?.syncVisibility();
     });
   }
 
@@ -1026,6 +1031,7 @@
         _renderPanel();
         _renderCompareStrip();
         syncAllMaps();
+        window.TW.mapMarkup?.syncVisibility();
         window.TW.editor?.showToast('Historical map overlay deleted.');
       } catch (err) {
         if (errEl) {
@@ -1120,10 +1126,12 @@
           _renderPanel();
           _renderCompareStrip();
           syncAllMaps();
+          window.TW.mapMarkup?.syncVisibility();
           startCalibration(oid);
           window.TW.editor?.showToast('Map uploaded! Drag handles or use Snap 2 Landmarks to align.');
         } else {
           syncAllMaps();
+          window.TW.mapMarkup?.syncVisibility();
           window.TW.editor?.showToast('Historical map overlay updated!');
         }
       } catch (err) {
@@ -1615,6 +1623,7 @@
   function startCalibration(overlayId) {
     const ov = overlays.find(o => Number(o.id) === Number(overlayId));
     if (!ov) return;
+    window.TW.mapMarkup?.cancelDrawMode();
     if (calState) cancelCalibration();
 
     _wireCalDock();
@@ -1727,6 +1736,19 @@
     return false;
   }
 
+  function activateOverlay(overlayId) {
+    const oid = Number(overlayId);
+    if (!overlays.some(o => Number(o.id) === oid)) return false;
+    if (!activeIds.has(oid)) {
+      activeIds.add(oid);
+      _renderPanel();
+      _renderCompareStrip();
+      syncAllMaps();
+      window.TW.mapMarkup?.syncVisibility();
+    }
+    return true;
+  }
+
   window.TW.mapOverlays = {
     loadForActiveTimelines,
     onMapRendered,
@@ -1738,5 +1760,8 @@
     saveCalibration,
     isCalibrating,
     handleEscape,
+    activateOverlay,
+    getOverlays: () => overlays.slice(),
+    getActiveOverlayIds: () => new Set(activeIds),
   };
 })();

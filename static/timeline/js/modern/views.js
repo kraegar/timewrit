@@ -121,7 +121,7 @@
       L.marker(coords).bindPopup(popupHtml).addTo(entry.layerGroup);
     });
 
-    if (!skipFit && !(elementId === 'm-map-canvas' && window.TW.mapOverlays && window.TW.mapOverlays.isCalibrating())) {
+    if (!skipFit && !(elementId === 'm-map-canvas' && ((window.TW.mapOverlays && window.TW.mapOverlays.isCalibrating()) || (window.TW.mapMarkup && window.TW.mapMarkup.isDrawing())))) {
       setTimeout(() => {
         entry.map.invalidateSize();
         if (allBounds.length) {
@@ -147,6 +147,9 @@
 
     if (window.TW.mapOverlays) {
       window.TW.mapOverlays.onMapRendered(elementId, entry.map);
+    }
+    if (window.TW.mapMarkup) {
+      window.TW.mapMarkup.onMapRendered(elementId, entry.map);
     }
   }
 

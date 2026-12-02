@@ -1279,11 +1279,22 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
 /* ==========================================================================
    Historical Map Overlays, Calibration Dock & Client-Side Cropper Studio
    ========================================================================== */
-.tw-map-overlays-wrap {
+.tw-map-top-controls {
   position: absolute;
   top: 12px;
   left: 54px;
   z-index: 10;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex-wrap: wrap;
+  max-width: calc(100% - 110px);
+  pointer-events: none;
+}
+
+.tw-map-control-group {
+  position: relative;
+  pointer-events: auto;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -1629,6 +1640,167 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
   .tw-crop-stage {
     height: 260px;
   }
+}
+
+/* ==========================================================================
+   Map Markup Studio (Pins, Paths/Arrows, Zones, Color Swatches, Vertex Drag)
+   ========================================================================== */
+.tw-markup-quickbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.tw-ann-pin-wrap,
+.tw-ann-arrow-wrap,
+.tw-draw-vertex-wrap,
+.tw-draw-midpoint-wrap {
+  background: transparent;
+  border: none;
+}
+
+.tw-ann-pin-dot {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  color: #fff;
+  border: 2px solid #fff;
+  box-shadow: 0 2px 7px rgba(15, 23, 42, 0.4);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+}
+
+.tw-ann-label {
+  position: absolute;
+  left: 28px;
+  top: 50%;
+  transform: translateY(-50%);
+  white-space: nowrap;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #0f172a;
+  background: rgba(255, 255, 255, 0.94);
+  border: 1px solid rgba(15, 23, 42, 0.18);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.16);
+  pointer-events: auto;
+}
+
+.tw-ann-tooltip {
+  background: rgba(255, 255, 255, 0.94);
+  color: #0f172a;
+  border: 1px solid rgba(15, 23, 42, 0.18);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 700;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.16);
+}
+
+.tw-ann-popup {
+  min-width: 210px;
+  max-width: 290px;
+  color: #0f172a;
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --bg-subtle: #f1f5f9;
+  --border-subtle: #e2e8f0;
+  --accent-text: #1d4ed8;
+}
+
+.tw-ann-popup-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 7px;
+}
+
+.tw-color-swatches {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tw-color-swatch {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: 2px solid transparent;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.18);
+  cursor: pointer;
+  padding: 0;
+  transition: transform 0.12s, border-color 0.12s;
+}
+.tw-color-swatch:hover {
+  transform: scale(1.1);
+}
+.tw-color-swatch.active {
+  border-color: var(--text-primary);
+  transform: scale(1.12);
+}
+
+.tw-ann-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.tw-ann-chip-rem {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 2px;
+}
+.tw-ann-chip-rem:hover {
+  color: var(--rose);
+}
+
+.tw-draw-vertex {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: #059669;
+  color: #fff;
+  border: 2px solid #fff;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.35);
+  font-size: 10px;
+  font-weight: 800;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: move;
+}
+
+.tw-draw-midpoint {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.92);
+  color: #059669;
+  border: 1.5px solid #059669;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.25);
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.tw-draw-midpoint:hover {
+  background: #059669;
+  color: #fff;
+  transform: scale(1.12);
 }
 
 /* ==========================================================================

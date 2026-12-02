@@ -1084,6 +1084,82 @@ class MapOverlay(models.Model):
         ordering = ['z_order', 'map_date', 'title']
 
 
+ANNOTATION_KIND_CHOICES = [
+    ('pin', 'Pin / Label'),
+    ('path', 'Path / Arrow'),
+    ('zone', 'Zone / Area'),
+]
+
+
+class MapAnnotation(models.Model):
+    """
+    Tactical or historiographical map markup (pin/label, path/arrow, or zone)
+    stored in geographic [lat, lng] coordinates. Can be completely freeform
+    and/or linked to any combination of People, Event, Location, Source, and
+    an optional MapOverlay (for overlay-specific visibility).
+    """
+    timeline = models.ForeignKey(
+        Timeline,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='map_annotations',
+    )
+    overlay = models.ForeignKey(
+        MapOverlay,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='annotations',
+        help_text="Optional: show this markup only when the selected historical map overlay is active.",
+    )
+    kind = models.CharField(max_length=16, choices=ANNOTATION_KIND_CHOICES, default='pin')
+    label = models.CharField(max_length=255)
+    notes = models.TextField(blank=True, null=True)
+    color = models.CharField(max_length=32, default='#2563eb')
+    style = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text='Visual flags such as {"show_label": true, "dashed": false, "arrow": true, "icon": "pin"}',
+    )
+    geometry = models.JSONField(
+        default=dict,
+        help_text='{"point": [lat, lng]} for pin, or {"points": [[lat, lng], ...]} for path/zone',
+    )
+    people = models.ManyToManyField(Person, blank=True, related_name='map_annotations')
+    event = models.ForeignKey(
+        TimelineEvent,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='map_annotations',
+    )
+    location = models.ForeignKey(
+        Location,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='map_annotations',
+    )
+    source = models.ForeignKey(
+        'Source',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='map_annotations',
+    )
+    owner = models.ForeignKey(User, on_delete=models.CASCADE, related_name='map_annotations', null=True, blank=True)
+    is_private = models.BooleanField(default=False, help_text="Check to hide this annotation from public view")
+    created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
+
+    def __str__(self):
+        return f"[{self.get_kind_display()}] {self.label}"
+
+    class Meta:
+        ordering = ['created_at', 'id']
+
+
 class UserPreference(models.Model):
     """
     Stores per-user workspace preferences such as default active timelines.
