@@ -1414,3 +1414,199 @@ class SecurityPrivacyAndRegressionTests(TestCase):
                 resp_del = self.client.post(reverse('delete_map_overlay_json', args=[ov_big.id]))
                 self.assertEqual(resp_del.status_code, 200)
                 self.assertFalse(MapOverlay.objects.filter(pk=ov_big.id).exists())
+
+    def test_map_annotations_crud_combos_privacy_and_cloning(self):
+        import json
+        import tempfile
+        from PIL import Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.test import override_settings
+        from .models import MapAnnotation, MapOverlay, Source
+        from .tasks import run_full_deep_copy
+
+        buf = io.BytesIO()
+        Image.new('RGB', (400, 300), color=(210, 195, 160)).save(buf, format='PNG')
+        buf.seek(0)
+        map_png = SimpleUploadedFile('ov_ann.png', buf.read(), content_type='image/png')
+
+        with tempfile.TemporaryDirectory() as tmp_media:
+            with override_settings(MEDIA_ROOT=tmp_media):
+                tl_pub = Timeline.objects.create(name="OK Corral Public", owner=self.staff_user, is_private=False)
+                tl_priv = Timeline.objects.create(name="OK Corral Private", owner=self.staff_user, is_private=True)
+
+                ov_pub = MapOverlay.objects.create(
+                    title="Wyatt Sketch",
+                    timeline=tl_pub,
+                    image=map_png,
+                    corners={'tl': [31.7145, -110.070], 'tr': [31.7145, -110.065], 'bl': [31.7105, -110.070]},
+                    owner=self.staff_user,
+                    is_private=False,
+                )
+                ov_priv = MapOverlay.objects.create(
+                    title="Private Sketch",
+                    timeline=tl_pub,
+                    image=SimpleUploadedFile('ov_priv.png', buf.getvalue(), content_type='image/png'),
+                    corners={'tl': [31.7145, -110.070], 'tr': [31.7145, -110.065], 'bl': [31.7105, -110.070]},
+                    owner=self.staff_user,
+                    is_private=True,
+                )
+
+                p_pub = Person.objects.create(name="Doc Holliday", owner=self.staff_user, is_private=False)
+                p_priv = Person.objects.create(name="Secret Witness", owner=self.staff_user, is_private=True)
+                loc_pub = Location.objects.create(name="Vacant Lot", coordinates="31.7128,-110.0677", owner=self.staff_user, is_private=False)
+                ev_pub = TimelineEvent.objects.create(
+                    title="Gunfight Begins", start_date=date(1881, 10, 26), owner=self.staff_user, is_private=False
+                )
+                ev_pub.timelines.add(tl_pub)
+                src_priv = Source.objects.create(
+                    title="Confidential Note", source_tier='primary', owner=self.staff_user, is_private=True
+                )
+
+                # 1. Anonymous user rejected (403)
+                self.client.logout()
+                resp_anon = self.client.post(
+                    reverse('save_map_annotation_json'),
+                    data=json.dumps({'kind': 'pin', 'label': 'No Access', 'geometry': {'point': [31.7128, -110.0677]}}),
+                    content_type='application/json',
+                )
+                self.assertEqual(resp_anon.status_code, 403)
+
+                self.client.force_login(self.staff_user)
+
+                # 2. Malformed geometries rejected (400)
+                for bad_geom in (
+                    {'kind': 'pin', 'label': 'Bad Pin', 'geometry': {}},
+                    {'kind': 'path', 'label': 'Bad Path', 'geometry': {'points': [[31.7, -110.0]]}},
+                    {'kind': 'zone', 'label': 'Bad Zone', 'geometry': {'points': [[31.7, -110.0], [31.71, -110.01]]}},
+                ):
+                    r_bad = self.client.post(
+                        reverse('save_map_annotation_json'),
+                        data=json.dumps(bad_geom),
+                        content_type='application/json',
+                    )
+                    self.assertEqual(r_bad.status_code, 400)
+
+                # 3. Freeform Zone (no linked entities, overlay=None)
+                resp_zone = self.client.post(
+                    reverse('save_map_annotation_json'),
+                    data=json.dumps({
+                        'kind': 'zone',
+                        'label': '15-ft Vacant Lot',
+                        'timeline_id': tl_pub.id,
+                        'color': '#059669',
+                        'style': {'show_label': True, 'dashed': True},
+                        'geometry': {'points': [[31.7128, -110.0678], [31.7128, -110.0676], [31.7127, -110.0677]]},
+                    }),
+                    content_type='application/json',
+                )
+                self.assertEqual(resp_zone.status_code, 200)
+                zone_data = resp_zone.json()['annotation']
+                self.assertEqual(zone_data['people'], [])
+                self.assertIsNone(zone_data['overlay_id'])
+
+                # 4. Combo Pin linked to 2 People + Event + Location + Source + MapOverlay
+                resp_pin = self.client.post(
+                    reverse('save_map_annotation_json'),
+                    data=json.dumps({
+                        'kind': 'pin',
+                        'label': 'Holliday Shotgun Position',
+                        'notes': 'Opening shot fired near alley entrance.',
+                        'timeline_id': tl_pub.id,
+                        'overlay_id': ov_pub.id,
+                        'person_ids': [p_pub.id, p_priv.id],
+                        'event_id': ev_pub.id,
+                        'location_id': loc_pub.id,
+                        'source_id': src_priv.id,
+                        'color': '#dc2626',
+                        'style': {'icon': 'crosshair', 'show_label': True},
+                        'geometry': {'point': [31.7129, -110.0675]},
+                    }),
+                    content_type='application/json',
+                )
+                self.assertEqual(resp_pin.status_code, 200)
+                pin_id = resp_pin.json()['annotation']['id']
+
+                # Path / Arrow annotation + private annotations (excluded from public)
+                resp_path = self.client.post(
+                    reverse('save_map_annotation_json'),
+                    data=json.dumps({
+                        'kind': 'path',
+                        'label': 'Earps Walk West',
+                        'timeline_id': tl_pub.id,
+                        'geometry': {'points': [[31.7127, -110.0671], [31.7129, -110.0676]]},
+                        'style': {'arrow': True, 'dashed': False, 'show_label': False},
+                    }),
+                    content_type='application/json',
+                )
+                self.assertEqual(resp_path.status_code, 200)
+
+                MapAnnotation.objects.create(
+                    timeline=tl_pub, overlay=ov_priv, kind='pin', label='On Priv Overlay',
+                    geometry={'point': [31.71, -110.06]}, owner=self.staff_user,
+                )
+                MapAnnotation.objects.create(
+                    timeline=tl_pub, kind='pin', label='Private Pin',
+                    geometry={'point': [31.71, -110.06]}, owner=self.staff_user, is_private=True,
+                )
+                MapAnnotation.objects.create(
+                    timeline=tl_priv, kind='pin', label='Priv TL Pin',
+                    geometry={'point': [31.71, -110.06]}, owner=self.staff_user,
+                )
+
+                # 5. Privacy isolation for anonymous user
+                self.client.logout()
+                resp_pub = self.client.get(reverse('map_annotations_json'), {'timeline': [tl_pub.id, tl_priv.id]})
+                self.assertEqual(resp_pub.status_code, 200)
+                pub_anns = resp_pub.json()['annotations']
+                self.assertEqual(len(pub_anns), 3)
+                pub_pin = next(a for a in pub_anns if a['id'] == pin_id)
+                self.assertEqual([p['name'] for p in pub_pin['people']], ['Doc Holliday'])
+                self.assertEqual(pub_pin['event_id'], ev_pub.id)
+                self.assertEqual(pub_pin['location_id'], loc_pub.id)
+                self.assertIsNone(pub_pin['source_id'])
+
+                # Owner sees all 6 + private links
+                self.client.force_login(self.staff_user)
+                resp_owner = self.client.get(reverse('map_annotations_json'), {'timeline': [tl_pub.id, tl_priv.id]})
+                self.assertEqual(resp_owner.status_code, 200)
+                owner_anns = resp_owner.json()['annotations']
+                self.assertEqual(len(owner_anns), 6)
+                owner_pin = next(a for a in owner_anns if a['id'] == pin_id)
+                self.assertEqual(len(owner_pin['people']), 2)
+                self.assertEqual(owner_pin['source_id'], src_priv.id)
+
+                # 6. Partial geometry update preserves combo links & label
+                resp_reshape = self.client.post(
+                    reverse('save_map_annotation_json'),
+                    data=json.dumps({
+                        'id': pin_id,
+                        'geometry': {'point': [31.7130, -110.0674]},
+                    }),
+                    content_type='application/json',
+                )
+                self.assertEqual(resp_reshape.status_code, 200)
+                reshaped = resp_reshape.json()['annotation']
+                self.assertEqual(reshaped['label'], 'Holliday Shotgun Position')
+                self.assertEqual(len(reshaped['people']), 2)
+                self.assertEqual(reshaped['event_id'], ev_pub.id)
+                self.assertEqual(reshaped['location_id'], loc_pub.id)
+                self.assertEqual(reshaped['geometry'], {'point': [31.7130, -110.0674]})
+
+                # 7. Deep-copy cloning re-points overlay & event and preserves people M2M
+                cloned_tl = run_full_deep_copy(tl_pub.id, self.other_user.id)
+                cloned_pin = MapAnnotation.objects.get(timeline=cloned_tl, label='Holliday Shotgun Position')
+                self.assertNotEqual(cloned_pin.overlay_id, ov_pub.id)
+                self.assertEqual(cloned_pin.overlay.timeline_id, cloned_tl.id)
+                self.assertNotEqual(cloned_pin.event_id, ev_pub.id)
+                self.assertIn(ev_pub.title, cloned_pin.event.title)
+                self.assertEqual(cloned_pin.people.count(), 2)
+
+                # 8. Delete permission check & cleanup
+                self.client.force_login(self.other_user)
+                resp_forb_del = self.client.post(reverse('delete_map_annotation_json', args=[pin_id]))
+                self.assertEqual(resp_forb_del.status_code, 403)
+
+                self.client.force_login(self.staff_user)
+                resp_del = self.client.post(reverse('delete_map_annotation_json', args=[pin_id]))
+                self.assertEqual(resp_del.status_code, 200)
+                self.assertFalse(MapAnnotation.objects.filter(pk=pin_id).exists())

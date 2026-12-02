@@ -8,7 +8,7 @@ from django.db import models
 from django.db.models import Q
 from fpdf import FPDF
 from fpdf.enums import XPos, YPos
-from .models import TimelineEvent, Location, Person, Timeline, PersonRelationship, Source, Tag, Story, StoryEvent, format_date_with_precision, PublicComment, Attachment, HelpCategory, HelpTopic, UserPreference, DisputedFact, MapOverlay, MAP_TYPE_CHOICES, SOURCE_TIER_CHOICES
+from .models import TimelineEvent, Location, Person, Timeline, PersonRelationship, Source, Tag, Story, StoryEvent, format_date_with_precision, PublicComment, Attachment, HelpCategory, HelpTopic, UserPreference, DisputedFact, MapOverlay, MapAnnotation, ANNOTATION_KIND_CHOICES, MAP_TYPE_CHOICES, SOURCE_TIER_CHOICES
 from .importers.csv_importer import EventImporter, PersonImporter, LocationImporter
 from .serializers import serialize_event, serialize_person, serialize_story, serialize_location
 from django_ratelimit.decorators import ratelimit
@@ -1039,6 +1039,232 @@ def delete_map_overlay_json(request, overlay_id):
     if not _can_edit_entity(request.user, ov):
         return JsonResponse({'error': 'Permission denied'}, status=403)
     ov.delete()
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({'status': 'ok'})
+
+
+def _can_view_private_record(obj, user):
+    if obj is None:
+        return False
+    if not getattr(obj, 'is_private', False):
+        return True
+    if user and user.is_authenticated and (user.is_superuser or getattr(obj, 'owner_id', None) == user.id):
+        return True
+    return False
+
+
+def _validate_lat_lng_pair(pt, label='point'):
+    if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+        raise ValueError(f'{label} must be a [lat, lng] pair.')
+    lat_raw, lng_raw = pt[0], pt[1]
+    if isinstance(lat_raw, bool) or isinstance(lng_raw, bool):
+        raise ValueError(f'{label} coordinates must be numbers.')
+    try:
+        lat = float(lat_raw)
+        lng = float(lng_raw)
+    except (TypeError, ValueError):
+        raise ValueError(f'{label} coordinates must be numeric.')
+    if not (math.isfinite(lat) and math.isfinite(lng)):
+        raise ValueError(f'{label} coordinates must be finite numbers.')
+    if lat < -90 or lat > 90 or lng < -180 or lng > 180:
+        raise ValueError(f'{label} coordinates out of bounds.')
+    return [lat, lng]
+
+
+def _validate_annotation_geometry(kind, raw_geom):
+    if not isinstance(raw_geom, dict):
+        raise ValueError('Annotation geometry must be a JSON object.')
+    if kind == 'pin':
+        pt = _validate_lat_lng_pair(raw_geom.get('point'), label='Pin point')
+        return {'point': pt}
+    if kind in ('path', 'zone'):
+        raw_pts = raw_geom.get('points')
+        min_pts = 2 if kind == 'path' else 3
+        if not isinstance(raw_pts, list) or len(raw_pts) < min_pts or len(raw_pts) > 500:
+            raise ValueError(f'{kind.title()} geometry must contain between {min_pts} and 500 points.')
+        cleaned = [_validate_lat_lng_pair(p, label=f'Point {i + 1}') for i, p in enumerate(raw_pts)]
+        return {'points': cleaned}
+    raise ValueError('Unsupported annotation kind.')
+
+
+def _sanitize_annotation_color(raw_color):
+    s = str(raw_color or '').strip()
+    if re.fullmatch(r'#[0-9a-fA-F]{6}', s) or re.fullmatch(r'#[0-9a-fA-F]{3}', s):
+        return s
+    return '#2563eb'
+
+
+def _sanitize_annotation_style(kind, raw_style):
+    raw = raw_style if isinstance(raw_style, dict) else {}
+    allowed_icons = {'pin', 'person', 'crosshair', 'star', 'flag', 'building'}
+    icon = raw.get('icon') if raw.get('icon') in allowed_icons else 'pin'
+    return {
+        'show_label': bool(raw.get('show_label', kind == 'pin')),
+        'dashed': bool(raw.get('dashed', False)),
+        'arrow': bool(raw.get('arrow', kind == 'path')),
+        'icon': icon,
+    }
+
+
+def _serialize_map_annotation(ann, user):
+    ov = ann.overlay if _can_view_private_record(ann.overlay, user) else None
+    ev = ann.event if _can_view_private_record(ann.event, user) else None
+    loc = ann.location if _can_view_private_record(ann.location, user) else None
+    src = ann.source if _can_view_private_record(ann.source, user) else None
+    visible_people = [p for p in ann.people.all() if _can_view_private_record(p, user)]
+    return {
+        'id': ann.id,
+        'timeline_id': ann.timeline_id,
+        'overlay_id': ov.id if ov else None,
+        'overlay_title': ov.title if ov else '',
+        'kind': ann.kind,
+        'label': ann.label,
+        'notes': ann.notes or '',
+        'color': ann.color or '#2563eb',
+        'style': _sanitize_annotation_style(ann.kind, ann.style),
+        'geometry': ann.geometry or {},
+        'people': [{'id': p.id, 'name': p.name} for p in visible_people],
+        'event_id': ev.id if ev else None,
+        'event_title': ev.title if ev else '',
+        'location_id': loc.id if loc else None,
+        'location_name': str(loc) if loc else '',
+        'source_id': src.id if src else None,
+        'source_title': str(src) if src else '',
+        'source_tier': src.source_tier if src else '',
+        'is_private': ann.is_private,
+        'can_edit': _can_edit_entity(user, ann),
+    }
+
+
+def map_annotations_json(request):
+    """Returns tactical/historiographical MapAnnotation records scoped to selected timelines."""
+    tl_ids = [int(x) for x in request.GET.getlist('timeline') if str(x).isdigit()]
+    if not tl_ids:
+        return JsonResponse({'annotations': []})
+
+    qs = (
+        MapAnnotation.objects.select_related('timeline', 'overlay', 'event', 'location', 'source')
+        .prefetch_related('people')
+        .filter(timeline_id__in=tl_ids)
+    )
+    if not request.user.is_authenticated:
+        qs = (
+            qs.filter(is_private=False)
+            .filter(Q(timeline__isnull=True) | Q(timeline__is_private=False))
+            .filter(Q(overlay__isnull=True) | Q(overlay__is_private=False))
+        )
+    elif not request.user.is_superuser:
+        qs = (
+            qs.filter(Q(is_private=False) | Q(owner=request.user))
+            .filter(Q(timeline__isnull=True) | Q(timeline__is_private=False) | Q(timeline__owner=request.user))
+            .filter(Q(overlay__isnull=True) | Q(overlay__is_private=False) | Q(overlay__owner=request.user))
+        )
+
+    return JsonResponse({'annotations': [_serialize_map_annotation(a, request.user) for a in qs]})
+
+
+def save_map_annotation_json(request):
+    """Staff-only create/update endpoint for MapAnnotation records."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not _can_edit_entity(request.user):
+        return JsonResponse({'error': 'Staff access required'}, status=403)
+
+    try:
+        payload = json.loads(request.body.decode('utf-8'))
+    except Exception:
+        return JsonResponse({'error': 'Invalid JSON payload'}, status=400)
+
+    if not isinstance(payload, dict):
+        return JsonResponse({'error': 'Invalid JSON object'}, status=400)
+
+    ann_id = payload.get('id')
+    if ann_id:
+        ann = get_object_or_404(MapAnnotation, pk=ann_id)
+        if not _can_edit_entity(request.user, ann):
+            return JsonResponse({'error': 'Permission denied'}, status=403)
+        creating = False
+    else:
+        ann = MapAnnotation(owner=request.user)
+        creating = True
+
+    valid_kinds = {c[0] for c in ANNOTATION_KIND_CHOICES}
+    if creating or 'kind' in payload:
+        kind = (payload.get('kind') or 'pin').strip()
+        if kind not in valid_kinds:
+            return JsonResponse({'error': 'Invalid annotation kind.'}, status=400)
+        ann.kind = kind
+
+    if creating or 'label' in payload:
+        label = (payload.get('label') or '').strip()
+        if not label:
+            return JsonResponse({'error': 'Annotation label is required.'}, status=400)
+        ann.label = label
+
+    if creating or 'geometry' in payload:
+        try:
+            ann.geometry = _validate_annotation_geometry(ann.kind, payload.get('geometry'))
+        except ValueError as exc:
+            return JsonResponse({'error': str(exc)}, status=400)
+
+    if creating or 'notes' in payload:
+        ann.notes = (payload.get('notes') or '').strip() or None
+
+    if creating or 'color' in payload:
+        ann.color = _sanitize_annotation_color(payload.get('color'))
+
+    if creating or 'style' in payload:
+        ann.style = _sanitize_annotation_style(ann.kind, payload.get('style'))
+
+    if creating or 'is_private' in payload:
+        ann.is_private = bool(payload.get('is_private'))
+
+    def _fk_lookup(model_cls, key):
+        raw = payload.get(key)
+        return model_cls.objects.filter(pk=int(raw)).first() if raw and str(raw).isdigit() else None
+
+    if creating or 'timeline_id' in payload:
+        ann.timeline = _fk_lookup(Timeline, 'timeline_id')
+    if creating or 'overlay_id' in payload:
+        ann.overlay = _fk_lookup(MapOverlay, 'overlay_id')
+    if creating or 'event_id' in payload:
+        ann.event = _fk_lookup(TimelineEvent, 'event_id')
+    if creating or 'location_id' in payload:
+        ann.location = _fk_lookup(Location, 'location_id')
+    if creating or 'source_id' in payload:
+        ann.source = _fk_lookup(Source, 'source_id')
+
+    ann.save()
+
+    if creating or 'person_ids' in payload or 'person_id' in payload:
+        if 'person_ids' in payload and isinstance(payload.get('person_ids'), list):
+            raw_pids = payload['person_ids']
+        elif payload.get('person_id'):
+            raw_pids = [payload.get('person_id')]
+        else:
+            raw_pids = []
+        pids = [int(x) for x in raw_pids if str(x).isdigit()]
+        ann.people.set(Person.objects.filter(pk__in=pids) if pids else Person.objects.none())
+
+    from django.core.cache import cache
+    cache.clear()
+    ann = (
+        MapAnnotation.objects.select_related('timeline', 'overlay', 'event', 'location', 'source')
+        .prefetch_related('people')
+        .get(pk=ann.pk)
+    )
+    return JsonResponse({'status': 'ok', 'annotation': _serialize_map_annotation(ann, request.user)})
+
+
+def delete_map_annotation_json(request, annotation_id):
+    """Staff-only delete endpoint for MapAnnotation records."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    ann = get_object_or_404(MapAnnotation, pk=annotation_id)
+    if not _can_edit_entity(request.user, ann):
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+    ann.delete()
     from django.core.cache import cache
     cache.clear()
     return JsonResponse({'status': 'ok'})

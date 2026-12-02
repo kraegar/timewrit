@@ -341,24 +341,58 @@
     <section id="m-view-map" class="tw-view-pane hidden" style="position:relative;isolation:isolate;z-index:1;">
       <div id="m-map-canvas" style="flex:1;width:100%;height:100%;position:relative;z-index:1;"></div>
 
-      <!-- Floating Historical Maps Layer Switcher (Top-Left, clear of Leaflet +/- controls) -->
-      <div id="m-overlays-wrap" class="tw-map-overlays-wrap hidden">
-        <button type="button" id="m-overlays-toggle" class="tw-btn tw-map-overlays-pill" title="Toggle Historical Map Overlays">
-          <i class="fa-solid fa-map" style="color:var(--accent);"></i>
-          <span>Historical Maps</span>
-          <span id="m-overlays-count" class="tw-badge">0</span>
-          <i class="fa-solid fa-chevron-down" style="font-size:9px;opacity:.6;"></i>
-        </button>
-        <div id="m-overlays-panel" class="tw-map-overlays-card hidden">
-          <div class="tw-map-overlays-header">
-            <strong>Historical Map Overlays</strong>
-            {% if user.is_authenticated and user.is_staff %}
-            <button type="button" id="m-overlays-add-btn" class="tw-btn tw-btn-primary" style="padding:3px 9px;font-size:11px;">
-              <i class="fa-solid fa-plus"></i> Add Map
-            </button>
-            {% endif %}
+      <!-- Floating Historical Maps + Map Markup Layer Switchers (Top-Left, clear of Leaflet +/- controls) -->
+      <div class="tw-map-top-controls">
+        <div id="m-overlays-wrap" class="tw-map-control-group hidden">
+          <button type="button" id="m-overlays-toggle" class="tw-btn tw-map-overlays-pill" title="Toggle Historical Map Overlays">
+            <i class="fa-solid fa-map" style="color:var(--accent);"></i>
+            <span>Historical Maps</span>
+            <span id="m-overlays-count" class="tw-badge">0</span>
+            <i class="fa-solid fa-chevron-down" style="font-size:9px;opacity:.6;"></i>
+          </button>
+          <div id="m-overlays-panel" class="tw-map-overlays-card hidden">
+            <div class="tw-map-overlays-header">
+              <strong>Historical Map Overlays</strong>
+              {% if user.is_authenticated and user.is_staff %}
+              <button type="button" id="m-overlays-add-btn" class="tw-btn tw-btn-primary" style="padding:3px 9px;font-size:11px;">
+                <i class="fa-solid fa-plus"></i> Add Map
+              </button>
+              {% endif %}
+            </div>
+            <div id="m-overlays-list" class="tw-map-overlays-list"></div>
           </div>
-          <div id="m-overlays-list" class="tw-map-overlays-list"></div>
+        </div>
+
+        <div id="m-markup-wrap" class="tw-map-control-group hidden">
+          <button type="button" id="m-markup-toggle" class="tw-btn tw-map-overlays-pill" title="Toggle Map Markup & Tactical Annotations">
+            <i class="fa-solid fa-draw-polygon" style="color:var(--emerald);"></i>
+            <span>Markup</span>
+            <span id="m-markup-count" class="tw-badge" style="background:var(--emerald);">0</span>
+            <i class="fa-solid fa-chevron-down" style="font-size:9px;opacity:.6;"></i>
+          </button>
+          <div id="m-markup-panel" class="tw-map-overlays-card hidden">
+            <div class="tw-map-overlays-header">
+              <strong>Map Markup</strong>
+              <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;font-weight:600;cursor:pointer;">
+                <input type="checkbox" id="m-markup-visible-cb" checked style="accent-color:var(--emerald);">
+                <span>Show</span>
+              </label>
+            </div>
+            {% if user.is_authenticated and user.is_staff %}
+            <div class="tw-markup-quickbar">
+              <button type="button" id="m-draw-pin-btn" class="tw-btn tw-btn-soft" style="padding:4px 8px;font-size:11px;flex:1;">
+                <i class="fa-solid fa-map-pin"></i> + Pin
+              </button>
+              <button type="button" id="m-draw-path-btn" class="tw-btn tw-btn-soft" style="padding:4px 8px;font-size:11px;flex:1;">
+                <i class="fa-solid fa-route"></i> + Path
+              </button>
+              <button type="button" id="m-draw-zone-btn" class="tw-btn tw-btn-soft" style="padding:4px 8px;font-size:11px;flex:1;">
+                <i class="fa-solid fa-draw-polygon"></i> + Zone
+              </button>
+            </div>
+            {% endif %}
+            <div id="m-markup-list" class="tw-map-overlays-list"></div>
+          </div>
         </div>
       </div>
 
@@ -406,6 +440,21 @@
             <button type="button" id="m-cal-reset-btn" class="tw-btn tw-btn-ghost" style="padding:4px 8px;font-size:11.5px;" title="Re-center and restore natural aspect ratio in current viewport">
               <i class="fa-solid fa-rotate-left"></i> Reset Fit
             </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Live Markup Drawing / Reshaping Dock -->
+      <div id="m-draw-bar" class="tw-cal-bar hidden">
+        <div class="tw-cal-row">
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+            <i class="fa-solid fa-pen-ruler" style="color:var(--emerald);"></i>
+            <strong id="m-draw-prompt" style="font-size:12.5px;">Click on the map to place markup</strong>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+            <button type="button" id="m-draw-undo" class="tw-btn hidden" style="padding:4px 10px;font-size:11.5px;"><i class="fa-solid fa-rotate-left"></i> Undo Point</button>
+            <button type="button" id="m-draw-cancel" class="tw-btn" style="padding:4px 10px;font-size:11.5px;">Cancel</button>
+            <button type="button" id="m-draw-finish" class="tw-btn tw-btn-primary hidden" style="padding:4px 12px;font-size:11.5px;"><i class="fa-solid fa-check"></i> Finish &amp; Label</button>
           </div>
         </div>
       </div>
@@ -757,6 +806,124 @@
     </div>
   </div>
 
+  <!-- Map Markup / Annotation Editor Modal -->
+  <div id="m-ann-modal" class="tw-modal-overlay hidden" style="z-index:118;">
+    <div class="tw-modal" style="max-width:620px;width:95vw;max-height:92vh;display:flex;flex-direction:column;">
+      <div class="tw-modal-header">
+        <strong id="m-ann-modal-title" style="font-size:15px;"><i class="fa-solid fa-map-pin" style="color:var(--emerald);margin-right:8px;"></i>New Map Markup</strong>
+        <button type="button" id="m-ann-close" class="tw-btn tw-btn-ghost tw-btn-icon"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <form id="m-ann-form" style="display:flex;flex-direction:column;min-height:0;flex:1;">
+        <div class="tw-modal-body" style="flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:12px;">
+          <div id="m-ann-error" class="hidden" style="padding:8px 12px;border-radius:8px;background:var(--rose-soft);color:var(--rose);font-size:12.5px;font-weight:600;"></div>
+
+          <div class="tw-form-field">
+            <label>Label *</label>
+            <input type="text" id="m-ann-label" class="tw-input" placeholder="e.g. Doc Holliday (shotgun), 15-ft vacant lot, Earps advance..." required>
+          </div>
+
+          <div class="tw-form-row" style="align-items:end;">
+            <div class="tw-form-field">
+              <label>Color</label>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <div id="m-ann-swatches" class="tw-color-swatches">
+                  <button type="button" class="tw-color-swatch active" data-ann-swatch="#2563eb" style="background:#2563eb;" title="Blue"></button>
+                  <button type="button" class="tw-color-swatch" data-ann-swatch="#dc2626" style="background:#dc2626;" title="Red"></button>
+                  <button type="button" class="tw-color-swatch" data-ann-swatch="#059669" style="background:#059669;" title="Emerald"></button>
+                  <button type="button" class="tw-color-swatch" data-ann-swatch="#d97706" style="background:#d97706;" title="Amber"></button>
+                  <button type="button" class="tw-color-swatch" data-ann-swatch="#7c3aed" style="background:#7c3aed;" title="Purple"></button>
+                  <button type="button" class="tw-color-swatch" data-ann-swatch="#334155" style="background:#334155;" title="Slate"></button>
+                </div>
+                <input type="color" id="m-ann-color" value="#2563eb" style="width:32px;height:26px;padding:0;border:1px solid var(--border-strong);border-radius:6px;background:transparent;cursor:pointer;" title="Custom color">
+              </div>
+            </div>
+            <div id="m-ann-pin-icon-wrap" class="tw-form-field">
+              <label>Pin Icon</label>
+              <select id="m-ann-icon" class="tw-select" style="width:100%;">
+                <option value="pin">Map Pin</option>
+                <option value="person">Person / Figure</option>
+                <option value="crosshair">Target / Crosshair</option>
+                <option value="star">Star / Highlight</option>
+                <option value="flag">Flag / Standard</option>
+                <option value="building">Building / Lot</option>
+              </select>
+            </div>
+          </div>
+
+          <div style="display:flex;flex-wrap:wrap;gap:14px;padding:6px 10px;border-radius:8px;background:var(--bg-subtle);border:1px solid var(--border-subtle);font-size:12px;">
+            <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+              <input type="checkbox" id="m-ann-show-label" checked style="accent-color:var(--emerald);">
+              <span>Always show label on map</span>
+            </label>
+            <label id="m-ann-dashed-wrap" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+              <input type="checkbox" id="m-ann-dashed" style="accent-color:var(--emerald);">
+              <span>Dashed line</span>
+            </label>
+            <label id="m-ann-arrow-wrap" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+              <input type="checkbox" id="m-ann-arrow" checked style="accent-color:var(--emerald);">
+              <span>Directional arrowhead</span>
+            </label>
+          </div>
+
+          <div class="tw-form-row">
+            <div class="tw-form-field">
+              <label>Timeline</label>
+              <select id="m-ann-timeline" class="tw-select" style="width:100%;"></select>
+            </div>
+            <div class="tw-form-field">
+              <label>Visibility Layer</label>
+              <select id="m-ann-overlay" class="tw-select" style="width:100%;"></select>
+            </div>
+          </div>
+
+          <div style="padding:10px 12px;border-radius:8px;border:1px solid var(--border-subtle);background:var(--bg-subtle);display:flex;flex-direction:column;gap:10px;">
+            <div style="font-size:11px;color:var(--text-muted);line-height:1.4;">
+              <strong style="color:var(--text-primary);">Optional Linked Records</strong> — Leave blank for freeform markup, or link any combination of People, Event, Location &amp; Source.
+            </div>
+            <div class="tw-form-field">
+              <label>People (0, 1, or many)</label>
+              <select id="m-ann-person-add" class="tw-select" style="width:100%;"></select>
+              <div id="m-ann-people-chips" class="tw-ann-chip-list"></div>
+            </div>
+            <div class="tw-form-row">
+              <div class="tw-form-field">
+                <label>Event</label>
+                <select id="m-ann-event" class="tw-select" style="width:100%;"></select>
+              </div>
+              <div class="tw-form-field">
+                <label>Location</label>
+                <select id="m-ann-location" class="tw-select" style="width:100%;"></select>
+              </div>
+            </div>
+            <div class="tw-form-field">
+              <label>Source Citation</label>
+              <select id="m-ann-source" class="tw-select" style="width:100%;"></select>
+            </div>
+          </div>
+
+          <div class="tw-form-field">
+            <label>Notes</label>
+            <textarea id="m-ann-notes" rows="2" class="tw-textarea" placeholder="Testimony detail, weapon, distance, or archival remark (optional)"></textarea>
+          </div>
+
+          <label class="tw-check-row" style="padding:2px 0;font-size:12px;">
+            <input type="checkbox" id="m-ann-private">
+            <span>Private markup (hidden from public visitors)</span>
+          </label>
+        </div>
+        <div class="tw-modal-footer" style="justify-content:space-between;">
+          <div>
+            <button type="button" id="m-ann-delete" class="tw-btn tw-btn-danger hidden"><i class="fa-solid fa-trash"></i> Delete Markup</button>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button type="button" id="m-ann-cancel" class="tw-btn">Cancel</button>
+            <button type="submit" id="m-ann-submit" class="tw-btn tw-btn-primary"><i class="fa-solid fa-check"></i> Save Markup</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Quick-Create Entity Mini-Modal (Source / Location / Person / Timeline) -->
   <div id="m-quick-create-modal" class="tw-modal-overlay hidden" style="z-index:140;">
     <div class="tw-modal" style="max-width:440px;">
@@ -835,6 +1002,8 @@
         createTimeline: "{% url 'create_timeline_json' %}",
         mapOverlays: "{% url 'map_overlays_json' %}",
         saveMapOverlay: "{% url 'save_map_overlay_json' %}",
+        mapAnnotations: "{% url 'map_annotations_json' %}",
+        saveMapAnnotation: "{% url 'save_map_annotation_json' %}",
         saveDefaultTimelines: "{% url 'save_default_timelines_json' %}",
         networkGraph: "{% url 'network_graph_api' %}",
         globalSearch: "{% url 'global_search_json' %}",
@@ -854,6 +1023,7 @@
   <script src="{% static 'timeline/js/modern/timeline_view.js' %}"></script>
   <script src="{% static 'timeline/js/modern/views.js' %}"></script>
   <script src="{% static 'timeline/js/modern/map_overlays.js' %}"></script>
+  <script src="{% static 'timeline/js/modern/map_markup.js' %}"></script>
   <script src="{% static 'timeline/js/modern/inspector.js' %}"></script>
   <script src="{% static 'timeline/js/modern/editor.js' %}"></script>
   <script src="{% static 'timeline/js/modern/app.js' %}"></script>
