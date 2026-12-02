@@ -419,6 +419,39 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
 .tw-menu-item:hover { background: var(--bg-subtle); }
 .tw-menu-item i { width: 16px; text-align: center; color: var(--text-muted); }
 
+/* Timeline Display Popover & Welcome Starter Actions */
+.tw-display-popover { min-width: 260px; }
+.tw-display-popover-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  overflow: visible;
+}
+.tw-display-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.tw-display-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+.tw-display-sep {
+  height: 1px;
+  background: var(--border-subtle);
+  margin: 2px 0;
+}
+.tw-welcome-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 /* Compact Select */
 .tw-select {
   height: 30px;

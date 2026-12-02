@@ -1099,6 +1099,23 @@ class SecurityPrivacyAndRegressionTests(TestCase):
                 self.assertEqual([o.id for o in detail_resp.context['cited_overlays']], [ov_pub.id])
                 self.assertEqual([a.id for a in detail_resp.context['cited_annotations']], [ann_pub.id])
 
+    def test_workspace_display_popover_and_welcome_starter_actions(self):
+        resp = self.client.get(reverse('index'))
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode('utf-8')
+        for marker in (
+            'id="m-display-trigger"',
+            'id="m-display-badge"',
+            'id="m-display-reset"',
+            'id="m-layout-select"',
+            'id="m-group-select"',
+            'id="m-compare-btn"',
+            'id="m-welcome-start"',
+            'id="m-welcome-map"',
+            'id="m-welcome-tour"',
+        ):
+            self.assertIn(marker, html)
+
     def test_timeslice_snapshot_api(self):
         from .models import LocationAlias
 
