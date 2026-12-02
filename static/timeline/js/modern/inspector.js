@@ -739,10 +739,117 @@
     });
   });
 
+  // -------------------------------------------------------------------------
+  // Active Timelines Overview & Inline Owner Rename/Edit
+  // -------------------------------------------------------------------------
+  function openTimelineOverview() {
+    const selectedIds = new Set(window.TW.api.getSelectedTimelines().map(Number));
+    const metaList = (window.TIMEWRIT_CONFIG.timelinesMeta || []).filter(t => selectedIds.has(Number(t.id)));
+    const { escapeHtml, renderMarkdown } = window.TW.utils;
+
+    let bodyHtml = '';
+    if (!metaList.length) {
+      bodyHtml = `<p style="color:var(--text-muted);font-style:italic;">No timelines are currently selected. Use the <strong>Timelines</strong> picker in the toolbar to choose one.</p>`;
+    } else {
+      bodyHtml = metaList.map(tl => `
+        <div class="tw-card" style="padding:16px;" data-tl-card="${tl.id}">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:8px;">
+            <div>
+              <h3 style="margin:0;font-family:var(--font-serif);font-size:18px;">${escapeHtml(tl.name)}</h3>
+              <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">
+                Curated by <strong>${escapeHtml(tl.owner)}</strong>
+              </div>
+            </div>
+            ${tl.can_edit ? `<button type="button" class="tw-btn tw-btn-soft" data-edit-tl="${tl.id}" style="padding:4px 9px;font-size:11.5px;"><i class="fa-solid fa-pen"></i> Rename / Edit</button>` : ''}
+          </div>
+          <div class="tw-prose" style="font-size:13.5px;">
+            ${tl.description ? renderMarkdown(tl.description) : '<em style="color:var(--text-muted);">No description provided for this timeline yet.</em>'}
+          </div>
+          <form class="m-tl-edit-form hidden" data-tl-id="${tl.id}" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border-subtle);display:flex;flex-direction:column;gap:8px;">
+            <div class="tw-form-field">
+              <label>Timeline Name *</label>
+              <input type="text" name="name" class="tw-input" value="${escapeHtml(tl.name)}" required>
+            </div>
+            <div class="tw-form-field">
+              <label>Description (Markdown)</label>
+              <textarea name="description" rows="4" class="tw-textarea">${escapeHtml(tl.description || '')}</textarea>
+            </div>
+            <div style="display:flex;justify-content:flex-end;gap:8px;">
+              <button type="button" class="tw-btn m-tl-edit-cancel">Cancel</button>
+              <button type="submit" class="tw-btn tw-btn-primary"><i class="fa-solid fa-check"></i> Save Timeline</button>
+            </div>
+          </form>
+        </div>`).join('');
+    }
+
+    _openDrawer(
+      metaList.length === 1 ? 'Active Timeline' : `Active Timelines (${metaList.length})`,
+      metaList.length === 1 ? metaList[0].name : 'Timeline Overview',
+      metaList.length === 1 && metaList[0].can_edit ? `/admin/timeline/timeline/${metaList[0].id}/change/` : null,
+      bodyHtml,
+      null
+    );
+
+    const body = document.getElementById('m-inspector-body');
+    if (!body) return;
+    body.querySelectorAll('[data-edit-tl]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const card = btn.closest('[data-tl-card]');
+        card?.querySelector('.m-tl-edit-form')?.classList.toggle('hidden');
+      });
+    });
+    body.querySelectorAll('.m-tl-edit-cancel').forEach(btn => {
+      btn.addEventListener('click', () => {
+        btn.closest('.m-tl-edit-form')?.classList.add('hidden');
+      });
+    });
+    body.querySelectorAll('.m-tl-edit-form').forEach(form => {
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const tlId = Number(form.dataset.tlId);
+        const saveBtn = form.querySelector('button[type="submit"]');
+        saveBtn.disabled = true;
+        try {
+          const resp = await fetch(`/api/timelines/${tlId}/save/`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+            body: JSON.stringify({
+              name: form.name.value,
+              description: form.description.value,
+            }),
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.error || 'Unable to save timeline');
+
+          // Update local metadata + checkbox label + context pill live
+          const meta = (window.TIMEWRIT_CONFIG.timelinesMeta || []).find(t => Number(t.id) === tlId);
+          if (meta) {
+            meta.name = data.timeline.name;
+            meta.description = data.timeline.description;
+          }
+          const row = document.querySelector(`[data-tl-row="${tlId}"]`);
+          if (row) {
+            const cb = row.querySelector('.m-timeline-cb');
+            if (cb) cb.dataset.name = data.timeline.name;
+            const lbl = row.querySelector('.m-tl-label-name');
+            if (lbl) lbl.textContent = data.timeline.name;
+          }
+          if (window.TW.editor) window.TW.editor.showToast('Timeline updated!');
+          if (window.TW.app) await window.TW.app.refresh({ preserveWindow: true });
+          openTimelineOverview();
+        } catch (err) {
+          if (window.TW.editor) window.TW.editor.showToast(err.message, true);
+          saveBtn.disabled = false;
+        }
+      });
+    });
+  }
+
   window.TW.inspector = {
     openEvent,
     openPerson,
     openLocation,
+    openTimelineOverview,
     closeDrawer,
     openFamilyTreeModal,
     openHistoryModal,

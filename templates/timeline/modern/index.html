@@ -64,15 +64,25 @@
           </div>
           <div class="tw-popover-body" id="m-timelines-list">
             {% for tl in timelines %}
-            <label class="tw-check-row">
+            <label class="tw-check-row" data-tl-row="{{ tl.id }}">
               <input type="checkbox" class="m-timeline-cb" value="{{ tl.id }}" data-name="{{ tl.name }}" data-is-default="{{ tl.is_default|yesno:'True,False' }}">
               <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-                <strong style="color:var(--accent-text);font-size:11px;">[{{ tl.owner.username|default:"Public" }}]</strong> {{ tl.name }}
+                <strong style="color:var(--accent-text);font-size:11px;">[{{ tl.owner.username|default:"Public" }}]</strong>
+                <span class="m-tl-label-name">{{ tl.name }}</span>
               </span>
             </label>
             {% empty %}
             <div style="padding:12px;font-size:12px;color:var(--text-muted);font-style:italic;">No timelines found.</div>
             {% endfor %}
+          </div>
+          <div style="padding:8px 10px;border-top:1px solid var(--border-subtle);background:var(--bg-subtle);display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            {% if user.is_authenticated %}
+            <button type="button" id="m-save-default-timelines" class="tw-btn tw-btn-soft" style="width:100%;font-size:11.5px;padding:5px 8px;">
+              <i class="fa-regular fa-star"></i> Save Current as My Default
+            </button>
+            {% else %}
+            <span style="font-size:11px;color:var(--text-muted);"><i class="fa-solid fa-cookie-bite" style="margin-right:4px;"></i>Your selection is remembered in this browser.</span>
+            {% endif %}
           </div>
         </div>
       </div>
@@ -125,8 +135,11 @@
         <span id="m-filters-badge" class="tw-badge hidden">0</span>
       </button>
 
-      <!-- Active Context Summary Pill -->
-      <span id="m-context-pill" class="tw-context-pill" title="Active Timeline Scope">Loading...</span>
+      <!-- Active Context Summary Pill (Clickable for Timeline Description & Owner Rename) -->
+      <button type="button" id="m-context-pill" class="tw-context-pill tw-context-btn" title="View active timeline description & details">
+        <i class="fa-solid fa-circle-info" style="color:var(--accent);"></i>
+        <span id="m-context-pill-text">Loading...</span>
+      </button>
     </div>
 
     <!-- Right: Timeline-Specific Controls & Unified Export Dropdown -->
@@ -448,6 +461,37 @@
     <img id="m-lightbox-img" src="" alt="" style="max-width:92vw;max-height:88vh;border-radius:var(--radius-md);box-shadow:var(--shadow-lg);">
   </div>
 
+  <!-- First-Visit Welcome Modal -->
+  <div id="m-welcome-modal" class="tw-modal-overlay hidden" style="z-index:130;">
+    <div class="tw-modal" style="max-width:540px;">
+      <div class="tw-modal-header" style="border-bottom:none;padding-bottom:6px;">
+        <div style="display:flex;align-items:center;gap:10px;">
+          <div class="tw-brand-icon"><i class="fa-solid fa-timeline"></i></div>
+          <div>
+            <div style="font-weight:800;font-size:17px;line-height:1.1;">Welcome to TimeWrit</div>
+            <div style="font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:var(--text-muted);">Think 4th Dimensionally</div>
+          </div>
+        </div>
+        <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon" id="m-welcome-close"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <div class="tw-modal-body" style="padding-top:8px;display:flex;flex-direction:column;gap:14px;">
+        <p style="margin:0;font-size:13.5px;line-height:1.6;color:var(--text-secondary);">
+          Explore history across time, geography, people, and primary sources in one connected workspace.
+        </p>
+        <div id="m-welcome-active-tl" class="tw-card" style="padding:12px 14px;background:var(--bg-subtle);"></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:12px;color:var(--text-secondary);">
+          <div style="display:flex;gap:8px;align-items:flex-start;"><i class="fa-solid fa-hand-pointer" style="color:var(--accent);margin-top:2px;"></i><span><strong>Click any event</strong> to open citations, photos &amp; relationships.</span></div>
+          <div style="display:flex;gap:8px;align-items:flex-start;"><i class="fa-solid fa-map-location-dot" style="color:var(--emerald);margin-top:2px;"></i><span><strong>Use + Map &amp; Play</strong> to watch history unfold across the map.</span></div>
+          <div style="display:flex;gap:8px;align-items:flex-start;"><i class="fa-solid fa-layer-group" style="color:var(--purple);margin-top:2px;"></i><span><strong>Switch Timelines</strong> anytime — click the timeline pill for details.</span></div>
+          <div style="display:flex;gap:8px;align-items:flex-start;"><i class="fa-solid fa-magnifying-glass" style="color:var(--amber);margin-top:2px;"></i><span><strong>Press /</strong> to search events, people, places &amp; sources.</span></div>
+        </div>
+      </div>
+      <div class="tw-modal-footer">
+        <button type="button" id="m-welcome-start" class="tw-btn tw-btn-primary">Start Exploring <i class="fa-solid fa-arrow-right"></i></button>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Notification -->
   <div id="m-toast" class="tw-toast hidden" role="status" aria-live="polite"></div>
 
@@ -456,12 +500,15 @@
       isAuthenticated: {{ user.is_authenticated|yesno:"true,false" }},
       isStaff: {{ user.is_staff|yesno:"true,false" }},
       csrfToken: "{{ csrf_token }}",
+      timelinesMeta: {{ timelines_meta_json|safe }},
+      userDefaultTimelineIds: {{ user_default_timeline_ids_json|safe }},
       urls: {
         eventsJson: "{% url 'events_json' %}",
         editorOptions: "{% url 'editor_options_json' %}",
         saveEvent: "{% url 'save_event_json' %}",
         savePerson: "{% url 'save_person_json' %}",
         saveLocation: "{% url 'save_location_json' %}",
+        saveDefaultTimelines: "{% url 'save_default_timelines_json' %}",
         networkGraph: "{% url 'network_graph_api' %}",
         globalSearch: "{% url 'global_search_json' %}",
         submitComment: "{% url 'submit_comment' %}",

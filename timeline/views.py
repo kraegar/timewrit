@@ -5,7 +5,7 @@ from django.db import models
 from django.db.models import Q
 from fpdf import FPDF
 from fpdf.enums import XPos, YPos
-from .models import TimelineEvent, Location, Person, Timeline, PersonRelationship, Source, Tag, Story, StoryEvent, format_date_with_precision, PublicComment, Attachment, HelpCategory, HelpTopic
+from .models import TimelineEvent, Location, Person, Timeline, PersonRelationship, Source, Tag, Story, StoryEvent, format_date_with_precision, PublicComment, Attachment, HelpCategory, HelpTopic, UserPreference
 from .importers.csv_importer import EventImporter, PersonImporter, LocationImporter
 from .serializers import serialize_event, serialize_person, serialize_story, serialize_location
 from django_ratelimit.decorators import ratelimit
@@ -392,6 +392,69 @@ def save_location_json(request):
     return JsonResponse({'status': 'ok', 'id': loc.id})
 
 
+def save_timeline_json(request, timeline_id):
+    """Allows the timeline owner or a superuser to rename or update a Timeline's description inline."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not request.user.is_authenticated:
+        return JsonResponse({'error': 'Authentication required'}, status=403)
+
+    timeline = get_object_or_404(Timeline, pk=timeline_id)
+    if not request.user.is_superuser and timeline.owner_id != request.user.id:
+        return JsonResponse({'error': 'Only the timeline owner can edit this timeline.'}, status=403)
+
+    try:
+        payload = json.loads(request.body.decode('utf-8'))
+    except Exception:
+        return JsonResponse({'error': 'Invalid JSON'}, status=400)
+
+    name = (payload.get('name') or '').strip()
+    if not name:
+        return JsonResponse({'error': 'Timeline name is required.'}, status=400)
+
+    timeline.name = name
+    if 'description' in payload:
+        timeline.description = payload.get('description') or ''
+    timeline.save()
+
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({
+        'status': 'ok',
+        'timeline': {
+            'id': timeline.id,
+            'name': timeline.name,
+            'description': timeline.description or '',
+        },
+    })
+
+
+def save_default_timelines_json(request):
+    """Saves per-user default timelines for any authenticated user."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not request.user.is_authenticated:
+        return JsonResponse({'error': 'Authentication required'}, status=403)
+
+    try:
+        payload = json.loads(request.body.decode('utf-8'))
+    except Exception:
+        return JsonResponse({'error': 'Invalid JSON'}, status=400)
+
+    raw_ids = payload.get('timeline_ids', [])
+    if not isinstance(raw_ids, list):
+        return JsonResponse({'error': 'timeline_ids must be a list'}, status=400)
+
+    valid_timelines = Timeline.objects.filter(id__in=raw_ids)
+    pref, _ = UserPreference.objects.get_or_create(user=request.user)
+    pref.default_timelines.set(valid_timelines)
+
+    return JsonResponse({
+        'status': 'ok',
+        'default_timeline_ids': list(pref.default_timelines.values_list('id', flat=True)),
+    })
+
+
 def person_detail_json(request, person_id):
     """
     Returns a freshly serialized Person object for the given ID.
@@ -452,12 +515,38 @@ def index(request):
         timelines = timelines.exclude(is_private=True)
         stories = stories.exclude(is_private=True)
 
+    user_default_timeline_ids = []
+    if request.user.is_authenticated:
+        try:
+            pref = request.user.timeline_preferences
+            user_default_timeline_ids = list(pref.default_timelines.values_list('id', flat=True))
+        except UserPreference.DoesNotExist:
+            user_default_timeline_ids = []
+
+    timelines_meta = [
+        {
+            'id': tl.id,
+            'name': tl.name,
+            'description': tl.description or '',
+            'owner': tl.owner.username if tl.owner else 'Public',
+            'is_default': tl.is_default,
+            'can_edit': bool(
+                request.user.is_authenticated and (
+                    request.user.is_superuser or tl.owner_id == request.user.id
+                )
+            ),
+        }
+        for tl in timelines
+    ]
+
     return render(request, 'timeline/modern/index.html', {
         'locations': locations,
         'people': people,
         'timelines': timelines,
         'tags': tags,
         'stories': stories,
+        'timelines_meta_json': json.dumps(timelines_meta),
+        'user_default_timeline_ids_json': json.dumps(user_default_timeline_ids),
     })
 
 def _collect_child_ids(parent, id_set):

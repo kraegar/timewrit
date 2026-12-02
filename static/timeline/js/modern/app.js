@@ -45,14 +45,14 @@
       stBadge.classList.toggle('hidden', stCbs.length === 0);
     }
 
-    const pill = document.getElementById('m-context-pill');
-    if (pill) {
+    const pillText = document.getElementById('m-context-pill-text');
+    if (pillText) {
       if (!tlCbs.length) {
-        pill.textContent = 'No timeline selected';
+        pillText.textContent = 'No timeline selected';
       } else if (tlCbs.length === 1) {
-        pill.textContent = `${tlCbs[0].dataset.name} · ${window.TW.state.events.length} items`;
+        pillText.textContent = `${tlCbs[0].dataset.name} · ${window.TW.state.events.length} items`;
       } else {
-        pill.textContent = `${tlCbs.length} timelines · ${window.TW.state.events.length} items`;
+        pillText.textContent = `${tlCbs.length} timelines · ${window.TW.state.events.length} items`;
       }
     }
 
@@ -181,16 +181,69 @@
     box.classList.remove('hidden');
   }
 
+  function _getCookie(name) {
+    const m = document.cookie.match(new RegExp(`(?:^|;\\s*)${name}=([^;]+)`));
+    return m ? decodeURIComponent(m[1]) : null;
+  }
+
+  function _saveAnonTimelineCookie() {
+    if (window.TIMEWRIT_CONFIG.isAuthenticated) return;
+    const ids = window.TW.api.getSelectedTimelines();
+    document.cookie = `timewrit_timelines=${encodeURIComponent(ids.join(','))}; max-age=${60 * 60 * 24 * 30}; path=/; SameSite=Lax`;
+  }
+
+  function _maybeShowWelcomeModal(hasOpenDeepLink) {
+    if (hasOpenDeepLink || localStorage.getItem('timewrit_welcomed') === '1') return;
+    const modal = document.getElementById('m-welcome-modal');
+    const box = document.getElementById('m-welcome-active-tl');
+    if (!modal || !box) return;
+
+    const selectedIds = new Set(window.TW.api.getSelectedTimelines().map(Number));
+    const activeMeta = (window.TIMEWRIT_CONFIG.timelinesMeta || []).filter(t => selectedIds.has(Number(t.id)));
+    const { escapeHtml, renderMarkdown } = window.TW.utils;
+
+    if (activeMeta.length) {
+      box.innerHTML = activeMeta.map(tl => `
+        <div style="margin-bottom:6px;">
+          <div style="font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--accent-text);">Currently Viewing</div>
+          <div style="font-family:var(--font-serif);font-size:16px;font-weight:700;margin:2px 0 4px;">${escapeHtml(tl.name)}</div>
+          ${tl.description ? `<div class="tw-prose" style="font-size:12.5px;color:var(--text-secondary);">${renderMarkdown(tl.description)}</div>` : ''}
+        </div>`).join('');
+    } else {
+      box.classList.add('hidden');
+    }
+
+    function dismiss() {
+      localStorage.setItem('timewrit_welcomed', '1');
+      modal.classList.add('hidden');
+    }
+    document.getElementById('m-welcome-start')?.addEventListener('click', dismiss);
+    document.getElementById('m-welcome-close')?.addEventListener('click', dismiss);
+    modal.classList.remove('hidden');
+  }
+
   function init() {
-    // 1. Hydrate initial state from URL query params (or select default timelines)
+    // 1. Hydrate initial timelines using 5-tier priority:
+    //    (1) URL ?timeline= -> (2) UserPreference defaults -> (3) Anonymous cookie -> (4) Global is_default -> (5) First timeline
     const urlParams = new URLSearchParams(window.location.search);
     const urlTimelines = urlParams.getAll('timeline');
     const urlStories = urlParams.getAll('story');
     const tlCbs = Array.from(document.querySelectorAll('.m-timeline-cb'));
+    const validTlIds = new Set(tlCbs.map(cb => cb.value));
+
+    const userDefaults = (window.TIMEWRIT_CONFIG.userDefaultTimelineIds || []).map(String).filter(id => validTlIds.has(id));
+    const cookieRaw = !window.TIMEWRIT_CONFIG.isAuthenticated ? (_getCookie('timewrit_timelines') || '') : '';
+    const cookieIds = cookieRaw.split(',').map(s => s.trim()).filter(id => id && validTlIds.has(id));
 
     if (urlTimelines.length) {
       const tlSet = new Set(urlTimelines);
       tlCbs.forEach(cb => { cb.checked = tlSet.has(cb.value); });
+    } else if (userDefaults.length) {
+      const defSet = new Set(userDefaults);
+      tlCbs.forEach(cb => { cb.checked = defSet.has(cb.value); });
+    } else if (cookieIds.length) {
+      const cSet = new Set(cookieIds);
+      tlCbs.forEach(cb => { cb.checked = cSet.has(cb.value); });
     } else {
       const defaults = tlCbs.filter(cb => cb.dataset.isDefault === 'True');
       if (defaults.length) defaults.forEach(cb => { cb.checked = true; });
@@ -227,17 +280,40 @@
       btn.addEventListener('click', () => switchView(btn.dataset.view));
     });
 
-    // 3. Timelines & Stories Checkboxes + All/None
+    // 3. Timelines & Stories Checkboxes + All/None + Per-User Default + Context Pill
     document.getElementById('m-timelines-list')?.addEventListener('change', (e) => {
-      if (e.target.classList.contains('m-timeline-cb')) refresh();
+      if (e.target.classList.contains('m-timeline-cb')) {
+        _saveAnonTimelineCookie();
+        refresh();
+      }
     });
     document.getElementById('m-tl-all')?.addEventListener('click', () => {
       document.querySelectorAll('.m-timeline-cb').forEach(cb => { cb.checked = true; });
+      _saveAnonTimelineCookie();
       refresh();
     });
     document.getElementById('m-tl-none')?.addEventListener('click', () => {
       document.querySelectorAll('.m-timeline-cb').forEach(cb => { cb.checked = false; });
+      _saveAnonTimelineCookie();
       refresh();
+    });
+    document.getElementById('m-save-default-timelines')?.addEventListener('click', async () => {
+      const ids = window.TW.api.getSelectedTimelines().map(Number);
+      try {
+        const resp = await fetch(window.TIMEWRIT_CONFIG.urls.saveDefaultTimelines, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+          body: JSON.stringify({ timeline_ids: ids }),
+        });
+        if (!resp.ok) throw new Error('Unable to save default timelines');
+        window.TIMEWRIT_CONFIG.userDefaultTimelineIds = ids;
+        if (window.TW.editor) window.TW.editor.showToast('Saved as your default timeline(s)!');
+      } catch (err) {
+        if (window.TW.editor) window.TW.editor.showToast(err.message, true);
+      }
+    });
+    document.getElementById('m-context-pill')?.addEventListener('click', () => {
+      window.TW.inspector.openTimelineOverview();
     });
 
     document.getElementById('m-stories-list')?.addEventListener('change', (e) => {
@@ -488,6 +564,7 @@
         else if (kind === 'person') window.TW.inspector.openPerson(id);
         else if (kind === 'location') window.TW.inspector.openLocation(id);
       }
+      _maybeShowWelcomeModal(Boolean(openParam));
     });
   }
 

@@ -1001,3 +1001,15 @@ class HelpImage(models.Model):
     
     def __str__(self):
         return f"Image for {self.topic.title}"
+
+
+class UserPreference(models.Model):
+    """
+    Stores per-user workspace preferences such as default active timelines.
+    """
+    user = models.OneToOneField(User, on_delete=models.CASCADE, related_name='timeline_preferences')
+    default_timelines = models.ManyToManyField(Timeline, blank=True, related_name='preferred_by_users')
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"Preferences for {self.user.username}"

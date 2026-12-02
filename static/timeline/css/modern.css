@@ -449,6 +449,15 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.tw-context-btn {
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.tw-context-btn:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
 
 /* Global Search Popover */
 .tw-search-results {
