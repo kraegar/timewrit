@@ -8,7 +8,9 @@ TimeWrit is a historical research, historiography, and 4-dimensional visualizati
 
 ### 1. 7-View 4D Exploration Workspace
 * **Interactive Timeline (`Vis.js`)**: Supports Free, Anchored, Left-Aligned, and Compact layouts, swim-lane grouping (by Timeline, Location, Person, or Story), dual-lane **Compare Mode**, **Nestable / Hierarchical Events** (`+ N` / `− N` parent-child expansion without losing zoom), subtle photo indicator badges with floating **Hover Thumbnail Previews**, and single-person lifespan overlays.
-* **Geographic Map & Split Playback (`Leaflet`)**: Switch between **Street (OSM)**, **Historical Terrain**, **Satellite**, and **Minimal Atlas** basemaps; visualize geographic movement paths (`Location` → `End Location`); or toggle **`+ Map`** alongside the timeline with **Playback Mode** to animate history across time and space simultaneously.
+* **Geographic Map & Split Playback (`Leaflet`)**: Switch between **Street (OSM)**, **Historical Terrain**, **Satellite**, and **Minimal Atlas** basemaps; visualize geographic movement paths (`Location` → `End Location`); or toggle **`+ Map`** alongside the timeline with **Playback Mode** to animate history across time and space simultaneously (with opt-in dated era map suggestions & auto-sync).
+* **Georeferenced Historical Map Overlays**: Layer Sanborn fire insurance sheets, historical plats, and eyewitness sketches (with built-in client-side Cropper.js margin trimming, 90° rotation, straighten & `4096px` export). Calibrate with locked-aspect **Move / Scale / Rotate**, guided **Snap 2 Landmarks**, or **3-Corner Stretch**, blend multiple years with per-layer opacity sliders, and flip layers from the **Quick-Compare** chronological strip.
+* **Map Markup Studio & Coordinate Picker**: Draw tactical **Pins / Labels**, directional **Paths / Arrows**, and **Zones** directly on maps — kept completely freeform or linked to any combination of People, Events, Locations, Sources, and specific map overlays — plus **Pick on Map** coordinate capture inside the Location Editor.
 * **Guided Story Tours**: Step readers slide-by-slide through narrative arcs (`Stories ▾ → Tour` or *Guided Tour of Visible Events*) with smooth `map.flyTo` camera transitions.
 * **Narrative Reading View**: Clean, editorial chronological reading layout grouped by year/period, ideal for long-form exploration and narrative arcs.
 * **Knowledge Graph (`Vis-Network`)**: Non-linear interactive network connecting People, Events, Locations, and Sources.
@@ -96,7 +98,7 @@ TimeWrit uses a **"Hybrid-Cloud"** architecture: it runs locally out-of-the-box 
 
 ## 📖 Usage
 1. **Explore & Configure Scope (`/`)**: Open the workspace, review the Welcome summary, select active **Timelines** or **Stories**, and click the top context pill to view timeline descriptions (or save your default timelines).
-2. **Add & Edit Inline (`+ Add ▾`)**: Use `+ Add ▾` in the top bar for **New Event**, **Bulk Entry Sheet**, **New Person**, or **New Location** — or click any existing event, person, or place to inspect citations, ages, nearby events, and edit inline.
+2. **Add & Edit Inline (`+ Add ▾`)**: Use `+ Add ▾` in the top bar for **New Event**, **Bulk Entry Sheet**, **New Person**, **New Location**, or **New Historical Map** — or click any existing event, person, or place to inspect citations, ages, nearby events, and edit inline (with quick-create pickers for Sources, Locations, People, and Timelines).
 3. **Cross-Examine Sources (`/sources/`)**: Browse the Citation Library by reliability tier and click **Cross-Examine** on any source to inspect its full chronological record.
 4. **Power Tools (`/admin/`)**: Jump to Django Admin anytime for bulk **CSV / JSON / GEDCOM** imports, the Kanban **Research Dashboard**, and pending **Public Comment** moderation.
 

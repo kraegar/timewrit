@@ -121,7 +121,7 @@
       L.marker(coords).bindPopup(popupHtml).addTo(entry.layerGroup);
     });
 
-    if (!skipFit && !(elementId === 'm-map-canvas' && ((window.TW.mapOverlays && window.TW.mapOverlays.isCalibrating()) || (window.TW.mapMarkup && window.TW.mapMarkup.isDrawing())))) {
+    if (!skipFit && !(elementId === 'm-map-canvas' && ((window.TW.mapOverlays && (window.TW.mapOverlays.isCalibrating() || window.TW.mapOverlays.isPickingCoords())) || (window.TW.mapMarkup && window.TW.mapMarkup.isDrawing())))) {
       setTimeout(() => {
         entry.map.invalidateSize();
         if (allBounds.length) {
@@ -632,7 +632,20 @@
         </button>`;
     }).join('') : `<p style="margin:0;font-size:12.5px;color:var(--text-muted);font-style:italic;">No events within ±${data.window_days} days of this date.</p>`;
 
+    const bestMap = window.TW.mapOverlays?.getBestOverlayForDate?.(data.date);
+    const eraMapBannerHtml = bestMap ? `
+      <div class="tw-card" style="padding:10px 14px;margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;background:var(--accent-soft);border-color:var(--accent-border);">
+        <div style="display:flex;align-items:center;gap:8px;min-width:0;font-size:12.5px;">
+          <i class="fa-solid fa-map" style="color:var(--accent);"></i>
+          <span>Historical map available for this era: <strong>${escapeHtml(bestMap.map_date_label ? `${bestMap.map_date_label} · ${bestMap.title}` : bestMap.title)}</strong></span>
+        </div>
+        <button type="button" class="tw-btn tw-btn-primary" data-snap-open-map="${bestMap.id}" style="padding:4px 12px;font-size:11.5px;">
+          <i class="fa-solid fa-map-location-dot"></i> View on Map
+        </button>
+      </div>` : '';
+
     container.innerHTML = `
+      ${eraMapBannerHtml}
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:18px;align-items:start;">
         <div class="tw-card" style="padding:16px;">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px;">
@@ -679,6 +692,13 @@
     });
 
     container.onclick = (e) => {
+      const mapBtn = e.target.closest('[data-snap-open-map]');
+      if (mapBtn) {
+        const oid = Number(mapBtn.dataset.snapOpenMap);
+        window.TW.app.switchView('map');
+        setTimeout(() => window.TW.mapOverlays?.soloOverlay(oid, { fitMap: true, targetMapId: 'm-map-canvas' }), 90);
+        return;
+      }
       const pBtn = e.target.closest('[data-snap-person]');
       if (pBtn) { window.TW.inspector.openPerson(Number(pBtn.dataset.snapPerson)); return; }
       const lBtn = e.target.closest('[data-snap-location]');
@@ -734,6 +754,11 @@
     renderPeople,
     renderPlaces,
     renderSnapshot,
+    refreshSnapshotMapBanner: () => {
+      if (lastSnapshotData && window.TW.state.activeView === 'snapshot') {
+        _renderSnapshotCards(lastSnapshotData);
+      }
+    },
     openStoryTour,
     closeStoryTour,
   };

@@ -814,7 +814,12 @@
           <div class="tw-form-row">
             <div class="tw-form-field">
               <label>Coordinates (lat, lng)</label>
-              <input type="text" name="coordinates" class="tw-input" value="${escapeHtml(loc.coordinates || '')}" placeholder="e.g. 31.7126, -110.0676">
+              <div style="display:flex;gap:6px;align-items:center;">
+                <input type="text" name="coordinates" class="tw-input" style="flex:1;min-width:0;" value="${escapeHtml(loc.coordinates || '')}" placeholder="e.g. 31.7126, -110.0676">
+                <button type="button" id="m-loc-pick-map-btn" class="tw-btn tw-btn-soft" style="padding:6px 10px;font-size:11.5px;white-space:nowrap;" title="Click a building or point on the Map (including aligned Historical Map Overlays) to capture coordinates">
+                  <i class="fa-solid fa-crosshairs"></i> Pick on Map
+                </button>
+              </div>
             </div>
             <div class="tw-form-field">
               <label>Status</label>
@@ -896,6 +901,19 @@
         </form>`;
 
       const body = _openEditorShell(isNew ? 'Create Location' : 'Editing Location', isNew ? 'New Historical Location' : loc.name, adminUrl, html);
+      body.querySelector('#m-loc-pick-map-btn')?.addEventListener('click', () => {
+        const coordInp = body.querySelector('input[name="coordinates"]');
+        window.TW.mapOverlays?.startCoordPicker({
+          initialCoords: coordInp ? coordInp.value : '',
+          onPick: (coordStr) => {
+            if (coordInp) {
+              coordInp.value = coordStr;
+              coordInp.focus();
+            }
+            showToast('Coordinates captured from map!');
+          },
+        });
+      });
       body.querySelector('#m-edit-cancel').onclick = () => isNew ? window.TW.inspector.closeDrawer() : window.TW.inspector.openLocation(locationId);
       body.querySelector('#m-inline-edit-form').onsubmit = async (e) => {
         e.preventDefault();
