@@ -557,7 +557,7 @@
       } else if (e.key === 'Escape') {
         window.TW.inspector.closeDrawer();
         window.TW.views.closeStoryTour();
-        ['m-tree-modal', 'm-history-modal', 'm-pdf-modal', 'm-clone-diff-modal', 'm-lightbox'].forEach(id => {
+        ['m-tree-modal', 'm-history-modal', 'm-pdf-modal', 'm-clone-diff-modal', 'm-bulk-modal', 'm-lightbox'].forEach(id => {
           document.getElementById(id)?.classList.add('hidden');
         });
         gsBox?.classList.add('hidden');
@@ -572,6 +572,7 @@
         document.querySelectorAll('[data-dropdown-menu]').forEach(m => m.classList.add('hidden'));
         const kind = link.dataset.quickAdd;
         if (kind === 'event') window.TW.editor.openEventEditor(null);
+        else if (kind === 'bulk') window.TW.editor.openBulkEntryModal();
         else if (kind === 'person') window.TW.editor.openPersonEditor(null);
         else if (kind === 'location') window.TW.editor.openLocationEditor(null);
       });

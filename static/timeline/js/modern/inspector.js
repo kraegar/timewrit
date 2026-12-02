@@ -142,6 +142,82 @@
       </div>`;
   }
 
+  function _renderAddDisputeWidget(fieldOptions) {
+    if (!(window.TIMEWRIT_CONFIG && window.TIMEWRIT_CONFIG.isStaff)) return '';
+    const { escapeHtml } = window.TW.utils;
+    return `
+      <div style="margin-top:8px;">
+        <button type="button" class="tw-btn tw-btn-ghost" id="m-toggle-add-dispute" style="padding:3px 8px;font-size:11.5px;color:var(--rose);">
+          <i class="fa-solid fa-scale-unbalanced"></i> + Add Competing Account
+        </button>
+        <form id="m-add-dispute-form" class="hidden" style="margin-top:8px;padding:10px;background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:8px;display:flex;flex-direction:column;gap:8px;">
+          <div style="font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase;">Record Conflicting Source Account</div>
+          <div class="tw-form-row">
+            <select name="field_name" class="tw-select" style="width:100%;font-size:12px;">
+              ${fieldOptions.map(([val, label]) => `<option value="${escapeHtml(val)}">${escapeHtml(label)}</option>`).join('')}
+            </select>
+            <select name="source_id" id="m-dispute-source-select" class="tw-select" style="width:100%;font-size:12px;">
+              <option value="">Loading sources...</option>
+            </select>
+          </div>
+          <textarea name="alternative_value" rows="3" class="tw-textarea" placeholder="What does this source claim? *" required style="font-size:12.5px;"></textarea>
+          <input type="text" name="notes" class="tw-input" placeholder="Historiography note (optional — e.g. partisan paper, written 20 years later)" style="padding:5px 8px;font-size:12px;">
+          <div style="display:flex;justify-content:flex-end;gap:6px;">
+            <button type="button" id="m-add-dispute-cancel" class="tw-btn" style="padding:4px 9px;font-size:11.5px;">Cancel</button>
+            <button type="submit" class="tw-btn tw-btn-primary" style="padding:4px 10px;font-size:11.5px;">Save Account</button>
+          </div>
+        </form>
+      </div>`;
+  }
+
+  function _wireAddDisputeWidget(entityType, entityId, onSaved) {
+    const addDisputeBtn = document.getElementById('m-toggle-add-dispute');
+    const addDisputeForm = document.getElementById('m-add-dispute-form');
+    if (!addDisputeBtn || !addDisputeForm) return;
+    const { escapeHtml } = window.TW.utils;
+
+    addDisputeBtn.onclick = async () => {
+      addDisputeForm.classList.toggle('hidden');
+      if (!addDisputeForm.classList.contains('hidden')) {
+        const sel = document.getElementById('m-dispute-source-select');
+        try {
+          const opts = await window.TW.editor.loadEditorOptions();
+          sel.innerHTML = '<option value="">— Optional Source —</option>' +
+            (opts.sources || []).map(s => `<option value="${s.id}">${escapeHtml(s.name)}</option>`).join('');
+        } catch {
+          sel.innerHTML = '<option value="">Failed to load sources</option>';
+        }
+      }
+    };
+    document.getElementById('m-add-dispute-cancel').onclick = () => addDisputeForm.classList.add('hidden');
+    addDisputeForm.onsubmit = async (e) => {
+      e.preventDefault();
+      const btn = addDisputeForm.querySelector('button[type="submit"]');
+      btn.disabled = true;
+      try {
+        const resp = await fetch(window.TIMEWRIT_CONFIG.urls.saveDisputedFact, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+          body: JSON.stringify({
+            entity_type: entityType,
+            entity_id: entityId,
+            field_name: addDisputeForm.field_name.value,
+            source_id: addDisputeForm.source_id.value ? Number(addDisputeForm.source_id.value) : null,
+            alternative_value: addDisputeForm.alternative_value.value,
+            notes: addDisputeForm.notes.value,
+          }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || 'Could not save competing account');
+        if (window.TW.editor) window.TW.editor.showToast('Competing account recorded!');
+        if (onSaved) await onSaved();
+      } catch (err) {
+        if (window.TW.editor) window.TW.editor.showToast(err.message, true);
+        btn.disabled = false;
+      }
+    };
+  }
+
   function _wireDisputedFactDeletes(onDeleted) {
     document.querySelectorAll('[data-delete-disputed-fact]').forEach(delBtn => {
       delBtn.onclick = async (e) => {
@@ -259,33 +335,12 @@
       }
     }
 
-    const canAddDispute = !!(window.TIMEWRIT_CONFIG && window.TIMEWRIT_CONFIG.isStaff);
-    const addDisputeHtml = canAddDispute ? `
-      <div style="margin-top:8px;">
-        <button type="button" class="tw-btn tw-btn-ghost" id="m-toggle-add-dispute" style="padding:3px 8px;font-size:11.5px;color:var(--rose);">
-          <i class="fa-solid fa-scale-unbalanced"></i> + Add Competing Account
-        </button>
-        <form id="m-add-dispute-form" class="hidden" style="margin-top:8px;padding:10px;background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:8px;display:flex;flex-direction:column;gap:8px;">
-          <div style="font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase;">Record Conflicting Source Account</div>
-          <div class="tw-form-row">
-            <select name="field_name" class="tw-select" style="width:100%;font-size:12px;">
-              <option value="description">Historical Account</option>
-              <option value="start_date">Start Date</option>
-              <option value="end_date">End Date</option>
-              <option value="location">Location</option>
-            </select>
-            <select name="source_id" id="m-dispute-source-select" class="tw-select" style="width:100%;font-size:12px;">
-              <option value="">Loading sources...</option>
-            </select>
-          </div>
-          <textarea name="alternative_value" rows="3" class="tw-textarea" placeholder="What does this source claim happened? *" required style="font-size:12.5px;"></textarea>
-          <input type="text" name="notes" class="tw-input" placeholder="Historiography note (optional — e.g. partisan paper, written 20 years later)" style="padding:5px 8px;font-size:12px;">
-          <div style="display:flex;justify-content:flex-end;gap:6px;">
-            <button type="button" id="m-add-dispute-cancel" class="tw-btn" style="padding:4px 9px;font-size:11.5px;">Cancel</button>
-            <button type="submit" class="tw-btn tw-btn-primary" style="padding:4px 10px;font-size:11.5px;">Save Account</button>
-          </div>
-        </form>
-      </div>` : '';
+    const addDisputeHtml = _renderAddDisputeWidget([
+      ['description', 'Historical Account'],
+      ['start_date', 'Start Date'],
+      ['end_date', 'End Date'],
+      ['location', 'Location'],
+    ]);
 
     const locChips = [];
     if (ev.location) {
@@ -378,52 +433,10 @@
       { type: 'event', id: ev.id }
     );
 
-    // Wire inline Competing Account add/delete for staff
-    const addDisputeBtn = document.getElementById('m-toggle-add-dispute');
-    const addDisputeForm = document.getElementById('m-add-dispute-form');
-    if (addDisputeBtn && addDisputeForm) {
-      addDisputeBtn.onclick = async () => {
-        addDisputeForm.classList.toggle('hidden');
-        if (!addDisputeForm.classList.contains('hidden')) {
-          const sel = document.getElementById('m-dispute-source-select');
-          try {
-            const opts = await window.TW.editor.loadEditorOptions();
-            sel.innerHTML = '<option value="">— Optional Source —</option>' +
-              (opts.sources || []).map(s => `<option value="${s.id}">${escapeHtml(s.name)}</option>`).join('');
-          } catch {
-            sel.innerHTML = '<option value="">Failed to load sources</option>';
-          }
-        }
-      };
-      document.getElementById('m-add-dispute-cancel').onclick = () => addDisputeForm.classList.add('hidden');
-      addDisputeForm.onsubmit = async (e) => {
-        e.preventDefault();
-        const btn = addDisputeForm.querySelector('button[type="submit"]');
-        btn.disabled = true;
-        try {
-          const resp = await fetch(window.TIMEWRIT_CONFIG.urls.saveDisputedFact, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
-            body: JSON.stringify({
-              entity_type: 'timelineevent',
-              entity_id: ev.id,
-              field_name: addDisputeForm.field_name.value,
-              source_id: addDisputeForm.source_id.value ? Number(addDisputeForm.source_id.value) : null,
-              alternative_value: addDisputeForm.alternative_value.value,
-              notes: addDisputeForm.notes.value,
-            }),
-          });
-          const data = await resp.json();
-          if (!resp.ok) throw new Error(data.error || 'Could not save competing account');
-          if (window.TW.editor) window.TW.editor.showToast('Competing account recorded!');
-          if (window.TW.app) await window.TW.app.refresh({ preserveWindow: true });
-          openEvent(ev.id);
-        } catch (err) {
-          if (window.TW.editor) window.TW.editor.showToast(err.message, true);
-          btn.disabled = false;
-        }
-      };
-    }
+    _wireAddDisputeWidget('timelineevent', ev.id, async () => {
+      if (window.TW.app) await window.TW.app.refresh({ preserveWindow: true });
+      openEvent(ev.id);
+    });
 
     _wireDisputedFactDeletes(async () => {
       if (window.TW.app) await window.TW.app.refresh({ preserveWindow: true });
@@ -534,12 +547,19 @@
             ${p.burial_location ? `<div><strong>Burial:</strong> ${escapeHtml(p.burial_location)}</div>` : ''}
           </div>
         </div>
+        ${renderDisputedFacts(p.disputed_facts, 'name')}
         ${renderDisputedFacts(p.disputed_facts, 'birth_date')}
         ${renderDisputedFacts(p.disputed_facts, 'death_date')}
         <div>
           <div class="tw-section-label">Biography</div>
           <div class="tw-prose">${renderMarkdown(p.description || '<em>No biography recorded.</em>')}</div>
           ${renderDisputedFacts(p.disputed_facts, 'description')}
+          ${_renderAddDisputeWidget([
+            ['description', 'Biography'],
+            ['birth_date', 'Birth Date'],
+            ['death_date', 'Death Date'],
+            ['name', 'Name'],
+          ])}
           ${(p.link || p.wikipedia_url) ? `
             <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
               ${p.wikipedia_url ? `<a href="${escapeHtml(p.wikipedia_url)}" target="_blank" rel="noopener" class="tw-btn"><i class="fa-brands fa-wikipedia-w"></i> Wikipedia</a>` : ''}
@@ -633,6 +653,7 @@
           }
         };
       });
+      _wireAddDisputeWidget('person', p.id, () => openPerson(p.id));
       _wireDisputedFactDeletes(() => openPerson(p.id));
     } catch (err) {
       _openDrawer('Person', 'Unavailable', null, `<p style="color:var(--rose);">${window.TW.utils.escapeHtml(err.message)}</p>`);
@@ -689,11 +710,20 @@
             ${loc.established_date ? `<span><strong>Established:</strong> ${escapeHtml(formatDate(loc.established_date, loc.established_date_precision, loc.established_date_granularity))}</span>` : ''}
             ${loc.ceased_date ? `<span><strong>Ceased:</strong> ${escapeHtml(formatDate(loc.ceased_date, loc.ceased_date_precision, loc.ceased_date_granularity))}</span>` : ''}
           </div>` : ''}
+        ${renderDisputedFacts(loc.disputed_facts, 'name')}
+        ${renderDisputedFacts(loc.disputed_facts, 'established_date')}
+        ${renderDisputedFacts(loc.disputed_facts, 'ceased_date')}
         ${aliasesHtml}
         <div>
           <div class="tw-section-label">Description</div>
           <div class="tw-prose">${renderMarkdown(loc.description || '<em>No description recorded.</em>')}</div>
           ${renderDisputedFacts(loc.disputed_facts, 'description')}
+          ${_renderAddDisputeWidget([
+            ['description', 'Description'],
+            ['established_date', 'Established Date'],
+            ['ceased_date', 'Ceased Date'],
+            ['name', 'Name'],
+          ])}
           ${(loc.link || loc.wikipedia_url) ? `
             <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
               ${loc.wikipedia_url ? `<a href="${escapeHtml(loc.wikipedia_url)}" target="_blank" rel="noopener" class="tw-btn"><i class="fa-brands fa-wikipedia-w"></i> Wikipedia</a>` : ''}
@@ -716,6 +746,7 @@
         bodyHtml,
         { type: 'location', id: loc.id }
       );
+      _wireAddDisputeWidget('location', loc.id, () => openLocation(loc.id));
       _wireDisputedFactDeletes(() => openLocation(loc.id));
     } catch (err) {
       _openDrawer('Location', 'Unavailable', null, `<p style="color:var(--rose);">${window.TW.utils.escapeHtml(err.message)}</p>`);
