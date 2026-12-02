@@ -993,3 +993,124 @@ class SecurityPrivacyAndRegressionTests(TestCase):
             'date': 'not-a-date',
         })
         self.assertEqual(resp_bad.status_code, 400)
+
+    def test_bulk_save_events_and_gallery_and_entity_disputes(self):
+        import json
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from PIL import Image
+        from .models import Source, EventImage, DisputedFact
+
+        tl = Timeline.objects.create(name="Bulk TL", owner=self.staff_user)
+        loc = Location.objects.create(name="Bisbee", owner=self.staff_user)
+        person = Person.objects.create(name="Doc Holliday", owner=self.staff_user)
+        src_default = Source.objects.create(title="Default Book", source_tier='secondary', owner=self.staff_user)
+        src_override = Source.objects.create(title="Primary Diary", source_tier='primary', owner=self.staff_user)
+
+        # Non-staff blocked from bulk save
+        self.client.logout()
+        resp_anon = self.client.post(
+            reverse('bulk_save_events_json'),
+            data=json.dumps({'timeline_ids': [tl.id], 'rows': [{'title': 'X', 'start_date': '1881-01-01'}]}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_anon.status_code, 403)
+
+        self.client.force_login(self.staff_user)
+
+        # Validation error rolls back / creates zero events
+        resp_bad = self.client.post(
+            reverse('bulk_save_events_json'),
+            data=json.dumps({
+                'timeline_ids': [tl.id],
+                'rows': [
+                    {'title': 'Valid Row', 'start_date': '1881-01-01'},
+                    {'title': 'Missing Date Row', 'start_date': ''},
+                ],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_bad.status_code, 400)
+        self.assertEqual(len(resp_bad.json().get('row_errors', [])), 1)
+        self.assertFalse(TimelineEvent.objects.filter(title='Valid Row').exists())
+
+        # Atomic bulk save skips blank rows and attaches default/override sources & people
+        resp_ok = self.client.post(
+            reverse('bulk_save_events_json'),
+            data=json.dumps({
+                'timeline_ids': [tl.id],
+                'default_source_id': src_default.id,
+                'rows': [
+                    {'title': '', 'start_date': ''},  # blank row ignored
+                    {
+                        'title': 'Bulk Event 1',
+                        'start_date': '1881-04-01',
+                        'location_id': loc.id,
+                        'person_ids': [person.id],
+                        'status': 'verified',
+                        'description': 'First bulk event.',
+                    },
+                    {
+                        'title': 'Bulk Event 2',
+                        'start_date': '1881-04-05',
+                        'source_id': src_override.id,
+                    },
+                ],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_ok.status_code, 200)
+        self.assertEqual(resp_ok.json()['created_count'], 2)
+        ev1 = TimelineEvent.objects.get(title='Bulk Event 1')
+        ev2 = TimelineEvent.objects.get(title='Bulk Event 2')
+        self.assertIn(src_default, ev1.description_sources.all())
+        self.assertIn(person, ev1.people.all())
+        self.assertIn(src_override, ev2.description_sources.all())
+
+        # Inline EventImage gallery upload + event_detail_json + delete
+        buf = io.BytesIO()
+        Image.new('RGB', (60, 40), color=(40, 120, 200)).save(buf, format='PNG')
+        buf.seek(0)
+        img_file = SimpleUploadedFile('gal.png', buf.read(), content_type='image/png')
+
+        resp_gal = self.client.post(
+            reverse('add_event_gallery_image_json', args=[ev1.id]),
+            data={'image': img_file, 'caption': 'Historic street'},
+        )
+        self.assertEqual(resp_gal.status_code, 200)
+        gal_id = resp_gal.json()['image']['id']
+        self.assertTrue(EventImage.objects.filter(pk=gal_id).exists())
+
+        detail = self.client.get(reverse('event_detail_json', args=[ev1.id])).json()['event']
+        self.assertEqual(len(detail['gallery_images']), 1)
+        self.assertEqual(detail['gallery_images'][0]['caption'], 'Historic street')
+
+        resp_gal_del = self.client.post(reverse('delete_event_gallery_image_json', args=[gal_id]))
+        self.assertEqual(resp_gal_del.status_code, 200)
+        self.assertFalse(EventImage.objects.filter(pk=gal_id).exists())
+
+        # Inline DisputedFact on Person & Location
+        resp_p_df = self.client.post(
+            reverse('save_disputed_fact_json'),
+            data=json.dumps({
+                'entity_type': 'person',
+                'entity_id': person.id,
+                'field_name': 'birth_date',
+                'source_id': src_override.id,
+                'alternative_value': '1851-08-14',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_p_df.status_code, 200)
+        resp_l_df = self.client.post(
+            reverse('save_disputed_fact_json'),
+            data=json.dumps({
+                'entity_type': 'location',
+                'entity_id': loc.id,
+                'field_name': 'established_date',
+                'source_id': src_default.id,
+                'alternative_value': '1880',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_l_df.status_code, 200)
+        self.assertEqual(DisputedFact.objects.count(), 2)

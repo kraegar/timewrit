@@ -382,6 +382,24 @@
 
           ${_imageFieldHtml(ev.image)}
 
+          ${!isNew ? `
+          <div class="tw-form-field">
+            <label>Additional Gallery Photos</label>
+            <div id="m-ev-gallery-list" style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+              ${(ev.gallery_images || []).map(g => `
+                <div class="m-gal-item" data-gal-id="${g.id}" style="position:relative;width:72px;">
+                  <img src="${escapeHtml(g.url)}" alt="${escapeHtml(g.caption || '')}" title="${escapeHtml(g.caption || '')}" style="width:72px;height:56px;object-fit:cover;border-radius:6px;border:1px solid var(--border-subtle);display:block;">
+                  <button type="button" data-del-gal="${g.id}" title="Delete gallery photo" style="position:absolute;top:-5px;right:-5px;width:18px;height:18px;border-radius:999px;border:none;background:var(--rose);color:#fff;font-size:11px;line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center;">&times;</button>
+                  ${g.caption ? `<div style="font-size:9.5px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;">${escapeHtml(g.caption)}</div>` : ''}
+                </div>`).join('')}
+            </div>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:8px;background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:6px;">
+              <input type="file" id="m-gal-file" accept="image/*" style="font-size:11.5px;flex:1;min-width:140px;">
+              <input type="text" id="m-gal-caption" class="tw-input" placeholder="Caption (optional)" style="padding:4px 8px;font-size:11.5px;width:150px;">
+              <button type="button" id="m-gal-upload-btn" class="tw-btn tw-btn-soft" style="padding:4px 9px;font-size:11.5px;"><i class="fa-solid fa-plus"></i> Add Photo</button>
+            </div>
+          </div>` : ''}
+
           <div class="tw-form-field">
             <label>Description (Markdown)</label>
             <textarea name="description" rows="5" class="tw-textarea">${escapeHtml(ev.description || '')}</textarea>
@@ -431,6 +449,74 @@
 
       const body = _openEditorShell(isNew ? 'Create Event' : 'Editing Event', isNew ? 'New Historical Event' : (ev.event_title || ev.content), adminUrl, html);
       body.querySelector('#m-edit-cancel').onclick = () => isNew ? window.TW.inspector.closeDrawer() : window.TW.inspector.openEvent(eventId);
+
+      // Wire Inline Event Gallery upload / delete
+      if (!isNew) {
+        const galList = body.querySelector('#m-ev-gallery-list');
+        const galBtn = body.querySelector('#m-gal-upload-btn');
+        const galFile = body.querySelector('#m-gal-file');
+        const galCap = body.querySelector('#m-gal-caption');
+
+        const bindGalDelete = (btn) => {
+          btn.onclick = async () => {
+            const imgId = Number(btn.dataset.delGal);
+            if (!window.confirm('Delete this gallery photo?')) return;
+            try {
+              const r = await fetch(`/api/events/gallery/${imgId}/delete/`, {
+                method: 'POST',
+                headers: { 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+              });
+              if (!r.ok) throw new Error('Could not delete gallery photo');
+              btn.closest('.m-gal-item')?.remove();
+              showToast('Gallery photo removed.');
+              window.TW.app.refresh({ preserveWindow: true });
+            } catch (err) {
+              showToast(err.message, true);
+            }
+          };
+        };
+        galList?.querySelectorAll('[data-del-gal]').forEach(bindGalDelete);
+
+        if (galBtn && galFile) {
+          galBtn.onclick = async () => {
+            const file = galFile.files && galFile.files[0];
+            if (!file) { showToast('Choose an image file first.', true); return; }
+            galBtn.disabled = true;
+            try {
+              const fd = new FormData();
+              fd.append('image', file);
+              fd.append('caption', galCap ? galCap.value.trim() : '');
+              const r = await fetch(`/api/events/${eventId}/gallery/add/`, {
+                method: 'POST',
+                headers: { 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+                body: fd,
+              });
+              const data = await r.json();
+              if (!r.ok) throw new Error(data.error || 'Upload failed');
+              const g = data.image;
+              const div = document.createElement('div');
+              div.className = 'm-gal-item';
+              div.dataset.galId = g.id;
+              div.style.cssText = 'position:relative;width:72px;';
+              div.innerHTML = `
+                <img src="${escapeHtml(g.url)}" alt="${escapeHtml(g.caption || '')}" title="${escapeHtml(g.caption || '')}" style="width:72px;height:56px;object-fit:cover;border-radius:6px;border:1px solid var(--border-subtle);display:block;">
+                <button type="button" data-del-gal="${g.id}" title="Delete gallery photo" style="position:absolute;top:-5px;right:-5px;width:18px;height:18px;border-radius:999px;border:none;background:var(--rose);color:#fff;font-size:11px;line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center;">&times;</button>
+                ${g.caption ? `<div style="font-size:9.5px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;">${escapeHtml(g.caption)}</div>` : ''}`;
+              galList?.appendChild(div);
+              bindGalDelete(div.querySelector('[data-del-gal]'));
+              galFile.value = '';
+              if (galCap) galCap.value = '';
+              showToast('Gallery photo added!');
+              window.TW.app.refresh({ preserveWindow: true });
+            } catch (err) {
+              showToast(err.message, true);
+            } finally {
+              galBtn.disabled = false;
+            }
+          };
+        }
+      }
+
       body.querySelector('#m-inline-edit-form').onsubmit = async (e) => {
         e.preventDefault();
         const form = e.target;
@@ -833,10 +919,201 @@
     }
   }
 
+  // -------------------------------------------------------------------------
+  // Spreadsheet-Style Bulk Event Entry Modal
+  // -------------------------------------------------------------------------
+  let bulkWired = false;
+  let bulkOptions = null;
+
+  function _renumberBulkRows() {
+    const tbody = document.getElementById('m-bulk-tbody');
+    if (!tbody) return;
+    Array.from(tbody.querySelectorAll('tr.m-bulk-row')).forEach((tr, idx) => {
+      const numCell = tr.querySelector('.m-bulk-idx');
+      if (numCell) numCell.textContent = idx + 1;
+    });
+  }
+
+  function _appendBulkRow(seed = {}) {
+    const tbody = document.getElementById('m-bulk-tbody');
+    if (!tbody || !bulkOptions) return;
+    const { escapeHtml } = window.TW.utils;
+    const selectedPeople = new Set((seed.person_ids || []).map(Number));
+
+    const tr = document.createElement('tr');
+    tr.className = 'm-bulk-row';
+    tr.style.borderBottom = '1px solid var(--border-subtle)';
+    tr.innerHTML = `
+      <td class="m-bulk-idx" style="padding:5px 4px;color:var(--text-muted);font-weight:600;text-align:center;"></td>
+      <td style="padding:4px;"><input type="text" class="tw-input m-bk-title" value="${escapeHtml(seed.title || '')}" placeholder="Event title" style="padding:5px 7px;font-size:12px;"></td>
+      <td style="padding:4px;"><input type="date" class="tw-input m-bk-start" value="${escapeHtml(seed.start_date || '')}" style="padding:5px 6px;font-size:11.5px;"></td>
+      <td style="padding:4px;"><input type="date" class="tw-input m-bk-end" value="${escapeHtml(seed.end_date || '')}" style="padding:5px 6px;font-size:11.5px;"></td>
+      <td style="padding:4px;"><select class="tw-select m-bk-loc" style="width:100%;font-size:11.5px;">${_entitySelect(bulkOptions.locations, seed.location_id, '— Location —')}</select></td>
+      <td style="padding:4px;position:relative;">
+        <button type="button" class="tw-btn m-bk-people-btn" style="width:100%;justify-content:space-between;padding:5px 7px;font-size:11.5px;">
+          <span class="m-bk-people-lbl">${selectedPeople.size ? `${selectedPeople.size} selected` : 'People...'}</span>
+          <i class="fa-solid fa-chevron-down" style="font-size:9px;opacity:.6;"></i>
+        </button>
+        <div class="m-bk-people-pop hidden" style="position:absolute;top:100%;left:4px;z-index:40;width:210px;background:var(--bg-surface);border:1px solid var(--border-default);border-radius:8px;box-shadow:var(--shadow-lg);padding:6px;">
+          <input type="text" class="tw-input m-bk-people-search" placeholder="Filter people..." style="padding:4px 7px;font-size:11px;margin-bottom:4px;">
+          <div style="max-height:150px;overflow-y:auto;display:flex;flex-direction:column;gap:2px;">
+            ${(bulkOptions.people || []).map(p => `
+              <label class="tw-check-row m-bk-p-row" data-p-label="${escapeHtml(p.name.toLowerCase())}" style="padding:2px 4px;font-size:11.5px;">
+                <input type="checkbox" class="m-bk-p-cb" value="${p.id}" ${selectedPeople.has(Number(p.id)) ? 'checked' : ''}>
+                <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(p.name)}</span>
+              </label>`).join('') || '<span style="font-size:11px;color:var(--text-muted);padding:4px;">No people</span>'}
+          </div>
+        </div>
+      </td>
+      <td style="padding:4px;"><select class="tw-select m-bk-src" style="width:100%;font-size:11.5px;">${_entitySelect(bulkOptions.sources, seed.source_id, '— Default —')}</select></td>
+      <td style="padding:4px;"><select class="tw-select m-bk-status" style="width:100%;font-size:11.5px;">${_selectOpts(STATUSES, seed.status || 'unverified')}</select></td>
+      <td style="padding:4px;"><input type="text" class="tw-input m-bk-desc" value="${escapeHtml(seed.description || '')}" placeholder="Short account..." style="padding:5px 7px;font-size:12px;"></td>
+      <td style="padding:4px;white-space:nowrap;text-align:right;">
+        <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon m-bk-dup" title="Duplicate row" style="width:24px;height:24px;"><i class="fa-regular fa-copy" style="font-size:11px;"></i></button>
+        <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon m-bk-del" title="Remove row" style="width:24px;height:24px;color:var(--rose);"><i class="fa-solid fa-trash" style="font-size:10px;"></i></button>
+      </td>`;
+
+    const pBtn = tr.querySelector('.m-bk-people-btn');
+    const pPop = tr.querySelector('.m-bk-people-pop');
+    const pLbl = tr.querySelector('.m-bk-people-lbl');
+    const pSearch = tr.querySelector('.m-bk-people-search');
+
+    pBtn.onclick = (e) => {
+      e.stopPropagation();
+      const wasOpen = !pPop.classList.contains('hidden');
+      tbody.querySelectorAll('.m-bk-people-pop').forEach(el => el.classList.add('hidden'));
+      if (!wasOpen) {
+        pPop.classList.remove('hidden');
+        pSearch?.focus();
+      }
+    };
+    pPop.onclick = (e) => e.stopPropagation();
+    pSearch?.addEventListener('input', () => {
+      const q = pSearch.value.trim().toLowerCase();
+      pPop.querySelectorAll('.m-bk-p-row').forEach(r => {
+        r.style.display = !q || r.dataset.pLabel.includes(q) ? '' : 'none';
+      });
+    });
+    pPop.addEventListener('change', () => {
+      const cnt = pPop.querySelectorAll('.m-bk-p-cb:checked').length;
+      pLbl.textContent = cnt ? `${cnt} selected` : 'People...';
+    });
+
+    tr.querySelector('.m-bk-dup').onclick = () => {
+      _appendBulkRow({
+        title: tr.querySelector('.m-bk-title').value,
+        start_date: tr.querySelector('.m-bk-start').value,
+        end_date: tr.querySelector('.m-bk-end').value,
+        location_id: tr.querySelector('.m-bk-loc').value,
+        source_id: tr.querySelector('.m-bk-src').value,
+        status: tr.querySelector('.m-bk-status').value,
+        description: tr.querySelector('.m-bk-desc').value,
+        person_ids: Array.from(tr.querySelectorAll('.m-bk-p-cb:checked')).map(c => Number(c.value)),
+      });
+    };
+    tr.querySelector('.m-bk-del').onclick = () => {
+      tr.remove();
+      _renumberBulkRows();
+    };
+
+    tbody.appendChild(tr);
+    _renumberBulkRows();
+  }
+
+  async function openBulkEntryModal() {
+    const modal = document.getElementById('m-bulk-modal');
+    const tlSel = document.getElementById('m-bulk-timeline');
+    const srcSel = document.getElementById('m-bulk-default-source');
+    const tbody = document.getElementById('m-bulk-tbody');
+    const errEl = document.getElementById('m-bulk-error');
+    if (!modal || !tbody) return;
+
+    try {
+      bulkOptions = await loadEditorOptions();
+    } catch (err) {
+      showToast(err.message, true);
+      return;
+    }
+
+    const activeTls = window.TW.api.getSelectedTimelines();
+    const defaultTl = activeTls.length ? Number(activeTls[0]) : null;
+    tlSel.innerHTML = _entitySelect(bulkOptions.timelines, defaultTl, '— No Timeline —');
+    srcSel.innerHTML = _entitySelect(bulkOptions.sources, null, '— None (Optional) —');
+
+    tbody.innerHTML = '';
+    errEl?.classList.add('hidden');
+    for (let i = 0; i < 5; i++) _appendBulkRow();
+
+    if (!bulkWired) {
+      bulkWired = true;
+      modal.addEventListener('click', () => {
+        tbody.querySelectorAll('.m-bk-people-pop').forEach(el => el.classList.add('hidden'));
+      });
+      document.getElementById('m-bulk-add-1')?.addEventListener('click', () => _appendBulkRow());
+      document.getElementById('m-bulk-add-5')?.addEventListener('click', () => {
+        for (let i = 0; i < 5; i++) _appendBulkRow();
+      });
+      document.getElementById('m-bulk-save')?.addEventListener('click', async () => {
+        const saveBtn = document.getElementById('m-bulk-save');
+        errEl?.classList.add('hidden');
+        const trs = Array.from(tbody.querySelectorAll('tr.m-bulk-row'));
+        trs.forEach(tr => { tr.style.background = ''; });
+
+        const rows = trs.map(tr => ({
+          title: tr.querySelector('.m-bk-title').value,
+          start_date: tr.querySelector('.m-bk-start').value,
+          end_date: tr.querySelector('.m-bk-end').value,
+          location_id: tr.querySelector('.m-bk-loc').value ? Number(tr.querySelector('.m-bk-loc').value) : null,
+          person_ids: Array.from(tr.querySelectorAll('.m-bk-p-cb:checked')).map(c => Number(c.value)),
+          source_id: tr.querySelector('.m-bk-src').value ? Number(tr.querySelector('.m-bk-src').value) : null,
+          status: tr.querySelector('.m-bk-status').value,
+          description: tr.querySelector('.m-bk-desc').value,
+        }));
+
+        saveBtn.disabled = true;
+        try {
+          const resp = await fetch(window.TIMEWRIT_CONFIG.urls.bulkSaveEvents, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+            body: JSON.stringify({
+              timeline_ids: tlSel.value ? [Number(tlSel.value)] : [],
+              default_source_id: srcSel.value ? Number(srcSel.value) : null,
+              rows,
+            }),
+          });
+          const data = await resp.json();
+          if (!resp.ok) {
+            if (data.row_errors) {
+              data.row_errors.forEach(re => {
+                if (trs[re.row_index]) trs[re.row_index].style.background = 'var(--rose-soft)';
+              });
+            }
+            throw new Error(data.error || 'Bulk save failed');
+          }
+          optionsCache = null;
+          modal.classList.add('hidden');
+          showToast(`Created ${data.created_count} event${data.created_count === 1 ? '' : 's'}!`);
+          await window.TW.app.refresh({ preserveWindow: false });
+        } catch (err) {
+          if (errEl) {
+            errEl.textContent = err.message;
+            errEl.classList.remove('hidden');
+          }
+        } finally {
+          saveBtn.disabled = false;
+        }
+      });
+    }
+
+    modal.classList.remove('hidden');
+    tbody.querySelector('.m-bk-title')?.focus();
+  }
+
   window.TW.editor = {
     openEventEditor,
     openPersonEditor,
     openLocationEditor,
+    openBulkEntryModal,
     loadEditorOptions,
     showToast,
   };

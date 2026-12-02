@@ -198,6 +198,14 @@ def event_detail_json(request, event_id):
         data['image'] = event.image.url if event.image else None
     except Exception:
         data['image'] = None
+    gallery_images = []
+    for img in event.additional_images.all():
+        try:
+            if img.image:
+                gallery_images.append({'id': img.id, 'url': img.image.url, 'caption': img.caption or ''})
+        except Exception:
+            pass
+    data['gallery_images'] = gallery_images
     return JsonResponse({'event': data, 'sources': list(sources_cache.values())})
 
 
@@ -498,6 +506,168 @@ def delete_disputed_fact_json(request, fact_id):
     if not (_can_edit_entity(request.user, df) or (target and _can_edit_entity(request.user, target))):
         return JsonResponse({'error': 'Permission denied'}, status=403)
     df.delete()
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({'status': 'ok'})
+
+
+def bulk_save_events_json(request):
+    """Staff-only atomic bulk create endpoint for spreadsheet-style event entry."""
+    from datetime import date as date_cls
+    from django.db import transaction
+
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not _can_edit_entity(request.user):
+        return JsonResponse({'error': 'Staff access required'}, status=403)
+
+    try:
+        payload = json.loads(request.body.decode('utf-8'))
+    except Exception:
+        return JsonResponse({'error': 'Invalid JSON'}, status=400)
+
+    raw_rows = payload.get('rows')
+    if not isinstance(raw_rows, list):
+        return JsonResponse({'error': 'rows must be a list'}, status=400)
+
+    timeline_ids = [int(x) for x in (payload.get('timeline_ids') or []) if str(x).isdigit()]
+    default_source_id = payload.get('default_source_id') or None
+    if default_source_id is not None and str(default_source_id).isdigit():
+        default_source_id = int(default_source_id)
+    else:
+        default_source_id = None
+
+    valid_statuses = {c[0] for c in TimelineEvent._meta.get_field('status').choices}
+    parsed_rows = []
+    row_errors = []
+
+    for idx, row in enumerate(raw_rows):
+        if not isinstance(row, dict):
+            continue
+        title = (row.get('title') or '').strip()
+        start_raw = (row.get('start_date') or '').strip()
+        end_raw = (row.get('end_date') or '').strip()
+        desc = (row.get('description') or '').strip()
+
+        # Skip completely blank rows
+        if not title and not start_raw and not end_raw and not desc:
+            continue
+
+        if not title:
+            row_errors.append({'row_index': idx, 'message': f'Row {idx + 1}: Title is required.'})
+            continue
+        if not start_raw:
+            row_errors.append({'row_index': idx, 'message': f'Row {idx + 1}: Start date is required.'})
+            continue
+        try:
+            start_d = date_cls.fromisoformat(start_raw[:10])
+        except ValueError:
+            row_errors.append({'row_index': idx, 'message': f'Row {idx + 1}: Invalid start date.'})
+            continue
+
+        end_d = None
+        if end_raw:
+            try:
+                end_d = date_cls.fromisoformat(end_raw[:10])
+            except ValueError:
+                row_errors.append({'row_index': idx, 'message': f'Row {idx + 1}: Invalid end date.'})
+                continue
+
+        loc_id = row.get('location_id') or None
+        loc_id = int(loc_id) if loc_id and str(loc_id).isdigit() else None
+
+        src_id = row.get('source_id') or default_source_id
+        src_id = int(src_id) if src_id and str(src_id).isdigit() else None
+
+        person_ids = [int(x) for x in (row.get('person_ids') or []) if str(x).isdigit()]
+        status_val = (row.get('status') or 'unverified').strip()
+        if status_val not in valid_statuses:
+            status_val = 'unverified'
+
+        parsed_rows.append({
+            'title': title,
+            'start_date': start_d,
+            'end_date': end_d,
+            'location_id': loc_id,
+            'source_id': src_id,
+            'person_ids': person_ids,
+            'status': status_val,
+            'description': desc,
+        })
+
+    if row_errors:
+        return JsonResponse({
+            'error': row_errors[0]['message'],
+            'row_errors': row_errors,
+        }, status=400)
+
+    if not parsed_rows:
+        return JsonResponse({'error': 'Enter at least one event row before saving.'}, status=400)
+
+    created_ids = []
+    with transaction.atomic():
+        timelines_qs = list(Timeline.objects.filter(pk__in=timeline_ids)) if timeline_ids else []
+        for r in parsed_rows:
+            ev = TimelineEvent.objects.create(
+                title=r['title'],
+                start_date=r['start_date'],
+                end_date=r['end_date'],
+                location_id=r['location_id'],
+                status=r['status'],
+                description=r['description'],
+                owner=request.user,
+            )
+            if timelines_qs:
+                ev.timelines.set(timelines_qs)
+            if r['person_ids']:
+                ev.people.set(Person.objects.filter(pk__in=r['person_ids']))
+            if r['source_id']:
+                src_obj = Source.objects.filter(pk=r['source_id']).first()
+                if src_obj:
+                    ev.description_sources.add(src_obj)
+            created_ids.append(ev.id)
+
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({'status': 'ok', 'created_count': len(created_ids), 'ids': created_ids})
+
+
+def add_event_gallery_image_json(request, event_id):
+    """Staff-only inline upload for an EventImage gallery photo."""
+    from .models import EventImage
+
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    event = get_object_or_404(TimelineEvent, pk=event_id)
+    if not _can_edit_entity(request.user, event):
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+    img_file = request.FILES.get('image')
+    if not img_file:
+        return JsonResponse({'error': 'Image file is required.'}, status=400)
+    caption = (request.POST.get('caption') or '').strip() or None
+    ev_img = EventImage.objects.create(event=event, image=img_file, caption=caption)
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({
+        'status': 'ok',
+        'image': {
+            'id': ev_img.id,
+            'url': ev_img.image.url if ev_img.image else '',
+            'caption': ev_img.caption or '',
+        },
+    })
+
+
+def delete_event_gallery_image_json(request, image_id):
+    """Staff-only inline delete for an EventImage gallery photo."""
+    from .models import EventImage
+
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    ev_img = get_object_or_404(EventImage.objects.select_related('event'), pk=image_id)
+    if not _can_edit_entity(request.user, ev_img.event):
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+    ev_img.delete()
     from django.core.cache import cache
     cache.clear()
     return JsonResponse({'status': 'ok'})
