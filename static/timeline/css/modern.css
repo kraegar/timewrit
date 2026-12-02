@@ -1872,6 +1872,77 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
 }
 
 /* ==========================================================================
+   Historical & Familial Person Relationships
+   ========================================================================== */
+.tw-rel-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.tw-rel-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+}
+.tw-rel-person-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.tw-rel-person-btn:hover {
+  color: var(--accent-text);
+  text-decoration: underline;
+}
+.tw-rel-role {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  border: 1px solid transparent;
+}
+.tw-rel-role-rival {
+  color: #be123c;
+  background: rgba(225, 29, 72, 0.12);
+  border-color: rgba(225, 29, 72, 0.30);
+}
+.tw-rel-role-romantic {
+  color: #be185d;
+  background: rgba(219, 39, 119, 0.12);
+  border-color: rgba(219, 39, 119, 0.30);
+}
+.tw-rel-role-ally {
+  color: #1d4ed8;
+  background: rgba(37, 99, 235, 0.12);
+  border-color: rgba(37, 99, 235, 0.30);
+}
+.tw-rel-role-hierarchy {
+  color: #6d28d9;
+  background: rgba(124, 58, 237, 0.12);
+  border-color: rgba(124, 58, 237, 0.30);
+}
+.tw-rel-role-neutral {
+  color: #475569;
+  background: rgba(100, 116, 139, 0.12);
+  border-color: rgba(100, 116, 139, 0.28);
+}
+.dark .tw-rel-role-rival { color: #fda4af; background: rgba(244, 63, 94, 0.18); border-color: rgba(244, 63, 94, 0.38); }
+.dark .tw-rel-role-romantic { color: #f9a8d4; background: rgba(236, 72, 153, 0.18); border-color: rgba(236, 72, 153, 0.38); }
+.dark .tw-rel-role-ally { color: #93c5fd; background: rgba(59, 130, 246, 0.18); border-color: rgba(59, 130, 246, 0.38); }
+.dark .tw-rel-role-hierarchy { color: #c4b5fd; background: rgba(139, 92, 246, 0.18); border-color: rgba(139, 92, 246, 0.38); }
+.dark .tw-rel-role-neutral { color: #cbd5e1; background: rgba(148, 163, 184, 0.18); border-color: rgba(148, 163, 184, 0.35); }
+
+/* ==========================================================================
    Responsive Breakpoints (Split-Screen Friendly — No 1000px Lock!)
    ========================================================================== */
 @media (max-width: 1120px) {

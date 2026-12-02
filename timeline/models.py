@@ -383,19 +383,16 @@ class Person(models.Model):
         and automatically detected sibling relationships.
         
         Args:
-            relationship_cache: Optional list of all relevant PersonRelationship 
-                              objects to avoid per-call database queries.
+            relationship_cache: Optional list or dict index of relevant
+                              PersonRelationship objects to avoid per-call queries.
         """
         relationships = []
         seen = set()
+        seen_pairs = set()
 
-        inverses = {
-            'parent': 'child',
-            'child': 'parent',
-            'spouse': 'spouse',
-            'sibling': 'sibling',
-            'other': 'other'
-        }
+        inverses = PersonRelationship.INVERSE_TYPES
+        labels = PersonRelationship.LABEL_MAP
+        familial_types = PersonRelationship.FAMILIAL_TYPES
 
         # 1. Process relationships (supports both indexed dict cache and flat list cache)
         if relationship_cache is not None:
@@ -406,33 +403,19 @@ class Person(models.Model):
                 from_rels = [r for r in relationship_cache if r.from_person_id == self.id]
                 to_rels = [r for r in relationship_cache if r.to_person_id == self.id]
         else:
-            from_rels = self.relationships_from.select_related('to_person').all()
-            to_rels = self.relationships_to.select_related('from_person').all()
+            from_rels = self.relationships_from.select_related('to_person', 'source').all()
+            to_rels = self.relationships_to.select_related('from_person', 'source').all()
 
         for rel in from_rels:
             target_role = inverses.get(rel.relationship_type, 'other')
-            relationships.append({
-                'id': rel.id,
-                'to_person': rel.to_person,
-                'relationship_type': target_role,
-                'start_date': rel.start_date,
-                'start_date_precision': getattr(rel, 'start_date_precision', 'exact'),
-                'start_date_granularity': getattr(rel, 'start_date_granularity', 'day'),
-                'end_date': rel.end_date,
-                'end_date_precision': getattr(rel, 'end_date_precision', 'exact'),
-                'end_date_granularity': getattr(rel, 'end_date_granularity', 'day'),
-                'notes': rel.notes,
-                'is_auto': False
-            })
-            seen.add((rel.to_person_id, target_role))
-
-        for rel in to_rels:
-            source_role = rel.relationship_type
-            if (rel.from_person_id, source_role) not in seen:
+            dedup_key = (rel.to_person_id, target_role, rel.start_date, rel.end_date)
+            if dedup_key not in seen:
                 relationships.append({
                     'id': rel.id,
-                    'to_person': rel.from_person,
-                    'relationship_type': source_role,
+                    'to_person': rel.to_person,
+                    'relationship_type': target_role,
+                    'relationship_label': labels.get(target_role, target_role.replace('_', ' ').title()),
+                    'is_familial': target_role in familial_types,
                     'start_date': rel.start_date,
                     'start_date_precision': getattr(rel, 'start_date_precision', 'exact'),
                     'start_date_granularity': getattr(rel, 'start_date_granularity', 'day'),
@@ -440,9 +423,34 @@ class Person(models.Model):
                     'end_date_precision': getattr(rel, 'end_date_precision', 'exact'),
                     'end_date_granularity': getattr(rel, 'end_date_granularity', 'day'),
                     'notes': rel.notes,
+                    'source': rel.source if getattr(rel, 'source_id', None) else None,
+                    'is_auto': False
+                })
+                seen.add(dedup_key)
+                seen_pairs.add((rel.to_person_id, target_role))
+
+        for rel in to_rels:
+            source_role = rel.relationship_type
+            dedup_key = (rel.from_person_id, source_role, rel.start_date, rel.end_date)
+            if dedup_key not in seen:
+                relationships.append({
+                    'id': rel.id,
+                    'to_person': rel.from_person,
+                    'relationship_type': source_role,
+                    'relationship_label': labels.get(source_role, source_role.replace('_', ' ').title()),
+                    'is_familial': source_role in familial_types,
+                    'start_date': rel.start_date,
+                    'start_date_precision': getattr(rel, 'start_date_precision', 'exact'),
+                    'start_date_granularity': getattr(rel, 'start_date_granularity', 'day'),
+                    'end_date': rel.end_date,
+                    'end_date_precision': getattr(rel, 'end_date_precision', 'exact'),
+                    'end_date_granularity': getattr(rel, 'end_date_granularity', 'day'),
+                    'notes': rel.notes,
+                    'source': rel.source if getattr(rel, 'source_id', None) else None,
                     'is_auto': True
                 })
-                seen.add((rel.from_person_id, source_role))
+                seen.add(dedup_key)
+                seen_pairs.add((rel.from_person_id, source_role))
 
         # 2. Automatic Sibling Detection (Shared parents)
         # To keep this optimized, we only do this if we have the cache or a small number of parents
@@ -472,14 +480,17 @@ class Person(models.Model):
                                 potential_siblings.add(rel.from_person)
                 
                 for sibling in potential_siblings:
-                    if sibling.id != self.id and (sibling.id, 'sibling') not in seen:
+                    if sibling.id != self.id and (sibling.id, 'sibling') not in seen_pairs:
                         relationships.append({
                             'to_person': sibling,
                             'relationship_type': 'sibling',
+                            'relationship_label': 'Sibling',
+                            'is_familial': True,
+                            'source': None,
                             'is_auto': True,
                             'notes': 'Automatically detected via shared parents (cached)'
                         })
-                        seen.add((sibling.id, 'sibling'))
+                        seen_pairs.add((sibling.id, 'sibling'))
             else:
                 # Fallback to query if no cache
                 siblings = Person.objects.filter(
@@ -488,14 +499,17 @@ class Person(models.Model):
                 ).exclude(id=self.id).distinct()
 
                 for sibling in siblings:
-                    if (sibling.id, 'sibling') not in seen:
+                    if (sibling.id, 'sibling') not in seen_pairs:
                         relationships.append({
                             'to_person': sibling,
                             'relationship_type': 'sibling',
+                            'relationship_label': 'Sibling',
+                            'is_familial': True,
+                            'source': None,
                             'is_auto': True,
                             'notes': 'Automatically detected via shared parents'
                         })
-                        seen.add((sibling.id, 'sibling'))
+                        seen_pairs.add((sibling.id, 'sibling'))
         return relationships
 
     def get_family_tree_data(self, relationship_cache=None):
@@ -664,28 +678,87 @@ class Person(models.Model):
         }
 
 class PersonRelationship(models.Model):
+    FAMILIAL_TYPES = {'parent', 'child', 'spouse', 'sibling', 'relative', 'guardian', 'ward'}
+
     RELATIONSHIP_CHOICES = [
         ('parent', 'Parent'),
         ('child', 'Child'),
         ('spouse', 'Spouse'),
         ('sibling', 'Sibling'),
+        ('relative', 'Extended Relative / Kin'),
+        ('guardian', 'Guardian'),
+        ('ward', 'Ward'),
+        ('romantic_partner', 'Romantic Partner / Companion'),
+        ('friend', 'Friend / Confidant'),
+        ('ally', 'Ally'),
+        ('rival', 'Rival / Enemy'),
+        ('business_partner', 'Business Partner'),
+        ('colleague', 'Colleague / Peer'),
+        ('associate', 'Associate'),
+        ('employer', 'Employer'),
+        ('employee', 'Employee'),
+        ('commanding_officer', 'Commanding Officer'),
+        ('subordinate', 'Subordinate'),
+        ('mentor', 'Mentor / Teacher'),
+        ('student', 'Student / Apprentice'),
+        ('attorney', 'Attorney / Counsel'),
+        ('client', 'Client'),
+        ('witness', 'Witness'),
         ('other', 'Other'),
     ]
+
+    LABEL_MAP = dict(RELATIONSHIP_CHOICES)
+
+    INVERSE_TYPES = {
+        'parent': 'child',
+        'child': 'parent',
+        'spouse': 'spouse',
+        'sibling': 'sibling',
+        'relative': 'relative',
+        'guardian': 'ward',
+        'ward': 'guardian',
+        'romantic_partner': 'romantic_partner',
+        'friend': 'friend',
+        'ally': 'ally',
+        'rival': 'rival',
+        'business_partner': 'business_partner',
+        'colleague': 'colleague',
+        'associate': 'associate',
+        'employer': 'employee',
+        'employee': 'employer',
+        'commanding_officer': 'subordinate',
+        'subordinate': 'commanding_officer',
+        'mentor': 'student',
+        'student': 'mentor',
+        'attorney': 'client',
+        'client': 'attorney',
+        'witness': 'witness',
+        'other': 'other',
+    }
+
     from_person = models.ForeignKey(Person, on_delete=models.CASCADE, related_name='relationships_from')
     to_person = models.ForeignKey(Person, on_delete=models.CASCADE, related_name='relationships_to')
-    relationship_type = models.CharField(max_length=20, choices=RELATIONSHIP_CHOICES)
-    start_date = models.DateField(blank=True, null=True, help_text="e.g. Marriage date")
+    relationship_type = models.CharField(max_length=32, choices=RELATIONSHIP_CHOICES)
+    start_date = models.DateField(blank=True, null=True, help_text="e.g. Marriage date or partnership start")
     start_date_precision = models.CharField(max_length=10, choices=DATE_PRECISION_CHOICES, default='exact', blank=True, null=True)
     start_date_granularity = models.CharField(max_length=10, choices=DATE_GRANULARITY_CHOICES, default='day', blank=True, null=True)
-    end_date = models.DateField(blank=True, null=True, help_text="e.g. Divorce date")
+    end_date = models.DateField(blank=True, null=True, help_text="e.g. Divorce date or partnership end")
     end_date_precision = models.CharField(max_length=10, choices=DATE_PRECISION_CHOICES, default='exact', blank=True, null=True)
     end_date_granularity = models.CharField(max_length=10, choices=DATE_GRANULARITY_CHOICES, default='day', blank=True, null=True)
     notes = models.TextField(blank=True, null=True)
+    source = models.ForeignKey(
+        'Source',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='person_relationships',
+        help_text="Optional source documenting this relationship",
+    )
     created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
 
     def __str__(self):
-        return f"{self.from_person} is {self.relationship_type} of {self.to_person}"
+        return f"{self.from_person} is {self.get_relationship_type_display()} of {self.to_person}"
 
 class Timeline(models.Model):
     name = models.CharField(max_length=255)

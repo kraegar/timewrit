@@ -297,7 +297,7 @@ class PersonRelationshipInline(admin.TabularInline):
     model = PersonRelationship
     fk_name = 'from_person'
     extra = 1
-    autocomplete_fields = ('to_person',)
+    autocomplete_fields = ('to_person', 'source')
 
 class PersonAttachmentInline(admin.TabularInline):
     model = Attachment.people.through
