@@ -191,6 +191,7 @@ def event_detail_json(request, event_id):
     data['timeline_ids'] = list(event.timelines.values_list('id', flat=True))
     data['person_ids'] = list(event.people.values_list('id', flat=True))
     data['tag_ids'] = list(event.tags.values_list('id', flat=True))
+    data['description_source_ids'] = list(event.description_sources.values_list('id', flat=True))
     data['location_id'] = event.location_id
     data['end_location_id'] = event.end_location_id
     try:
@@ -209,6 +210,7 @@ def editor_options_json(request):
         'locations': [{'id': l.id, 'name': str(l)} for l in Location.objects.select_related('parent').order_by('name')],
         'people': [{'id': p.id, 'name': p.name} for p in Person.objects.order_by('name')],
         'tags': [{'id': t.id, 'name': t.name, 'color': t.color} for t in Tag.objects.order_by('name')],
+        'sources': [{'id': s.id, 'name': str(s)} for s in Source.objects.select_related('parent').order_by('title')],
         'events': [
             {'id': e.id, 'name': f"{e.title} ({e.start_date.year})"}
             for e in TimelineEvent.objects.order_by('-start_date', 'title')
@@ -274,6 +276,8 @@ def save_event_json(request):
         event.people.set(Person.objects.filter(id__in=payload['person_ids']))
     if 'tag_ids' in payload:
         event.tags.set(Tag.objects.filter(id__in=payload['tag_ids']))
+    if 'description_source_ids' in payload:
+        event.description_sources.set(Source.objects.filter(id__in=payload['description_source_ids']))
 
     from django.core.cache import cache
     cache.clear()
@@ -328,6 +332,8 @@ def save_person_json(request):
 
     if 'tag_ids' in payload:
         person.tags.set(Tag.objects.filter(id__in=payload['tag_ids']))
+    if 'description_source_ids' in payload:
+        person.description_sources.set(Source.objects.filter(id__in=payload['description_source_ids']))
 
     from django.core.cache import cache
     cache.clear()
@@ -386,10 +392,96 @@ def save_location_json(request):
 
     if 'tag_ids' in payload:
         loc.tags.set(Tag.objects.filter(id__in=payload['tag_ids']))
+    if 'description_source_ids' in payload:
+        loc.description_sources.set(Source.objects.filter(id__in=payload['description_source_ids']))
 
     from django.core.cache import cache
     cache.clear()
     return JsonResponse({'status': 'ok', 'id': loc.id})
+
+
+def save_source_json(request):
+    """Staff-only quick-create endpoint for primary Citation Sources."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not _can_edit_entity(request.user):
+        return JsonResponse({'error': 'Staff access required'}, status=403)
+
+    try:
+        payload = json.loads(request.body.decode('utf-8'))
+    except Exception:
+        return JsonResponse({'error': 'Invalid JSON'}, status=400)
+
+    title = (payload.get('title') or '').strip()
+    if not title:
+        return JsonResponse({'error': 'Source title is required.'}, status=400)
+
+    src = Source.objects.create(
+        title=title,
+        author=(payload.get('author') or '').strip() or None,
+        publication_date=(payload.get('publication_date') or '').strip() or None,
+        url=(payload.get('url') or '').strip() or None,
+        owner=request.user,
+    )
+    return JsonResponse({
+        'status': 'ok',
+        'source': {'id': src.id, 'name': str(src), 'title': src.title},
+    })
+
+
+def save_relationship_json(request):
+    """Staff-only inline create endpoint for PersonRelationship."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not _can_edit_entity(request.user):
+        return JsonResponse({'error': 'Staff access required'}, status=403)
+
+    try:
+        payload = json.loads(request.body.decode('utf-8'))
+    except Exception:
+        return JsonResponse({'error': 'Invalid JSON'}, status=400)
+
+    from_id = payload.get('from_person_id')
+    to_id = payload.get('to_person_id')
+    rel_type = (payload.get('relationship_type') or '').strip()
+    valid_types = {choice[0] for choice in PersonRelationship.RELATIONSHIP_CHOICES}
+
+    if not from_id or not to_id or rel_type not in valid_types:
+        return JsonResponse({'error': 'Valid people and relationship type are required.'}, status=400)
+    if int(from_id) == int(to_id):
+        return JsonResponse({'error': 'A person cannot have a relationship with themselves.'}, status=400)
+
+    from_person = get_object_or_404(Person, pk=from_id)
+    to_person = get_object_or_404(Person, pk=to_id)
+    if not _can_edit_entity(request.user, from_person):
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+
+    rel, _ = PersonRelationship.objects.get_or_create(
+        from_person=from_person,
+        to_person=to_person,
+        relationship_type=rel_type,
+        defaults={
+            'start_date': _parse_iso_date_or_none(payload.get('start_date')),
+            'end_date': _parse_iso_date_or_none(payload.get('end_date')),
+            'notes': (payload.get('notes') or '').strip() or None,
+        },
+    )
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({'status': 'ok', 'id': rel.id})
+
+
+def delete_relationship_json(request, rel_id):
+    """Staff-only inline delete endpoint for PersonRelationship."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    rel = get_object_or_404(PersonRelationship.objects.select_related('from_person', 'to_person'), pk=rel_id)
+    if not (_can_edit_entity(request.user, rel.from_person) or _can_edit_entity(request.user, rel.to_person)):
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+    rel.delete()
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({'status': 'ok'})
 
 
 def save_timeline_json(request, timeline_id):
@@ -476,6 +568,7 @@ def person_detail_json(request, person_id):
     data['birth_location_id'] = person.birth_location_id
     data['death_location_id'] = person.death_location_id
     data['tag_ids'] = list(person.tags.values_list('id', flat=True))
+    data['description_source_ids'] = list(person.description_sources.values_list('id', flat=True))
     return JsonResponse({'person': data, 'sources': list(sources_cache.values())})
 
 def location_detail_json(request, location_id):
@@ -496,6 +589,7 @@ def location_detail_json(request, location_id):
     )
     data['parent_id'] = location.parent_id
     data['tag_ids'] = list(location.tags.values_list('id', flat=True))
+    data['description_source_ids'] = list(location.description_sources.values_list('id', flat=True))
     return JsonResponse({'location': data, 'sources': list(sources_cache.values())})
 
 

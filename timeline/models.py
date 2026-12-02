@@ -393,6 +393,7 @@ class Person(models.Model):
         for rel in from_rels:
             target_role = inverses.get(rel.relationship_type, 'other')
             relationships.append({
+                'id': rel.id,
                 'to_person': rel.to_person,
                 'relationship_type': target_role,
                 'start_date': rel.start_date,
@@ -410,6 +411,7 @@ class Person(models.Model):
             source_role = rel.relationship_type
             if (rel.from_person_id, source_role) not in seen:
                 relationships.append({
+                    'id': rel.id,
                     'to_person': rel.from_person,
                     'relationship_type': source_role,
                     'start_date': rel.start_date,

@@ -319,6 +319,18 @@
     document.getElementById('m-stories-list')?.addEventListener('change', (e) => {
       if (e.target.classList.contains('m-story-cb')) refresh();
     });
+    document.getElementById('m-stories-list')?.addEventListener('click', (e) => {
+      const tourBtn = e.target.closest('[data-tour-story]');
+      if (!tourBtn) return;
+      e.preventDefault();
+      e.stopPropagation();
+      document.querySelectorAll('[data-dropdown-menu]').forEach(m => m.classList.add('hidden'));
+      window.TW.views.openStoryTour(Number(tourBtn.dataset.tourStory));
+    });
+    document.getElementById('m-tour-current-btn')?.addEventListener('click', () => {
+      document.querySelectorAll('[data-dropdown-menu]').forEach(m => m.classList.add('hidden'));
+      window.TW.views.openStoryTour(null);
+    });
     document.getElementById('m-st-all')?.addEventListener('click', () => {
       document.querySelectorAll('.m-story-cb').forEach(cb => { cb.checked = true; });
       refresh();
@@ -517,6 +529,7 @@
         searchInput?.select();
       } else if (e.key === 'Escape') {
         window.TW.inspector.closeDrawer();
+        window.TW.views.closeStoryTour();
         ['m-tree-modal', 'm-history-modal', 'm-pdf-modal', 'm-clone-diff-modal', 'm-lightbox'].forEach(id => {
           document.getElementById(id)?.classList.add('hidden');
         });

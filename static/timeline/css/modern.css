@@ -1108,6 +1108,73 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
   display: block;
 }
 
+/* Guided Story Tour Overlay */
+.tw-tour-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 110;
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+}
+.tw-tour-topbar {
+  height: 54px;
+  flex-shrink: 0;
+  padding: 0 18px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.tw-tour-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(340px, 460px) 1fr;
+}
+.tw-tour-slide {
+  overflow-y: auto;
+  padding: 28px 28px 48px;
+  background: var(--bg-surface);
+  border-right: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.tw-tour-map-wrap {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  background: var(--bg-subtle);
+}
+.tw-tour-no-coords {
+  position: absolute;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 500;
+  padding: 7px 14px;
+  border-radius: var(--radius-full);
+  background: rgba(15, 23, 42, 0.85);
+  color: #f8fafc;
+  font-size: 12px;
+  font-weight: 600;
+  pointer-events: none;
+}
+@media (max-width: 860px) {
+  .tw-tour-body {
+    grid-template-columns: 1fr;
+    grid-template-rows: 1fr 42%;
+  }
+  .tw-tour-slide {
+    border-right: none;
+    border-bottom: 1px solid var(--border-subtle);
+    padding: 18px;
+  }
+}
+
 /* Toast Notification */
 .tw-toast {
   position: fixed;
