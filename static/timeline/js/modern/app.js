@@ -708,6 +708,7 @@
         else if (kind === 'bulk') window.TW.editor.openBulkEntryModal();
         else if (kind === 'person') window.TW.editor.openPersonEditor(null);
         else if (kind === 'location') window.TW.editor.openLocationEditor(null);
+        else if (kind === 'source') window.TW.editor.openQuickCreateModal('source');
         else if (kind === 'story') window.TW.storyBuilder?.openCreate();
         else if (kind === 'map_overlay') {
           switchView('map');

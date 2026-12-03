@@ -3724,4 +3724,327 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         self.assertEqual(pub_tls[tl_parent.id]['researcher_notes'], '')
         self.assertFalse(pub_tls[tl_parent.id]['needs_research'])
 
+    def test_tier2_sources_attachments_research_questions_disputes_and_relationships(self):
+        import json
+        import tempfile
+        from django.contrib.auth import get_user_model
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.test import override_settings
+        from .models import Attachment, DisputedFact, PersonRelationship, ResearchQuestion, Source, Tag, TimelineCollaborator
+
+        User = get_user_model()
+        tl = Timeline.objects.create(name='Tier 2 Shared TL', owner=self.staff_user)
+        tag = Tag.objects.create(name='Archival', color='#8B5CF6')
+        p1 = Person.objects.create(name='Virgil Earp', owner=self.staff_user)
+        p2 = Person.objects.create(name='Allie Earp', owner=self.staff_user)
+        loc = Location.objects.create(name='Fremont St', owner=self.staff_user)
+        ev = TimelineEvent.objects.create(title='Street Survey', start_date=date(1881, 10, 26), owner=self.staff_user, location=loc)
+        ev.timelines.add(tl)
+        ev.people.add(p1, p2)
+
+        editor_user = User.objects.create_user(username='t2_editor', password='pw', is_staff=False)
+        viewer_user = User.objects.create_user(username='t2_viewer', password='pw', is_staff=False)
+        TimelineCollaborator.objects.create(timeline=tl, user=editor_user, role='editor', added_by=self.staff_user)
+        TimelineCollaborator.objects.create(timeline=tl, user=viewer_user, role='viewer', added_by=self.staff_user)
+
+        # 1. Source create with parent & privacy + edit + cycle guard + library/detail rendering
+        self.client.force_login(self.staff_user)
+        parent_src_resp = self.client.post(
+            reverse('save_source_json'),
+            data=json.dumps({
+                'title': 'Tombstone Epitaph Archive',
+                'source_tier': 'contemporary',
+                'is_private': False,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(parent_src_resp.status_code, 200)
+        parent_src_id = parent_src_resp.json()['source']['id']
+
+        child_src_resp = self.client.post(
+            reverse('save_source_json'),
+            data=json.dumps({
+                'title': 'Issue of Oct 27, 1881',
+                'parent_id': parent_src_id,
+                'source_tier': 'contemporary',
+                'is_private': True,
+                'needs_research': True,
+                'researcher_notes': 'Check page 2 microfilm',
+                'tag_ids': [tag.id],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(child_src_resp.status_code, 200)
+        child_src_id = child_src_resp.json()['source']['id']
+        ev.start_date_source_id = child_src_id
+        ev.save()
+
+        # Cycle check: cannot make parent_src a child of child_src
+        self.assertEqual(
+            self.client.post(
+                reverse('save_source_json'),
+                data=json.dumps({'id': parent_src_id, 'title': 'Tombstone Epitaph Archive', 'parent_id': child_src_id}),
+                content_type='application/json',
+            ).status_code,
+            400,
+        )
+
+        # Edit child_src + fetch detail JSON
+        upd_src_resp = self.client.post(
+            reverse('save_source_json'),
+            data=json.dumps({
+                'id': child_src_id,
+                'title': 'Issue of Oct 27, 1881 (Morning)',
+                'parent_id': parent_src_id,
+                'source_tier': 'primary',
+                'author': 'J. Clum',
+                'is_private': True,
+                'needs_research': False,
+                'researcher_notes': 'Verified scan',
+                'tag_ids': [tag.id],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(upd_src_resp.status_code, 200)
+        s_det = self.client.get(reverse('source_detail_json', args=[child_src_id])).json()['source']
+        self.assertEqual(s_det['title'], 'Issue of Oct 27, 1881 (Morning)')
+        self.assertEqual(s_det['parent_id'], parent_src_id)
+        self.assertEqual(s_det['tag_ids'], [tag.id])
+        self.assertFalse(s_det['needs_research'])
+
+        # Editor collaborator on linked timeline can edit metadata, CANNOT flip owner's is_private (403)
+        self.client.force_login(editor_user)
+        self.assertEqual(
+            self.client.post(
+                reverse('save_source_json'),
+                data=json.dumps({'id': child_src_id, 'title': 'Issue of Oct 27, 1881 (Morning)', 'is_private': False}),
+                content_type='application/json',
+            ).status_code,
+            403,
+        )
+        lib_resp = self.client.get(reverse('sources_library'))
+        self.assertContains(lib_resp, 'New Source')
+        det_page = self.client.get(reverse('source_detail', args=[child_src_id]))
+        self.assertContains(det_page, 'Edit Source')
+
+        # 2. Attachments inline upload + cross-entity linking + conditional delete
+        with tempfile.TemporaryDirectory() as tmp_media:
+            with override_settings(MEDIA_ROOT=tmp_media):
+                fake_pdf = SimpleUploadedFile('deposition.pdf', b'%PDF-1.4 test payload', content_type='application/pdf')
+                up_resp = self.client.post(
+                    reverse('save_attachment_json'),
+                    data={
+                        'entity_type': 'timelineevent',
+                        'entity_id': str(ev.id),
+                        'title': 'Coroner Deposition',
+                        'file': fake_pdf,
+                    },
+                )
+                self.assertEqual(up_resp.status_code, 200)
+                att_id = up_resp.json()['attachment']['id']
+                self.assertEqual(up_resp.json()['attachment']['type'], 'document')
+
+                # Viewer blocked from uploading/linking/unlinking
+                self.client.force_login(viewer_user)
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_attachment_json'),
+                        data=json.dumps({'entity_type': 'person', 'entity_id': p1.id, 'attachment_id': att_id}),
+                        content_type='application/json',
+                    ).status_code,
+                    403,
+                )
+
+                # Editor links same attachment to Person and Source
+                self.client.force_login(editor_user)
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_attachment_json'),
+                        data=json.dumps({'entity_type': 'person', 'entity_id': p1.id, 'attachment_id': att_id}),
+                        content_type='application/json',
+                    ).status_code,
+                    200,
+                )
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_attachment_json'),
+                        data=json.dumps({'entity_type': 'source', 'entity_id': child_src_id, 'attachment_id': att_id}),
+                        content_type='application/json',
+                    ).status_code,
+                    200,
+                )
+
+                # Unlink from Person with delete_if_unused=True -> Attachment MUST remain because Event & Source still link it
+                self.assertEqual(
+                    self.client.post(
+                        reverse('unlink_attachment_json', args=[att_id]),
+                        data=json.dumps({'entity_type': 'person', 'entity_id': p1.id, 'delete_if_unused': True}),
+                        content_type='application/json',
+                    ).status_code,
+                    200,
+                )
+                self.assertTrue(Attachment.objects.filter(pk=att_id).exists())
+
+                # Unlink from Event & Source -> now unreferenced, so delete_if_unused deletes it
+                self.assertEqual(
+                    self.client.post(
+                        reverse('unlink_attachment_json', args=[att_id]),
+                        data=json.dumps({'entity_type': 'timelineevent', 'entity_id': ev.id, 'delete_if_unused': True}),
+                        content_type='application/json',
+                    ).status_code,
+                    200,
+                )
+                self.assertEqual(
+                    self.client.post(
+                        reverse('unlink_attachment_json', args=[att_id]),
+                        data=json.dumps({'entity_type': 'source', 'entity_id': child_src_id, 'delete_if_unused': True}),
+                        content_type='application/json',
+                    ).status_code,
+                    200,
+                )
+                self.assertFalse(Attachment.objects.filter(pk=att_id).exists())
+
+        # 3. Research Questions inline CRUD + privacy
+        rq_resp = self.client.post(
+            reverse('save_research_question_json'),
+            data=json.dumps({
+                'entity_type': 'person',
+                'entity_id': p1.id,
+                'question': 'Did Virgil hold federal deputy marshal credentials in Oct 1881?',
+                'priority': 'high',
+                'status': 'open',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(rq_resp.status_code, 200)
+        rq_id = rq_resp.json()['id']
+
+        # Update with answer & mark answered
+        self.assertEqual(
+            self.client.post(
+                reverse('save_research_question_json'),
+                data=json.dumps({
+                    'id': rq_id,
+                    'entity_type': 'person',
+                    'entity_id': p1.id,
+                    'question': 'Did Virgil hold federal deputy marshal credentials in Oct 1881?',
+                    'answer': 'Confirmed via Crawley Dake letterbook.',
+                    'priority': 'high',
+                    'status': 'answered',
+                }),
+                content_type='application/json',
+            ).status_code,
+            200,
+        )
+        p_det = self.client.get(reverse('person_detail_json', args=[p1.id])).json()['person']
+        self.assertEqual(len(p_det['research_questions']), 1)
+        self.assertEqual(p_det['research_questions'][0]['status'], 'answered')
+
+        # Public sees NO research questions
+        self.client.logout()
+        self.assertEqual(self.client.get(reverse('person_detail_json', args=[p1.id])).json()['person']['research_questions'], [])
+
+        # Viewer cannot delete question (403); editor can delete (200)
+        self.client.force_login(viewer_user)
+        self.assertEqual(self.client.post(reverse('delete_research_question_json', args=[rq_id])).status_code, 403)
+        self.client.force_login(editor_user)
+        self.assertEqual(self.client.post(reverse('delete_research_question_json', args=[rq_id])).status_code, 200)
+        self.assertFalse(ResearchQuestion.objects.filter(pk=rq_id).exists())
+
+        # 4. DisputedFact edit + resolve/reopen toggle + serialization on events_json & detail
+        df_resp = self.client.post(
+            reverse('save_disputed_fact_json'),
+            data=json.dumps({
+                'entity_type': 'timelineevent',
+                'entity_id': ev.id,
+                'field_name': 'location',
+                'alternative_value': 'Vacant lot next to Fly Studio',
+                'source_id': child_src_id,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(df_resp.status_code, 200)
+        df_id = df_resp.json()['id']
+
+        self.assertEqual(
+            self.client.post(
+                reverse('save_disputed_fact_json'),
+                data=json.dumps({
+                    'id': df_id,
+                    'field_name': 'location',
+                    'alternative_value': 'Lot 2, Block 17 along Fremont',
+                    'source_id': child_src_id,
+                    'notes': 'Matches 1882 Sanborn plat',
+                }),
+                content_type='application/json',
+            ).status_code,
+            200,
+        )
+        self.assertEqual(DisputedFact.objects.get(pk=df_id).alternative_value, 'Lot 2, Block 17 along Fremont')
+
+        # Mark resolved -> moves from active disputed_facts to resolved_disputed_facts
+        tog1 = self.client.post(reverse('toggle_disputed_fact_resolved_json', args=[df_id]))
+        self.assertEqual(tog1.status_code, 200)
+        self.assertTrue(tog1.json()['is_resolved'])
+        ev_data = self.client.get(reverse('events_json'), {'timeline': [tl.id]}).json()['events'][0]
+        self.assertEqual(ev_data['disputed_facts'], {})
+        self.assertEqual(len(ev_data['resolved_disputed_facts']), 1)
+
+        # Reopen -> returns to active disputed_facts
+        tog2 = self.client.post(reverse('toggle_disputed_fact_resolved_json', args=[df_id]))
+        self.assertEqual(tog2.status_code, 200)
+        self.assertFalse(tog2.json()['is_resolved'])
+
+        # 5. PersonRelationship create with fuzzy dates + edit from both sides
+        rel_create = self.client.post(
+            reverse('save_relationship_json'),
+            data=json.dumps({
+                'from_person_id': p1.id,
+                'to_person_id': p2.id,
+                'relationship_type': 'spouse',
+                'start_date': '1880-06-01',
+                'start_date_precision': 'circa',
+                'start_date_granularity': 'year',
+                'source_id': child_src_id,
+                'notes': 'Common-law marriage',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(rel_create.status_code, 200)
+        rel_id = rel_create.json()['id']
+
+        # Edit from inverse side (p2's inspector viewing p1)
+        p2_det = self.client.get(reverse('person_detail_json', args=[p2.id])).json()['person']
+        inv_rel = next(r for r in p2_det['relationships'] if r['id'] == rel_id)
+        self.assertFalse(inv_rel['is_from_self'])
+        self.assertEqual(inv_rel['raw_type'], 'spouse')
+
+        rel_edit_inv = self.client.post(
+            reverse('save_relationship_json'),
+            data=json.dumps({
+                'id': rel_id,
+                'edit_from_inverse': True,
+                'from_person_id': p2.id,
+                'to_person_id': p1.id,
+                'relationship_type': 'spouse',
+                'start_date': '1880-06-01',
+                'start_date_precision': 'circa',
+                'start_date_granularity': 'month',
+                'end_date': '1905-10-19',
+                'end_date_precision': 'exact',
+                'end_date_granularity': 'day',
+                'source_id': child_src_id,
+                'notes': 'Married until Virgil died',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(rel_edit_inv.status_code, 200)
+        rel_obj = PersonRelationship.objects.get(pk=rel_id)
+        self.assertEqual(rel_obj.from_person_id, p1.id)
+        self.assertEqual(rel_obj.to_person_id, p2.id)
+        self.assertEqual(rel_obj.start_date_granularity, 'month')
+        self.assertEqual(rel_obj.end_date.isoformat(), '1905-10-19')
+        self.assertEqual(rel_obj.notes, 'Married until Virgil died')
+
+
 

@@ -249,7 +249,15 @@ def can_edit_entity(user, obj=None):
         target = getattr(obj, 'content_object', None)
         return bool(target and can_edit_entity(user, target))
     if isinstance(obj, Attachment):
-        return obj.events.filter(timelines__id__in=editable_tl_ids).exists()
+        if obj.events.filter(timelines__id__in=editable_tl_ids).exists():
+            return True
+        if any(can_edit_entity(user, p) for p in obj.people.all()):
+            return True
+        if any(can_edit_entity(user, loc) for loc in obj.locations.all()):
+            return True
+        if any(can_edit_entity(user, s) for s in obj.sources.all()):
+            return True
+        return False
     return False
 
 

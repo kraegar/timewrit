@@ -18,6 +18,9 @@
         {% endfor %}
       </select>
       <input type="text" id="source-filter-input" class="tw-input" style="width:240px;" placeholder="Filter sources by title or author...">
+      {% if can_edit_workspace %}
+      <button type="button" id="m-sources-add-btn" class="tw-btn tw-btn-primary"><i class="fa-solid fa-plus"></i> New Source</button>
+      {% endif %}
       <a href="/" class="tw-btn"><i class="fa-solid fa-arrow-left"></i> Workspace</a>
     </div>
   </div>
@@ -48,6 +51,11 @@
             </div>
           </div>
           <div style="display:flex;align-items:center;gap:14px;flex-shrink:0;">
+            {% if stat.can_edit %}
+            <button type="button" class="tw-btn tw-btn-ghost m-src-edit-btn" data-edit-source="{{ stat.obj.id }}" style="padding:5px 9px;font-size:11.5px;" onclick="event.stopPropagation(); event.preventDefault(); window.openSourceModal && window.openSourceModal({{ stat.obj.id }});" title="Edit Source Details">
+              <i class="fa-solid fa-pen"></i> Edit
+            </button>
+            {% endif %}
             <a href="{% url 'source_detail' stat.obj.id %}" class="tw-btn tw-btn-soft" style="padding:5px 10px;font-size:11.5px;" onclick="event.stopPropagation()" title="View chronological claims, corroborations &amp; disputes">
               <i class="fa-solid fa-scale-balanced"></i> Cross-Examine
             </a>
@@ -121,7 +129,13 @@
 {% endblock %}
 
 {% block scripts %}
+{% if can_edit_workspace %}
+{% include 'timeline/modern/_source_modal.html' %}
+{% endif %}
 <script>
+  document.getElementById('m-sources-add-btn')?.addEventListener('click', () => {
+    if (window.openSourceModal) window.openSourceModal(null);
+  });
   const filterInput = document.getElementById('source-filter-input');
   const tierSelect = document.getElementById('source-tier-filter');
   function applySourceFilters() {

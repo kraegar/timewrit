@@ -457,6 +457,162 @@
     return items;
   }
 
+  function _attachmentsEditorHtml(attachments, existingAttachments) {
+    const { escapeHtml } = window.TW.utils;
+    const rowsHtml = (attachments || []).map(a => `
+      <div class="m-att-item" data-att-id="${a.id}" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 9px;border:1px solid var(--border-subtle);border-radius:7px;background:var(--bg-subtle);font-size:12px;">
+        <a href="${escapeHtml(a.url || '#')}" target="_blank" rel="noopener" style="font-weight:600;color:var(--text-primary);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+          <i class="fa-solid fa-paperclip" style="color:var(--accent);margin-right:5px;"></i>${escapeHtml(a.title)}
+        </a>
+        <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+          <span class="tw-chip" style="font-size:10px;">${escapeHtml(a.type || 'file')}</span>
+          <button type="button" data-unlink-att="${a.id}" title="Unlink attachment" style="border:none;background:transparent;color:var(--rose);cursor:pointer;padding:0 4px;font-size:13px;line-height:1;">&times;</button>
+        </div>
+      </div>`).join('');
+
+    const existingOpts = ['<option value="">Link existing file...</option>'].concat(
+      (existingAttachments || []).map(a => `<option value="${a.id}">${escapeHtml(a.title)} (${escapeHtml(a.type)})</option>`)
+    ).join('');
+
+    return `
+      <div class="tw-form-field">
+        <label>Files &amp; Attachments (PDFs, Audio, Video, Docs)</label>
+        <div class="m-att-list" style="display:flex;flex-direction:column;gap:5px;margin-bottom:6px;">
+          ${rowsHtml}
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px;padding:8px;background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:6px;">
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+            <input type="file" class="m-att-file" style="font-size:11.5px;flex:1;min-width:140px;">
+            <input type="text" class="tw-input m-att-title" placeholder="Title (optional)" style="padding:4px 8px;font-size:11.5px;width:140px;">
+            <select class="tw-select m-att-type" style="font-size:11.5px;">
+              <option value="">Auto</option>
+              <option value="document">Doc</option>
+              <option value="audio">Audio</option>
+              <option value="video">Video</option>
+              <option value="other">Other</option>
+            </select>
+            <button type="button" class="tw-btn tw-btn-soft m-att-upload-btn" style="padding:4px 9px;font-size:11.5px;"><i class="fa-solid fa-upload"></i> Upload</button>
+          </div>
+          ${(existingAttachments && existingAttachments.length) ? `
+          <div style="display:flex;gap:6px;align-items:center;padding-top:6px;border-top:1px solid var(--border-subtle);">
+            <select class="tw-select m-att-existing-sel" style="flex:1;font-size:11.5px;">${existingOpts}</select>
+            <button type="button" class="tw-btn m-att-link-btn" style="padding:4px 9px;font-size:11.5px;">Link</button>
+          </div>` : ''}
+        </div>
+      </div>`;
+  }
+
+  function _wireAttachmentsEditor(container, entityType, entityId) {
+    const listEl = container.querySelector('.m-att-list');
+    const fileInp = container.querySelector('.m-att-file');
+    const titleInp = container.querySelector('.m-att-title');
+    const typeSel = container.querySelector('.m-att-type');
+    const uploadBtn = container.querySelector('.m-att-upload-btn');
+    const existingSel = container.querySelector('.m-att-existing-sel');
+    const linkBtn = container.querySelector('.m-att-link-btn');
+    if (!listEl) return;
+    const { escapeHtml } = window.TW.utils;
+
+    const bindUnlink = (btn) => {
+      btn.onclick = async () => {
+        const attId = Number(btn.dataset.unlinkAtt);
+        if (!window.confirm('Unlink this attachment from the record?')) return;
+        try {
+          const r = await fetch(`/api/attachments/${attId}/unlink/`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+            body: JSON.stringify({ entity_type: entityType, entity_id: entityId, delete_if_unused: true }),
+          });
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(d.error || 'Could not unlink attachment');
+          btn.closest('.m-att-item')?.remove();
+          optionsCache = null;
+          showToast('Attachment removed.');
+          window.TW.app?.refresh?.({ preserveWindow: true });
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      };
+    };
+    listEl.querySelectorAll('[data-unlink-att]').forEach(bindUnlink);
+
+    const appendRow = (a) => {
+      if (listEl.querySelector(`.m-att-item[data-att-id="${a.id}"]`)) return;
+      const div = document.createElement('div');
+      div.className = 'm-att-item';
+      div.dataset.attId = String(a.id);
+      div.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 9px;border:1px solid var(--border-subtle);border-radius:7px;background:var(--bg-subtle);font-size:12px;';
+      div.innerHTML = `
+        <a href="${escapeHtml(a.url || '#')}" target="_blank" rel="noopener" style="font-weight:600;color:var(--text-primary);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+          <i class="fa-solid fa-paperclip" style="color:var(--accent);margin-right:5px;"></i>${escapeHtml(a.title)}
+        </a>
+        <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+          <span class="tw-chip" style="font-size:10px;">${escapeHtml(a.type || 'file')}</span>
+          <button type="button" data-unlink-att="${a.id}" title="Unlink attachment" style="border:none;background:transparent;color:var(--rose);cursor:pointer;padding:0 4px;font-size:13px;line-height:1;">&times;</button>
+        </div>`;
+      listEl.appendChild(div);
+      bindUnlink(div.querySelector('[data-unlink-att]'));
+    };
+
+    if (uploadBtn && fileInp) {
+      uploadBtn.onclick = async () => {
+        const file = fileInp.files && fileInp.files[0];
+        if (!file) { showToast('Choose a file first.', true); return; }
+        uploadBtn.disabled = true;
+        try {
+          const fd = new FormData();
+          fd.append('entity_type', entityType);
+          fd.append('entity_id', String(entityId));
+          fd.append('file', file);
+          fd.append('title', titleInp ? titleInp.value.trim() : '');
+          fd.append('file_type', typeSel ? typeSel.value : '');
+          const r = await fetch(window.TIMEWRIT_CONFIG.urls.saveAttachment, {
+            method: 'POST',
+            headers: { 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+            body: fd,
+          });
+          const data = await r.json();
+          if (!r.ok) throw new Error(data.error || 'Upload failed');
+          appendRow(data.attachment);
+          fileInp.value = '';
+          if (titleInp) titleInp.value = '';
+          optionsCache = null;
+          showToast('Attachment uploaded!');
+          window.TW.app?.refresh?.({ preserveWindow: true });
+        } catch (err) {
+          showToast(err.message, true);
+        } finally {
+          uploadBtn.disabled = false;
+        }
+      };
+    }
+
+    if (linkBtn && existingSel) {
+      linkBtn.onclick = async () => {
+        const attId = existingSel.value;
+        if (!attId) { showToast('Choose an attachment first.', true); return; }
+        linkBtn.disabled = true;
+        try {
+          const r = await fetch(window.TIMEWRIT_CONFIG.urls.saveAttachment, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+            body: JSON.stringify({ entity_type: entityType, entity_id: entityId, attachment_id: Number(attId) }),
+          });
+          const data = await r.json();
+          if (!r.ok) throw new Error(data.error || 'Could not link attachment');
+          appendRow(data.attachment);
+          existingSel.value = '';
+          showToast('Attachment linked!');
+          window.TW.app?.refresh?.({ preserveWindow: true });
+        } catch (err) {
+          showToast(err.message, true);
+        } finally {
+          linkBtn.disabled = false;
+        }
+      };
+    }
+  }
+
   function _openEditorShell(eyebrow, title, adminUrl, formHtml) {
     const drawer = document.getElementById('m-inspector');
     const backdrop = document.getElementById('m-inspector-backdrop');
@@ -629,7 +785,9 @@
               <input type="text" id="m-gal-caption" class="tw-input" placeholder="Caption (optional)" style="padding:4px 8px;font-size:11.5px;width:150px;">
               <button type="button" id="m-gal-upload-btn" class="tw-btn tw-btn-soft" style="padding:4px 9px;font-size:11.5px;"><i class="fa-solid fa-plus"></i> Add Photo</button>
             </div>
-          </div>` : ''}
+          </div>
+          ${_attachmentsEditorHtml(ev.attachments, opts.attachments)}
+          ` : ''}
 
           <div class="tw-form-field">
             <label>Overview / Summary (Markdown, optional)</label>
@@ -697,6 +855,7 @@
 
       const body = _openEditorShell(isNew ? 'Create Event' : 'Editing Event', isNew ? 'New Historical Event' : (ev.event_title || ev.content), adminUrl, html);
       _wireSourcedNotesEditor(body, opts.sources, 'event');
+      if (!isNew) _wireAttachmentsEditor(body, 'timelineevent', eventId);
       body.querySelector('#m-edit-cancel').onclick = () => isNew ? window.TW.inspector.closeDrawer() : window.TW.inspector.openEvent(eventId);
 
       // Wire Inline Event Gallery upload / delete
@@ -923,6 +1082,8 @@
 
           ${_imageFieldHtml(p.image)}
 
+          ${!isNew ? _attachmentsEditorHtml(p.attachments, opts.attachments) : ''}
+
           <div class="tw-form-field">
             <label>Biography Overview (Markdown, optional)</label>
             <textarea name="description" rows="3" class="tw-textarea">${escapeHtml(p.description || '')}</textarea>
@@ -973,6 +1134,7 @@
 
       const body = _openEditorShell(isNew ? 'Create Person' : 'Editing Person', isNew ? 'New Historical Person' : p.name, adminUrl, html);
       _wireSourcedNotesEditor(body, opts.sources, 'person');
+      if (!isNew) _wireAttachmentsEditor(body, 'person', personId);
       const genderSel = body.querySelector('select[name="gender"]');
       const genderCustomWrap = body.querySelector('#m-person-gender-custom-wrap');
       if (genderSel && genderCustomWrap) {
@@ -1126,6 +1288,8 @@
 
           ${_imageFieldHtml(loc.image)}
 
+          ${!isNew ? _attachmentsEditorHtml(loc.attachments, opts.attachments) : ''}
+
           <div class="tw-form-field">
             <label>Description Overview (Markdown, optional)</label>
             <textarea name="description" rows="3" class="tw-textarea">${escapeHtml(loc.description || '')}</textarea>
@@ -1177,6 +1341,7 @@
       const body = _openEditorShell(isNew ? 'Create Location' : 'Editing Location', isNew ? 'New Historical Location' : loc.name, adminUrl, html);
       _wireSourcedNotesEditor(body, opts.sources, 'location');
       _wireLocationAliasesEditor(body);
+      if (!isNew) _wireAttachmentsEditor(body, 'location', locationId);
       body.querySelector('#m-loc-pick-map-btn')?.addEventListener('click', () => {
         const coordInp = body.querySelector('input[name="coordinates"]');
         window.TW.mapOverlays?.startCoordPicker({
@@ -1391,7 +1556,7 @@
     const submitBtn = document.getElementById('m-qc-submit');
     if (!meta || !modal || !fieldsEl || !form) return;
 
-    if (kind === 'location' && !optionsCache && !bulkOptions) {
+    if ((kind === 'location' || kind === 'source') && !optionsCache && !bulkOptions) {
       await loadEditorOptions().catch(() => null);
     }
 
@@ -1408,10 +1573,15 @@
     }
 
     if (kind === 'source') {
+      const srcs = (optionsCache && optionsCache.sources) || (bulkOptions && bulkOptions.sources) || [];
       fieldsEl.innerHTML = `
         <div class="tw-form-field">
           <label>Source Title *</label>
           <input type="text" name="title" class="tw-input" value="${escapeHtml(initialName)}" placeholder="e.g. Tombstone Epitaph, Oct 27, 1881" required>
+        </div>
+        <div class="tw-form-field">
+          <label>Parent Source (Optional — Book, Archive, or Newspaper)</label>
+          <select name="parent_id" class="tw-select" style="width:100%;">${_entitySelect(srcs, null, '— Top-Level Source —', null)}</select>
         </div>
         <div class="tw-form-row">
           <div class="tw-form-field">
@@ -1437,7 +1607,8 @@
         <div class="tw-form-field">
           <label>URL</label>
           <input type="url" name="url" class="tw-input" placeholder="https://... (optional)">
-        </div>`;
+        </div>
+        <label class="tw-check-row" style="padding:0;"><input type="checkbox" name="is_private"> Private (Hidden from public visitors)</label>`;
     } else if (kind === 'location') {
       const locs = (optionsCache && optionsCache.locations) || (bulkOptions && bulkOptions.locations) || [];
       fieldsEl.innerHTML = `
@@ -1528,10 +1699,12 @@
             url = window.TIMEWRIT_CONFIG.urls.saveSource;
             bodyPayload = {
               title: form.title.value.trim(),
+              parent_id: form.parent_id && form.parent_id.value ? Number(form.parent_id.value) : null,
               author: form.author.value.trim(),
               publication_date: form.publication_date.value.trim(),
               source_tier: form.source_tier.value,
               url: form.url.value.trim(),
+              is_private: Boolean(form.is_private && form.is_private.checked),
             };
           } else if (k === 'location') {
             url = window.TIMEWRIT_CONFIG.urls.saveLocation;

@@ -426,6 +426,8 @@ class Person(models.Model):
                     'end_date_granularity': getattr(rel, 'end_date_granularity', 'day'),
                     'notes': rel.notes,
                     'source': rel.source if getattr(rel, 'source_id', None) else None,
+                    'raw_relationship_type': rel.relationship_type,
+                    'is_from_self': True,
                     'is_auto': False
                 })
                 seen.add(dedup_key)
@@ -449,6 +451,8 @@ class Person(models.Model):
                     'end_date_granularity': getattr(rel, 'end_date_granularity', 'day'),
                     'notes': rel.notes,
                     'source': rel.source if getattr(rel, 'source_id', None) else None,
+                    'raw_relationship_type': inverses.get(rel.relationship_type, 'other'),
+                    'is_from_self': False,
                     'is_auto': True
                 })
                 seen.add(dedup_key)
@@ -484,11 +488,14 @@ class Person(models.Model):
                 for sibling in potential_siblings:
                     if sibling.id != self.id and (sibling.id, 'sibling') not in seen_pairs:
                         relationships.append({
+                            'id': None,
                             'to_person': sibling,
                             'relationship_type': 'sibling',
                             'relationship_label': 'Sibling',
                             'is_familial': True,
                             'source': None,
+                            'raw_relationship_type': 'sibling',
+                            'is_from_self': False,
                             'is_auto': True,
                             'notes': 'Automatically detected via shared parents (cached)'
                         })
@@ -503,11 +510,14 @@ class Person(models.Model):
                 for sibling in siblings:
                     if (sibling.id, 'sibling') not in seen_pairs:
                         relationships.append({
+                            'id': None,
                             'to_person': sibling,
                             'relationship_type': 'sibling',
                             'relationship_label': 'Sibling',
                             'is_familial': True,
                             'source': None,
+                            'raw_relationship_type': 'sibling',
+                            'is_from_self': False,
                             'is_auto': True,
                             'notes': 'Automatically detected via shared parents'
                         })

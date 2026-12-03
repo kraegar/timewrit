@@ -45,11 +45,31 @@ def serialize_disputed_facts(disputed_facts_manager, sources_cache=None):
         if not df.is_resolved:
             disputes[df.field_name].append({
                 'id': df.id,
+                'field_name': df.field_name,
                 'alternative_value': df.alternative_value,
+                'source_id': df.source_id,
                 'source': serialize_source(df.source, sources_cache),
-                'notes': df.notes
+                'notes': df.notes,
+                'is_resolved': False,
             })
     return dict(disputes)
+
+
+def serialize_resolved_disputed_facts(disputed_facts_manager, sources_cache=None):
+    items = []
+    for df in disputed_facts_manager.all():
+        if df.is_resolved:
+            items.append({
+                'id': df.id,
+                'field_name': df.field_name,
+                'field_label': df.get_field_name_display(),
+                'alternative_value': df.alternative_value,
+                'source_id': df.source_id,
+                'source': serialize_source(df.source, sources_cache, include_private=True),
+                'notes': df.notes,
+                'is_resolved': True,
+            })
+    return items
 
 
 def serialize_sourced_notes(notes_manager, sources_cache=None, include_private=False, request_user=None):
@@ -83,20 +103,28 @@ def serialize_public_comments(comments_manager):
         for c in comments_manager.all() if c.status == 'approved'
     ]
 
-def serialize_research_questions(questions_manager, request_user=None):
+def serialize_research_questions(questions_manager, request_user=None, include_private=False):
     if not request_user or not request_user.is_authenticated:
         return []
-    return [
+    rank = {'open': 0, 'deferred': 1, 'answered': 2}
+    items = [
         {
             'id': rq.id,
             'question': rq.question,
-            'answer': rq.answer,
+            'answer': rq.answer or '',
             'status': rq.status,
-            'created_at': rq.created_at.isoformat()
+            'status_label': rq.get_status_display(),
+            'priority': rq.priority,
+            'priority_label': rq.get_priority_display(),
+            'owner': rq.owner.username if rq.owner else None,
+            'created_at': rq.created_at.isoformat() if rq.created_at else None,
         }
-        for rq in questions_manager.all() 
-        if rq.owner == request_user and rq.status == 'open'
+        for rq in questions_manager.all()
+        if include_private or (rq.owner == request_user and rq.status == 'open')
     ]
+    if include_private:
+        items.sort(key=lambda x: rank.get(x['status'], 9))
+    return items
 
 def serialize_source(source, sources_cache=None, include_private=False, request_user=None):
     """
@@ -238,7 +266,7 @@ def serialize_location(location, sources_cache=None, event_date=None, request_us
         'disputed_facts': serialize_disputed_facts(location.disputed_facts, sources_cache),
         'sourced_notes': serialize_sourced_notes(location.sourced_notes, sources_cache, include_private=include_private, request_user=request_user),
         'public_comments': serialize_public_comments(location.public_comments),
-        'research_questions': serialize_research_questions(location.research_questions, request_user),
+        'research_questions': serialize_research_questions(location.research_questions, request_user, include_private=include_private),
         'is_private': location.is_private,
     }
 
@@ -247,6 +275,7 @@ def serialize_location(location, sources_cache=None, event_date=None, request_us
             'image_path': image_path,
             'researcher_notes': location.researcher_notes,
             'needs_research': location.needs_research,
+            'resolved_disputed_facts': serialize_resolved_disputed_facts(location.disputed_facts, sources_cache),
             'created_at': location.created_at.isoformat() if location.created_at else None,
         })
 
@@ -299,6 +328,8 @@ def serialize_person(person, sources_cache=None, include_details=True, relations
                 'end_date_granularity': r.get('end_date_granularity', 'day'),
                 'notes': r.get('notes'),
                 'source': serialize_source(rel_src, sources_cache, include_private) if rel_src else None,
+                'raw_type': r.get('raw_relationship_type'),
+                'is_from_self': r.get('is_from_self', not r.get('is_auto', False)),
                 'is_auto': r.get('is_auto', False)
             })
             
@@ -333,7 +364,7 @@ def serialize_person(person, sources_cache=None, include_details=True, relations
             'disputed_facts': serialize_disputed_facts(person.disputed_facts, sources_cache),
             'sourced_notes': serialize_sourced_notes(person.sourced_notes, sources_cache, include_private=include_private, request_user=request_user),
             'public_comments': serialize_public_comments(person.public_comments),
-            'research_questions': serialize_research_questions(person.research_questions, request_user)
+            'research_questions': serialize_research_questions(person.research_questions, request_user, include_private=include_private)
         })
 
         if include_private:
@@ -341,6 +372,7 @@ def serialize_person(person, sources_cache=None, include_details=True, relations
                 'image_path': _safe_image_url(person.image, relative=True),
                 'researcher_notes': person.researcher_notes,
                 'needs_research': person.needs_research,
+                'resolved_disputed_facts': serialize_resolved_disputed_facts(person.disputed_facts, sources_cache),
                 'owner': person.owner.username if person.owner else None,
                 'created_at': person.created_at.isoformat() if person.created_at else None,
             })
@@ -478,6 +510,7 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
         'attachments': serialize_attachments(event.attachments, include_private),
         'disputed_facts': serialize_disputed_facts(event.disputed_facts, sources_cache),
         'sourced_notes': serialize_sourced_notes(event.sourced_notes, sources_cache, include_private=include_private, request_user=request_user),
+        'research_questions': serialize_research_questions(event.research_questions, request_user, include_private=include_private),
         'images': images,
         'link': event.link,
         'wikipedia_url': event.wikipedia_url,
@@ -489,6 +522,7 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
             'image_path': main_path,
             'researcher_notes': event.researcher_notes,
             'needs_research': event.needs_research,
+            'resolved_disputed_facts': serialize_resolved_disputed_facts(event.disputed_facts, sources_cache),
             'created_at': event.created_at.isoformat() if event.created_at else None,
         })
     
