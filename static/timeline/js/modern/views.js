@@ -877,6 +877,12 @@
       if (tourIndex < tourDeck.length - 1) { tourIndex++; _renderTourStep(); }
     });
     document.getElementById('m-tour-close')?.addEventListener('click', closeStoryTour);
+    document.getElementById('m-tour-edit')?.addEventListener('click', () => {
+      if (!tourStoryId || !window.TW.storyBuilder) return;
+      window.TW.storyBuilder.openEdit(tourStoryId, {
+        onSaved: (story) => openStoryTour(story.id),
+      });
+    });
     document.getElementById('m-tour-jump')?.addEventListener('change', (e) => {
       const idx = Number(e.target.value);
       if (!Number.isNaN(idx) && idx >= 0 && idx < tourDeck.length) {
@@ -953,6 +959,8 @@
 
     document.addEventListener('keydown', (e) => {
       if (!overlay || overlay.classList.contains('hidden')) return;
+      const sbModal = document.getElementById('m-story-builder-modal');
+      if (sbModal && !sbModal.classList.contains('hidden')) return;
       const inInput = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
       if (inInput) return;
       if (e.key === 'ArrowRight' && tourIndex < tourDeck.length - 1) { tourIndex++; _renderTourStep(); }
@@ -1028,6 +1036,10 @@
     }
 
     tourIndex = 0;
+    const editTourBtn = document.getElementById('m-tour-edit');
+    if (editTourBtn) {
+      editTourBtn.classList.toggle('hidden', !(tourStoryId && tourStoryMeta && tourStoryMeta.can_edit));
+    }
     overlay.classList.remove('hidden');
     _wireTourHandlers();
     _populateTourJump();
@@ -1274,5 +1286,6 @@
     },
     openStoryTour,
     closeStoryTour,
+    getActiveTourStoryId: () => tourStoryId,
   };
 })();

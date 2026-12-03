@@ -357,12 +357,24 @@
       if (e.target.classList.contains('m-story-cb')) refresh();
     });
     document.getElementById('m-stories-list')?.addEventListener('click', (e) => {
+      const editBtn = e.target.closest('[data-edit-story]');
+      if (editBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        document.querySelectorAll('[data-dropdown-menu]').forEach(m => m.classList.add('hidden'));
+        window.TW.storyBuilder?.openEdit(Number(editBtn.dataset.editStory));
+        return;
+      }
       const tourBtn = e.target.closest('[data-tour-story]');
       if (!tourBtn) return;
       e.preventDefault();
       e.stopPropagation();
       document.querySelectorAll('[data-dropdown-menu]').forEach(m => m.classList.add('hidden'));
       window.TW.views.openStoryTour(Number(tourBtn.dataset.tourStory));
+    });
+    document.getElementById('m-story-new-btn')?.addEventListener('click', () => {
+      document.querySelectorAll('[data-dropdown-menu]').forEach(m => m.classList.add('hidden'));
+      window.TW.storyBuilder?.openCreate();
     });
     document.getElementById('m-tour-current-btn')?.addEventListener('click', () => {
       document.querySelectorAll('[data-dropdown-menu]').forEach(m => m.classList.add('hidden'));
@@ -642,6 +654,9 @@
           window.TW.editor?.closeQuickCreateModal(true);
           return;
         }
+        if (window.TW.storyBuilder?.handleEscape()) {
+          return;
+        }
         const annModal = document.getElementById('m-ann-modal');
         if (annModal && !annModal.classList.contains('hidden')) {
           window.TW.mapMarkup?.closeModal();
@@ -688,6 +703,7 @@
         else if (kind === 'bulk') window.TW.editor.openBulkEntryModal();
         else if (kind === 'person') window.TW.editor.openPersonEditor(null);
         else if (kind === 'location') window.TW.editor.openLocationEditor(null);
+        else if (kind === 'story') window.TW.storyBuilder?.openCreate();
         else if (kind === 'map_overlay') {
           switchView('map');
           window.TW.mapOverlays?.openCreateModal();

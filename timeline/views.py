@@ -4,7 +4,7 @@ import math
 import re
 from django.shortcuts import render, redirect, get_object_or_404
 from django.http import JsonResponse, HttpResponse, FileResponse
-from django.db import models
+from django.db import models, transaction
 from django.db.models import Q
 from fpdf import FPDF
 from fpdf.enums import XPos, YPos
@@ -80,6 +80,29 @@ def _apply_primary_image(obj, request, payload):
         obj.image = uploaded
     elif payload.get('clear_image'):
         obj.image = None
+
+
+def _validate_uploaded_image(uploaded, label='Image', max_mb=25):
+    """Validates uploaded image size and verifies image headers with Pillow."""
+    if not uploaded:
+        return
+    from PIL import Image
+
+    if uploaded.size > max_mb * 1024 * 1024:
+        raise ValueError(f'{label} exceeds {max_mb} MB limit.')
+    try:
+        with Image.open(uploaded) as img:
+            img.verify()
+        uploaded.seek(0)
+    except Exception:
+        raise ValueError(f'{label} is not a valid image file.')
+
+
+def _sanitize_story_color(raw_color):
+    s = str(raw_color or '').strip()
+    if re.fullmatch(r'#[0-9a-fA-F]{6}', s) or re.fullmatch(r'#[0-9a-fA-F]{3}', s):
+        return s
+    return '#8B5CF6'
 
 
 CLONE_SYNC_FIELDS = [
@@ -216,6 +239,11 @@ def editor_options_json(request):
     """Returns dropdown/multi-select options for the inline modern editor."""
     if not _can_edit_entity(request.user):
         return JsonResponse({'error': 'Staff access required'}, status=403)
+    ov_qs = MapOverlay.objects.select_related('timeline').order_by('map_date', 'title')
+    if not request.user.is_superuser:
+        ov_qs = ov_qs.filter(Q(is_private=False) | Q(owner=request.user)).filter(
+            Q(timeline__isnull=True) | Q(timeline__is_private=False) | Q(timeline__owner=request.user)
+        )
     return JsonResponse({
         'timelines': [{'id': t.id, 'name': str(t)} for t in Timeline.objects.select_related('parent').order_by('name')],
         'locations': [{'id': l.id, 'name': str(l)} for l in Location.objects.select_related('parent').order_by('name')],
@@ -226,6 +254,7 @@ def editor_options_json(request):
             {'id': e.id, 'name': f"{e.title} ({e.start_date.year})"}
             for e in TimelineEvent.objects.order_by('-start_date', 'title')
         ],
+        'map_overlays': [{'id': o.id, 'name': str(o)} for o in ov_qs],
     })
 
 
@@ -1507,6 +1536,7 @@ def story_tour_json(request, story_id):
         annotations_list = [_serialize_map_annotation(a, request.user) for a in ann_qs.order_by('created_at', 'id')]
 
     story_data = serialize_story(story, request_user=request.user, include_private=False)
+    story_data['can_edit'] = _can_edit_entity(request.user, story)
 
     return JsonResponse({
         'story': story_data,
@@ -1515,6 +1545,266 @@ def story_tour_json(request, story_id):
         'overlays': overlays_list,
         'annotations': annotations_list,
     })
+
+
+def _safe_media_url(f):
+    if not f:
+        return None
+    try:
+        return f.url
+    except Exception:
+        return None
+
+
+def _parse_optional_positive_int(val, field_label):
+    if val in (None, ''):
+        return None
+    if isinstance(val, bool):
+        raise ValueError(f'{field_label} must be an integer.')
+    try:
+        parsed = int(val)
+    except (TypeError, ValueError):
+        raise ValueError(f'{field_label} must be an integer.')
+    if parsed <= 0:
+        raise ValueError(f'{field_label} must be positive.')
+    return parsed
+
+
+def story_edit_detail_json(request, story_id):
+    """Returns full editable Story fields and ordered StoryEvent steps for staff inline editing."""
+    story = get_object_or_404(Story.objects.prefetch_related('tags'), pk=story_id)
+    if not _can_edit_entity(request.user, story):
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+
+    steps = (
+        StoryEvent.objects.filter(story=story)
+        .select_related('event', 'map_overlay')
+        .order_by('sequence', 'id')
+    )
+
+    return JsonResponse({
+        'story': {
+            'id': story.id,
+            'title': story.title,
+            'description': story.description or '',
+            'conclusion': story.conclusion or '',
+            'color': story.color or '#8B5CF6',
+            'is_private': bool(story.is_private),
+            'cover_image': _safe_media_url(story.cover_image),
+            'tag_ids': list(story.tags.values_list('id', flat=True)),
+            'can_edit': True,
+        },
+        'steps': [
+            {
+                'id': st.id,
+                'sequence': st.sequence,
+                'event_id': st.event_id,
+                'event_title': st.event.title if st.event else None,
+                'heading': st.heading or '',
+                'narrative': st.narrative or '',
+                'replace_event_description': bool(st.replace_event_description),
+                'image': _safe_media_url(st.image),
+                'image_caption': st.image_caption or '',
+                'map_overlay_id': st.map_overlay_id,
+                'map_zoom': st.map_zoom,
+            }
+            for st in steps
+        ],
+    })
+
+
+def save_story_json(request):
+    """Staff-only inline create/update endpoint for Story + ordered StoryEvent stops."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not _can_edit_entity(request.user):
+        return JsonResponse({'error': 'Staff access required'}, status=403)
+
+    try:
+        payload = _parse_save_payload(request)
+    except Exception:
+        return JsonResponse({'error': 'Invalid payload'}, status=400)
+
+    if not isinstance(payload, dict):
+        return JsonResponse({'error': 'Invalid JSON object'}, status=400)
+
+    raw_story_id = payload.get('id')
+    if raw_story_id not in (None, ''):
+        try:
+            story_id = _parse_optional_positive_int(raw_story_id, 'Story ID')
+        except ValueError as exc:
+            return JsonResponse({'error': str(exc)}, status=400)
+        story = get_object_or_404(Story, pk=story_id)
+        if not _can_edit_entity(request.user, story):
+            return JsonResponse({'error': 'Permission denied'}, status=403)
+    else:
+        story = Story(owner=request.user)
+
+    title = (payload.get('title') or '').strip()
+    if not title:
+        return JsonResponse({'error': 'Story title is required.'}, status=400)
+
+    cover_file = request.FILES.get('cover_image')
+    try:
+        _validate_uploaded_image(cover_file, 'Cover image')
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=400)
+
+    has_steps = 'steps' in payload
+    cleaned_steps = []
+    if has_steps:
+        raw_steps = payload.get('steps')
+        if not isinstance(raw_steps, list):
+            return JsonResponse({'error': 'Steps must be a list.'}, status=400)
+
+        seen_event_ids = set()
+        for idx, raw in enumerate(raw_steps):
+            if not isinstance(raw, dict):
+                return JsonResponse({'error': f'Stop #{idx + 1} must be an object.'}, status=400)
+
+            try:
+                step_id = _parse_optional_positive_int(raw.get('id'), f'Stop #{idx + 1} ID')
+                event_id = _parse_optional_positive_int(raw.get('event_id'), f'Stop #{idx + 1} event')
+                map_overlay_id = _parse_optional_positive_int(raw.get('map_overlay_id'), f'Stop #{idx + 1} map overlay')
+            except ValueError as exc:
+                return JsonResponse({'error': str(exc)}, status=400)
+
+            raw_zoom = raw.get('map_zoom')
+            if raw_zoom in (None, ''):
+                map_zoom = None
+            elif isinstance(raw_zoom, bool):
+                return JsonResponse({'error': f'Stop #{idx + 1} map zoom must be between 1 and 21.'}, status=400)
+            else:
+                try:
+                    map_zoom = int(raw_zoom)
+                except (TypeError, ValueError):
+                    return JsonResponse({'error': f'Stop #{idx + 1} map zoom must be an integer.'}, status=400)
+                if not (1 <= map_zoom <= 21):
+                    return JsonResponse({'error': f'Stop #{idx + 1} map zoom must be between 1 and 21.'}, status=400)
+
+            heading = (raw.get('heading') or '').strip()
+            narrative = (raw.get('narrative') or '').strip()
+            if not event_id and not heading and not narrative:
+                return JsonResponse(
+                    {'error': f'Stop #{idx + 1} must either link to an event or include a heading or narrative.'},
+                    status=400,
+                )
+
+            if event_id:
+                if event_id in seen_event_ids:
+                    return JsonResponse({'error': 'Each event can only appear once in a story.'}, status=400)
+                seen_event_ids.add(event_id)
+
+            step_file = request.FILES.get(f'step_image_{idx}')
+            try:
+                _validate_uploaded_image(step_file, f'Stop #{idx + 1} image')
+            except ValueError as exc:
+                return JsonResponse({'error': str(exc)}, status=400)
+
+            cleaned_steps.append({
+                'id': step_id,
+                'event_id': event_id,
+                'heading': heading,
+                'narrative': narrative,
+                'replace_event_description': bool(raw.get('replace_event_description')) and bool(event_id),
+                'image_caption': (raw.get('image_caption') or '').strip(),
+                'map_overlay_id': map_overlay_id,
+                'map_zoom': map_zoom,
+                'clear_image': bool(raw.get('clear_image')),
+                'step_file': step_file,
+            })
+
+        ev_ids = {item['event_id'] for item in cleaned_steps if item['event_id']}
+        if ev_ids:
+            found_ev_ids = set(TimelineEvent.objects.filter(pk__in=ev_ids).values_list('id', flat=True))
+            if found_ev_ids != ev_ids:
+                return JsonResponse({'error': 'One or more selected events no longer exist.'}, status=400)
+
+        ov_ids = {item['map_overlay_id'] for item in cleaned_steps if item['map_overlay_id']}
+        if ov_ids:
+            ovs = {o.id: o for o in MapOverlay.objects.select_related('timeline').filter(pk__in=ov_ids)}
+            for oid in ov_ids:
+                ov = ovs.get(oid)
+                if not ov or not _can_view_private_record(ov, request.user) or (
+                    ov.timeline_id and not _can_view_private_record(ov.timeline, request.user)
+                ):
+                    return JsonResponse({'error': 'Selected historical map overlay is unavailable.'}, status=400)
+
+    with transaction.atomic():
+        story.title = title
+        story.description = (payload.get('description') or '').strip() or None
+        story.conclusion = (payload.get('conclusion') or '').strip() or None
+        story.color = _sanitize_story_color(payload.get('color'))
+        story.is_private = bool(payload.get('is_private', story.is_private if story.pk else False))
+        if cover_file:
+            story.cover_image = cover_file
+        elif payload.get('clear_cover_image'):
+            story.cover_image = None
+        story.save()
+
+        if 'tag_ids' in payload:
+            raw_tag_ids = [int(x) for x in (payload.get('tag_ids') or []) if str(x).isdigit()]
+            story.tags.set(Tag.objects.filter(pk__in=raw_tag_ids))
+
+        if has_steps:
+            existing_map = {se.id: se for se in StoryEvent.objects.filter(story=story)}
+            keep_ids = {item['id'] for item in cleaned_steps if item['id'] in existing_map}
+
+            # Delete removed steps first so re-using a previously linked event never trips unique_story_event_when_linked
+            StoryEvent.objects.filter(story=story).exclude(id__in=keep_ids).delete()
+
+            # Clear event FK on kept stops whose linked event changed so swapped events do not collide mid-loop
+            changing_ids = [
+                item['id']
+                for item in cleaned_steps
+                if item['id'] in existing_map and existing_map[item['id']].event_id != item['event_id']
+            ]
+            if changing_ids:
+                StoryEvent.objects.filter(id__in=changing_ids).update(event=None)
+                for sid in changing_ids:
+                    existing_map[sid].event_id = None
+
+            for seq, item in enumerate(cleaned_steps, start=1):
+                se = existing_map[item['id']] if item['id'] in existing_map else StoryEvent(story=story)
+                se.sequence = seq
+                se.event_id = item['event_id']
+                se.heading = item['heading'] or None
+                se.narrative = item['narrative'] or None
+                se.replace_event_description = item['replace_event_description']
+                se.image_caption = item['image_caption'] or None
+                se.map_overlay_id = item['map_overlay_id']
+                se.map_zoom = item['map_zoom']
+                if item['step_file']:
+                    se.image = item['step_file']
+                elif item['clear_image']:
+                    se.image = None
+                se.save()
+
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({
+        'status': 'ok',
+        'story': {
+            'id': story.id,
+            'title': story.title,
+            'color': story.color,
+            'is_private': bool(story.is_private),
+            'can_edit': True,
+        },
+    })
+
+
+def delete_story_json(request, story_id):
+    """Staff-only inline delete endpoint for Story records."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    story = get_object_or_404(Story, pk=story_id)
+    if not _can_edit_entity(request.user, story):
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+    story.delete()
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({'status': 'ok'})
 
 
 def index(request):
@@ -1532,6 +1822,10 @@ def index(request):
         people = people.exclude(is_private=True)
         timelines = timelines.exclude(is_private=True)
         stories = stories.exclude(is_private=True)
+
+    stories = list(stories)
+    for s in stories:
+        s.can_edit = _can_edit_entity(request.user, s)
 
     user_default_timeline_ids = []
     if request.user.is_authenticated:
