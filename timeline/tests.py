@@ -4046,5 +4046,127 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         self.assertEqual(rel_obj.end_date.isoformat(), '1905-10-19')
         self.assertEqual(rel_obj.notes, 'Married until Virgil died')
 
+    def test_tier3_inline_entity_deletes_quick_create_event_and_story_parity(self):
+        import json
+        from django.contrib.auth import get_user_model
+        from .models import Source, Story, Tag, TimelineCollaborator
+
+        User = get_user_model()
+        tl_owned = Timeline.objects.create(name='Tier 3 Owned TL', owner=self.staff_user)
+        tl_del = Timeline.objects.create(name='Tier 3 Disposable TL', owner=self.staff_user)
+        editor_user = User.objects.create_user(username='t3_editor', password='pw', is_staff=False)
+        viewer_user = User.objects.create_user(username='t3_viewer', password='pw', is_staff=False)
+        TimelineCollaborator.objects.create(timeline=tl_owned, user=editor_user, role='editor', added_by=self.staff_user)
+        TimelineCollaborator.objects.create(timeline=tl_owned, user=viewer_user, role='viewer', added_by=self.staff_user)
+
+        person = Person.objects.create(name='Frank McLaury', owner=self.staff_user)
+        loc = Location.objects.create(name='Fly Photo Studio', owner=self.staff_user)
+        src = Source.objects.create(title='Nugget Clipping', owner=self.staff_user)
+        tag = Tag.objects.create(name='Stagecoach', color='#10B981')
+
+        # 1. Quick-create event returns display name "Title (Year)"
+        self.client.force_login(editor_user)
+        qc_ev_resp = self.client.post(
+            reverse('save_event_json'),
+            data=json.dumps({
+                'title': 'Stagecoach Ambush',
+                'start_date': '1881-03-15',
+                'timeline_ids': [tl_owned.id],
+                'location_id': loc.id,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(qc_ev_resp.status_code, 200)
+        qc_ev_data = qc_ev_resp.json()
+        self.assertEqual(qc_ev_data['name'], 'Stagecoach Ambush (1881)')
+        ev_id = qc_ev_data['id']
+
+        # 2. Story Builder parity: needs_research + researcher_notes + tag + timeline
+        story_resp = self.client.post(
+            reverse('save_story_json'),
+            data=json.dumps({
+                'title': 'Fremont Street Leadup',
+                'timeline_id': tl_owned.id,
+                'needs_research': True,
+                'researcher_notes': 'Confirm telegraph dispatch time.',
+                'tag_ids': [tag.id],
+                'steps': [{'event_id': ev_id, 'heading': 'Opening', 'narrative': 'First stop.'}],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(story_resp.status_code, 200)
+        story_json = story_resp.json()['story']
+        self.assertTrue(story_json['needs_research'])
+        self.assertEqual(story_json['researcher_notes'], 'Confirm telegraph dispatch time.')
+        story_id = story_json['id']
+
+        story_det = self.client.get(reverse('story_edit_detail_json', args=[story_id])).json()['story']
+        self.assertTrue(story_det['needs_research'])
+        self.assertEqual(story_det['researcher_notes'], 'Confirm telegraph dispatch time.')
+        self.assertEqual(story_det['tag_ids'], [tag.id])
+
+        upd_story = self.client.post(
+            reverse('save_story_json'),
+            data=json.dumps({
+                'id': story_id,
+                'title': 'Fremont Street Leadup',
+                'timeline_id': tl_owned.id,
+                'needs_research': False,
+                'researcher_notes': 'Dispatch verified.',
+                'tag_ids': [tag.id],
+                'steps': [{'event_id': ev_id, 'heading': 'Opening', 'narrative': 'Verified stop.'}],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(upd_story.status_code, 200)
+        self.assertFalse(upd_story.json()['story']['needs_research'])
+        self.assertEqual(upd_story.json()['story']['researcher_notes'], 'Dispatch verified.')
+        Story.objects.get(pk=story_id).delete()
+
+        # 3. Detail JSON exposes can_delete accurately & delete endpoints enforce can_delete_entity
+        self.assertTrue(self.client.get(reverse('event_detail_json', args=[ev_id])).json()['event']['can_delete'])
+        self.assertFalse(self.client.get(reverse('person_detail_json', args=[person.id])).json()['person']['can_delete'])
+        self.assertFalse(self.client.get(reverse('location_detail_json', args=[loc.id])).json()['location']['can_delete'])
+        self.assertFalse(self.client.get(reverse('source_detail_json', args=[src.id])).json()['source']['can_delete'])
+
+        # Editor collaborator cannot delete someone else's Person/Location/Source/Timeline
+        self.assertEqual(self.client.post(reverse('delete_person_json', args=[person.id])).status_code, 403)
+        self.assertEqual(self.client.post(reverse('delete_location_json', args=[loc.id])).status_code, 403)
+        self.assertEqual(self.client.post(reverse('delete_source_json', args=[src.id])).status_code, 403)
+        self.assertEqual(self.client.post(reverse('delete_timeline_json', args=[tl_owned.id])).status_code, 403)
+
+        # GET rejected with 405
+        self.assertEqual(self.client.get(reverse('delete_event_json', args=[ev_id])).status_code, 405)
+
+        # Collaborator editor CAN delete event on their shared timeline
+        self.assertEqual(self.client.post(reverse('delete_event_json', args=[ev_id])).status_code, 200)
+        self.assertFalse(TimelineEvent.objects.filter(pk=ev_id).exists())
+
+        # Viewer cannot delete
+        ev_staff = TimelineEvent.objects.create(title='Staff Protected', start_date=date(1881, 10, 26), owner=self.staff_user)
+        ev_staff.timelines.add(tl_owned)
+        self.client.force_login(viewer_user)
+        self.assertFalse(self.client.get(reverse('event_detail_json', args=[ev_staff.id])).json()['event']['can_delete'])
+        self.assertEqual(self.client.post(reverse('delete_event_json', args=[ev_staff.id])).status_code, 403)
+
+        # Owner / global researcher sees can_delete=True and can delete Person/Location/Source/Timeline/Event
+        self.client.force_login(self.staff_user)
+        self.assertTrue(self.client.get(reverse('person_detail_json', args=[person.id])).json()['person']['can_delete'])
+        self.assertTrue(self.client.get(reverse('location_detail_json', args=[loc.id])).json()['location']['can_delete'])
+        self.assertTrue(self.client.get(reverse('source_detail_json', args=[src.id])).json()['source']['can_delete'])
+
+        self.assertEqual(self.client.post(reverse('delete_person_json', args=[person.id])).status_code, 200)
+        self.assertEqual(self.client.post(reverse('delete_location_json', args=[loc.id])).status_code, 200)
+        self.assertEqual(self.client.post(reverse('delete_source_json', args=[src.id])).status_code, 200)
+        self.assertEqual(self.client.post(reverse('delete_timeline_json', args=[tl_del.id])).status_code, 200)
+        self.assertEqual(self.client.post(reverse('delete_event_json', args=[ev_staff.id])).status_code, 200)
+
+        self.assertFalse(Person.objects.filter(pk=person.id).exists())
+        self.assertFalse(Location.objects.filter(pk=loc.id).exists())
+        self.assertFalse(Source.objects.filter(pk=src.id).exists())
+        self.assertFalse(Timeline.objects.filter(pk=tl_del.id).exists())
+        self.assertFalse(TimelineEvent.objects.filter(pk=ev_staff.id).exists())
+
+
 
 

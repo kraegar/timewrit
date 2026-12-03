@@ -265,6 +265,7 @@ def event_detail_json(request, event_id):
     include_priv = _can_edit_entity(request.user, event)
     data = serialize_event(event, sources_cache=sources_cache, request_user=request.user, include_private=include_priv)
     data['can_edit'] = include_priv
+    data['can_delete'] = can_delete_entity(request.user, event)
     data['timeline_ids'] = list(event.timelines.values_list('id', flat=True))
     data['person_ids'] = list(event.people.values_list('id', flat=True))
     data['tag_ids'] = list(event.tags.values_list('id', flat=True))
@@ -408,7 +409,8 @@ def save_event_json(request):
 
     from django.core.cache import cache
     cache.clear()
-    return JsonResponse({'status': 'ok', 'id': event.id})
+    year_suffix = f" ({event.start_date.year})" if event.start_date else ""
+    return JsonResponse({'status': 'ok', 'id': event.id, 'name': f"{event.title}{year_suffix}"})
 
 
 def save_person_json(request):
@@ -574,6 +576,7 @@ def source_detail_json(request, source_id):
         'tag_ids': list(src.tags.values_list('id', flat=True)),
         'attachments': serialize_attachments(src.attachments, include_private=can_edit),
         'can_edit': can_edit,
+        'can_delete': can_delete_entity(request.user, src),
     }
     if can_edit:
         data['needs_research'] = bool(src.needs_research)
@@ -2221,6 +2224,7 @@ def person_detail_json(request, person_id):
         include_family_tree=True,
     )
     data['can_edit'] = include_priv
+    data['can_delete'] = can_delete_entity(request.user, person)
     data['birth_location_id'] = person.birth_location_id
     data['death_location_id'] = person.death_location_id
     data['birth_date_source_id'] = person.birth_date_source_id
@@ -2249,6 +2253,7 @@ def location_detail_json(request, location_id):
         include_private=include_priv,
     )
     data['can_edit'] = include_priv
+    data['can_delete'] = can_delete_entity(request.user, location)
     data['parent_id'] = location.parent_id
     data['coordinates_source_id'] = location.coordinates_source_id
     data['established_date_source_id'] = location.established_date_source_id
@@ -2496,6 +2501,8 @@ def story_edit_detail_json(request, story_id):
             'conclusion': story.conclusion or '',
             'color': story.color or '#8B5CF6',
             'is_private': bool(story.is_private),
+            'needs_research': bool(story.needs_research),
+            'researcher_notes': story.researcher_notes or '',
             'cover_image': _safe_media_url(story.cover_image),
             'tag_ids': list(story.tags.values_list('id', flat=True)),
             'can_edit': True,
@@ -2670,6 +2677,10 @@ def save_story_json(request):
         story.conclusion = (payload.get('conclusion') or '').strip() or None
         story.color = _sanitize_story_color(payload.get('color'))
         story.is_private = bool(payload.get('is_private', story.is_private if story.pk else False))
+        if 'needs_research' in payload:
+            story.needs_research = bool(payload.get('needs_research'))
+        if 'researcher_notes' in payload:
+            story.researcher_notes = payload.get('researcher_notes') or ''
         if cover_file:
             story.cover_image = cover_file
         elif payload.get('clear_cover_image'):
@@ -2724,22 +2735,54 @@ def save_story_json(request):
             'timeline_id': story.timeline_id,
             'color': story.color,
             'is_private': bool(story.is_private),
+            'needs_research': bool(story.needs_research),
+            'researcher_notes': story.researcher_notes or '',
             'can_edit': True,
         },
     })
 
 
-def delete_story_json(request, story_id):
-    """Inline delete endpoint for Story records."""
+def _delete_entity_json(request, model_cls, obj_id):
+    """Shared permission-gated POST-only inline delete helper for core entities."""
     if request.method != 'POST':
         return JsonResponse({'error': 'POST required'}, status=405)
-    story = get_object_or_404(Story, pk=story_id)
-    if not can_delete_entity(request.user, story):
+    obj = get_object_or_404(model_cls, pk=obj_id)
+    if not can_delete_entity(request.user, obj):
         return JsonResponse({'error': 'Permission denied'}, status=403)
-    story.delete()
+    obj.delete()
     from django.core.cache import cache
     cache.clear()
     return JsonResponse({'status': 'ok'})
+
+
+def delete_event_json(request, event_id):
+    """Inline delete endpoint for TimelineEvent records."""
+    return _delete_entity_json(request, TimelineEvent, event_id)
+
+
+def delete_person_json(request, person_id):
+    """Inline delete endpoint for Person records."""
+    return _delete_entity_json(request, Person, person_id)
+
+
+def delete_location_json(request, location_id):
+    """Inline delete endpoint for Location records."""
+    return _delete_entity_json(request, Location, location_id)
+
+
+def delete_timeline_json(request, timeline_id):
+    """Inline delete endpoint for Timeline records."""
+    return _delete_entity_json(request, Timeline, timeline_id)
+
+
+def delete_source_json(request, source_id):
+    """Inline delete endpoint for Source records."""
+    return _delete_entity_json(request, Source, source_id)
+
+
+def delete_story_json(request, story_id):
+    """Inline delete endpoint for Story records."""
+    return _delete_entity_json(request, Story, story_id)
 
 
 def index(request):

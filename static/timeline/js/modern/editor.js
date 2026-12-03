@@ -663,6 +663,30 @@
     return body;
   }
 
+  function _wireDeleteEntity(body, apiSegment, label) {
+    const delBtn = body.querySelector('#m-edit-delete');
+    if (!delBtn) return;
+    delBtn.onclick = async () => {
+      if (!window.confirm(`Delete this ${label}? This action cannot be undone.`)) return;
+      delBtn.disabled = true;
+      try {
+        const resp = await fetch(`/api/${apiSegment}/delete/`, {
+          method: 'POST',
+          headers: { 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+        });
+        const res = await resp.json();
+        if (!resp.ok) throw new Error(res.error || `Could not delete ${label.toLowerCase()}`);
+        optionsCache = null;
+        showToast(`${label} deleted.`);
+        window.TW.inspector.closeDrawer();
+        await window.TW.app.refresh({ preserveWindow: true });
+      } catch (err) {
+        showToast(err.message, true);
+        delBtn.disabled = false;
+      }
+    };
+  }
+
   // -------------------------------------------------------------------------
   // 1. Inline Event Editor (Create / Edit)
   // -------------------------------------------------------------------------
@@ -712,7 +736,7 @@
 
           <div class="tw-form-field">
             <label>Parent Event (Optional — Nest Under)</label>
-            <select name="parent_id" class="tw-select" style="width:100%;">${_entitySelect(parentEventChoices, ev.parent_id, '— Top-Level Event —')}</select>
+            <select name="parent_id" data-qc-kind="event" class="tw-select" style="width:100%;">${_entitySelect(parentEventChoices, ev.parent_id, '— Top-Level Event —', '+ Add New Event…')}</select>
           </div>
 
           <div class="tw-form-row">
@@ -843,9 +867,12 @@
           <div id="m-edit-error" style="color:var(--rose);font-size:12px;display:none;"></div>
 
           <div class="tw-edit-footer">
-            <a href="${adminUrl}" target="_blank" class="tw-btn tw-btn-ghost" style="font-size:11.5px;">
-              <i class="fa-solid fa-arrow-up-right-from-square"></i> Full Admin
-            </a>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <a href="${adminUrl}" target="_blank" class="tw-btn tw-btn-ghost" style="font-size:11.5px;">
+                <i class="fa-solid fa-arrow-up-right-from-square"></i> Full Admin
+              </a>
+              ${!isNew && ev.can_delete ? `<button type="button" id="m-edit-delete" class="tw-btn tw-btn-danger" style="font-size:11.5px;"><i class="fa-solid fa-trash"></i> Delete</button>` : ''}
+            </div>
             <div style="display:flex;gap:8px;">
               <button type="button" id="m-edit-cancel" class="tw-btn">Cancel</button>
               <button type="submit" id="m-edit-save" class="tw-btn tw-btn-primary"><i class="fa-solid fa-check"></i> Save Event</button>
@@ -857,6 +884,7 @@
       _wireSourcedNotesEditor(body, opts.sources, 'event');
       if (!isNew) _wireAttachmentsEditor(body, 'timelineevent', eventId);
       body.querySelector('#m-edit-cancel').onclick = () => isNew ? window.TW.inspector.closeDrawer() : window.TW.inspector.openEvent(eventId);
+      if (!isNew && ev.can_delete) _wireDeleteEntity(body, `events/${eventId}`, 'Event');
 
       // Wire Inline Event Gallery upload / delete
       if (!isNew) {
@@ -1122,9 +1150,12 @@
           <div id="m-edit-error" style="color:var(--rose);font-size:12px;display:none;"></div>
 
           <div class="tw-edit-footer">
-            <a href="${adminUrl}" target="_blank" class="tw-btn tw-btn-ghost" style="font-size:11.5px;">
-              <i class="fa-solid fa-arrow-up-right-from-square"></i> Full Admin
-            </a>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <a href="${adminUrl}" target="_blank" class="tw-btn tw-btn-ghost" style="font-size:11.5px;">
+                <i class="fa-solid fa-arrow-up-right-from-square"></i> Full Admin
+              </a>
+              ${!isNew && p.can_delete ? `<button type="button" id="m-edit-delete" class="tw-btn tw-btn-danger" style="font-size:11.5px;"><i class="fa-solid fa-trash"></i> Delete</button>` : ''}
+            </div>
             <div style="display:flex;gap:8px;">
               <button type="button" id="m-edit-cancel" class="tw-btn">Cancel</button>
               <button type="submit" id="m-edit-save" class="tw-btn tw-btn-primary"><i class="fa-solid fa-check"></i> Save Person</button>
@@ -1135,6 +1166,7 @@
       const body = _openEditorShell(isNew ? 'Create Person' : 'Editing Person', isNew ? 'New Historical Person' : p.name, adminUrl, html);
       _wireSourcedNotesEditor(body, opts.sources, 'person');
       if (!isNew) _wireAttachmentsEditor(body, 'person', personId);
+      if (!isNew && p.can_delete) _wireDeleteEntity(body, `people/${personId}`, 'Person');
       const genderSel = body.querySelector('select[name="gender"]');
       const genderCustomWrap = body.querySelector('#m-person-gender-custom-wrap');
       if (genderSel && genderCustomWrap) {
@@ -1328,9 +1360,12 @@
           <div id="m-edit-error" style="color:var(--rose);font-size:12px;display:none;"></div>
 
           <div class="tw-edit-footer">
-            <a href="${adminUrl}" target="_blank" class="tw-btn tw-btn-ghost" style="font-size:11.5px;">
-              <i class="fa-solid fa-arrow-up-right-from-square"></i> Full Admin
-            </a>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <a href="${adminUrl}" target="_blank" class="tw-btn tw-btn-ghost" style="font-size:11.5px;">
+                <i class="fa-solid fa-arrow-up-right-from-square"></i> Full Admin
+              </a>
+              ${!isNew && loc.can_delete ? `<button type="button" id="m-edit-delete" class="tw-btn tw-btn-danger" style="font-size:11.5px;"><i class="fa-solid fa-trash"></i> Delete</button>` : ''}
+            </div>
             <div style="display:flex;gap:8px;">
               <button type="button" id="m-edit-cancel" class="tw-btn">Cancel</button>
               <button type="submit" id="m-edit-save" class="tw-btn tw-btn-primary"><i class="fa-solid fa-check"></i> Save Location</button>
@@ -1342,6 +1377,7 @@
       _wireSourcedNotesEditor(body, opts.sources, 'location');
       _wireLocationAliasesEditor(body);
       if (!isNew) _wireAttachmentsEditor(body, 'location', locationId);
+      if (!isNew && loc.can_delete) _wireDeleteEntity(body, `locations/${locationId}`, 'Location');
       body.querySelector('#m-loc-pick-map-btn')?.addEventListener('click', () => {
         const coordInp = body.querySelector('input[name="coordinates"]');
         window.TW.mapOverlays?.startCoordPicker({
@@ -1418,11 +1454,12 @@
   let qcActiveKind = null;
 
   const QC_META = {
-    source:   { label: 'Source',   cacheKey: 'sources',   icon: 'fa-book-medical', color: 'var(--purple)' },
-    location: { label: 'Location', cacheKey: 'locations', icon: 'fa-location-dot', color: 'var(--amber)' },
-    person:   { label: 'Person',   cacheKey: 'people',    icon: 'fa-user-plus',    color: 'var(--emerald)' },
-    timeline: { label: 'Timeline', cacheKey: 'timelines', icon: 'fa-layer-group',  color: 'var(--accent)' },
-    tag:      { label: 'Tag',      cacheKey: 'tags',      icon: 'fa-tag',          color: 'var(--accent)' },
+    event:    { label: 'Event',    cacheKey: 'events',    icon: 'fa-calendar-plus', color: 'var(--accent)' },
+    source:   { label: 'Source',   cacheKey: 'sources',   icon: 'fa-book-medical',  color: 'var(--purple)' },
+    location: { label: 'Location', cacheKey: 'locations', icon: 'fa-location-dot',  color: 'var(--amber)' },
+    person:   { label: 'Person',   cacheKey: 'people',    icon: 'fa-user-plus',     color: 'var(--emerald)' },
+    timeline: { label: 'Timeline', cacheKey: 'timelines', icon: 'fa-layer-group',   color: 'var(--accent)' },
+    tag:      { label: 'Tag',      cacheKey: 'tags',      icon: 'fa-tag',           color: 'var(--accent)' },
   };
 
   function closeQuickCreateModal(triggerCancel = true) {
@@ -1674,6 +1711,33 @@
             <input type="color" name="color" value="#3B82F6" style="width:100%;height:36px;padding:3px;border-radius:var(--radius-sm);border:1px solid var(--border-strong);background:var(--bg-surface);cursor:pointer;">
           </div>
         </div>`;
+    } else if (kind === 'event') {
+      const tls = (optionsCache && optionsCache.timelines)
+        || (bulkOptions && bulkOptions.timelines)
+        || ((window.TIMEWRIT_CONFIG && window.TIMEWRIT_CONFIG.timelinesMeta) || []).filter(t => t.can_edit !== false);
+      const locs = (optionsCache && optionsCache.locations) || (bulkOptions && bulkOptions.locations) || [];
+      const activeTls = (window.TW.api?.getSelectedTimelines?.() || []).map(Number);
+      const editableSet = new Set(tls.map(t => Number(t.id)));
+      const defaultTlId = activeTls.find(id => editableSet.has(id)) || (tls[0] ? tls[0].id : null);
+      fieldsEl.innerHTML = `
+        <div class="tw-form-field">
+          <label>Event Title *</label>
+          <input type="text" name="title" class="tw-input" value="${escapeHtml(initialName)}" placeholder="e.g. Gunfight at the O.K. Corral" required>
+        </div>
+        <div class="tw-form-row">
+          <div class="tw-form-field">
+            <label>Start Date *</label>
+            <input type="date" name="start_date" class="tw-input" required>
+          </div>
+          <div class="tw-form-field">
+            <label>Location</label>
+            <select name="location_id" class="tw-select" style="width:100%;">${_entitySelect(locs, null, '— None —', null)}</select>
+          </div>
+        </div>
+        <div class="tw-form-field">
+          <label>Primary Timeline *</label>
+          <select name="timeline_id" class="tw-select" style="width:100%;" required>${_entitySelect(tls, defaultTlId, '— Select Timeline * —', null)}</select>
+        </div>`;
     }
 
     if (!qcWired) {
@@ -1735,6 +1799,15 @@
               name: form.name.value.trim(),
               color: form.color ? form.color.value : '#3B82F6',
             };
+          } else if (k === 'event') {
+            url = window.TIMEWRIT_CONFIG.urls.saveEvent;
+            const tlVal = form.timeline_id && form.timeline_id.value ? Number(form.timeline_id.value) : null;
+            bodyPayload = {
+              title: form.title.value.trim(),
+              start_date: form.start_date.value,
+              timeline_ids: tlVal ? [tlVal] : [],
+              location_id: form.location_id && form.location_id.value ? Number(form.location_id.value) : null,
+            };
           }
 
           const resp = await fetch(url, {
@@ -1760,6 +1833,7 @@
           _syncCreatedEntityAcrossUI(k, createdItem);
           closeQuickCreateModal(false);
           if (cb) cb(createdItem);
+          if (k === 'event') window.TW.app?.refresh?.({ preserveWindow: true });
           showToast(`Created ${m.label}: ${createdItem.name}`);
         } catch (err) {
           if (errEl) {
@@ -2034,6 +2108,7 @@
     closeQuickCreateModal,
     wireQuickCreateSelect,
     buildEntityOptionsHtml: _entitySelect,
+    getCachedOptions: () => optionsCache,
     loadEditorOptions,
     showToast,
   };

@@ -64,7 +64,7 @@
     const box = document.getElementById('m-sb-tags');
     if (!box) return;
     const { escapeHtml } = window.TW.utils;
-    const tags = (optsCache && optsCache.tags) || [];
+    const tags = (window.TW.editor?.getCachedOptions?.()?.tags) || (optsCache && optsCache.tags) || [];
     const selSet = new Set((selectedIds || []).map(Number));
     if (!tags.length) {
       box.innerHTML = '<span style="font-size:11.5px;color:var(--text-muted);">No tags created yet.</span>';
@@ -85,7 +85,7 @@
       const st = steps[idx];
       if (!st) return;
       const evSel = card.querySelector('.tw-sb-event');
-      if (evSel) st.event_id = evSel.value || '';
+      if (evSel) st.event_id = (evSel.value && evSel.value !== '__new__') ? evSel.value : '';
       const filterInp = card.querySelector('.tw-sb-ev-filter');
       if (filterInp) st.event_filter = filterInp.value || '';
       const headInp = card.querySelector('.tw-sb-heading');
@@ -109,7 +109,7 @@
     const q = String(query || '').trim().toLowerCase();
     const curVal = selectEl.value;
     Array.from(selectEl.options).forEach(opt => {
-      if (!opt.value || opt.value === curVal) {
+      if (!opt.value || opt.value === '__new__' || opt.disabled || opt.value === curVal) {
         opt.hidden = false;
         return;
       }
@@ -136,17 +136,19 @@
     }
 
     const { escapeHtml } = window.TW.utils;
-    const events = (optsCache && optsCache.events) || [];
+    const events = (window.TW.editor?.getCachedOptions?.()?.events) || (optsCache && optsCache.events) || [];
     const overlays = (optsCache && optsCache.map_overlays) || [];
 
     listEl.innerHTML = steps.map((st, idx) => {
       const isEvent = st.kind === 'event';
       const hasMedia = Boolean(st.map_overlay_id || st.map_zoom || st.image_url || st.image_file || st.image_caption);
 
-      const evOpts = ['<option value="">— Select Event * —</option>']
-        .concat(events.map(ev =>
-          `<option value="${ev.id}" ${String(ev.id) === String(st.event_id) ? 'selected' : ''}>${escapeHtml(ev.name)}</option>`
-        )).join('');
+      const evOpts = window.TW.editor?.buildEntityOptionsHtml
+        ? window.TW.editor.buildEntityOptionsHtml(events, st.event_id, '— Select Event * —', '+ Add New Event…')
+        : ['<option value="">— Select Event * —</option>']
+            .concat(events.map(ev =>
+              `<option value="${ev.id}" ${String(ev.id) === String(st.event_id) ? 'selected' : ''}>${escapeHtml(ev.name)}</option>`
+            )).join('');
 
       const ovOpts = ['<option value="">— Auto / None —</option>']
         .concat(overlays.map(ov =>
@@ -250,10 +252,17 @@
         </div>`;
     }).join('');
 
-    // Re-apply active event filter queries after render
-    listEl.querySelectorAll('.tw-sb-stop').forEach((card) => {
+    // Wire quick-create & re-apply active event filter queries after render
+    listEl.querySelectorAll('.tw-sb-stop').forEach((card, idx) => {
       const filterInp = card.querySelector('.tw-sb-ev-filter');
       const evSel = card.querySelector('.tw-sb-event');
+      if (evSel && window.TW.editor?.wireQuickCreateSelect) {
+        window.TW.editor.wireQuickCreateSelect(evSel, 'event');
+        evSel.addEventListener('change', () => {
+          if (evSel.value === '__new__') return;
+          if (steps[idx]) steps[idx].event_id = evSel.value || '';
+        });
+      }
       if (filterInp && evSel && filterInp.value.trim()) {
         _applyEventFilter(evSel, filterInp.value);
       }
@@ -392,11 +401,13 @@
     const payload = {
       id: editingId,
       title,
-      timeline_id: tlVal ? Number(tlVal) : null,
+      timeline_id: (tlVal && tlVal !== '__new__') ? Number(tlVal) : null,
       description: document.getElementById('m-sb-description')?.value || '',
       conclusion: document.getElementById('m-sb-conclusion')?.value || '',
       color: document.getElementById('m-sb-color')?.value || '#8B5CF6',
       is_private: Boolean(document.getElementById('m-sb-private')?.checked),
+      needs_research: Boolean(document.getElementById('m-sb-research')?.checked),
+      researcher_notes: document.getElementById('m-sb-notes')?.value || '',
       clear_cover_image: clearCover,
       tag_ids: tagIds,
       steps: steps.map(st => ({
@@ -513,6 +524,19 @@
     document.getElementById('m-sb-add-interlude')?.addEventListener('click', () => _addStop('interlude'));
     document.getElementById('m-sb-delete')?.addEventListener('click', _deleteStory);
     document.getElementById('m-sb-save-preview')?.addEventListener('click', () => _saveStory(true));
+    document.getElementById('m-sb-add-tag')?.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const det = e.currentTarget.closest('details');
+      if (det) det.open = true;
+      window.TW.editor?.openQuickCreateModal?.('tag', {
+        onCreated: (item) => {
+          const selectedIds = Array.from(document.querySelectorAll('#m-sb-tags input[name="sb-tag"]:checked')).map(c => Number(c.value));
+          selectedIds.push(Number(item.id));
+          _renderTags(selectedIds);
+        },
+      });
+    });
 
     document.getElementById('m-sb-form')?.addEventListener('submit', (e) => {
       e.preventDefault();
@@ -619,6 +643,10 @@
     document.getElementById('m-sb-title').value = '';
     document.getElementById('m-sb-color').value = '#8B5CF6';
     document.getElementById('m-sb-private').checked = false;
+    const researchEl = document.getElementById('m-sb-research');
+    if (researchEl) researchEl.checked = false;
+    const notesEl = document.getElementById('m-sb-notes');
+    if (notesEl) notesEl.value = '';
     document.getElementById('m-sb-cover-file').value = '';
     document.getElementById('m-sb-description').value = '';
     document.getElementById('m-sb-conclusion').value = '';
@@ -637,7 +665,9 @@
       const selectedTls = window.TW.api?.getSelectedTimelines?.() || [];
       const editableIds = new Set((optsCache.timelines || []).map(t => Number(t.id)));
       const defaultTl = selectedTls.map(Number).find(id => editableIds.has(id)) || '';
-      tlSel.innerHTML = window.TW.editor.buildEntityOptionsHtml(optsCache.timelines || [], defaultTl, '— No Primary Timeline —', null);
+      tlSel.innerHTML = window.TW.editor.buildEntityOptionsHtml(optsCache.timelines || [], defaultTl, '— No Primary Timeline —', '+ Add New Timeline…');
+      tlSel.dataset.prevValue = tlSel.value || '';
+      window.TW.editor.wireQuickCreateSelect?.(tlSel, 'timeline');
     }
     _renderStops();
 
@@ -676,6 +706,10 @@
       document.getElementById('m-sb-title').value = s.title || '';
       document.getElementById('m-sb-color').value = /^#[0-9a-fA-F]{6}$/.test(s.color || '') ? s.color : '#8B5CF6';
       document.getElementById('m-sb-private').checked = Boolean(s.is_private);
+      const researchEl = document.getElementById('m-sb-research');
+      if (researchEl) researchEl.checked = Boolean(s.needs_research);
+      const notesEl = document.getElementById('m-sb-notes');
+      if (notesEl) notesEl.value = s.researcher_notes || '';
       document.getElementById('m-sb-cover-file').value = '';
       document.getElementById('m-sb-description').value = s.description || '';
       document.getElementById('m-sb-conclusion').value = s.conclusion || '';
@@ -710,7 +744,9 @@
       _renderTags(s.tag_ids || []);
       const tlSel = document.getElementById('m-sb-timeline');
       if (tlSel && window.TW.editor?.buildEntityOptionsHtml) {
-        tlSel.innerHTML = window.TW.editor.buildEntityOptionsHtml(optsCache.timelines || [], s.timeline_id || '', '— No Primary Timeline —', null);
+        tlSel.innerHTML = window.TW.editor.buildEntityOptionsHtml(optsCache.timelines || [], s.timeline_id || '', '— No Primary Timeline —', '+ Add New Timeline…');
+        tlSel.dataset.prevValue = tlSel.value || '';
+        window.TW.editor.wireQuickCreateSelect?.(tlSel, 'timeline');
       }
       _renderStops();
 
