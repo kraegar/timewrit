@@ -3482,3 +3482,246 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         # Clean up extra event note check
         self.assertTrue(SourcedNote.objects.filter(pk=ed_note_id).exists())
 
+    def test_tier1_inline_editor_parity_tags_field_sources_aliases_and_timelines(self):
+        import json
+        from django.contrib.auth import get_user_model
+        from .models import LocationAlias, Source, Tag, TimelineCollaborator
+
+        User = get_user_model()
+        src1 = Source.objects.create(title='Parish Register', source_tier='primary', owner=self.staff_user)
+        src2 = Source.objects.create(title='County Plat Map', source_tier='contemporary', owner=self.staff_user)
+        tl_parent = Timeline.objects.create(name='Frontier Archive', owner=self.staff_user)
+
+        editor_user = User.objects.create_user(username='t1_editor', password='pw', is_staff=False)
+        viewer_user = User.objects.create_user(username='t1_viewer', password='pw', is_staff=False)
+        TimelineCollaborator.objects.create(timeline=tl_parent, user=editor_user, role='editor', added_by=self.staff_user)
+        TimelineCollaborator.objects.create(timeline=tl_parent, user=viewer_user, role='viewer', added_by=self.staff_user)
+
+        # 1. save_tag_json: anon/viewer blocked (403), editor/staff allowed (200), duplicate rejected (400)
+        self.client.logout()
+        self.assertEqual(
+            self.client.post(
+                reverse('save_tag_json'),
+                data=json.dumps({'name': 'AnonTag'}),
+                content_type='application/json',
+            ).status_code,
+            403,
+        )
+        self.client.force_login(viewer_user)
+        self.assertEqual(
+            self.client.post(
+                reverse('save_tag_json'),
+                data=json.dumps({'name': 'ViewerTag'}),
+                content_type='application/json',
+            ).status_code,
+            403,
+        )
+        self.client.force_login(editor_user)
+        tag_resp = self.client.post(
+            reverse('save_tag_json'),
+            data=json.dumps({'name': 'Gunfight', 'color': '#DC2626'}),
+            content_type='application/json',
+        )
+        self.assertEqual(tag_resp.status_code, 200)
+        tag_data = tag_resp.json()['tag']
+        self.assertEqual(tag_data['name'], 'Gunfight')
+        self.assertEqual(tag_data['color'], '#DC2626')
+        tag_id = tag_data['id']
+
+        dup_resp = self.client.post(
+            reverse('save_tag_json'),
+            data=json.dumps({'name': 'gunfight'}),
+            content_type='application/json',
+        )
+        self.assertEqual(dup_resp.status_code, 400)
+
+        # 2. Per-field sources + tags + gender_custom + aliases across Person, Location, Event
+        self.client.force_login(self.staff_user)
+        loc_save = self.client.post(
+            reverse('save_location_json'),
+            data=json.dumps({
+                'name': 'Tombstone',
+                'coordinates': '31.7126, -110.0676',
+                'coordinates_source_id': src2.id,
+                'established_date': '1879-03-05',
+                'established_date_source_id': src1.id,
+                'ceased_date': '1882-05-25',
+                'ceased_date_source_id': src2.id,
+                'tag_ids': [tag_id],
+                'aliases': [
+                    {'name': 'Goose Flats', 'valid_from': '1877-01-01', 'valid_to': '1879-03-04'},
+                    {'name': 'Silver City West', 'valid_from': None, 'valid_to': None},
+                ],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(loc_save.status_code, 200)
+        loc_id = loc_save.json()['id']
+
+        loc_detail = self.client.get(reverse('location_detail_json', args=[loc_id])).json()['location']
+        self.assertEqual(loc_detail['tag_ids'], [tag_id])
+        self.assertEqual(loc_detail['coordinates_source_id'], src2.id)
+        self.assertEqual(loc_detail['established_date_source_id'], src1.id)
+        self.assertEqual(loc_detail['ceased_date_source_id'], src2.id)
+        self.assertEqual(len(loc_detail['aliases']), 2)
+        first_alias_id = loc_detail['aliases'][0]['id']
+
+        # Update aliases (keep 1 edited, remove 2nd), verify omitting field sources/aliases preserves them
+        loc_alias_update = self.client.post(
+            reverse('save_location_json'),
+            data=json.dumps({
+                'id': loc_id,
+                'name': 'Tombstone',
+                'aliases': [
+                    {'id': first_alias_id, 'name': 'Goose Flats Mining Camp', 'valid_from': '1877-01-01', 'valid_to': '1879-03-04'},
+                ],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(loc_alias_update.status_code, 200)
+        loc_after = self.client.get(reverse('location_detail_json', args=[loc_id])).json()['location']
+        self.assertEqual(len(loc_after['aliases']), 1)
+        self.assertEqual(loc_after['aliases'][0]['id'], first_alias_id)
+        self.assertEqual(loc_after['aliases'][0]['name'], 'Goose Flats Mining Camp')
+        # Omitted source IDs preserved
+        self.assertEqual(loc_after['coordinates_source_id'], src2.id)
+
+        # Quick-save without 'aliases' key preserves aliases
+        self.assertEqual(
+            self.client.post(
+                reverse('save_location_json'),
+                data=json.dumps({'id': loc_id, 'name': 'Tombstone'}),
+                content_type='application/json',
+            ).status_code,
+            200,
+        )
+        self.assertEqual(LocationAlias.objects.filter(location_id=loc_id).count(), 1)
+
+        # Person: gender_custom + all 5 per-field source citations + tag_ids
+        p_save = self.client.post(
+            reverse('save_person_json'),
+            data=json.dumps({
+                'name': 'Alex Sample',
+                'gender': 'other',
+                'gender_custom': 'Two-Spirit',
+                'birth_date': '1850-01-02',
+                'birth_date_source_id': src1.id,
+                'birth_location_id': loc_id,
+                'birth_location_source_id': src1.id,
+                'death_date': '1890-06-07',
+                'death_date_source_id': src2.id,
+                'death_location_id': loc_id,
+                'death_location_source_id': src2.id,
+                'burial_location': 'Boot Hill',
+                'burial_location_source_id': src1.id,
+                'tag_ids': [tag_id],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(p_save.status_code, 200)
+        p_id = p_save.json()['id']
+        p_detail = self.client.get(reverse('person_detail_json', args=[p_id])).json()['person']
+        self.assertEqual(p_detail['gender'], 'other')
+        self.assertEqual(p_detail['gender_custom'], 'Two-Spirit')
+        self.assertEqual(p_detail['birth_date_source_id'], src1.id)
+        self.assertEqual(p_detail['birth_location_source_id'], src1.id)
+        self.assertEqual(p_detail['death_date_source_id'], src2.id)
+        self.assertEqual(p_detail['death_location_source_id'], src2.id)
+        self.assertEqual(p_detail['burial_location_source_id'], src1.id)
+        self.assertEqual(p_detail['tag_ids'], [tag_id])
+
+        # Event: tag_ids + all 4 per-field source citations
+        ev_save = self.client.post(
+            reverse('save_event_json'),
+            data=json.dumps({
+                'title': 'Survey Dispatch',
+                'start_date': '1881-04-01',
+                'end_date': '1881-04-03',
+                'location_id': loc_id,
+                'end_location_id': loc_id,
+                'start_date_source_id': src1.id,
+                'end_date_source_id': src2.id,
+                'location_source_id': src1.id,
+                'end_location_source_id': src2.id,
+                'timeline_ids': [tl_parent.id],
+                'tag_ids': [tag_id],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(ev_save.status_code, 200)
+        ev_id = ev_save.json()['id']
+        ev_detail = self.client.get(reverse('event_detail_json', args=[ev_id])).json()['event']
+        self.assertEqual(ev_detail['tag_ids'], [tag_id])
+        self.assertEqual(ev_detail['start_date_source_id'], src1.id)
+        self.assertEqual(ev_detail['end_date_source_id'], src2.id)
+        self.assertEqual(ev_detail['location_source_id'], src1.id)
+        self.assertEqual(ev_detail['end_location_source_id'], src2.id)
+
+        # 3. Timeline Settings Parity: create_timeline_json + save_timeline_json + index metadata privacy
+        tl_create = self.client.post(
+            reverse('create_timeline_json'),
+            data=json.dumps({
+                'name': 'Cochise Sub-Timeline',
+                'parent_id': tl_parent.id,
+                'is_private': True,
+                'needs_research': True,
+                'description': 'Child timeline scope',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(tl_create.status_code, 200)
+        child_tl_data = tl_create.json()['timeline']
+        child_tl_id = child_tl_data['id']
+        self.assertEqual(child_tl_data['parent_id'], tl_parent.id)
+        self.assertTrue(child_tl_data['is_private'])
+        self.assertTrue(child_tl_data['needs_research'])
+
+        # Self-parenting / cycle check rejected with 400
+        self.assertEqual(
+            self.client.post(
+                reverse('save_timeline_json', args=[tl_parent.id]),
+                data=json.dumps({'name': 'Frontier Archive', 'parent_id': tl_parent.id}),
+                content_type='application/json',
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.post(
+                reverse('save_timeline_json', args=[tl_parent.id]),
+                data=json.dumps({'name': 'Frontier Archive', 'parent_id': child_tl_id}),
+                content_type='application/json',
+            ).status_code,
+            400,
+        )
+
+        # Collaborator editor can edit notes/needs_research, CANNOT toggle owner's is_private (403)
+        self.client.force_login(editor_user)
+        self.assertEqual(
+            self.client.post(
+                reverse('save_timeline_json', args=[tl_parent.id]),
+                data=json.dumps({'name': 'Frontier Archive', 'is_private': True}),
+                content_type='application/json',
+            ).status_code,
+            403,
+        )
+        ed_tl_save = self.client.post(
+            reverse('save_timeline_json', args=[tl_parent.id]),
+            data=json.dumps({
+                'name': 'Frontier Archive Updated',
+                'needs_research': True,
+                'researcher_notes': 'Verify county plat folio',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(ed_tl_save.status_code, 200)
+        self.assertTrue(ed_tl_save.json()['timeline']['needs_research'])
+        self.assertEqual(ed_tl_save.json()['timeline']['researcher_notes'], 'Verify county plat folio')
+
+        # Public visitor does NOT receive researcher_notes in index timelines_meta_json
+        self.client.logout()
+        pub_idx = self.client.get(reverse('index'))
+        pub_tls = {t['id']: t for t in json.loads(pub_idx.context['timelines_meta_json'])}
+        self.assertEqual(pub_tls[tl_parent.id]['researcher_notes'], '')
+        self.assertFalse(pub_tls[tl_parent.id]['needs_research'])
+
+

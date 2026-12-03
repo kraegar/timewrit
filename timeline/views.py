@@ -9,7 +9,7 @@ from django.db.models import Count, Q
 from fpdf import FPDF
 from fpdf.enums import XPos, YPos
 from .models import (
-    TimelineEvent, Location, Person, Timeline, TimelineCollaborator, COLLABORATOR_ROLE_CHOICES,
+    TimelineEvent, Location, LocationAlias, Person, Timeline, TimelineCollaborator, COLLABORATOR_ROLE_CHOICES,
     PersonRelationship, Source, Tag, Story, StoryEvent, format_date_with_precision, PublicComment,
     Attachment, HelpCategory, HelpTopic, UserPreference, DisputedFact, SourcedNote, MapOverlay, MapAnnotation,
     ANNOTATION_KIND_CHOICES, MAP_TYPE_CHOICES, SOURCE_TIER_CHOICES,
@@ -70,6 +70,47 @@ def _parse_iso_date_or_none(val):
     if not val:
         return None
     return parse_date(str(val).strip())
+
+
+def _resolve_source_id(raw_val):
+    """Returns a valid Source primary key (int) or None."""
+    if not raw_val or not str(raw_val).isdigit():
+        return None
+    return Source.objects.filter(pk=int(raw_val)).values_list('id', flat=True).first()
+
+
+def _sync_location_aliases(location, raw_aliases):
+    """Syncs LocationAlias rows for a Location when `aliases` is supplied in save payload."""
+    existing = {a.id: a for a in LocationAlias.objects.filter(location=location)}
+    kept_ids = set()
+
+    for row in (raw_aliases or []):
+        if not isinstance(row, dict):
+            continue
+        name = (row.get('name') or '').strip()[:255]
+        if not name:
+            continue
+        valid_from = _parse_iso_date_or_none(row.get('valid_from'))
+        valid_to = _parse_iso_date_or_none(row.get('valid_to'))
+        raw_id = row.get('id')
+        alias = existing.get(int(raw_id)) if (raw_id is not None and str(raw_id).isdigit()) else None
+        if alias is not None:
+            alias.name = name
+            alias.valid_from = valid_from
+            alias.valid_to = valid_to
+            alias.save()
+        else:
+            alias = LocationAlias.objects.create(
+                location=location,
+                name=name,
+                valid_from=valid_from,
+                valid_to=valid_to,
+            )
+        kept_ids.add(alias.id)
+
+    for old_id, old_alias in existing.items():
+        if old_id not in kept_ids:
+            old_alias.delete()
 
 
 def _parse_save_payload(request):
@@ -228,6 +269,10 @@ def event_detail_json(request, event_id):
     data['description_source_ids'] = list(event.description_sources.values_list('id', flat=True))
     data['location_id'] = event.location_id
     data['end_location_id'] = event.end_location_id
+    data['start_date_source_id'] = event.start_date_source_id
+    data['end_date_source_id'] = event.end_date_source_id
+    data['location_source_id'] = event.location_source_id
+    data['end_location_source_id'] = event.end_location_source_id
     try:
         data['image'] = event.image.url if event.image else None
     except Exception:
@@ -323,6 +368,14 @@ def save_event_json(request):
     event.end_date_granularity = payload.get('end_date_granularity') or 'day'
     event.location_id = payload.get('location_id') or None
     event.end_location_id = payload.get('end_location_id') or None
+    if 'start_date_source_id' in payload:
+        event.start_date_source_id = _resolve_source_id(payload.get('start_date_source_id'))
+    if 'end_date_source_id' in payload:
+        event.end_date_source_id = _resolve_source_id(payload.get('end_date_source_id'))
+    if 'location_source_id' in payload:
+        event.location_source_id = _resolve_source_id(payload.get('location_source_id'))
+    if 'end_location_source_id' in payload:
+        event.end_location_source_id = _resolve_source_id(payload.get('end_location_source_id'))
     event.status = payload.get('status') or 'unverified'
     event.is_private = bool(payload.get('is_private', False))
     event.link = (payload.get('link') or '').strip() or None
@@ -382,18 +435,32 @@ def save_person_json(request):
     person.name = name
     person.disambiguation = (payload.get('disambiguation') or '').strip() or None
     person.gender = payload.get('gender') or 'unknown'
+    if 'gender_custom' in payload:
+        person.gender_custom = (payload.get('gender_custom') or '').strip()[:100] or None
+    if person.gender != 'other':
+        person.gender_custom = None
     person.status = payload.get('status') or 'unverified'
     person.is_private = bool(payload.get('is_private', False))
     person.description = payload.get('description') or ''
     person.birth_date = _parse_iso_date_or_none(payload.get('birth_date'))
     person.birth_date_precision = payload.get('birth_date_precision') or 'exact'
     person.birth_date_granularity = payload.get('birth_date_granularity') or 'day'
+    if 'birth_date_source_id' in payload:
+        person.birth_date_source_id = _resolve_source_id(payload.get('birth_date_source_id'))
     person.birth_location_id = payload.get('birth_location_id') or None
+    if 'birth_location_source_id' in payload:
+        person.birth_location_source_id = _resolve_source_id(payload.get('birth_location_source_id'))
     person.death_date = _parse_iso_date_or_none(payload.get('death_date'))
     person.death_date_precision = payload.get('death_date_precision') or 'exact'
     person.death_date_granularity = payload.get('death_date_granularity') or 'day'
+    if 'death_date_source_id' in payload:
+        person.death_date_source_id = _resolve_source_id(payload.get('death_date_source_id'))
     person.death_location_id = payload.get('death_location_id') or None
+    if 'death_location_source_id' in payload:
+        person.death_location_source_id = _resolve_source_id(payload.get('death_location_source_id'))
     person.burial_location = (payload.get('burial_location') or '').strip() or None
+    if 'burial_location_source_id' in payload:
+        person.burial_location_source_id = _resolve_source_id(payload.get('burial_location_source_id'))
     person.link = (payload.get('link') or '').strip() or None
     person.wikipedia_url = (payload.get('wikipedia_url') or '').strip() or None
     person.researcher_notes = payload.get('researcher_notes') or ''
@@ -440,15 +507,21 @@ def save_location_json(request):
     loc.name = name
     loc.parent_id = payload.get('parent_id') or None
     loc.coordinates = (payload.get('coordinates') or '').strip() or None
+    if 'coordinates_source_id' in payload:
+        loc.coordinates_source_id = _resolve_source_id(payload.get('coordinates_source_id'))
     loc.status = payload.get('status') or 'unverified'
     loc.is_private = bool(payload.get('is_private', False))
     loc.description = payload.get('description') or ''
     loc.established_date = _parse_iso_date_or_none(payload.get('established_date'))
     loc.established_date_precision = payload.get('established_date_precision') or 'exact'
     loc.established_date_granularity = payload.get('established_date_granularity') or 'day'
+    if 'established_date_source_id' in payload:
+        loc.established_date_source_id = _resolve_source_id(payload.get('established_date_source_id'))
     loc.ceased_date = _parse_iso_date_or_none(payload.get('ceased_date'))
     loc.ceased_date_precision = payload.get('ceased_date_precision') or 'exact'
     loc.ceased_date_granularity = payload.get('ceased_date_granularity') or 'day'
+    if 'ceased_date_source_id' in payload:
+        loc.ceased_date_source_id = _resolve_source_id(payload.get('ceased_date_source_id'))
     loc.link = (payload.get('link') or '').strip() or None
     loc.wikipedia_url = (payload.get('wikipedia_url') or '').strip() or None
     loc.researcher_notes = payload.get('researcher_notes') or ''
@@ -469,6 +542,8 @@ def save_location_json(request):
         loc.description_sources.set(Source.objects.filter(id__in=payload['description_source_ids']))
     if 'sourced_notes' in payload:
         _sync_entity_sourced_notes(loc, payload.get('sourced_notes'), request.user)
+    if 'aliases' in payload:
+        _sync_location_aliases(loc, payload.get('aliases'))
 
     from django.core.cache import cache
     cache.clear()
@@ -514,6 +589,40 @@ def save_source_json(request):
             'title': src.title,
             'source_tier': src.source_tier,
             'source_tier_label': src.get_source_tier_display(),
+        },
+    })
+
+
+def save_tag_json(request):
+    """Inline quick-create endpoint for Tags."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not can_use_workspace_editor(request.user):
+        return JsonResponse({'error': 'Editor access required'}, status=403)
+
+    try:
+        payload = json.loads(request.body.decode('utf-8'))
+    except Exception:
+        return JsonResponse({'error': 'Invalid JSON'}, status=400)
+
+    name = (payload.get('name') or '').strip()[:50]
+    if not name:
+        return JsonResponse({'error': 'Tag name is required.'}, status=400)
+    if Tag.objects.filter(name__iexact=name).exists():
+        return JsonResponse({'error': 'A tag with this name already exists.'}, status=400)
+
+    raw_color = str(payload.get('color') or '').strip()
+    color = raw_color if re.fullmatch(r'#[0-9a-fA-F]{6}', raw_color) else '#3B82F6'
+
+    tag = Tag.objects.create(name=name, color=color)
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({
+        'status': 'ok',
+        'tag': {
+            'id': tag.id,
+            'name': tag.name,
+            'color': tag.color,
         },
     })
 
@@ -968,7 +1077,7 @@ def delete_relationship_json(request, rel_id):
 
 
 def save_timeline_json(request, timeline_id):
-    """Allows the timeline owner, an editor collaborator, or a global Researcher to rename or update a Timeline's description inline."""
+    """Allows the timeline owner, an editor collaborator, or a global Researcher to rename or update a Timeline inline."""
     if request.method != 'POST':
         return JsonResponse({'error': 'POST required'}, status=405)
     if not request.user.is_authenticated:
@@ -987,9 +1096,38 @@ def save_timeline_json(request, timeline_id):
     if not name:
         return JsonResponse({'error': 'Timeline name is required.'}, status=400)
 
+    if 'is_private' in payload:
+        desired_priv = bool(payload.get('is_private'))
+        if desired_priv != bool(timeline.is_private) and not (can_manage_timeline(request.user, timeline) or is_global_researcher(request.user)):
+            return JsonResponse({'error': 'Only the timeline owner can change timeline privacy.'}, status=403)
+        timeline.is_private = desired_priv
+
+    if 'parent_id' in payload:
+        raw_pid = payload.get('parent_id')
+        if raw_pid:
+            if not str(raw_pid).isdigit():
+                return JsonResponse({'error': 'Invalid parent timeline.'}, status=400)
+            parent_tl = get_object_or_404(Timeline, pk=int(raw_pid))
+            if not is_global_researcher(request.user) and not _can_view_private_record(parent_tl, request.user):
+                return JsonResponse({'error': 'You do not have access to the selected parent timeline.'}, status=403)
+            timeline.parent = parent_tl
+        else:
+            timeline.parent = None
+
     timeline.name = name
     if 'description' in payload:
         timeline.description = payload.get('description') or ''
+    if 'needs_research' in payload:
+        timeline.needs_research = bool(payload.get('needs_research'))
+    if 'researcher_notes' in payload:
+        timeline.researcher_notes = payload.get('researcher_notes') or ''
+
+    from django.core.exceptions import ValidationError
+    try:
+        timeline.clean()
+    except ValidationError as exc:
+        return JsonResponse({'error': '; '.join(exc.messages)}, status=400)
+
     timeline.save()
 
     from django.core.cache import cache
@@ -999,7 +1137,12 @@ def save_timeline_json(request, timeline_id):
         'timeline': {
             'id': timeline.id,
             'name': timeline.name,
+            'parent_id': timeline.parent_id,
+            'parent_name': timeline.parent.name if timeline.parent else None,
             'description': timeline.description or '',
+            'is_private': bool(timeline.is_private),
+            'needs_research': bool(timeline.needs_research),
+            'researcher_notes': timeline.researcher_notes or '',
         },
     })
 
@@ -1126,11 +1269,31 @@ def create_timeline_json(request):
     if not name:
         return JsonResponse({'error': 'Timeline name is required.'}, status=400)
 
-    tl = Timeline.objects.create(
+    parent_tl = None
+    raw_pid = payload.get('parent_id')
+    if raw_pid:
+        if not str(raw_pid).isdigit():
+            return JsonResponse({'error': 'Invalid parent timeline.'}, status=400)
+        parent_tl = get_object_or_404(Timeline, pk=int(raw_pid))
+        if not is_global_researcher(request.user) and not _can_view_private_record(parent_tl, request.user):
+            return JsonResponse({'error': 'You do not have access to the selected parent timeline.'}, status=403)
+
+    tl = Timeline(
         name=name,
+        parent=parent_tl,
         description=(payload.get('description') or ''),
+        is_private=bool(payload.get('is_private', False)),
+        needs_research=bool(payload.get('needs_research', False)),
+        researcher_notes=(payload.get('researcher_notes') or ''),
         owner=request.user,
     )
+    from django.core.exceptions import ValidationError
+    try:
+        tl.clean()
+    except ValidationError as exc:
+        return JsonResponse({'error': '; '.join(exc.messages)}, status=400)
+    tl.save()
+
     from django.core.cache import cache
     cache.clear()
     return JsonResponse({
@@ -1139,9 +1302,17 @@ def create_timeline_json(request):
             'id': tl.id,
             'name': str(tl),
             'raw_name': tl.name,
+            'parent_id': tl.parent_id,
+            'parent_name': tl.parent.name if tl.parent else None,
             'description': tl.description or '',
+            'is_private': bool(tl.is_private),
+            'needs_research': bool(tl.needs_research),
+            'researcher_notes': tl.researcher_notes or '',
             'owner': request.user.username,
+            'role': 'owner',
             'can_edit': True,
+            'can_manage': True,
+            'collaborator_count': 0,
         },
     })
 
@@ -1679,6 +1850,11 @@ def person_detail_json(request, person_id):
     data['can_edit'] = include_priv
     data['birth_location_id'] = person.birth_location_id
     data['death_location_id'] = person.death_location_id
+    data['birth_date_source_id'] = person.birth_date_source_id
+    data['birth_location_source_id'] = person.birth_location_source_id
+    data['death_date_source_id'] = person.death_date_source_id
+    data['death_location_source_id'] = person.death_location_source_id
+    data['burial_location_source_id'] = person.burial_location_source_id
     data['tag_ids'] = list(person.tags.values_list('id', flat=True))
     data['description_source_ids'] = list(person.description_sources.values_list('id', flat=True))
     return JsonResponse({'person': data, 'sources': list(sources_cache.values())})
@@ -1688,7 +1864,7 @@ def location_detail_json(request, location_id):
     Returns a freshly serialized Location object for the given ID.
     Used by the frontend to fetch current location data on demand.
     """
-    location = get_object_or_404(Location.objects.prefetch_related('sourced_notes__source'), pk=location_id)
+    location = get_object_or_404(Location.objects.prefetch_related('aliases', 'sourced_notes__source'), pk=location_id)
     if not _can_view_private_record(location, request.user):
         return JsonResponse({'error': 'Private location'}, status=403)
     sources_cache = {}
@@ -1701,6 +1877,9 @@ def location_detail_json(request, location_id):
     )
     data['can_edit'] = include_priv
     data['parent_id'] = location.parent_id
+    data['coordinates_source_id'] = location.coordinates_source_id
+    data['established_date_source_id'] = location.established_date_source_id
+    data['ceased_date_source_id'] = location.ceased_date_source_id
     data['tag_ids'] = list(location.tags.values_list('id', flat=True))
     data['description_source_ids'] = list(location.description_sources.values_list('id', flat=True))
     return JsonResponse({'location': data, 'sources': list(sources_cache.values())})
@@ -2237,10 +2416,14 @@ def index(request):
         {
             'id': tl.id,
             'name': tl.name,
+            'parent_id': tl.parent_id,
+            'parent_name': tl.parent.name if tl.parent else None,
             'description': tl.description or '',
             'owner': tl.owner.username if tl.owner else 'Public',
             'is_default': tl.is_default,
             'is_private': bool(tl.is_private),
+            'needs_research': bool(tl.needs_research) if can_edit_timeline(request.user, tl) else False,
+            'researcher_notes': (tl.researcher_notes or '') if can_edit_timeline(request.user, tl) else '',
             'collaborator_count': tl.collaborator_count,
             'role': get_user_timeline_role(request.user, tl),
             'can_edit': can_edit_timeline(request.user, tl),

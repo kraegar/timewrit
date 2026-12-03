@@ -2437,11 +2437,25 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
   align-items: center;
   gap: 2px;
 }
+.tw-alias-editor-row {
+  display: grid;
+  grid-template-columns: 1.4fr 1fr 1fr auto;
+  gap: 6px;
+  align-items: center;
+}
+.tw-field-cite-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 8px;
+}
 @media (max-width: 640px) {
   .tw-sn-editor-top {
     grid-template-columns: 1fr 1fr;
   }
-  .tw-sn-editor-cite {
+  .tw-sn-editor-cite,
+  .tw-alias-editor-row,
+  .tw-field-cite-grid {
     grid-template-columns: 1fr;
   }
 }

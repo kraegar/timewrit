@@ -1357,9 +1357,16 @@
     if (!metaList.length) {
       bodyHtml = `<p style="color:var(--text-muted);font-style:italic;">No timelines are currently selected. Use the <strong>Timelines</strong> picker in the toolbar to choose one.</p>`;
     } else {
+      const allMetaList = window.TIMEWRIT_CONFIG.timelinesMeta || [];
       bodyHtml = metaList.map(tl => {
         const privPill = tl.is_private
           ? `<span class="tw-chip" style="font-size:10px;color:var(--rose);"><i class="fa-solid fa-lock"></i> Private</span>`
+          : '';
+        const parentPill = tl.parent_name
+          ? `<span class="tw-chip" style="font-size:10px;"><i class="fa-solid fa-diagram-project" style="color:var(--accent);"></i> Under: ${escapeHtml(tl.parent_name)}</span>`
+          : '';
+        const researchPill = tl.needs_research
+          ? `<span class="tw-chip" style="font-size:10px;color:var(--amber);"><i class="fa-solid fa-magnifying-glass"></i> Needs Research</span>`
           : '';
         const roleLabels = { owner: 'Owner', editor: 'Editor', viewer: 'Viewer' };
         const rolePill = tl.role && roleLabels[tl.role]
@@ -1370,6 +1377,11 @@
           ? `<span class="tw-chip" data-collab-count="${tl.id}" style="font-size:10.5px;"><i class="fa-solid fa-users" style="color:var(--accent);"></i> Shared (${sharedCount})</span>`
           : `<span class="tw-chip hidden" data-collab-count="${tl.id}" style="font-size:10.5px;"></span>`;
         const showCollabBox = Boolean(tl.can_manage || tl.role === 'editor' || tl.role === 'viewer' || (isAuth && sharedCount > 0));
+        const parentOptsHtml = [`<option value="">— Top-Level Timeline —</option>`].concat(
+          allMetaList
+            .filter(other => Number(other.id) !== Number(tl.id))
+            .map(other => `<option value="${other.id}" ${Number(other.id) === Number(tl.parent_id) ? 'selected' : ''}>${escapeHtml(other.name)}</option>`)
+        ).join('');
 
         return `
         <div class="tw-card" style="padding:16px;" data-tl-card="${tl.id}">
@@ -1380,22 +1392,38 @@
                 <span>Curated by <strong>${escapeHtml(tl.owner)}</strong></span>
                 ${rolePill}
                 ${privPill}
+                ${parentPill}
+                ${researchPill}
                 ${sharedPill}
               </div>
             </div>
-            ${tl.can_edit ? `<button type="button" class="tw-btn tw-btn-soft" data-edit-tl="${tl.id}" style="padding:4px 9px;font-size:11.5px;"><i class="fa-solid fa-pen"></i> Rename / Edit</button>` : ''}
+            ${tl.can_edit ? `<button type="button" class="tw-btn tw-btn-soft" data-edit-tl="${tl.id}" style="padding:4px 9px;font-size:11.5px;"><i class="fa-solid fa-pen"></i> Edit Settings</button>` : ''}
           </div>
           <div class="tw-prose" style="font-size:13.5px;">
             ${tl.description ? renderMarkdown(tl.description) : '<em style="color:var(--text-muted);">No description provided for this timeline yet.</em>'}
           </div>
-          <form class="m-tl-edit-form hidden" data-tl-id="${tl.id}" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border-subtle);display:flex;flex-direction:column;gap:8px;">
-            <div class="tw-form-field">
-              <label>Timeline Name *</label>
-              <input type="text" name="name" class="tw-input" value="${escapeHtml(tl.name)}" required>
+          <form class="m-tl-edit-form hidden" data-tl-id="${tl.id}" data-can-manage="${tl.can_manage ? '1' : '0'}" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border-subtle);display:flex;flex-direction:column;gap:8px;">
+            <div class="tw-form-row">
+              <div class="tw-form-field">
+                <label>Timeline Name *</label>
+                <input type="text" name="name" class="tw-input" value="${escapeHtml(tl.name)}" required>
+              </div>
+              <div class="tw-form-field">
+                <label>Parent Timeline</label>
+                <select name="parent_id" class="tw-select" style="width:100%;">${parentOptsHtml}</select>
+              </div>
+            </div>
+            <div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap;">
+              ${tl.can_manage ? `<label class="tw-check-row" style="padding:0;"><input type="checkbox" name="is_private" ${tl.is_private ? 'checked' : ''}> Private (Visible only to you &amp; collaborators)</label>` : ''}
+              <label class="tw-check-row" style="padding:0;"><input type="checkbox" name="needs_research" ${tl.needs_research ? 'checked' : ''}> Needs Research</label>
             </div>
             <div class="tw-form-field">
               <label>Description (Markdown)</label>
-              <textarea name="description" rows="4" class="tw-textarea">${escapeHtml(tl.description || '')}</textarea>
+              <textarea name="description" rows="3" class="tw-textarea">${escapeHtml(tl.description || '')}</textarea>
+            </div>
+            <div class="tw-form-field">
+              <label>Private Researcher Notes</label>
+              <textarea name="researcher_notes" rows="2" class="tw-textarea">${escapeHtml(tl.researcher_notes || '')}</textarea>
             </div>
             <div style="display:flex;justify-content:flex-end;gap:8px;">
               <button type="button" class="tw-btn m-tl-edit-cancel">Cancel</button>
@@ -1455,13 +1483,20 @@
         const saveBtn = form.querySelector('button[type="submit"]');
         saveBtn.disabled = true;
         try {
+          const bodyPayload = {
+            name: form.name.value,
+            parent_id: form.parent_id && form.parent_id.value ? Number(form.parent_id.value) : null,
+            description: form.description.value,
+            needs_research: Boolean(form.needs_research && form.needs_research.checked),
+            researcher_notes: form.researcher_notes ? form.researcher_notes.value : '',
+          };
+          if (form.dataset.canManage === '1' && form.is_private) {
+            bodyPayload.is_private = Boolean(form.is_private.checked);
+          }
           const resp = await fetch(`/api/timelines/${tlId}/save/`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
-            body: JSON.stringify({
-              name: form.name.value,
-              description: form.description.value,
-            }),
+            body: JSON.stringify(bodyPayload),
           });
           const data = await resp.json();
           if (!resp.ok) throw new Error(data.error || 'Unable to save timeline');
@@ -1470,7 +1505,12 @@
           const meta = (window.TIMEWRIT_CONFIG.timelinesMeta || []).find(t => Number(t.id) === tlId);
           if (meta) {
             meta.name = data.timeline.name;
+            meta.parent_id = data.timeline.parent_id;
+            meta.parent_name = data.timeline.parent_name;
             meta.description = data.timeline.description;
+            meta.is_private = Boolean(data.timeline.is_private);
+            meta.needs_research = Boolean(data.timeline.needs_research);
+            meta.researcher_notes = data.timeline.researcher_notes || '';
           }
           const row = document.querySelector(`[data-tl-row="${tlId}"]`);
           if (row) {
