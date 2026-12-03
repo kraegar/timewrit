@@ -3,7 +3,7 @@ from django.db.models import Q
 from django.utils.translation import gettext_lazy as _
 from simple_history.admin import SimpleHistoryAdmin
 from django.contrib.contenttypes.admin import GenericTabularInline
-from .models import Location, LocationAlias, MapAnnotation, MapOverlay, Person, TimelineEvent, Timeline, TimelineCollaborator, EventImage, PersonRelationship, Source, Tag, Attachment, Story, StoryEvent, DisputedFact, PublicComment, ResearchQuestion, HelpCategory, HelpTopic, HelpImage
+from .models import Location, LocationAlias, MapAnnotation, MapOverlay, Person, TimelineEvent, Timeline, TimelineCollaborator, EventImage, PersonRelationship, Source, Tag, Attachment, Story, StoryEvent, DisputedFact, SourcedNote, PublicComment, ResearchQuestion, HelpCategory, HelpTopic, HelpImage
 from .permissions import can_delete_entity, can_edit_entity, can_manage_timeline, get_editable_timeline_ids
 
 
@@ -179,6 +179,22 @@ class OwnedAdmin(admin.ModelAdmin):
                 new_obj.tags.set(orig_obj.tags.all())
             if hasattr(orig_obj, 'description_sources'):
                 new_obj.description_sources.set(orig_obj.description_sources.all())
+            if hasattr(orig_obj, 'sourced_notes'):
+                from django.contrib.contenttypes.models import ContentType
+                ct = ContentType.objects.get_for_model(self.model)
+                for sn in orig_obj.sourced_notes.all():
+                    SourcedNote.objects.create(
+                        content_type=ct,
+                        object_id=new_obj.pk,
+                        note_type=sn.note_type,
+                        label=sn.label,
+                        date_context=sn.date_context,
+                        text=sn.text,
+                        source=sn.source,
+                        citation_detail=sn.citation_detail,
+                        sequence=sn.sequence,
+                        owner=request.user,
+                    )
 
             count += 1
         self.message_user(request, f"Successfully copied {count} items to your collection.")
@@ -278,6 +294,12 @@ class DisputedFactInline(GenericTabularInline):
     model = DisputedFact
     extra = 1
 
+class SourcedNoteInline(GenericTabularInline):
+    model = SourcedNote
+    extra = 1
+    fields = ('sequence', 'note_type', 'label', 'date_context', 'text', 'source', 'citation_detail')
+    autocomplete_fields = ('source',)
+
 class PublicCommentInline(GenericTabularInline):
     model = PublicComment
     extra = 0
@@ -292,7 +314,7 @@ class ResearchQuestionInline(GenericTabularInline):
 @admin.register(Location)
 class LocationAdmin(SimpleHistoryAdmin, OwnedAdmin):
     list_select_related = ('owner', 'parent')
-    inlines = [ResearchQuestionInline, LocationAliasInline, LocationAttachmentInline, DisputedFactInline, PublicCommentInline]
+    inlines = [SourcedNoteInline, ResearchQuestionInline, LocationAliasInline, LocationAttachmentInline, DisputedFactInline, PublicCommentInline]
     list_display = ('name', 'owner_display', 'parent', 'status', 'is_private', 'needs_research', 'coordinates', 'has_image', 'clone_link')
 
     @admin.display(description='Image', boolean=True)
@@ -350,7 +372,7 @@ class PersonAdmin(SimpleHistoryAdmin, OwnedAdmin):
     list_display = ('name', 'owner_display', 'disambiguation', 'status', 'is_private', 'needs_research', 'birth_date', 'death_date', 'clone_link')
     search_fields = ('name', 'disambiguation', 'owner__username', 'birth_location__aliases__name', 'death_location__aliases__name')
     list_filter = (DiscoveryFilter, 'owner', 'needs_research', 'is_private', 'status', 'tags')
-    inlines = [ResearchQuestionInline, PersonRelationshipInline, PersonAttachmentInline, DisputedFactInline, PublicCommentInline]
+    inlines = [SourcedNoteInline, ResearchQuestionInline, PersonRelationshipInline, PersonAttachmentInline, DisputedFactInline, PublicCommentInline]
     autocomplete_fields = ('birth_location', 'death_location', 'birth_date_source', 'birth_location_source', 'death_date_source', 'death_location_source', 'burial_location_source')
     filter_horizontal = ('description_sources', 'tags')
     actions = ['clone_to_my_collection']
@@ -417,7 +439,7 @@ class StoryStepInline(admin.StackedInline):
 class TimelineEventAdmin(SimpleHistoryAdmin, OwnedAdmin):
     list_select_related = ('owner', 'location', 'parent')
     list_prefetch_related = ('people', 'timelines')
-    inlines = [ResearchQuestionInline, EventImageInline, EventAttachmentInline, StoryEventInline, DisputedFactInline, PublicCommentInline]
+    inlines = [SourcedNoteInline, ResearchQuestionInline, EventImageInline, EventAttachmentInline, StoryEventInline, DisputedFactInline, PublicCommentInline]
     
     def get_list_display(self, request):
         view = request.GET.get('view')
@@ -517,6 +539,15 @@ class DisputedFactAdmin(OwnedAdmin):
     list_display = ('field_name', 'alternative_value', 'content_type', 'object_id', 'content_object', 'owner_display', 'is_resolved')
     list_filter = ('is_resolved', 'field_name', 'owner', 'content_type')
     search_fields = ('field_name', 'alternative_value', 'notes', 'owner__username')
+    autocomplete_fields = ('source',)
+    actions = ['clone_to_my_collection']
+
+
+@admin.register(SourcedNote)
+class SourcedNoteAdmin(OwnedAdmin):
+    list_display = ('label', 'note_type', 'date_context', 'content_type', 'content_object', 'source', 'citation_detail', 'owner_display')
+    list_filter = ('note_type', 'content_type', 'owner')
+    search_fields = ('label', 'text', 'citation_detail', 'date_context', 'source__title', 'owner__username')
     autocomplete_fields = ('source',)
     actions = ['clone_to_my_collection']
 

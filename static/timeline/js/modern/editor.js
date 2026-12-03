@@ -246,6 +246,123 @@
     });
   }
 
+  const _SN_EDITOR_SUGGESTIONS = {
+    person: ['Occupation', 'Appearance', 'Personality', 'Residence', 'Military Service', 'Education', 'Legal / Politics', 'Quote'],
+    location: ['Architecture', 'Ownership', 'Condition', 'Layout', 'Signage', 'Use / Function', 'Geography', 'Quote'],
+    event: ['Eyewitness Account', 'Casualties', 'Weather', 'Weaponry', 'Aftermath', 'Discrepancy', 'Timeline Detail', 'Quote'],
+  };
+
+  function _buildSourcedNoteRowHtml(note, sourcesList, datalistId) {
+    const { escapeHtml } = window.TW.utils;
+    const n = note || {};
+    const typeVal = n.note_type || 'fact';
+    return `
+      <div class="tw-sn-editor-row" data-sn-id="${n.id ? Number(n.id) : ''}">
+        <div class="tw-sn-editor-top">
+          <select class="tw-select m-sn-type" style="width:100%;font-size:11.5px;padding:4px 6px;">
+            <option value="fact" ${typeVal === 'fact' ? 'selected' : ''}>Fact / Claim</option>
+            <option value="quote" ${typeVal === 'quote' ? 'selected' : ''}>Direct Quote</option>
+            <option value="note" ${typeVal === 'note' ? 'selected' : ''}>Analysis</option>
+          </select>
+          <input type="text" class="tw-input m-sn-label" list="${escapeHtml(datalistId)}" value="${escapeHtml(n.label || '')}" placeholder="Topic (e.g. Occupation)" style="padding:4px 8px;font-size:12px;">
+          <input type="text" class="tw-input m-sn-period" value="${escapeHtml(n.date_context || '')}" placeholder="Period / Year" style="padding:4px 8px;font-size:12px;">
+          <div class="tw-sn-order-btns">
+            <button type="button" class="tw-btn tw-btn-ghost m-sn-up" title="Move up" style="padding:2px 6px;font-size:11px;">&uarr;</button>
+            <button type="button" class="tw-btn tw-btn-ghost m-sn-down" title="Move down" style="padding:2px 6px;font-size:11px;">&darr;</button>
+            <button type="button" class="tw-btn tw-btn-ghost m-sn-remove" title="Remove row" style="padding:2px 6px;font-size:12px;color:var(--rose);">&times;</button>
+          </div>
+        </div>
+        <textarea rows="2" class="tw-textarea m-sn-text" placeholder="State one fact or paste an excerpt (Markdown supported)..." style="font-size:12.5px;">${escapeHtml(n.text || '')}</textarea>
+        <div class="tw-sn-editor-cite">
+          <select data-qc-kind="source" class="tw-select m-sn-source" style="width:100%;font-size:12px;padding:4px 6px;">
+            ${_entitySelect(sourcesList, n.source_id || (n.source && n.source.id), '— Optional Source —', '+ Add New Source…')}
+          </select>
+          <input type="text" class="tw-input m-sn-detail" value="${escapeHtml(n.citation_detail || '')}" placeholder="Page / pinpoint (e.g. p. 42, col. 3)" style="padding:4px 8px;font-size:12px;">
+        </div>
+      </div>`;
+  }
+
+  function _sourcedNotesEditorHtml(notes, sourcesList, entityKind = 'person') {
+    const { escapeHtml } = window.TW.utils;
+    const suggestions = _SN_EDITOR_SUGGESTIONS[entityKind] || _SN_EDITOR_SUGGESTIONS.event;
+    const datalistId = `m-sn-ed-datalist-${entityKind}`;
+    const rowsHtml = (notes || []).map(n => _buildSourcedNoteRowHtml(n, sourcesList, datalistId)).join('');
+    return `
+      <div class="tw-form-field">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <label>Sourced Facts &amp; Quotes</label>
+          <button type="button" class="tw-btn tw-btn-ghost m-sn-add-row" style="padding:2px 8px;font-size:11px;color:var(--accent-text);">
+            <i class="fa-solid fa-plus"></i> Add Sourced Entry
+          </button>
+        </div>
+        <datalist id="${escapeHtml(datalistId)}">
+          ${suggestions.map(s => `<option value="${escapeHtml(s)}">`).join('')}
+        </datalist>
+        <div class="tw-sn-editor-list" data-sn-kind="${escapeHtml(entityKind)}">
+          ${rowsHtml}
+        </div>
+        <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">
+          Break descriptions into individual cited statements or verbatim quotes.
+        </div>
+      </div>`;
+  }
+
+  function _wireSourcedNotesEditor(container, sourcesList, entityKind = 'person') {
+    const listEl = container.querySelector('.tw-sn-editor-list');
+    const addBtn = container.querySelector('.m-sn-add-row');
+    if (!listEl || !addBtn) return;
+    const datalistId = `m-sn-ed-datalist-${entityKind}`;
+
+    const bindRow = (row) => {
+      row.querySelector('.m-sn-remove')?.addEventListener('click', () => row.remove());
+      row.querySelector('.m-sn-up')?.addEventListener('click', () => {
+        const prev = row.previousElementSibling;
+        if (prev) listEl.insertBefore(row, prev);
+      });
+      row.querySelector('.m-sn-down')?.addEventListener('click', () => {
+        const next = row.nextElementSibling;
+        if (next) listEl.insertBefore(next, row);
+      });
+      const sel = row.querySelector('select.m-sn-source');
+      if (sel) wireQuickCreateSelect(sel, 'source');
+    };
+
+    listEl.querySelectorAll('.tw-sn-editor-row').forEach(bindRow);
+
+    addBtn.addEventListener('click', () => {
+      const activeSources = (optionsCache && optionsCache.sources) || sourcesList || [];
+      const wrap = document.createElement('div');
+      wrap.innerHTML = _buildSourcedNoteRowHtml({}, activeSources, datalistId);
+      const row = wrap.firstElementChild;
+      if (!row) return;
+      listEl.appendChild(row);
+      bindRow(row);
+      row.querySelector('.m-sn-text')?.focus();
+    });
+  }
+
+  function _collectSourcedNotesPayload(form) {
+    const listEl = form.querySelector('.tw-sn-editor-list');
+    if (!listEl) return [];
+    const items = [];
+    listEl.querySelectorAll('.tw-sn-editor-row').forEach(row => {
+      const text = (row.querySelector('.m-sn-text')?.value || '').trim();
+      if (!text) return;
+      const rawId = row.dataset.snId;
+      const srcVal = row.querySelector('.m-sn-source')?.value || '';
+      items.push({
+        id: rawId && /^\d+$/.test(rawId) ? Number(rawId) : null,
+        note_type: row.querySelector('.m-sn-type')?.value || 'fact',
+        label: row.querySelector('.m-sn-label')?.value || '',
+        date_context: row.querySelector('.m-sn-period')?.value || '',
+        text,
+        source_id: srcVal ? Number(srcVal) : null,
+        citation_detail: row.querySelector('.m-sn-detail')?.value || '',
+      });
+    });
+    return items;
+  }
+
   function _openEditorShell(eyebrow, title, adminUrl, formHtml) {
     const drawer = document.getElementById('m-inspector');
     const backdrop = document.getElementById('m-inspector-backdrop');
@@ -421,9 +538,11 @@
           </div>` : ''}
 
           <div class="tw-form-field">
-            <label>Description (Markdown)</label>
-            <textarea name="description" rows="5" class="tw-textarea">${escapeHtml(ev.description || '')}</textarea>
+            <label>Overview / Summary (Markdown, optional)</label>
+            <textarea name="description" rows="4" class="tw-textarea">${escapeHtml(ev.description || '')}</textarea>
           </div>
+
+          ${_sourcedNotesEditorHtml(ev.sourced_notes, opts.sources, 'event')}
 
           <div class="tw-form-row">
             <div class="tw-form-field">
@@ -474,6 +593,7 @@
         </form>`;
 
       const body = _openEditorShell(isNew ? 'Create Event' : 'Editing Event', isNew ? 'New Historical Event' : (ev.event_title || ev.content), adminUrl, html);
+      _wireSourcedNotesEditor(body, opts.sources, 'event');
       body.querySelector('#m-edit-cancel').onclick = () => isNew ? window.TW.inspector.closeDrawer() : window.TW.inspector.openEvent(eventId);
 
       // Wire Inline Event Gallery upload / delete
@@ -567,6 +687,7 @@
           location_id: form.location_id.value ? Number(form.location_id.value) : null,
           end_location_id: form.end_location_id.value ? Number(form.end_location_id.value) : null,
           description: form.description.value,
+          sourced_notes: _collectSourcedNotesPayload(form),
           link: form.link.value,
           wikipedia_url: form.wikipedia_url.value,
           researcher_notes: form.researcher_notes.value,
@@ -690,9 +811,11 @@
           ${_imageFieldHtml(p.image)}
 
           <div class="tw-form-field">
-            <label>Biography (Markdown)</label>
-            <textarea name="description" rows="4" class="tw-textarea">${escapeHtml(p.description || '')}</textarea>
+            <label>Biography Overview (Markdown, optional)</label>
+            <textarea name="description" rows="3" class="tw-textarea">${escapeHtml(p.description || '')}</textarea>
           </div>
+
+          ${_sourcedNotesEditorHtml(p.sourced_notes, opts.sources, 'person')}
 
           ${_sourcesFieldHtml(opts.sources, p.description_source_ids)}
 
@@ -726,6 +849,7 @@
         </form>`;
 
       const body = _openEditorShell(isNew ? 'Create Person' : 'Editing Person', isNew ? 'New Historical Person' : p.name, adminUrl, html);
+      _wireSourcedNotesEditor(body, opts.sources, 'person');
       body.querySelector('#m-edit-cancel').onclick = () => isNew ? window.TW.inspector.closeDrawer() : window.TW.inspector.openPerson(personId);
       body.querySelector('#m-inline-edit-form').onsubmit = async (e) => {
         e.preventDefault();
@@ -753,6 +877,7 @@
           death_location_id: form.death_location_id.value ? Number(form.death_location_id.value) : null,
           burial_location: form.burial_location.value,
           description: form.description.value,
+          sourced_notes: _collectSourcedNotesPayload(form),
           link: form.link.value,
           wikipedia_url: form.wikipedia_url.value,
           researcher_notes: form.researcher_notes.value,
@@ -865,9 +990,11 @@
           ${_imageFieldHtml(loc.image)}
 
           <div class="tw-form-field">
-            <label>Description (Markdown)</label>
-            <textarea name="description" rows="4" class="tw-textarea">${escapeHtml(loc.description || '')}</textarea>
+            <label>Description Overview (Markdown, optional)</label>
+            <textarea name="description" rows="3" class="tw-textarea">${escapeHtml(loc.description || '')}</textarea>
           </div>
+
+          ${_sourcedNotesEditorHtml(loc.sourced_notes, opts.sources, 'location')}
 
           ${_sourcesFieldHtml(opts.sources, loc.description_source_ids)}
 
@@ -901,6 +1028,7 @@
         </form>`;
 
       const body = _openEditorShell(isNew ? 'Create Location' : 'Editing Location', isNew ? 'New Historical Location' : loc.name, adminUrl, html);
+      _wireSourcedNotesEditor(body, opts.sources, 'location');
       body.querySelector('#m-loc-pick-map-btn')?.addEventListener('click', () => {
         const coordInp = body.querySelector('input[name="coordinates"]');
         window.TW.mapOverlays?.startCoordPicker({
@@ -938,6 +1066,7 @@
           ceased_date_precision: form.ceased_date_precision.value,
           ceased_date_granularity: form.ceased_date_granularity.value,
           description: form.description.value,
+          sourced_notes: _collectSourcedNotesPayload(form),
           link: form.link.value,
           wikipedia_url: form.wikipedia_url.value,
           researcher_notes: form.researcher_notes.value,
