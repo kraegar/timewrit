@@ -681,6 +681,9 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
 .vis-item.vis-dot {
   border-width: 3px !important;
 }
+.vis-item.vis-range {
+  border-right-width: 3px !important;
+}
 .vis-item:hover { box-shadow: var(--shadow-sm); cursor: pointer; }
 .vis-item.vis-selected {
   box-shadow: 0 0 0 2px var(--accent) !important;
@@ -711,6 +714,10 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
   border-left-color: #e11d48 !important;
   color: #881337 !important;
 }
+.vis-item.vis-range.status-verified { border-right-color: #16a34a !important; }
+.vis-item.vis-range.status-unverified { border-right-color: #ca8a04 !important; }
+.vis-item.vis-range.status-estimate { border-right-color: #64748b !important; }
+.vis-item.vis-range.status-disputed { border-right-color: #e11d48 !important; }
 
 /* Nested Event Toggle Badge & Sub-Events */
 .tw-nest-toggle {
@@ -832,6 +839,10 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
 .dark .vis-item.status-unverified { background: #422006 !important; border-color: #854d0e !important; border-left-color: #eab308 !important; color: #fef9c3 !important; }
 .dark .vis-item.status-estimate { background: #1e293b !important; border-color: #475569 !important; border-left-color: #94a3b8 !important; color: #e2e8f0 !important; }
 .dark .vis-item.status-disputed { background: #4c0519 !important; border-color: #9f1239 !important; border-left-color: #fb7185 !important; color: #ffe4e6 !important; }
+.dark .vis-item.vis-range.status-verified { border-right-color: #22c55e !important; }
+.dark .vis-item.vis-range.status-unverified { border-right-color: #eab308 !important; }
+.dark .vis-item.vis-range.status-estimate { border-right-color: #94a3b8 !important; }
+.dark .vis-item.vis-range.status-disputed { border-right-color: #fb7185 !important; }
 
 /* ==========================================================================
    Reading View, People Grid, Places Grid, Map, Graph
