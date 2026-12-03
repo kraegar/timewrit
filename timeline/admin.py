@@ -1,8 +1,10 @@
 from django.contrib import admin
+from django.db.models import Q
 from django.utils.translation import gettext_lazy as _
 from simple_history.admin import SimpleHistoryAdmin
 from django.contrib.contenttypes.admin import GenericTabularInline
-from .models import Location, LocationAlias, MapAnnotation, MapOverlay, Person, TimelineEvent, Timeline, EventImage, PersonRelationship, Source, Tag, Attachment, Story, StoryEvent, DisputedFact, PublicComment, ResearchQuestion, HelpCategory, HelpTopic, HelpImage
+from .models import Location, LocationAlias, MapAnnotation, MapOverlay, Person, TimelineEvent, Timeline, TimelineCollaborator, EventImage, PersonRelationship, Source, Tag, Attachment, Story, StoryEvent, DisputedFact, PublicComment, ResearchQuestion, HelpCategory, HelpTopic, HelpImage
+from .permissions import can_delete_entity, can_edit_entity, can_manage_timeline, get_editable_timeline_ids
 
 
 @admin.register(Tag)
@@ -63,7 +65,11 @@ class OwnedAdmin(admin.ModelAdmin):
         for instance in instances:
             if hasattr(instance, 'owner') and not instance.owner_id:
                 instance.owner = request.user
+            if isinstance(instance, TimelineCollaborator) and not instance.added_by_id:
+                instance.added_by = request.user
             instance.save()
+        for obj in getattr(formset, 'deleted_objects', ()):
+            obj.delete()
         formset.save_m2m()
 
     def get_changeform_initial_data(self, request):
@@ -96,22 +102,37 @@ class OwnedAdmin(admin.ModelAdmin):
             return qs
         
         # If 'others' filter is active, it's handled by DiscoveryFilter.queryset
-        # But we need a default behavior: show only own items if NO filter is set.
+        # But we need a default behavior: show only own + shared timeline items if NO filter is set.
         if 'discovery' in request.GET:
             return qs
 
+        editable_tl_ids = get_editable_timeline_ids(request.user)
+        if not editable_tl_ids:
+            return qs.filter(owner=request.user)
+        if self.model is Timeline:
+            return qs.filter(Q(owner=request.user) | Q(id__in=editable_tl_ids)).distinct()
+        if self.model is TimelineEvent:
+            return qs.filter(Q(owner=request.user) | Q(timelines__id__in=editable_tl_ids)).distinct()
+        if self.model is MapOverlay:
+            return qs.filter(Q(owner=request.user) | Q(timeline_id__in=editable_tl_ids)).distinct()
+        if self.model is MapAnnotation:
+            return qs.filter(
+                Q(owner=request.user) | Q(timeline_id__in=editable_tl_ids) | Q(overlay__timeline_id__in=editable_tl_ids)
+            ).distinct()
+        if self.model is Story:
+            return qs.filter(
+                Q(owner=request.user) | Q(timeline_id__in=editable_tl_ids) | Q(storyevent__event__timelines__id__in=editable_tl_ids)
+            ).distinct()
         return qs.filter(owner=request.user)
 
     def has_change_permission(self, request, obj=None):
-        if obj is not None and not request.user.is_superuser and obj.owner != request.user:
-            if not request.user.groups.filter(name='Researchers').exists():
-                return False
+        if obj is not None and not can_edit_entity(request.user, obj):
+            return False
         return super().has_change_permission(request, obj)
 
     def has_delete_permission(self, request, obj=None):
-        if obj is not None and not request.user.is_superuser and obj.owner != request.user:
-            if not request.user.groups.filter(name='Researchers').exists():
-                return False
+        if obj is not None and not can_delete_entity(request.user, obj):
+            return False
         return super().has_delete_permission(request, obj)
 
     @admin.display(description='Copy')
@@ -192,9 +213,27 @@ class SourceAdmin(OwnedAdmin):
     filter_horizontal = ('tags',)
     actions = ['clone_to_my_collection']
 
+class TimelineCollaboratorInline(admin.TabularInline):
+    model = TimelineCollaborator
+    fk_name = 'timeline'
+    extra = 1
+    fields = ('user', 'role', 'added_by', 'created_at')
+    readonly_fields = ('added_by', 'created_at')
+
+    def has_add_permission(self, request, obj=None):
+        return obj is None or can_manage_timeline(request.user, obj)
+
+    def has_change_permission(self, request, obj=None):
+        return obj is None or can_manage_timeline(request.user, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        return obj is None or can_manage_timeline(request.user, obj)
+
+
 @admin.register(Timeline)
 class TimelineAdmin(OwnedAdmin):
     list_select_related = ('owner', 'parent')
+    inlines = [TimelineCollaboratorInline]
     @admin.action(description="🚀 Full Deep Copy (including events and stories)")
     def full_deep_copy(self, request, queryset):
         from .tasks import run_full_deep_copy
@@ -457,16 +496,16 @@ class AttachmentAdmin(OwnedAdmin):
 
 @admin.register(Story)
 class StoryAdmin(OwnedAdmin):
-    list_select_related = ('owner',)
-    list_display = ('title', 'owner_display', 'color', 'is_private', 'needs_research', 'clone_link')
+    list_select_related = ('owner', 'timeline')
+    list_display = ('title', 'timeline', 'owner_display', 'color', 'is_private', 'needs_research', 'clone_link')
     search_fields = ('title', 'description', 'owner__username')
-    list_filter = (DiscoveryFilter, 'owner', 'needs_research', 'is_private', 'tags')
+    list_filter = (DiscoveryFilter, 'timeline', 'owner', 'needs_research', 'is_private', 'tags')
     filter_horizontal = ('tags',)
     actions = ['clone_to_my_collection']
     inlines = [ResearchQuestionInline, StoryStepInline, PublicCommentInline]
     fieldsets = (
         ('Story Details', {
-            'fields': ('title', 'description', 'cover_image', 'conclusion', 'color', 'is_private', 'tags')
+            'fields': ('title', 'timeline', 'description', 'cover_image', 'conclusion', 'color', 'is_private', 'tags')
         }),
         ('Research & Internal Notes', {
             'fields': ('needs_research', 'researcher_notes')

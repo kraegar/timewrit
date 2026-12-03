@@ -63,7 +63,7 @@
   function _entitySelect(list, selectedId, blankLabel = '— None —', addNewLabel = null) {
     const { escapeHtml } = window.TW.utils;
     const opts = [`<option value="">${escapeHtml(blankLabel)}</option>`];
-    if (addNewLabel && window.TIMEWRIT_CONFIG && window.TIMEWRIT_CONFIG.isStaff) {
+    if (addNewLabel && window.TIMEWRIT_CONFIG && (window.TIMEWRIT_CONFIG.canEditWorkspace || window.TIMEWRIT_CONFIG.isStaff)) {
       opts.push(`<option value="__new__">${escapeHtml(addNewLabel)}</option>`);
       opts.push('<option value="" disabled>────────────</option>');
     }

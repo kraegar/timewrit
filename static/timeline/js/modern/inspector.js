@@ -17,7 +17,12 @@
     bodyEl.innerHTML = bodyHtml;
 
     if (editBtn) {
-      if (window.TIMEWRIT_CONFIG.isStaff && editTarget) {
+      const allowEdit = editTarget && (
+        typeof editTarget.canEdit === 'boolean'
+          ? editTarget.canEdit
+          : Boolean(window.TIMEWRIT_CONFIG.canEditWorkspace || window.TIMEWRIT_CONFIG.isStaff)
+      );
+      if (allowEdit) {
         editBtn.classList.remove('hidden');
         editBtn.onclick = () => {
           if (editTarget.type === 'event') window.TW.editor.openEventEditor(editTarget.id);
@@ -142,8 +147,8 @@
       </div>`;
   }
 
-  function _renderAddDisputeWidget(fieldOptions) {
-    if (!(window.TIMEWRIT_CONFIG && window.TIMEWRIT_CONFIG.isStaff)) return '';
+  function _renderAddDisputeWidget(fieldOptions, canEdit = false) {
+    if (!canEdit) return '';
     const { escapeHtml } = window.TW.utils;
     return `
       <div style="margin-top:8px;">
@@ -335,12 +340,16 @@
       }
     }
 
+    const canEditEv = typeof ev.can_edit === 'boolean'
+      ? ev.can_edit
+      : Boolean(window.TIMEWRIT_CONFIG.canEditWorkspace || window.TIMEWRIT_CONFIG.isStaff);
+
     const addDisputeHtml = _renderAddDisputeWidget([
       ['description', 'Historical Account'],
       ['start_date', 'Start Date'],
       ['end_date', 'End Date'],
       ['location', 'Location'],
-    ]);
+    ], canEditEv);
 
     const locChips = [];
     if (ev.location) {
@@ -365,7 +374,7 @@
           <i class="fa-solid fa-clock-rotate-left" style="color:var(--amber);margin-right:6px;"></i>
           <strong>Upstream Update Available:</strong> The original event this was cloned from has changed.
         </div>
-        ${window.TIMEWRIT_CONFIG.isStaff ? `<button type="button" class="tw-btn tw-btn-soft" data-open-clone-diff="${ev.id}" style="padding:4px 9px;font-size:11.5px;"><i class="fa-solid fa-code-compare"></i> View &amp; Sync</button>` : ''}
+        ${canEditEv ? `<button type="button" class="tw-btn tw-btn-soft" data-open-clone-diff="${ev.id}" style="padding:4px 9px;font-size:11.5px;"><i class="fa-solid fa-code-compare"></i> View &amp; Sync</button>` : ''}
       </div>` : '';
 
     const parentBanner = ev.parent_id ? `
@@ -430,7 +439,7 @@
       ev.event_title || ev.content,
       `/admin/timeline/timelineevent/${ev.id}/change/`,
       bodyHtml,
-      { type: 'event', id: ev.id }
+      { type: 'event', id: ev.id, canEdit: canEditEv }
     );
 
     _wireAddDisputeWidget('timelineevent', ev.id, async () => {
@@ -473,7 +482,10 @@
         ...relSources,
       ].filter(Boolean);
 
-      const canAddRel = window.TIMEWRIT_CONFIG.isStaff;
+      const canEditPerson = typeof p.can_edit === 'boolean'
+        ? p.can_edit
+        : Boolean(window.TIMEWRIT_CONFIG.canEditWorkspace || window.TIMEWRIT_CONFIG.isStaff);
+      const canAddRel = canEditPerson;
       const allRels = p.relationships || [];
       const hasRels = allRels.length > 0;
       const isFam = (r) => r.is_familial !== false && ['parent', 'child', 'spouse', 'sibling', 'relative', 'guardian', 'ward'].includes(r.type);
@@ -656,7 +668,7 @@
             ['birth_date', 'Birth Date'],
             ['death_date', 'Death Date'],
             ['name', 'Name'],
-          ])}
+          ], canEditPerson)}
           ${(p.link || p.wikipedia_url) ? `
             <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
               ${p.wikipedia_url ? `<a href="${escapeHtml(p.wikipedia_url)}" target="_blank" rel="noopener" class="tw-btn"><i class="fa-brands fa-wikipedia-w"></i> Wikipedia</a>` : ''}
@@ -678,7 +690,7 @@
         p.name,
         `/admin/timeline/person/${p.id}/change/`,
         bodyHtml,
-        { type: 'person', id: p.id }
+        { type: 'person', id: p.id, canEdit: canEditPerson }
       );
 
       const treeBtn = document.getElementById('m-open-family-tree');
@@ -802,6 +814,10 @@
           </div>
         </div>` : '';
 
+      const canEditLoc = typeof loc.can_edit === 'boolean'
+        ? loc.can_edit
+        : Boolean(window.TIMEWRIT_CONFIG.canEditWorkspace || window.TIMEWRIT_CONFIG.isStaff);
+
       const photo = loc.image ? `<img src="${escapeHtml(loc.image)}" alt="${escapeHtml(loc.name)}" data-lightbox-src="${escapeHtml(loc.image)}" style="width:100%;max-height:190px;object-fit:cover;border-radius:10px;border:1px solid var(--border-subtle);cursor:zoom-in;">` : '';
 
       const bodyHtml = `
@@ -829,7 +845,7 @@
             ['established_date', 'Established Date'],
             ['ceased_date', 'Ceased Date'],
             ['name', 'Name'],
-          ])}
+          ], canEditLoc)}
           ${(loc.link || loc.wikipedia_url) ? `
             <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
               ${loc.wikipedia_url ? `<a href="${escapeHtml(loc.wikipedia_url)}" target="_blank" rel="noopener" class="tw-btn"><i class="fa-brands fa-wikipedia-w"></i> Wikipedia</a>` : ''}
@@ -850,7 +866,7 @@
         loc.name,
         `/admin/timeline/location/${loc.id}/change/`,
         bodyHtml,
-        { type: 'location', id: loc.id }
+        { type: 'location', id: loc.id, canEdit: canEditLoc }
       );
       _wireAddDisputeWidget('location', loc.id, () => openLocation(loc.id));
       _wireDisputedFactDeletes(() => openLocation(loc.id));
@@ -1154,18 +1170,36 @@
     const selectedIds = new Set(window.TW.api.getSelectedTimelines().map(Number));
     const metaList = (window.TIMEWRIT_CONFIG.timelinesMeta || []).filter(t => selectedIds.has(Number(t.id)));
     const { escapeHtml, renderMarkdown } = window.TW.utils;
+    const isAuth = Boolean(window.TIMEWRIT_CONFIG?.isAuthenticated);
 
     let bodyHtml = '';
     if (!metaList.length) {
       bodyHtml = `<p style="color:var(--text-muted);font-style:italic;">No timelines are currently selected. Use the <strong>Timelines</strong> picker in the toolbar to choose one.</p>`;
     } else {
-      bodyHtml = metaList.map(tl => `
+      bodyHtml = metaList.map(tl => {
+        const privPill = tl.is_private
+          ? `<span class="tw-chip" style="font-size:10px;color:var(--rose);"><i class="fa-solid fa-lock"></i> Private</span>`
+          : '';
+        const roleLabels = { owner: 'Owner', editor: 'Editor', viewer: 'Viewer' };
+        const rolePill = tl.role && roleLabels[tl.role]
+          ? `<span class="tw-collab-role tw-collab-role-${escapeHtml(tl.role)}">${escapeHtml(roleLabels[tl.role])}</span>`
+          : '';
+        const sharedCount = Number(tl.collaborator_count || 0);
+        const sharedPill = sharedCount > 0
+          ? `<span class="tw-chip" data-collab-count="${tl.id}" style="font-size:10.5px;"><i class="fa-solid fa-users" style="color:var(--accent);"></i> Shared (${sharedCount})</span>`
+          : `<span class="tw-chip hidden" data-collab-count="${tl.id}" style="font-size:10.5px;"></span>`;
+        const showCollabBox = Boolean(tl.can_manage || tl.role === 'editor' || tl.role === 'viewer' || (isAuth && sharedCount > 0));
+
+        return `
         <div class="tw-card" style="padding:16px;" data-tl-card="${tl.id}">
           <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:8px;">
             <div>
               <h3 style="margin:0;font-family:var(--font-serif);font-size:18px;">${escapeHtml(tl.name)}</h3>
-              <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">
-                Curated by <strong>${escapeHtml(tl.owner)}</strong>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11.5px;color:var(--text-muted);margin-top:4px;">
+                <span>Curated by <strong>${escapeHtml(tl.owner)}</strong></span>
+                ${rolePill}
+                ${privPill}
+                ${sharedPill}
               </div>
             </div>
             ${tl.can_edit ? `<button type="button" class="tw-btn tw-btn-soft" data-edit-tl="${tl.id}" style="padding:4px 9px;font-size:11.5px;"><i class="fa-solid fa-pen"></i> Rename / Edit</button>` : ''}
@@ -1187,7 +1221,29 @@
               <button type="submit" class="tw-btn tw-btn-primary"><i class="fa-solid fa-check"></i> Save Timeline</button>
             </div>
           </form>
-        </div>`).join('');
+          ${showCollabBox ? `
+            <div class="tw-collab-box" data-collab-box="${tl.id}">
+              <div class="tw-collab-head">
+                <span><i class="fa-solid fa-users" style="color:var(--accent);margin-right:6px;"></i>Collaborators &amp; Access</span>
+              </div>
+              <div class="tw-collab-list" data-collab-list="${tl.id}">
+                <span style="font-size:11.5px;color:var(--text-muted);"><i class="fa-solid fa-spinner fa-spin"></i> Loading collaborators...</span>
+              </div>
+              ${tl.can_manage ? `
+                <form class="tw-collab-add-form" data-collab-form="${tl.id}">
+                  <input type="text" name="username" class="tw-input" placeholder="Username or email..." required style="flex:1;min-width:130px;padding:5px 8px;font-size:12px;">
+                  <select name="role" class="tw-select" style="font-size:12px;">
+                    <option value="editor">Editor (Edit)</option>
+                    <option value="viewer">Viewer (Read-only)</option>
+                  </select>
+                  <button type="submit" class="tw-btn tw-btn-primary" style="padding:5px 10px;font-size:11.5px;"><i class="fa-solid fa-user-plus"></i> Share</button>
+                </form>
+                <div class="tw-collab-err hidden" data-collab-err="${tl.id}"></div>
+              ` : ''}
+            </div>
+          ` : ''}
+        </div>`;
+      }).join('');
     }
 
     _openDrawer(
@@ -1248,6 +1304,135 @@
         } catch (err) {
           if (window.TW.editor) window.TW.editor.showToast(err.message, true);
           saveBtn.disabled = false;
+        }
+      });
+    });
+
+    function _syncCollabCount(tlId, count) {
+      const meta = (window.TIMEWRIT_CONFIG.timelinesMeta || []).find(t => Number(t.id) === tlId);
+      if (meta) meta.collaborator_count = count;
+      const chip = body.querySelector(`[data-collab-count="${tlId}"]`);
+      if (chip) {
+        if (count > 0) {
+          chip.innerHTML = `<i class="fa-solid fa-users" style="color:var(--accent);"></i> Shared (${count})`;
+          chip.classList.remove('hidden');
+        } else {
+          chip.classList.add('hidden');
+        }
+      }
+    }
+
+    async function _loadCollaborators(tlId) {
+      const listEl = body.querySelector(`[data-collab-list="${tlId}"]`);
+      if (!listEl) return;
+      try {
+        const resp = await fetch(`/api/timelines/${tlId}/collaborators/`);
+        if (!resp.ok) throw new Error('Unable to load collaborators');
+        const data = await resp.json();
+        const collabs = data.collaborators || [];
+        const canManage = Boolean(data.can_manage);
+        _syncCollabCount(tlId, collabs.length);
+
+        if (!collabs.length) {
+          listEl.innerHTML = `<span style="font-size:11.5px;color:var(--text-muted);font-style:italic;">Not shared with anyone yet.${canManage ? ' Invite a colleague below.' : ''}</span>`;
+          return;
+        }
+
+        listEl.innerHTML = collabs.map(c => {
+          const display = c.full_name ? `${escapeHtml(c.username)} (${escapeHtml(c.full_name)})` : escapeHtml(c.username);
+          const ctrlHtml = canManage
+            ? `<div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                 <select class="tw-select m-collab-role-sel" data-collab-username="${escapeHtml(c.username)}" style="font-size:11px;padding:2px 6px;">
+                   <option value="editor" ${c.role === 'editor' ? 'selected' : ''}>Editor</option>
+                   <option value="viewer" ${c.role === 'viewer' ? 'selected' : ''}>Viewer</option>
+                 </select>
+                 <button type="button" class="tw-btn tw-btn-ghost m-collab-rem-btn" data-collab-uid="${c.user_id}" title="Remove access" style="padding:2px 6px;font-size:12px;color:var(--rose);">&times;</button>
+               </div>`
+            : `<span class="tw-collab-role tw-collab-role-${escapeHtml(c.role)}">${escapeHtml(c.role)}</span>`;
+          return `
+            <div class="tw-collab-row">
+              <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${display}</span>
+              ${ctrlHtml}
+            </div>`;
+        }).join('');
+
+        if (canManage) {
+          listEl.querySelectorAll('.m-collab-role-sel').forEach(sel => {
+            sel.addEventListener('change', async () => {
+              sel.disabled = true;
+              try {
+                const r = await fetch(`/api/timelines/${tlId}/collaborators/save/`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+                  body: JSON.stringify({ username: sel.dataset.collabUsername, role: sel.value }),
+                });
+                const d = await r.json();
+                if (!r.ok) throw new Error(d.error || 'Could not update role');
+                window.TW.editor?.showToast('Collaborator role updated.');
+                _loadCollaborators(tlId);
+              } catch (err) {
+                window.TW.editor?.showToast(err.message, true);
+                _loadCollaborators(tlId);
+              }
+            });
+          });
+          listEl.querySelectorAll('.m-collab-rem-btn').forEach(btn => {
+            btn.addEventListener('click', async () => {
+              btn.disabled = true;
+              try {
+                const r = await fetch(`/api/timelines/${tlId}/collaborators/${btn.dataset.collabUid}/remove/`, {
+                  method: 'POST',
+                  headers: { 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+                });
+                if (!r.ok) throw new Error('Could not remove collaborator');
+                window.TW.editor?.showToast('Collaborator removed.');
+                _loadCollaborators(tlId);
+              } catch (err) {
+                window.TW.editor?.showToast(err.message, true);
+                btn.disabled = false;
+              }
+            });
+          });
+        }
+      } catch (err) {
+        listEl.innerHTML = `<span style="font-size:11.5px;color:var(--rose);">${escapeHtml(err.message)}</span>`;
+      }
+    }
+
+    body.querySelectorAll('[data-collab-box]').forEach(box => {
+      const tlId = Number(box.dataset.collabBox);
+      _loadCollaborators(tlId);
+    });
+
+    body.querySelectorAll('.tw-collab-add-form').forEach(form => {
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const tlId = Number(form.dataset.collabForm);
+        const errEl = body.querySelector(`[data-collab-err="${tlId}"]`);
+        errEl?.classList.add('hidden');
+        const btn = form.querySelector('button[type="submit"]');
+        btn.disabled = true;
+        try {
+          const resp = await fetch(`/api/timelines/${tlId}/collaborators/save/`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+            body: JSON.stringify({
+              username: form.username.value.trim(),
+              role: form.role.value,
+            }),
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.error || 'Could not add collaborator');
+          form.username.value = '';
+          window.TW.editor?.showToast('Collaborator added!');
+          await _loadCollaborators(tlId);
+        } catch (err) {
+          if (errEl) {
+            errEl.textContent = err.message;
+            errEl.classList.remove('hidden');
+          }
+        } finally {
+          btn.disabled = false;
         }
       });
     });

@@ -46,11 +46,25 @@ def run_full_deep_copy(timeline_id, user_id):
                 new_story.pk = None
                 new_story.owner = user
                 new_story.cloned_from = old_story
+                new_story.timeline = new_timeline if old_story.timeline_id == timeline_id else None
                 new_story.researcher_notes = ""
                 new_story.needs_research = False
                 new_story.save()
                 new_story.tags.set(old_story.tags.all())
                 story_map[old_story.id] = new_story
+
+    for old_story in Story.objects.filter(timeline=original_timeline):
+        if old_story.id not in story_map:
+            new_story = Story.objects.get(pk=old_story.id)
+            new_story.pk = None
+            new_story.owner = user
+            new_story.cloned_from = old_story
+            new_story.timeline = new_timeline
+            new_story.researcher_notes = ""
+            new_story.needs_research = False
+            new_story.save()
+            new_story.tags.set(old_story.tags.all())
+            story_map[old_story.id] = new_story
 
     # 2. Copy all events in this timeline
     event_map = {}  # old_event_id -> new_event

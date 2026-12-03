@@ -2246,6 +2246,69 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
 }
 
 /* ==========================================================================
+   Per-Timeline Collaborators & Sharing Panel (.tw-collab-*)
+   ========================================================================== */
+.tw-collab-box {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.tw-collab-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+.tw-collab-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.tw-collab-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  font-size: 12.5px;
+}
+.tw-collab-role {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.tw-collab-role-owner { background: var(--purple-soft); color: var(--purple); }
+.tw-collab-role-editor { background: var(--emerald-soft); color: var(--emerald); }
+.tw-collab-role-viewer { background: var(--accent-soft); color: var(--accent-text); }
+.tw-collab-add-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+.tw-collab-err {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--rose);
+}
+
+/* ==========================================================================
    Responsive Breakpoints (Split-Screen Friendly — No 1000px Lock!)
    ========================================================================== */
 @media (max-width: 1120px) {

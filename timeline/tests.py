@@ -2803,3 +2803,402 @@ class SecurityPrivacyAndRegressionTests(TestCase):
                 home_html = self.client.get(reverse('index')).content.decode('utf-8')
                 self.assertIn('id="m-draw-photo-btn"', home_html)
                 self.assertIn('id="m-ann-photo-wrap"', home_html)
+
+    def test_per_timeline_collaborators_roles_cascade_privacy_and_isolation(self):
+        import json
+        import tempfile
+        from PIL import Image
+        from django.contrib.auth import get_user_model
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.test import override_settings
+        from .models import MapAnnotation, MapOverlay, Source, Story, StoryEvent, TimelineCollaborator
+        from .permissions import can_delete_entity, can_edit_entity
+        from .tasks import run_full_deep_copy
+
+        User = get_user_model()
+        owner_user = self.staff_user
+        outsider_user = self.other_user
+        editor_user = User.objects.create_user(
+            username='alice_editor', email='alice_ed@example.com', password='pw', is_staff=False
+        )
+        viewer_user = User.objects.create_user(
+            username='bob_viewer', email='bob_vw@example.com', password='pw', is_staff=False
+        )
+
+        def _make_png(rgb, name):
+            buf = io.BytesIO()
+            Image.new('RGB', (32, 32), color=rgb).save(buf, format='PNG')
+            buf.seek(0)
+            return SimpleUploadedFile(name, buf.read(), content_type='image/png')
+
+        with tempfile.TemporaryDirectory() as tmp_media:
+            with override_settings(MEDIA_ROOT=tmp_media):
+                tl_parent = Timeline.objects.create(name='Shared Parent TL', owner=owner_user, is_private=True)
+                tl_child = Timeline.objects.create(name='Shared Child TL', parent=tl_parent, owner=owner_user, is_private=True)
+                tl_other = Timeline.objects.create(name='Owner Unshared TL', owner=owner_user, is_private=True)
+                tl_outsider = Timeline.objects.create(name='Outsider TL', owner=outsider_user, is_private=False)
+
+                p_team = Person.objects.create(name='Team Person', owner=owner_user, is_private=True)
+                p_other = Person.objects.create(name='Other Private Person', owner=owner_user, is_private=True)
+                p_outsider = Person.objects.create(name='Outsider Shared Person', owner=outsider_user, is_private=False)
+                loc_team = Location.objects.create(name='Team Place', coordinates='31.71,-110.06', owner=owner_user)
+                src_team = Source.objects.create(title='Team Source', source_tier='primary', owner=owner_user, is_private=True)
+
+                ev_parent = TimelineEvent.objects.create(
+                    title='Parent Event',
+                    description='Event on parent TL.',
+                    start_date=date(1881, 10, 26),
+                    location=loc_team,
+                    start_date_source=src_team,
+                    owner=owner_user,
+                    is_private=True,
+                )
+                ev_parent.timelines.add(tl_parent)
+                ev_parent.people.add(p_team, p_outsider)
+
+                ev_child = TimelineEvent.objects.create(
+                    title='Child Event',
+                    description='Event on child TL.',
+                    start_date=date(1882, 3, 18),
+                    owner=owner_user,
+                    is_private=True,
+                )
+                ev_child.timelines.add(tl_child)
+
+                ev_other = TimelineEvent.objects.create(
+                    title='Unshared Owner Event',
+                    description='Event on unshared TL.',
+                    start_date=date(1885, 1, 1),
+                    owner=owner_user,
+                    is_private=True,
+                )
+                ev_other.timelines.add(tl_other)
+                ev_other.people.add(p_other)
+
+                ov_parent = MapOverlay.objects.create(
+                    title='Parent Draft Map',
+                    timeline=tl_parent,
+                    image=_make_png((200, 180, 150), 'parent_ov.png'),
+                    corners={'tl': [31.72, -110.07], 'tr': [31.72, -110.06], 'bl': [31.71, -110.07]},
+                    owner=owner_user,
+                    is_private=True,
+                )
+                ann_parent = MapAnnotation.objects.create(
+                    timeline=tl_parent,
+                    overlay=ov_parent,
+                    kind='pin',
+                    label='Parent Marker',
+                    geometry={'point': [31.715, -110.065]},
+                    owner=owner_user,
+                    is_private=True,
+                )
+                story_narrative = Story.objects.create(
+                    title='Narrative Draft Arc',
+                    description='Intro chapter only.',
+                    timeline=tl_parent,
+                    owner=owner_user,
+                    is_private=True,
+                )
+                StoryEvent.objects.create(
+                    story=story_narrative,
+                    event=None,
+                    heading='Chapter I',
+                    narrative='Pure narrative stop.',
+                    sequence=1,
+                )
+
+                # 1. Collaborator management API permissions & validation
+                self.client.force_login(outsider_user)
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_timeline_collaborator_json', args=[tl_parent.id]),
+                        data=json.dumps({'username': 'alice_editor', 'role': 'editor'}),
+                        content_type='application/json',
+                    ).status_code,
+                    403,
+                )
+                self.assertEqual(
+                    self.client.get(reverse('timeline_collaborators_json', args=[tl_parent.id])).status_code,
+                    403,
+                )
+
+                self.client.force_login(owner_user)
+                # Unknown user -> 404; self-add owner -> 400
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_timeline_collaborator_json', args=[tl_parent.id]),
+                        data=json.dumps({'username': 'no_such_user', 'role': 'editor'}),
+                        content_type='application/json',
+                    ).status_code,
+                    404,
+                )
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_timeline_collaborator_json', args=[tl_parent.id]),
+                        data=json.dumps({'username': owner_user.username, 'role': 'editor'}),
+                        content_type='application/json',
+                    ).status_code,
+                    400,
+                )
+
+                # Owner invites non-staff editor by email and viewer by username
+                r_ed = self.client.post(
+                    reverse('save_timeline_collaborator_json', args=[tl_parent.id]),
+                    data=json.dumps({'username': 'alice_ed@example.com', 'role': 'editor'}),
+                    content_type='application/json',
+                )
+                self.assertEqual(r_ed.status_code, 200)
+                self.assertEqual(r_ed.json()['collaborator']['role'], 'editor')
+
+                r_vw = self.client.post(
+                    reverse('save_timeline_collaborator_json', args=[tl_parent.id]),
+                    data=json.dumps({'username': 'bob_viewer', 'role': 'viewer'}),
+                    content_type='application/json',
+                )
+                self.assertEqual(r_vw.status_code, 200)
+                self.assertEqual(r_vw.json()['collaborator']['role'], 'viewer')
+
+                # Editor can list collaborators (can_manage=False) but cannot add/remove them
+                self.client.force_login(editor_user)
+                list_ed = self.client.get(reverse('timeline_collaborators_json', args=[tl_parent.id]))
+                self.assertEqual(list_ed.status_code, 200)
+                self.assertFalse(list_ed.json()['can_manage'])
+                self.assertEqual({c['username'] for c in list_ed.json()['collaborators']}, {'alice_editor', 'bob_viewer'})
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_timeline_collaborator_json', args=[tl_parent.id]),
+                        data=json.dumps({'username': outsider_user.username, 'role': 'editor'}),
+                        content_type='application/json',
+                    ).status_code,
+                    403,
+                )
+
+                # 2. Editor cascades to parent + child timeline, events, overlays, annotations, narrative story, and team entities
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_timeline_json', args=[tl_parent.id]),
+                        data=json.dumps({'name': 'Shared Parent TL (Co-Edited)', 'description': 'Co-authored.'}),
+                        content_type='application/json',
+                    ).status_code,
+                    200,
+                )
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_timeline_json', args=[tl_child.id]),
+                        data=json.dumps({'name': 'Shared Child TL (Co-Edited)', 'description': 'Child edit.'}),
+                        content_type='application/json',
+                    ).status_code,
+                    200,
+                )
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_event_json'),
+                        data=json.dumps({'id': ev_child.id, 'title': 'Child Event Updated', 'start_date': '1882-03-18'}),
+                        content_type='application/json',
+                    ).status_code,
+                    200,
+                )
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_map_overlay_json'),
+                        data=json.dumps({'id': ov_parent.id, 'title': 'Parent Draft Map Updated'}),
+                        content_type='application/json',
+                    ).status_code,
+                    200,
+                )
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_map_annotation_json'),
+                        data=json.dumps({'id': ann_parent.id, 'label': 'Parent Marker Updated'}),
+                        content_type='application/json',
+                    ).status_code,
+                    200,
+                )
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_story_json'),
+                        data=json.dumps({
+                            'id': story_narrative.id,
+                            'timeline_id': tl_parent.id,
+                            'title': 'Narrative Draft Arc Updated',
+                            'steps': [{'event_id': None, 'heading': 'Chapter I', 'narrative': 'Updated prose.'}],
+                        }),
+                        content_type='application/json',
+                    ).status_code,
+                    200,
+                )
+                # Option 1A: team-owned linked Person, Location, Source on shared timeline are editable
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_person_json'),
+                        data=json.dumps({'id': p_team.id, 'name': 'Team Person Updated'}),
+                        content_type='application/json',
+                    ).status_code,
+                    200,
+                )
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_location_json'),
+                        data=json.dumps({'id': loc_team.id, 'name': 'Team Place Updated', 'coordinates': '31.71,-110.06'}),
+                        content_type='application/json',
+                    ).status_code,
+                    200,
+                )
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_source_json'),
+                        data=json.dumps({'id': src_team.id, 'title': 'Team Source Updated', 'source_tier': 'primary'}),
+                        content_type='application/json',
+                    ).status_code,
+                    200,
+                )
+
+                # 3. Strict isolation & delete guards for editor
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_timeline_json', args=[tl_other.id]),
+                        data=json.dumps({'name': 'Hijack Other'}),
+                        content_type='application/json',
+                    ).status_code,
+                    403,
+                )
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_person_json'),
+                        data=json.dumps({'id': p_other.id, 'name': 'Hijack Other Person'}),
+                        content_type='application/json',
+                    ).status_code,
+                    403,
+                )
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_person_json'),
+                        data=json.dumps({'id': p_outsider.id, 'name': 'Hijack Outsider Person'}),
+                        content_type='application/json',
+                    ).status_code,
+                    403,
+                )
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_event_json'),
+                        data=json.dumps({
+                            'title': 'Injected Event',
+                            'start_date': '1881-11-01',
+                            'timeline_ids': [tl_outsider.id],
+                        }),
+                        content_type='application/json',
+                    ).status_code,
+                    403,
+                )
+                self.assertFalse(can_delete_entity(editor_user, tl_parent))
+                self.assertFalse(can_delete_entity(editor_user, p_team))
+                self.assertTrue(can_delete_entity(editor_user, ev_parent))
+
+                # events_json marks shared events as can_edit=True for editor
+                ev_json_ed = self.client.get(reverse('events_json'), {'timeline': [tl_parent.id]}).json()
+                ev_map_ed = {e['id']: e for e in ev_json_ed['events']}
+                self.assertTrue(ev_map_ed[ev_parent.id]['can_edit'])
+
+                # 4. Reverse ownership: editor creates Person + Event on tl_parent -> owner can edit both
+                r_new_p = self.client.post(
+                    reverse('save_person_json'),
+                    data=json.dumps({'name': 'Editor Added Person'}),
+                    content_type='application/json',
+                )
+                self.assertEqual(r_new_p.status_code, 200)
+                new_p_id = r_new_p.json()['id']
+                r_new_ev = self.client.post(
+                    reverse('save_event_json'),
+                    data=json.dumps({
+                        'title': 'Editor Created Event',
+                        'start_date': '1881-10-27',
+                        'timeline_ids': [tl_parent.id],
+                        'person_ids': [new_p_id],
+                    }),
+                    content_type='application/json',
+                )
+                self.assertEqual(r_new_ev.status_code, 200)
+                new_ev_id = r_new_ev.json()['id']
+
+                self.client.force_login(owner_user)
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_person_json'),
+                        data=json.dumps({'id': new_p_id, 'name': 'Owner Edited Collaborator Person'}),
+                        content_type='application/json',
+                    ).status_code,
+                    200,
+                )
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_event_json'),
+                        data=json.dumps({'id': new_ev_id, 'title': 'Owner Edited Collaborator Event', 'start_date': '1881-10-27'}),
+                        content_type='application/json',
+                    ).status_code,
+                    200,
+                )
+
+                # 5. Viewer role sees private shared timelines/overlays/annotations, hidden from tl_other, blocked from edits
+                self.client.force_login(viewer_user)
+                idx_vw = self.client.get(reverse('index'))
+                self.assertFalse(idx_vw.context['can_edit_workspace'])
+                vw_tl_ids = {t['id']: t for t in json.loads(idx_vw.context['timelines_meta_json'])}
+                self.assertIn(tl_parent.id, vw_tl_ids)
+                self.assertIn(tl_child.id, vw_tl_ids)
+                self.assertEqual(vw_tl_ids[tl_parent.id]['role'], 'viewer')
+                self.assertFalse(vw_tl_ids[tl_parent.id]['can_edit'])
+                self.assertNotIn(tl_other.id, vw_tl_ids)
+
+                vw_ovs = self.client.get(reverse('map_overlays_json'), {'timeline': [tl_parent.id, tl_other.id]}).json()['overlays']
+                self.assertEqual([o['id'] for o in vw_ovs], [ov_parent.id])
+                vw_anns = self.client.get(reverse('map_annotations_json'), {'timeline': [tl_parent.id, tl_other.id]}).json()['annotations']
+                self.assertEqual([a['id'] for a in vw_anns], [ann_parent.id])
+                vw_ev_json = self.client.get(reverse('events_json'), {'timeline': [tl_parent.id]}).json()
+                self.assertFalse(any(e['can_edit'] for e in vw_ev_json['events']))
+
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_timeline_json', args=[tl_parent.id]),
+                        data=json.dumps({'name': 'Viewer Hack'}),
+                        content_type='application/json',
+                    ).status_code,
+                    403,
+                )
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_event_json'),
+                        data=json.dumps({'id': ev_parent.id, 'title': 'Viewer Hack', 'start_date': '1881-10-26'}),
+                        content_type='application/json',
+                    ).status_code,
+                    403,
+                )
+
+                # Non-collaborator outsider does NOT see private shared timelines or their overlays/annotations
+                self.client.force_login(outsider_user)
+                idx_out = self.client.get(reverse('index'))
+                out_tl_ids = {t['id'] for t in json.loads(idx_out.context['timelines_meta_json'])}
+                self.assertNotIn(tl_parent.id, out_tl_ids)
+                self.assertEqual(self.client.get(reverse('map_overlays_json'), {'timeline': [tl_parent.id]}).json()['overlays'], [])
+                self.assertEqual(self.client.get(reverse('map_annotations_json'), {'timeline': [tl_parent.id]}).json()['annotations'], [])
+
+                # 6. Revocation + cloning
+                self.client.force_login(owner_user)
+                rem_resp = self.client.post(reverse('remove_timeline_collaborator_json', args=[tl_parent.id, editor_user.id]))
+                self.assertEqual(rem_resp.status_code, 200)
+                self.assertFalse(can_edit_entity(editor_user, tl_parent))
+                self.assertFalse(can_edit_entity(editor_user, ev_parent))
+                self.client.force_login(editor_user)
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_event_json'),
+                        data=json.dumps({'id': ev_parent.id, 'title': 'After Revoke', 'start_date': '1881-10-26'}),
+                        content_type='application/json',
+                    ).status_code,
+                    403,
+                )
+
+                cloned_tl = run_full_deep_copy(tl_parent.id, outsider_user.id)
+                self.assertEqual(TimelineCollaborator.objects.filter(timeline=cloned_tl).count(), 0)
+                cloned_story = Story.objects.get(timeline=cloned_tl, cloned_from=story_narrative)
+                self.assertEqual(cloned_story.owner_id, outsider_user.id)
+                self.assertEqual(StoryEvent.objects.filter(story=cloned_story).count(), 1)

@@ -93,7 +93,7 @@
 
   function renderDisputedFacts(disputedMap, fieldName) {
     if (!disputedMap || !disputedMap[fieldName] || !disputedMap[fieldName].length) return '';
-    const canDelete = !!(window.TIMEWRIT_CONFIG && window.TIMEWRIT_CONFIG.isStaff);
+    const canDelete = !!(window.TIMEWRIT_CONFIG && (window.TIMEWRIT_CONFIG.canEditWorkspace || window.TIMEWRIT_CONFIG.isStaff));
     return disputedMap[fieldName].map(d => {
       const srcObj = d.source && typeof d.source === 'object' ? d.source : null;
       const srcTitle = srcObj && srcObj.title ? escapeHtml(srcObj.title) : 'Attributed Account';

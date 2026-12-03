@@ -388,9 +388,11 @@
     const form = document.getElementById('m-sb-form');
     const tagIds = Array.from(form.querySelectorAll('input[name="sb-tag"]:checked')).map(el => Number(el.value));
 
+    const tlVal = document.getElementById('m-sb-timeline')?.value;
     const payload = {
       id: editingId,
       title,
+      timeline_id: tlVal ? Number(tlVal) : null,
       description: document.getElementById('m-sb-description')?.value || '',
       conclusion: document.getElementById('m-sb-conclusion')?.value || '',
       color: document.getElementById('m-sb-color')?.value || '#8B5CF6',
@@ -630,6 +632,13 @@
 
     _renderCoverPreview();
     _renderTags([]);
+    const tlSel = document.getElementById('m-sb-timeline');
+    if (tlSel && window.TW.editor?.buildEntityOptionsHtml) {
+      const selectedTls = window.TW.api?.getSelectedTimelines?.() || [];
+      const editableIds = new Set((optsCache.timelines || []).map(t => Number(t.id)));
+      const defaultTl = selectedTls.map(Number).find(id => editableIds.has(id)) || '';
+      tlSel.innerHTML = window.TW.editor.buildEntityOptionsHtml(optsCache.timelines || [], defaultTl, '— No Primary Timeline —', null);
+    }
     _renderStops();
 
     _modal()?.classList.remove('hidden');
@@ -672,9 +681,11 @@
       document.getElementById('m-sb-conclusion').value = s.conclusion || '';
 
       const adminLink = document.getElementById('m-sb-admin-link');
-      if (adminLink) {
+      if (adminLink && window.TIMEWRIT_CONFIG?.isStaff) {
         adminLink.href = `/admin/timeline/story/${editingId}/change/`;
         adminLink.classList.remove('hidden');
+      } else {
+        adminLink?.classList.add('hidden');
       }
       document.getElementById('m-sb-delete')?.classList.remove('hidden');
 
@@ -697,6 +708,10 @@
 
       _renderCoverPreview();
       _renderTags(s.tag_ids || []);
+      const tlSel = document.getElementById('m-sb-timeline');
+      if (tlSel && window.TW.editor?.buildEntityOptionsHtml) {
+        tlSel.innerHTML = window.TW.editor.buildEntityOptionsHtml(optsCache.timelines || [], s.timeline_id || '', '— No Primary Timeline —', null);
+      }
       _renderStops();
 
       _modal()?.classList.remove('hidden');

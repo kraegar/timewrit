@@ -5,10 +5,28 @@ import re
 from django.shortcuts import render, redirect, get_object_or_404
 from django.http import JsonResponse, HttpResponse, FileResponse
 from django.db import models, transaction
-from django.db.models import Q
+from django.db.models import Count, Q
 from fpdf import FPDF
 from fpdf.enums import XPos, YPos
-from .models import TimelineEvent, Location, Person, Timeline, PersonRelationship, Source, Tag, Story, StoryEvent, format_date_with_precision, PublicComment, Attachment, HelpCategory, HelpTopic, UserPreference, DisputedFact, MapOverlay, MapAnnotation, ANNOTATION_KIND_CHOICES, MAP_TYPE_CHOICES, SOURCE_TIER_CHOICES
+from .models import (
+    TimelineEvent, Location, Person, Timeline, TimelineCollaborator, COLLABORATOR_ROLE_CHOICES,
+    PersonRelationship, Source, Tag, Story, StoryEvent, format_date_with_precision, PublicComment,
+    Attachment, HelpCategory, HelpTopic, UserPreference, DisputedFact, MapOverlay, MapAnnotation,
+    ANNOTATION_KIND_CHOICES, MAP_TYPE_CHOICES, SOURCE_TIER_CHOICES,
+)
+from .permissions import (
+    can_delete_entity,
+    can_edit_entity as _can_edit_entity,
+    can_edit_timeline,
+    can_manage_timeline,
+    can_use_workspace_editor,
+    can_view_private_record as _can_view_private_record,
+    get_editable_timeline_ids,
+    get_timeline_team_user_ids,
+    get_user_timeline_role,
+    get_viewable_private_timeline_ids,
+    is_global_researcher,
+)
 from .importers.csv_importer import EventImporter, PersonImporter, LocationImporter
 from .serializers import serialize_event, serialize_person, serialize_story, serialize_location
 from django_ratelimit.decorators import ratelimit
@@ -45,17 +63,6 @@ def help_topic_detail(request, slug):
         'topic': topic,
         'categories': categories,
     })
-
-
-def _can_edit_entity(user, obj=None):
-    """Matches OwnedAdmin permission semantics for staff inline editing."""
-    if not user or not user.is_authenticated or not user.is_staff:
-        return False
-    if obj is None or user.is_superuser:
-        return True
-    if getattr(obj, 'owner_id', None) == user.id:
-        return True
-    return user.groups.filter(name='Researchers').exists()
 
 
 def _parse_iso_date_or_none(val):
@@ -209,11 +216,12 @@ def event_detail_json(request, event_id):
         .prefetch_related('timelines', 'people', 'tags', 'additional_images', 'attachments', 'description_sources', 'disputed_facts'),
         pk=event_id,
     )
-    if event.is_private and not request.user.is_authenticated:
+    if not _can_view_private_record(event, request.user):
         return JsonResponse({'error': 'Private event'}, status=403)
     sources_cache = {}
     include_priv = _can_edit_entity(request.user, event)
     data = serialize_event(event, sources_cache=sources_cache, request_user=request.user, include_private=include_priv)
+    data['can_edit'] = include_priv
     data['timeline_ids'] = list(event.timelines.values_list('id', flat=True))
     data['person_ids'] = list(event.people.values_list('id', flat=True))
     data['tag_ids'] = list(event.tags.values_list('id', flat=True))
@@ -237,15 +245,22 @@ def event_detail_json(request, event_id):
 
 def editor_options_json(request):
     """Returns dropdown/multi-select options for the inline modern editor."""
-    if not _can_edit_entity(request.user):
-        return JsonResponse({'error': 'Staff access required'}, status=403)
+    if not can_use_workspace_editor(request.user):
+        return JsonResponse({'error': 'Editor access required'}, status=403)
+    tl_qs = Timeline.objects.select_related('parent').order_by('name')
     ov_qs = MapOverlay.objects.select_related('timeline').order_by('map_date', 'title')
-    if not request.user.is_superuser:
-        ov_qs = ov_qs.filter(Q(is_private=False) | Q(owner=request.user)).filter(
-            Q(timeline__isnull=True) | Q(timeline__is_private=False) | Q(timeline__owner=request.user)
+    if not is_global_researcher(request.user):
+        editable_tl_ids = get_editable_timeline_ids(request.user)
+        viewable_tl_ids = get_viewable_private_timeline_ids(request.user)
+        team_user_ids = get_timeline_team_user_ids(viewable_tl_ids)
+        tl_qs = tl_qs.filter(id__in=editable_tl_ids)
+        ov_qs = ov_qs.filter(
+            Q(is_private=False) | Q(owner=request.user) | (Q(timeline_id__in=viewable_tl_ids) & (Q(owner__isnull=True) | Q(owner_id__in=team_user_ids)))
+        ).filter(
+            Q(timeline__isnull=True) | Q(timeline__is_private=False) | Q(timeline__owner=request.user) | Q(timeline_id__in=viewable_tl_ids)
         )
     return JsonResponse({
-        'timelines': [{'id': t.id, 'name': str(t)} for t in Timeline.objects.select_related('parent').order_by('name')],
+        'timelines': [{'id': t.id, 'name': str(t)} for t in tl_qs],
         'locations': [{'id': l.id, 'name': str(l)} for l in Location.objects.select_related('parent').order_by('name')],
         'people': [{'id': p.id, 'name': p.name} for p in Person.objects.order_by('name')],
         'tags': [{'id': t.id, 'name': t.name, 'color': t.color} for t in Tag.objects.order_by('name')],
@@ -259,11 +274,11 @@ def editor_options_json(request):
 
 
 def save_event_json(request):
-    """Staff-only inline create/update endpoint for TimelineEvent."""
+    """Inline create/update endpoint for TimelineEvent."""
     if request.method != 'POST':
         return JsonResponse({'error': 'POST required'}, status=405)
-    if not _can_edit_entity(request.user):
-        return JsonResponse({'error': 'Staff access required'}, status=403)
+    if not can_use_workspace_editor(request.user):
+        return JsonResponse({'error': 'Editor access required'}, status=403)
 
     try:
         payload = _parse_save_payload(request)
@@ -282,6 +297,20 @@ def save_event_json(request):
             return JsonResponse({'error': 'Permission denied'}, status=403)
     else:
         event = TimelineEvent(owner=request.user)
+
+    new_timeline_ids = None
+    if 'timeline_ids' in payload:
+        new_timeline_ids = [int(x) for x in (payload.get('timeline_ids') or []) if str(x).isdigit()]
+        if not is_global_researcher(request.user):
+            existing_tl_ids = set(event.timelines.values_list('id', flat=True)) if event.pk else set()
+            added_tl_ids = set(new_timeline_ids) - existing_tl_ids
+            editable_tl_ids = get_editable_timeline_ids(request.user)
+            if added_tl_ids - editable_tl_ids:
+                return JsonResponse({'error': 'You do not have edit permission for one or more selected timelines.'}, status=403)
+            if not request.user.is_staff and not event.pk and not new_timeline_ids:
+                return JsonResponse({'error': 'Collaborators must assign new events to a shared or owned timeline.'}, status=403)
+    elif not request.user.is_staff and not is_global_researcher(request.user) and not event.pk:
+        return JsonResponse({'error': 'Collaborators must assign new events to a shared or owned timeline.'}, status=403)
 
     event.title = title
     event.parent_id = payload.get('parent_id') or None
@@ -310,8 +339,8 @@ def save_event_json(request):
 
     event.save()
 
-    if 'timeline_ids' in payload:
-        event.timelines.set(Timeline.objects.filter(id__in=payload['timeline_ids']))
+    if new_timeline_ids is not None:
+        event.timelines.set(Timeline.objects.filter(id__in=new_timeline_ids))
     if 'person_ids' in payload:
         event.people.set(Person.objects.filter(id__in=payload['person_ids']))
     if 'tag_ids' in payload:
@@ -565,6 +594,12 @@ def bulk_save_events_json(request):
         return JsonResponse({'error': 'rows must be a list'}, status=400)
 
     timeline_ids = [int(x) for x in (payload.get('timeline_ids') or []) if str(x).isdigit()]
+    if not is_global_researcher(request.user):
+        editable_tl_ids = get_editable_timeline_ids(request.user)
+        if set(timeline_ids) - editable_tl_ids:
+            return JsonResponse({'error': 'You do not have edit permission for one or more selected timelines.'}, status=403)
+        if not request.user.is_staff and not timeline_ids:
+            return JsonResponse({'error': 'Collaborators must select a shared or owned timeline.'}, status=403)
     default_source_id = payload.get('default_source_id') or None
     if default_source_id is not None and str(default_source_id).isdigit():
         default_source_id = int(default_source_id)
@@ -781,15 +816,15 @@ def delete_relationship_json(request, rel_id):
 
 
 def save_timeline_json(request, timeline_id):
-    """Allows the timeline owner or a superuser to rename or update a Timeline's description inline."""
+    """Allows the timeline owner, an editor collaborator, or a global Researcher to rename or update a Timeline's description inline."""
     if request.method != 'POST':
         return JsonResponse({'error': 'POST required'}, status=405)
     if not request.user.is_authenticated:
         return JsonResponse({'error': 'Authentication required'}, status=403)
 
     timeline = get_object_or_404(Timeline, pk=timeline_id)
-    if not request.user.is_superuser and timeline.owner_id != request.user.id:
-        return JsonResponse({'error': 'Only the timeline owner can edit this timeline.'}, status=403)
+    if not can_edit_timeline(request.user, timeline):
+        return JsonResponse({'error': 'Only the timeline owner or an editor collaborator can edit this timeline.'}, status=403)
 
     try:
         payload = json.loads(request.body.decode('utf-8'))
@@ -815,6 +850,112 @@ def save_timeline_json(request, timeline_id):
             'description': timeline.description or '',
         },
     })
+
+
+def _serialize_collaborator(collab):
+    u = collab.user
+    full_name = (u.get_full_name() or '').strip()
+    return {
+        'id': collab.id,
+        'user_id': u.id,
+        'username': u.username,
+        'full_name': full_name,
+        'role': collab.role,
+        'role_label': collab.get_role_display(),
+    }
+
+
+def timeline_collaborators_json(request, timeline_id):
+    """Returns collaborator list and management capability for a Timeline."""
+    if not request.user.is_authenticated:
+        return JsonResponse({'error': 'Authentication required'}, status=403)
+
+    timeline = get_object_or_404(Timeline.objects.select_related('owner'), pk=timeline_id)
+    if not _can_view_private_record(timeline, request.user):
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+
+    can_manage = can_manage_timeline(request.user, timeline)
+    user_role = get_user_timeline_role(request.user, timeline)
+    if not (can_manage or user_role in ('editor', 'viewer') or is_global_researcher(request.user)):
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+
+    collabs = (
+        TimelineCollaborator.objects.filter(timeline=timeline)
+        .select_related('user')
+        .order_by('user__username')
+    )
+    return JsonResponse({
+        'timeline_id': timeline.id,
+        'owner': timeline.owner.username if timeline.owner else 'Public',
+        'can_manage': can_manage,
+        'collaborators': [_serialize_collaborator(c) for c in collabs],
+    })
+
+
+def save_timeline_collaborator_json(request, timeline_id):
+    """Owner/superuser-only endpoint to add or update a collaborator role on a Timeline."""
+    from django.contrib.auth import get_user_model
+
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    timeline = get_object_or_404(Timeline, pk=timeline_id)
+    if not can_manage_timeline(request.user, timeline):
+        return JsonResponse({'error': 'Only the timeline owner can manage collaborators.'}, status=403)
+
+    try:
+        payload = json.loads(request.body.decode('utf-8'))
+    except Exception:
+        return JsonResponse({'error': 'Invalid JSON'}, status=400)
+
+    ident = (payload.get('username') or '').strip()
+    if not ident:
+        return JsonResponse({'error': 'Username or email is required.'}, status=400)
+
+    role = (payload.get('role') or 'editor').strip().lower()
+    valid_roles = {c[0] for c in COLLABORATOR_ROLE_CHOICES}
+    if role not in valid_roles:
+        return JsonResponse({'error': 'Role must be editor or viewer.'}, status=400)
+
+    UserModel = get_user_model()
+    target_user = (
+        UserModel.objects.filter(is_active=True)
+        .filter(Q(username__iexact=ident) | Q(email__iexact=ident))
+        .order_by('id')
+        .first()
+    )
+    if not target_user:
+        return JsonResponse({'error': f'No active user found matching "{ident}".'}, status=404)
+
+    if timeline.owner_id and target_user.id == timeline.owner_id:
+        return JsonResponse({'error': 'The timeline owner already has full access.'}, status=400)
+
+    collab, _ = TimelineCollaborator.objects.update_or_create(
+        timeline=timeline,
+        user=target_user,
+        defaults={'role': role, 'added_by': request.user},
+    )
+
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({
+        'status': 'ok',
+        'collaborator': _serialize_collaborator(collab),
+    })
+
+
+def remove_timeline_collaborator_json(request, timeline_id, user_id):
+    """Owner/superuser-only endpoint to remove a collaborator from a Timeline."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    timeline = get_object_or_404(Timeline, pk=timeline_id)
+    if not can_manage_timeline(request.user, timeline):
+        return JsonResponse({'error': 'Only the timeline owner can manage collaborators.'}, status=403)
+
+    TimelineCollaborator.objects.filter(timeline=timeline, user_id=user_id).delete()
+
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({'status': 'ok'})
 
 
 def create_timeline_json(request):
@@ -963,9 +1104,13 @@ def map_overlays_json(request):
     qs = MapOverlay.objects.select_related('timeline', 'source').filter(timeline_id__in=tl_ids)
     if not request.user.is_authenticated:
         qs = qs.filter(is_private=False).filter(Q(timeline__isnull=True) | Q(timeline__is_private=False))
-    elif not request.user.is_superuser:
-        qs = qs.filter(Q(is_private=False) | Q(owner=request.user)).filter(
-            Q(timeline__isnull=True) | Q(timeline__is_private=False) | Q(timeline__owner=request.user)
+    elif not is_global_researcher(request.user):
+        viewable_tl_ids = get_viewable_private_timeline_ids(request.user)
+        team_user_ids = get_timeline_team_user_ids(viewable_tl_ids)
+        qs = qs.filter(
+            Q(is_private=False) | Q(owner=request.user) | (Q(timeline_id__in=viewable_tl_ids) & (Q(owner__isnull=True) | Q(owner_id__in=team_user_ids)))
+        ).filter(
+            Q(timeline__isnull=True) | Q(timeline__is_private=False) | Q(timeline__owner=request.user) | Q(timeline_id__in=viewable_tl_ids)
         )
 
     overlays = sorted(
@@ -976,13 +1121,13 @@ def map_overlays_json(request):
 
 
 def save_map_overlay_json(request):
-    """Staff-only create/update endpoint for georeferenced MapOverlay records."""
+    """Inline create/update endpoint for georeferenced MapOverlay records."""
     from PIL import Image
 
     if request.method != 'POST':
         return JsonResponse({'error': 'POST required'}, status=405)
     if not _can_edit_entity(request.user):
-        return JsonResponse({'error': 'Staff access required'}, status=403)
+        return JsonResponse({'error': 'Editor access required'}, status=403)
 
     try:
         payload = _parse_save_payload(request)
@@ -998,6 +1143,16 @@ def save_map_overlay_json(request):
     else:
         ov = MapOverlay(owner=request.user)
         creating = True
+
+    if creating or 'timeline_id' in payload:
+        tid = payload.get('timeline_id')
+        new_tid = int(tid) if tid and str(tid).isdigit() else None
+        if not is_global_researcher(request.user) and (creating or new_tid != ov.timeline_id):
+            if new_tid is not None and new_tid not in get_editable_timeline_ids(request.user):
+                return JsonResponse({'error': 'You do not have edit permission for the selected timeline.'}, status=403)
+            if creating and not request.user.is_staff and new_tid is None:
+                return JsonResponse({'error': 'Collaborators must assign new overlays to a shared or owned timeline.'}, status=403)
+        ov.timeline = Timeline.objects.filter(pk=new_tid).first() if new_tid else None
 
     if creating or 'title' in payload:
         title = (payload.get('title') or '').strip()
@@ -1027,10 +1182,6 @@ def save_map_overlay_json(request):
     if creating or 'map_type' in payload:
         mtype = (payload.get('map_type') or 'survey').strip()
         ov.map_type = mtype if mtype in valid_types else 'survey'
-
-    if creating or 'timeline_id' in payload:
-        tid = payload.get('timeline_id')
-        ov.timeline = Timeline.objects.filter(pk=int(tid)).first() if tid and str(tid).isdigit() else None
 
     if creating or 'source_id' in payload:
         sid = payload.get('source_id')
@@ -1079,26 +1230,16 @@ def save_map_overlay_json(request):
 
 
 def delete_map_overlay_json(request, overlay_id):
-    """Staff-only delete endpoint for MapOverlay records."""
+    """Inline delete endpoint for MapOverlay records."""
     if request.method != 'POST':
         return JsonResponse({'error': 'POST required'}, status=405)
     ov = get_object_or_404(MapOverlay, pk=overlay_id)
-    if not _can_edit_entity(request.user, ov):
+    if not can_delete_entity(request.user, ov):
         return JsonResponse({'error': 'Permission denied'}, status=403)
     ov.delete()
     from django.core.cache import cache
     cache.clear()
     return JsonResponse({'status': 'ok'})
-
-
-def _can_view_private_record(obj, user):
-    if obj is None:
-        return False
-    if not getattr(obj, 'is_private', False):
-        return True
-    if user and user.is_authenticated and (user.is_superuser or getattr(obj, 'owner_id', None) == user.id):
-        return True
-    return False
 
 
 def _validate_lat_lng_pair(pt, label='point'):
@@ -1213,11 +1354,18 @@ def map_annotations_json(request):
             .filter(Q(timeline__isnull=True) | Q(timeline__is_private=False))
             .filter(Q(overlay__isnull=True) | Q(overlay__is_private=False))
         )
-    elif not request.user.is_superuser:
+    elif not is_global_researcher(request.user):
+        viewable_tl_ids = get_viewable_private_timeline_ids(request.user)
+        team_user_ids = get_timeline_team_user_ids(viewable_tl_ids)
+        team_scope = Q(owner__isnull=True) | Q(owner_id__in=team_user_ids)
         qs = (
-            qs.filter(Q(is_private=False) | Q(owner=request.user))
-            .filter(Q(timeline__isnull=True) | Q(timeline__is_private=False) | Q(timeline__owner=request.user))
-            .filter(Q(overlay__isnull=True) | Q(overlay__is_private=False) | Q(overlay__owner=request.user))
+            qs.filter(
+                Q(is_private=False)
+                | Q(owner=request.user)
+                | ((Q(timeline_id__in=viewable_tl_ids) | Q(overlay__timeline_id__in=viewable_tl_ids)) & team_scope)
+            )
+            .filter(Q(timeline__isnull=True) | Q(timeline__is_private=False) | Q(timeline__owner=request.user) | Q(timeline_id__in=viewable_tl_ids))
+            .filter(Q(overlay__isnull=True) | Q(overlay__is_private=False) | Q(overlay__owner=request.user) | (Q(overlay__timeline_id__in=viewable_tl_ids) & (Q(overlay__owner__isnull=True) | Q(overlay__owner_id__in=team_user_ids))))
         )
 
     return JsonResponse({'annotations': [_serialize_map_annotation(a, request.user) for a in qs]})
@@ -1301,7 +1449,14 @@ def save_map_annotation_json(request):
         return model_cls.objects.filter(pk=int(raw)).first() if raw and str(raw).isdigit() else None
 
     if creating or 'timeline_id' in payload:
-        ann.timeline = _fk_lookup(Timeline, 'timeline_id')
+        raw_tid = payload.get('timeline_id')
+        new_tid = int(raw_tid) if raw_tid and str(raw_tid).isdigit() else None
+        if not is_global_researcher(request.user) and (creating or new_tid != ann.timeline_id):
+            if new_tid is not None and new_tid not in get_editable_timeline_ids(request.user):
+                return JsonResponse({'error': 'You do not have edit permission for the selected timeline.'}, status=403)
+            if creating and not request.user.is_staff and new_tid is None:
+                return JsonResponse({'error': 'Collaborators must assign new map markup to a shared or owned timeline.'}, status=403)
+        ann.timeline = Timeline.objects.filter(pk=new_tid).first() if new_tid else None
     if creating or 'overlay_id' in payload:
         ann.overlay = _fk_lookup(MapOverlay, 'overlay_id')
     if creating or 'event_id' in payload:
@@ -1339,11 +1494,11 @@ def save_map_annotation_json(request):
 
 
 def delete_map_annotation_json(request, annotation_id):
-    """Staff-only delete endpoint for MapAnnotation records."""
+    """Inline delete endpoint for MapAnnotation records."""
     if request.method != 'POST':
         return JsonResponse({'error': 'POST required'}, status=405)
     ann = get_object_or_404(MapAnnotation, pk=annotation_id)
-    if not _can_edit_entity(request.user, ann):
+    if not can_delete_entity(request.user, ann):
         return JsonResponse({'error': 'Permission denied'}, status=403)
     ann.delete()
     from django.core.cache import cache
@@ -1358,7 +1513,7 @@ def person_detail_json(request, person_id):
     a person card, bypassing the stale JS dict built at page load.
     """
     person = get_object_or_404(Person, pk=person_id)
-    if person.is_private and not request.user.is_authenticated:
+    if not _can_view_private_record(person, request.user):
         return JsonResponse({'error': 'Private person'}, status=403)
     sources_cache = {}
     include_priv = _can_edit_entity(request.user, person)
@@ -1369,6 +1524,7 @@ def person_detail_json(request, person_id):
         include_private=include_priv,
         include_family_tree=True,
     )
+    data['can_edit'] = include_priv
     data['birth_location_id'] = person.birth_location_id
     data['death_location_id'] = person.death_location_id
     data['tag_ids'] = list(person.tags.values_list('id', flat=True))
@@ -1381,7 +1537,7 @@ def location_detail_json(request, location_id):
     Used by the frontend to fetch current location data on demand.
     """
     location = get_object_or_404(Location, pk=location_id)
-    if location.is_private and not request.user.is_authenticated:
+    if not _can_view_private_record(location, request.user):
         return JsonResponse({'error': 'Private location'}, status=403)
     sources_cache = {}
     include_priv = _can_edit_entity(request.user, location)
@@ -1391,6 +1547,7 @@ def location_detail_json(request, location_id):
         request_user=request.user,
         include_private=include_priv,
     )
+    data['can_edit'] = include_priv
     data['parent_id'] = location.parent_id
     data['tag_ids'] = list(location.tags.values_list('id', flat=True))
     data['description_source_ids'] = list(location.description_sources.values_list('id', flat=True))
@@ -1405,7 +1562,7 @@ def story_tour_json(request, story_id):
     """
     is_public = not request.user.is_authenticated
     story = get_object_or_404(Story, pk=story_id)
-    if story.is_private and is_public:
+    if not _can_view_private_record(story, request.user):
         return JsonResponse({'error': 'Private story'}, status=403)
 
     people_qs = Person.objects.all() if not is_public else Person.objects.exclude(is_private=True)
@@ -1439,6 +1596,8 @@ def story_tour_json(request, story_id):
     sources_cache = {}
     overlays_by_id = {}
     timeline_ids = set()
+    if story.timeline_id and _can_view_private_record(story.timeline, request.user):
+        timeline_ids.add(story.timeline_id)
     steps_data = []
 
     def _safe_file_url(f):
@@ -1528,6 +1687,10 @@ def story_tour_json(request, story_id):
                         filtered_disputes[fname] = kept
                 ev_d['disputed_facts'] = filtered_disputes
 
+    viewable_tl_ids = get_viewable_private_timeline_ids(request.user) if request.user.is_authenticated else set()
+    team_user_ids = get_timeline_team_user_ids(viewable_tl_ids) if viewable_tl_ids else set()
+    team_scope = Q(owner__isnull=True) | Q(owner_id__in=team_user_ids)
+
     # Include visible MapOverlays from timelines referenced by this Story's events
     if timeline_ids:
         ov_qs = MapOverlay.objects.select_related('timeline', 'source').filter(timeline_id__in=timeline_ids)
@@ -1535,9 +1698,11 @@ def story_tour_json(request, story_id):
             ov_qs = ov_qs.filter(is_private=False).filter(
                 Q(timeline__isnull=True) | Q(timeline__is_private=False)
             )
-        elif not request.user.is_superuser:
-            ov_qs = ov_qs.filter(Q(is_private=False) | Q(owner=request.user)).filter(
-                Q(timeline__isnull=True) | Q(timeline__is_private=False) | Q(timeline__owner=request.user)
+        elif not is_global_researcher(request.user):
+            ov_qs = ov_qs.filter(
+                Q(is_private=False) | Q(owner=request.user) | (Q(timeline_id__in=viewable_tl_ids) & team_scope)
+            ).filter(
+                Q(timeline__isnull=True) | Q(timeline__is_private=False) | Q(timeline__owner=request.user) | Q(timeline_id__in=viewable_tl_ids)
             )
         for ov in ov_qs:
             if ov.id not in overlays_by_id:
@@ -1561,11 +1726,13 @@ def story_tour_json(request, story_id):
             ).filter(
                 Q(overlay__isnull=True) | Q(overlay__is_private=False)
             )
-        elif not request.user.is_superuser:
-            ann_qs = ann_qs.filter(Q(is_private=False) | Q(owner=request.user)).filter(
-                Q(timeline__isnull=True) | Q(timeline__is_private=False) | Q(timeline__owner=request.user)
+        elif not is_global_researcher(request.user):
+            ann_qs = ann_qs.filter(
+                Q(is_private=False) | Q(owner=request.user) | ((Q(timeline_id__in=viewable_tl_ids) | Q(overlay__timeline_id__in=viewable_tl_ids)) & team_scope)
             ).filter(
-                Q(overlay__isnull=True) | Q(overlay__is_private=False) | Q(overlay__owner=request.user)
+                Q(timeline__isnull=True) | Q(timeline__is_private=False) | Q(timeline__owner=request.user) | Q(timeline_id__in=viewable_tl_ids)
+            ).filter(
+                Q(overlay__isnull=True) | Q(overlay__is_private=False) | Q(overlay__owner=request.user) | (Q(overlay__timeline_id__in=viewable_tl_ids) & (Q(overlay__owner__isnull=True) | Q(overlay__owner_id__in=team_user_ids)))
             )
         annotations_list = [_serialize_map_annotation(a, request.user) for a in ann_qs.order_by('created_at', 'id')]
 
@@ -1620,6 +1787,7 @@ def story_edit_detail_json(request, story_id):
         'story': {
             'id': story.id,
             'title': story.title,
+            'timeline_id': story.timeline_id,
             'description': story.description or '',
             'conclusion': story.conclusion or '',
             'color': story.color or '#8B5CF6',
@@ -1677,6 +1845,19 @@ def save_story_json(request):
     title = (payload.get('title') or '').strip()
     if not title:
         return JsonResponse({'error': 'Story title is required.'}, status=400)
+
+    has_timeline_id = 'timeline_id' in payload
+    story_timeline_id = story.timeline_id if story.pk else None
+    if has_timeline_id:
+        try:
+            story_timeline_id = _parse_optional_positive_int(payload.get('timeline_id'), 'Timeline ID')
+        except ValueError as exc:
+            return JsonResponse({'error': str(exc)}, status=400)
+        if story_timeline_id is not None and not Timeline.objects.filter(pk=story_timeline_id).exists():
+            return JsonResponse({'error': 'Selected timeline no longer exists.'}, status=400)
+        if not is_global_researcher(request.user) and (not story.pk or story_timeline_id != story.timeline_id):
+            if story_timeline_id is not None and story_timeline_id not in get_editable_timeline_ids(request.user):
+                return JsonResponse({'error': 'You do not have edit permission for the selected timeline.'}, status=403)
 
     cover_file = request.FILES.get('cover_image')
     try:
@@ -1764,8 +1945,23 @@ def save_story_json(request):
                 ):
                     return JsonResponse({'error': 'Selected historical map overlay is unavailable.'}, status=400)
 
+    if not story.pk and not request.user.is_staff and not is_global_researcher(request.user):
+        editable_tl_ids = get_editable_timeline_ids(request.user)
+        ev_ids_in_steps = [item['event_id'] for item in cleaned_steps if item.get('event_id')]
+        has_tl_match = bool(story_timeline_id and story_timeline_id in editable_tl_ids)
+        has_ev_match = bool(
+            ev_ids_in_steps and TimelineEvent.objects.filter(pk__in=ev_ids_in_steps, timelines__id__in=editable_tl_ids).exists()
+        )
+        if not (has_tl_match or has_ev_match):
+            return JsonResponse(
+                {'error': 'Collaborators must link new stories to a shared or owned timeline.'},
+                status=403,
+            )
+
     with transaction.atomic():
         story.title = title
+        if has_timeline_id:
+            story.timeline_id = story_timeline_id
         story.description = (payload.get('description') or '').strip() or None
         story.conclusion = (payload.get('conclusion') or '').strip() or None
         story.color = _sanitize_story_color(payload.get('color'))
@@ -1821,6 +2017,7 @@ def save_story_json(request):
         'story': {
             'id': story.id,
             'title': story.title,
+            'timeline_id': story.timeline_id,
             'color': story.color,
             'is_private': bool(story.is_private),
             'can_edit': True,
@@ -1829,11 +2026,11 @@ def save_story_json(request):
 
 
 def delete_story_json(request, story_id):
-    """Staff-only inline delete endpoint for Story records."""
+    """Inline delete endpoint for Story records."""
     if request.method != 'POST':
         return JsonResponse({'error': 'POST required'}, status=405)
     story = get_object_or_404(Story, pk=story_id)
-    if not _can_edit_entity(request.user, story):
+    if not can_delete_entity(request.user, story):
         return JsonResponse({'error': 'Permission denied'}, status=403)
     story.delete()
     from django.core.cache import cache
@@ -1847,15 +2044,30 @@ def index(request):
     """
     locations = Location.objects.select_related('parent', 'owner').all().order_by('name')
     people = Person.objects.select_related('owner').all().order_by('name')
-    timelines = Timeline.objects.select_related('owner', 'parent').all().order_by('owner__username', 'name')
+    timelines = (
+        Timeline.objects.select_related('owner', 'parent')
+        .annotate(collaborator_count=Count('collaborators', distinct=True))
+        .order_by('owner__username', 'name')
+    )
     tags = Tag.objects.all().order_by('name')
-    stories = Story.objects.select_related('owner').all().order_by('title')
+    stories = Story.objects.select_related('owner', 'timeline').all().order_by('title')
 
     if not request.user.is_authenticated:
         locations = locations.exclude(is_private=True)
         people = people.exclude(is_private=True)
         timelines = timelines.exclude(is_private=True)
         stories = stories.exclude(is_private=True)
+    elif not is_global_researcher(request.user):
+        viewable_tl_ids = get_viewable_private_timeline_ids(request.user)
+        team_user_ids = get_timeline_team_user_ids(viewable_tl_ids)
+        timelines = timelines.filter(
+            Q(is_private=False) | Q(owner=request.user) | Q(id__in=viewable_tl_ids)
+        )
+        stories = stories.filter(
+            Q(is_private=False)
+            | Q(owner=request.user)
+            | ((Q(timeline_id__in=viewable_tl_ids) | Q(storyevent__event__timelines__id__in=viewable_tl_ids)) & (Q(owner__isnull=True) | Q(owner_id__in=team_user_ids)))
+        ).distinct()
 
     stories = list(stories)
     for s in stories:
@@ -1876,11 +2088,11 @@ def index(request):
             'description': tl.description or '',
             'owner': tl.owner.username if tl.owner else 'Public',
             'is_default': tl.is_default,
-            'can_edit': bool(
-                request.user.is_authenticated and (
-                    request.user.is_superuser or tl.owner_id == request.user.id
-                )
-            ),
+            'is_private': bool(tl.is_private),
+            'collaborator_count': tl.collaborator_count,
+            'role': get_user_timeline_role(request.user, tl),
+            'can_edit': can_edit_timeline(request.user, tl),
+            'can_manage': can_manage_timeline(request.user, tl),
         }
         for tl in timelines
     ]
@@ -1891,9 +2103,25 @@ def index(request):
         'timelines': timelines,
         'tags': tags,
         'stories': stories,
+        'can_edit_workspace': can_use_workspace_editor(request.user),
         'timelines_meta_json': json.dumps(timelines_meta),
         'user_default_timeline_ids_json': json.dumps(user_default_timeline_ids),
     })
+
+
+def _filter_visible_timeline_ids(timeline_ids, user):
+    if not timeline_ids:
+        return set()
+    if not user or not user.is_authenticated:
+        return set(Timeline.objects.filter(id__in=timeline_ids, is_private=False).values_list('id', flat=True))
+    if is_global_researcher(user):
+        return set(timeline_ids)
+    viewable_tl_ids = get_viewable_private_timeline_ids(user)
+    return set(
+        Timeline.objects.filter(id__in=timeline_ids)
+        .filter(Q(is_private=False) | Q(id__in=viewable_tl_ids))
+        .values_list('id', flat=True)
+    )
 
 def _collect_child_ids(parent, id_set):
     """
@@ -1949,6 +2177,31 @@ def _get_filtered_events(request):
         events_qs = events_qs.exclude(is_private=True)
         people_qs = people_qs.exclude(is_private=True)
         location_qs = location_qs.exclude(is_private=True)
+    elif not is_global_researcher(request.user):
+        viewable_tl_ids = get_viewable_private_timeline_ids(request.user)
+        team_user_ids = get_timeline_team_user_ids(viewable_tl_ids)
+        events_qs = events_qs.filter(
+            pk__in=TimelineEvent.objects.filter(
+                Q(is_private=False)
+                | Q(owner=request.user)
+                | (Q(timelines__id__in=viewable_tl_ids) & (Q(owner__isnull=True) | Q(owner_id__in=team_user_ids)))
+            ).values('pk')
+        )
+        people_qs = people_qs.filter(
+            pk__in=Person.objects.filter(
+                Q(is_private=False)
+                | Q(owner=request.user)
+                | (Q(events__timelines__id__in=viewable_tl_ids) & (Q(owner__isnull=True) | Q(owner_id__in=team_user_ids)))
+            ).values('pk')
+        )
+        location_qs = location_qs.filter(
+            pk__in=Location.objects.filter(
+                Q(is_private=False)
+                | Q(owner=request.user)
+                | (Q(events__timelines__id__in=viewable_tl_ids) & (Q(owner__isnull=True) | Q(owner_id__in=team_user_ids)))
+                | (Q(events_ending_here__timelines__id__in=viewable_tl_ids) & (Q(owner__isnull=True) | Q(owner_id__in=team_user_ids)))
+            ).values('pk')
+        )
 
     events = events_qs.select_related(
         'parent', 'location', 'owner', 'start_date_source', 'end_date_source', 'location_source'
@@ -1997,7 +2250,9 @@ def _get_filtered_events(request):
         return TimelineEvent.objects.none()
 
     # 1.1 Base Timeline Scope
-    all_timeline_ids = _get_expanded_timelines(timeline_ids)
+    all_timeline_ids = _filter_visible_timeline_ids(_get_expanded_timelines(timeline_ids), request.user)
+    if not all_timeline_ids:
+        return TimelineEvent.objects.none()
     events = events.filter(timelines__id__in=all_timeline_ids).distinct()
 
     # 1.2 Auto-Events (Additive based on the people in Phase 1.1)
@@ -2150,16 +2405,32 @@ def events_json(request):
 
     # Bulk-fetch StoryEvents upfront to avoid an N+1 query (one DB hit per event).
     is_public = not request.user.is_authenticated
+    global_ed = is_global_researcher(request.user)
+    editable_tl_ids = get_editable_timeline_ids(request.user) if request.user.is_authenticated and not global_ed else set()
     story_events_by_event = defaultdict(list)
     se_qs = StoryEvent.objects.filter(event__in=events).select_related('story')
     if is_public:
         se_qs = se_qs.exclude(story__is_private=True)
+    elif not global_ed:
+        viewable_tl_ids = get_viewable_private_timeline_ids(request.user)
+        team_user_ids = get_timeline_team_user_ids(viewable_tl_ids)
+        se_qs = se_qs.filter(
+            Q(story__is_private=False)
+            | Q(story__owner=request.user)
+            | ((Q(story__timeline_id__in=viewable_tl_ids) | Q(story__storyevent__event__timelines__id__in=viewable_tl_ids)) & (Q(story__owner__isnull=True) | Q(story__owner_id__in=team_user_ids)))
+        ).distinct()
     for se in se_qs:
         story_events_by_event[se.event_id].append(se)
 
     for event in events:
         # 1. Serialize core event data (includes nested tags, attachments, and simple people/location refs)
         item = serialize_event(event, sources_cache, request_user=request.user)
+        if not request.user.is_authenticated:
+            item['can_edit'] = False
+        elif global_ed or getattr(event, 'owner_id', None) == request.user.id:
+            item['can_edit'] = True
+        else:
+            item['can_edit'] = any(tl.id in editable_tl_ids for tl in event.timelines.all())
 
         # 2. Handle Story sequences (context-dependent sequence overrides)
         for se in story_events_by_event[event.id]:
@@ -2223,7 +2494,7 @@ def events_json(request):
     # 5.1 Calculate Available Entities (Scoped ONLY by Timelines)
     # This matches the "Phase 1: Additive Base Scope" in _get_filtered_events.
     timeline_ids = request.GET.getlist('timeline')
-    expanded_timeline_ids = _get_expanded_timelines(timeline_ids)
+    expanded_timeline_ids = _filter_visible_timeline_ids(_get_expanded_timelines(timeline_ids), request.user)
     
     # Base Scope Querset (Everything in the selected timelines)
     if expanded_timeline_ids:
@@ -4224,7 +4495,7 @@ def timeslice_json(request):
 
     is_public = not request.user.is_authenticated
     timeline_ids = request.GET.getlist('timeline')
-    expanded_ids = _get_expanded_timelines(timeline_ids)
+    expanded_ids = _filter_visible_timeline_ids(_get_expanded_timelines(timeline_ids), request.user)
 
     try:
         window_days = int(request.GET.get('window_days', 90))

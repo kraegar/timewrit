@@ -132,7 +132,7 @@
             {% endfor %}
           </div>
           <div style="padding:8px 10px;border-top:1px solid var(--border-subtle);background:var(--bg-subtle);display:flex;flex-direction:column;gap:6px;">
-            {% if user.is_authenticated and user.is_staff %}
+            {% if user.is_authenticated and user.is_staff or can_edit_workspace %}
             <button type="button" id="m-story-new-btn" class="tw-btn tw-btn-primary" style="width:100%;font-size:11.5px;padding:5px 8px;">
               <i class="fa-solid fa-plus"></i> New Story
             </button>
@@ -396,7 +396,7 @@
           <div id="m-overlays-panel" class="tw-map-overlays-card hidden">
             <div class="tw-map-overlays-header">
               <strong>Historical Map Overlays</strong>
-              {% if user.is_authenticated and user.is_staff %}
+              {% if user.is_authenticated and user.is_staff or can_edit_workspace %}
               <button type="button" id="m-overlays-add-btn" class="tw-btn tw-btn-primary" style="padding:3px 9px;font-size:11px;">
                 <i class="fa-solid fa-plus"></i> Add Map
               </button>
@@ -421,7 +421,7 @@
                 <span>Show</span>
               </label>
             </div>
-            {% if user.is_authenticated and user.is_staff %}
+            {% if user.is_authenticated and user.is_staff or can_edit_workspace %}
             <div class="tw-markup-quickbar">
               <button type="button" id="m-draw-pin-btn" class="tw-btn tw-btn-soft" style="padding:4px 8px;font-size:11px;">
                 <i class="fa-solid fa-map-pin"></i> + Pin
@@ -1045,11 +1045,16 @@
                 <input type="text" id="m-sb-title" class="tw-input" placeholder="e.g. Road to the O.K. Corral (1881)" required>
               </div>
               <div class="tw-form-field">
-                <label for="m-sb-color">Theme Accent</label>
-                <div style="display:flex;align-items:center;gap:8px;">
-                  <input type="color" id="m-sb-color" value="#8B5CF6" style="width:42px;height:34px;padding:2px;border:1px solid var(--border-strong);border-radius:6px;background:transparent;cursor:pointer;">
-                  <span style="font-size:11.5px;color:var(--text-muted);">Used to style chapters &amp; tour accents</span>
-                </div>
+                <label for="m-sb-timeline">Primary Timeline (optional)</label>
+                <select id="m-sb-timeline" class="tw-select" style="width:100%;"></select>
+              </div>
+            </div>
+
+            <div class="tw-form-field">
+              <label for="m-sb-color">Theme Accent</label>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <input type="color" id="m-sb-color" value="#8B5CF6" style="width:42px;height:34px;padding:2px;border:1px solid var(--border-strong);border-radius:6px;background:transparent;cursor:pointer;">
+                <span style="font-size:11.5px;color:var(--text-muted);">Used to style chapters &amp; tour accents</span>
               </div>
             </div>
 
@@ -1170,6 +1175,7 @@
     window.TIMEWRIT_CONFIG = {
       isAuthenticated: {{ user.is_authenticated|yesno:"true,false" }},
       isStaff: {{ user.is_staff|yesno:"true,false" }},
+      canEditWorkspace: {{ can_edit_workspace|yesno:"true,false" }},
       csrfToken: "{{ csrf_token }}",
       timelinesMeta: {{ timelines_meta_json|safe }},
       userDefaultTimelineIds: {{ user_default_timeline_ids_json|safe }},
