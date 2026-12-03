@@ -4167,6 +4167,69 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         self.assertFalse(Timeline.objects.filter(pk=tl_del.id).exists())
         self.assertFalse(TimelineEvent.objects.filter(pk=ev_staff.id).exists())
 
+    def test_blank_parchment_map_canvas_basemaps(self):
+        import json
+        from .serializers import serialize_timeline
+
+        self.client.force_login(self.staff_user)
+
+        # 1. Create a timeline with Parchment Canvas basemap
+        resp = self.client.post(
+            reverse('create_timeline_json'),
+            data=json.dumps({
+                'name': 'Sword Coast Campaign',
+                'map_basemap': 'parchment',
+                'description': 'Non-Earth parchment canvas timeline.',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        tl_data = resp.json()['timeline']
+        self.assertEqual(tl_data['map_basemap'], 'parchment')
+        tl_id = tl_data['id']
+
+        tl = Timeline.objects.get(pk=tl_id)
+        self.assertEqual(tl.map_basemap, 'parchment')
+        self.assertEqual(serialize_timeline(tl)['map_basemap'], 'parchment')
+
+        # 2. Switch across all valid canvas choices
+        for bm in ('ocean', 'dark_canvas', 'blank', 'default'):
+            up = self.client.post(
+                reverse('save_timeline_json', args=[tl_id]),
+                data=json.dumps({'name': tl.name, 'map_basemap': bm}),
+                content_type='application/json',
+            )
+            self.assertEqual(up.status_code, 200)
+            self.assertEqual(up.json()['timeline']['map_basemap'], bm)
+
+        # Save parchment for index exposure verification
+        self.client.post(
+            reverse('save_timeline_json', args=[tl_id]),
+            data=json.dumps({'name': tl.name, 'map_basemap': 'parchment'}),
+            content_type='application/json',
+        )
+
+        # 3. Invalid map_basemap choice rejected cleanly with 400
+        bad_create = self.client.post(
+            reverse('create_timeline_json'),
+            data=json.dumps({'name': 'Invalid Basemap', 'map_basemap': 'not_a_real_canvas'}),
+            content_type='application/json',
+        )
+        self.assertEqual(bad_create.status_code, 400)
+        bad_save = self.client.post(
+            reverse('save_timeline_json', args=[tl_id]),
+            data=json.dumps({'name': tl.name, 'map_basemap': 'bogus'}),
+            content_type='application/json',
+        )
+        self.assertEqual(bad_save.status_code, 400)
+
+        # 4. index() includes map_basemap inside timelines_meta_json
+        idx = self.client.get(reverse('index'))
+        self.assertEqual(idx.status_code, 200)
+        meta_by_id = {m['id']: m for m in json.loads(idx.context['timelines_meta_json'])}
+        self.assertEqual(meta_by_id[tl_id]['map_basemap'], 'parchment')
+
+
 
 
 

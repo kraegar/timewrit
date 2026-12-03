@@ -16,6 +16,35 @@
     return [parts[0], parts[1]];
   }
 
+  const CANVAS_CLASSES = [
+    'tw-canvas-parchment',
+    'tw-canvas-ocean',
+    'tw-canvas-dark',
+    'tw-canvas-blank',
+  ];
+  const CANVAS_BASEMAP_KEYS = new Set(['parchment', 'ocean', 'dark_canvas', 'blank']);
+
+  function _createCanvasLayer(cssClass) {
+    if (typeof L === 'undefined') return null;
+    const CanvasLayer = L.Layer.extend({
+      onAdd(map) {
+        this._map = map;
+        const container = map.getContainer();
+        if (container) {
+          CANVAS_CLASSES.forEach(cls => container.classList.remove(cls));
+          if (cssClass) container.classList.add(cssClass);
+        }
+      },
+      onRemove(map) {
+        const container = map.getContainer();
+        if (container && cssClass) {
+          container.classList.remove(cssClass);
+        }
+      },
+    });
+    return new CanvasLayer();
+  }
+
   function _createBaseLayers() {
     const isDark = document.documentElement.classList.contains('dark');
     const osm = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -41,32 +70,126 @@
       maxNativeZoom: 19,
       maxZoom: 21,
     });
+    const parchment = _createCanvasLayer('tw-canvas-parchment');
+    const ocean = _createCanvasLayer('tw-canvas-ocean');
+    const darkCanvas = _createCanvasLayer('tw-canvas-dark');
+    const blank = _createCanvasLayer('tw-canvas-blank');
+
+    const layersByKey = {
+      default: osm,
+      terrain,
+      satellite,
+      minimal,
+      parchment,
+      ocean,
+      dark_canvas: darkCanvas,
+      blank,
+    };
+
     return {
       defaultLayer: osm,
+      layersByKey,
       layers: {
         'Classic Street': osm,
         'Historical Terrain': terrain,
         'Satellite': satellite,
         'Minimal Atlas': minimal,
+        'Parchment Canvas': parchment,
+        'Ocean Canvas': ocean,
+        'Dark Slate Canvas': darkCanvas,
+        'Blank Canvas': blank,
       },
     };
+  }
+
+  function _getPreferredBasemapKey() {
+    const tlIds = (window.TW.api?.getSelectedTimelines?.() || []).map(Number);
+    const metaList = (window.TIMEWRIT_CONFIG && window.TIMEWRIT_CONFIG.timelinesMeta) || [];
+    const selectedMeta = tlIds
+      .map(id => metaList.find(t => Number(t.id) === id))
+      .filter(Boolean);
+    const custom = selectedMeta.find(t => t.map_basemap && t.map_basemap !== 'default');
+    if (custom) return custom.map_basemap;
+    if (selectedMeta.length && selectedMeta[0].map_basemap) return selectedMeta[0].map_basemap;
+    return 'default';
+  }
+
+  function _applyBasemapToEntry(entry, preferredKey, force = false) {
+    if (!entry || !entry.map || !entry.layersByKey) return;
+    const targetKey = entry.layersByKey[preferredKey] ? preferredKey : 'default';
+    if (!force && entry.userPickedBase && entry.lastAutoKey === targetKey) return;
+    if (entry.activeBaseKey === targetKey && entry.lastAutoKey === targetKey) return;
+
+    const nextLayer = entry.layersByKey[targetKey] || entry.layersByKey.default;
+    Object.values(entry.layersByKey).forEach(layer => {
+      if (layer && layer !== nextLayer && entry.map.hasLayer(layer)) {
+        entry.map.removeLayer(layer);
+      }
+    });
+    if (nextLayer && !entry.map.hasLayer(nextLayer)) {
+      entry._programmaticBaseSwap = true;
+      nextLayer.addTo(entry.map);
+      entry._programmaticBaseSwap = false;
+    }
+    entry.activeBaseKey = targetKey;
+    entry.lastAutoKey = targetKey;
+    if (force) entry.userPickedBase = false;
+  }
+
+  function _wireBaseLayerTracking(entry) {
+    if (!entry || !entry.map || !entry.layersByKey) return;
+    entry.map.on('baselayerchange', (e) => {
+      const matched = Object.entries(entry.layersByKey).find(([, layer]) => layer === e.layer);
+      if (matched) entry.activeBaseKey = matched[0];
+      if (!entry._programmaticBaseSwap) {
+        entry.userPickedBase = true;
+      }
+    });
+  }
+
+  function _getActiveOverlayBounds(mapEntry) {
+    const bounds = [];
+    (window.TW.mapOverlays?.getAllOverlays?.() || []).forEach(ov => {
+      const c = ov.corners;
+      if (!c || !c.tl || !c.tr || !c.bl) return;
+      if (typeof window.TW.mapOverlays?.isActive === 'function' && !window.TW.mapOverlays.isActive(ov.id)) return;
+      bounds.push(c.tl, c.tr, c.bl, [
+        Number(c.tr[0]) + Number(c.bl[0]) - Number(c.tl[0]),
+        Number(c.tr[1]) + Number(c.bl[1]) - Number(c.tl[1]),
+      ]);
+    });
+    return bounds.length ? L.latLngBounds(bounds) : null;
   }
 
   function _renderMapInto(elementId, cutoffMs = null, skipFit = false) {
     const el = document.getElementById(elementId);
     if (!el || typeof L === 'undefined') return;
 
+    const preferredKey = _getPreferredBasemapKey();
+    const isCanvasBase = CANVAS_BASEMAP_KEYS.has(preferredKey);
     let entry = maps[elementId];
     if (!entry) {
-      const m = L.map(el, { maxZoom: 21 }).setView([36, -98], 4);
-      const { defaultLayer, layers } = _createBaseLayers();
-      defaultLayer.addTo(m);
+      const initialCenter = isCanvasBase ? [0, 0] : [36, -98];
+      const initialZoom = isCanvasBase ? 4 : 4;
+      const m = L.map(el, { maxZoom: 21 }).setView(initialCenter, initialZoom);
+      const { layers, layersByKey } = _createBaseLayers();
+      entry = {
+        map: m,
+        layerGroup: L.layerGroup().addTo(m),
+        hasFitted: false,
+        layersByKey,
+        activeBaseKey: null,
+        lastAutoKey: null,
+        userPickedBase: false,
+        _programmaticBaseSwap: false,
+      };
+      _wireBaseLayerTracking(entry);
+      _applyBasemapToEntry(entry, preferredKey, true);
       L.control.layers(layers, null, { position: 'topright' }).addTo(m);
-      const lg = L.layerGroup().addTo(m);
-      entry = { map: m, layerGroup: lg, hasFitted: false };
       maps[elementId] = entry;
     } else {
       entry.layerGroup.clearLayers();
+      _applyBasemapToEntry(entry, preferredKey, false);
     }
 
     const { escapeHtml, formatDate } = window.TW.utils;
@@ -127,6 +250,14 @@
         if (allBounds.length) {
           entry.map.fitBounds(allBounds, { padding: [36, 36], maxZoom: 12 });
           entry.hasFitted = true;
+        } else if (isCanvasBase) {
+          const ovBounds = _getActiveOverlayBounds(entry);
+          if (ovBounds) {
+            entry.map.fitBounds(ovBounds, { padding: [36, 36], maxZoom: 16 });
+            entry.hasFitted = true;
+          } else if (!entry.hasFitted) {
+            entry.map.setView([0, 0], 4);
+          }
         }
       }, 50);
     }
@@ -381,6 +512,7 @@
   let tourOverlays = [];
   let tourAnnotations = [];
   let tourMap = null;
+  let tourMapEntry = null;
   let tourLayer = null;
   let tourOverlayLayerGroup = null;
   let tourMarkupLayerGroup = null;
@@ -501,14 +633,27 @@
     const noCoordsEl = document.getElementById('m-tour-no-coords');
     if (typeof L === 'undefined' || !document.getElementById('m-tour-map')) return;
 
+    const preferredKey = _getPreferredBasemapKey();
     if (!tourMap) {
-      tourMap = L.map('m-tour-map', { maxZoom: 21 }).setView([36, -98], 5);
-      const { defaultLayer, layers } = _createBaseLayers();
-      defaultLayer.addTo(tourMap);
+      const isCanvasBase = CANVAS_BASEMAP_KEYS.has(preferredKey);
+      tourMap = L.map('m-tour-map', { maxZoom: 21 }).setView(isCanvasBase ? [0, 0] : [36, -98], isCanvasBase ? 4 : 5);
+      const { layers, layersByKey } = _createBaseLayers();
+      tourMapEntry = {
+        map: tourMap,
+        layersByKey,
+        activeBaseKey: null,
+        lastAutoKey: null,
+        userPickedBase: false,
+        _programmaticBaseSwap: false,
+      };
+      _wireBaseLayerTracking(tourMapEntry);
+      _applyBasemapToEntry(tourMapEntry, preferredKey, true);
       L.control.layers(layers, null, { position: 'topright' }).addTo(tourMap);
       tourOverlayLayerGroup = L.layerGroup().addTo(tourMap);
       tourMarkupLayerGroup = L.layerGroup().addTo(tourMap);
       tourLayer = L.layerGroup().addTo(tourMap);
+    } else if (tourMapEntry) {
+      _applyBasemapToEntry(tourMapEntry, preferredKey, false);
     }
 
     tourLayer.clearLayers();
@@ -1269,10 +1414,17 @@
     }
   }
 
+  function syncBasemapFromTimelines(force = false) {
+    const preferredKey = _getPreferredBasemapKey();
+    Object.values(maps).forEach(entry => _applyBasemapToEntry(entry, preferredKey, force));
+    if (tourMapEntry) _applyBasemapToEntry(tourMapEntry, preferredKey, force);
+  }
+
   window.TW.views = {
     renderMap,
     renderSplitMap,
     updatePlaybackMap,
+    syncBasemapFromTimelines,
     getMapEntry: (elementId) => maps[elementId] || null,
     renderReading,
     renderGraph,

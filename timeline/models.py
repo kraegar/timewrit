@@ -772,10 +772,28 @@ class PersonRelationship(models.Model):
     def __str__(self):
         return f"{self.from_person} is {self.get_relationship_type_display()} of {self.to_person}"
 
+MAP_BASEMAP_CHOICES = [
+    ('default', 'Earth — Classic Street (Default)'),
+    ('terrain', 'Earth — Historical Terrain'),
+    ('satellite', 'Earth — Satellite'),
+    ('minimal', 'Earth — Minimal Atlas'),
+    ('parchment', 'Canvas — Parchment (No Earth Tiles)'),
+    ('ocean', 'Canvas — Ocean Blue (No Earth Tiles)'),
+    ('dark_canvas', 'Canvas — Dark Slate (No Earth Tiles)'),
+    ('blank', 'Canvas — Clean Blank (No Earth Tiles)'),
+]
+
+
 class Timeline(models.Model):
     name = models.CharField(max_length=255)
     parent = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='children')
     description = models.TextField(blank=True, null=True, help_text=MARKDOWN_HELP_TEXT)
+    map_basemap = models.CharField(
+        max_length=20,
+        choices=MAP_BASEMAP_CHOICES,
+        default='default',
+        help_text="Default map basemap or non-Earth canvas (Parchment, Ocean, Dark Slate, Blank)",
+    )
     is_default = models.BooleanField(default=False, help_text="If true, this timeline will automatically load for new visitors.")
     researcher_notes = models.TextField(blank=True, null=True, help_text="Private notes for research follow-up")
     needs_research = models.BooleanField(default=False, help_text="Flag for researcher follow-up")

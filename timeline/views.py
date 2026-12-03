@@ -13,7 +13,7 @@ from .models import (
     TimelineEvent, Location, LocationAlias, Person, Timeline, TimelineCollaborator, COLLABORATOR_ROLE_CHOICES,
     PersonRelationship, Source, Tag, Story, StoryEvent, format_date_with_precision, PublicComment,
     Attachment, HelpCategory, HelpTopic, UserPreference, DisputedFact, ResearchQuestion, SourcedNote, MapOverlay, MapAnnotation,
-    ANNOTATION_KIND_CHOICES, MAP_TYPE_CHOICES, SOURCE_TIER_CHOICES,
+    ANNOTATION_KIND_CHOICES, MAP_BASEMAP_CHOICES, MAP_TYPE_CHOICES, SOURCE_TIER_CHOICES,
     DATE_PRECISION_CHOICES, DATE_GRANULARITY_CHOICES,
 )
 from .permissions import (
@@ -1493,6 +1493,11 @@ def save_timeline_json(request, timeline_id):
     timeline.name = name
     if 'description' in payload:
         timeline.description = payload.get('description') or ''
+    if 'map_basemap' in payload:
+        bm = (payload.get('map_basemap') or 'default').strip()
+        if bm not in {c[0] for c in MAP_BASEMAP_CHOICES}:
+            return JsonResponse({'error': 'Invalid map basemap choice.'}, status=400)
+        timeline.map_basemap = bm
     if 'needs_research' in payload:
         timeline.needs_research = bool(payload.get('needs_research'))
     if 'researcher_notes' in payload:
@@ -1516,6 +1521,7 @@ def save_timeline_json(request, timeline_id):
             'parent_id': timeline.parent_id,
             'parent_name': timeline.parent.name if timeline.parent else None,
             'description': timeline.description or '',
+            'map_basemap': timeline.map_basemap or 'default',
             'is_private': bool(timeline.is_private),
             'needs_research': bool(timeline.needs_research),
             'researcher_notes': timeline.researcher_notes or '',
@@ -1654,10 +1660,15 @@ def create_timeline_json(request):
         if not is_global_researcher(request.user) and not _can_view_private_record(parent_tl, request.user):
             return JsonResponse({'error': 'You do not have access to the selected parent timeline.'}, status=403)
 
+    bm = (payload.get('map_basemap') or 'default').strip()
+    if bm not in {c[0] for c in MAP_BASEMAP_CHOICES}:
+        return JsonResponse({'error': 'Invalid map basemap choice.'}, status=400)
+
     tl = Timeline(
         name=name,
         parent=parent_tl,
         description=(payload.get('description') or ''),
+        map_basemap=bm,
         is_private=bool(payload.get('is_private', False)),
         needs_research=bool(payload.get('needs_research', False)),
         researcher_notes=(payload.get('researcher_notes') or ''),
@@ -1681,6 +1692,7 @@ def create_timeline_json(request):
             'parent_id': tl.parent_id,
             'parent_name': tl.parent.name if tl.parent else None,
             'description': tl.description or '',
+            'map_basemap': tl.map_basemap or 'default',
             'is_private': bool(tl.is_private),
             'needs_research': bool(tl.needs_research),
             'researcher_notes': tl.researcher_notes or '',
@@ -2835,6 +2847,7 @@ def index(request):
             'parent_id': tl.parent_id,
             'parent_name': tl.parent.name if tl.parent else None,
             'description': tl.description or '',
+            'map_basemap': tl.map_basemap or 'default',
             'owner': tl.owner.username if tl.owner else 'Public',
             'is_default': tl.is_default,
             'is_private': bool(tl.is_private),

@@ -122,6 +122,7 @@
       await window.TW.api.loadEvents();
       renderFilterLists();
       updateContextBadges();
+      window.TW.views?.syncBasemapFromTimelines?.();
       if (window.TW.state.compareMode) {
         window.TW.timeline.populateCompareTargets(1);
         window.TW.timeline.populateCompareTargets(2);

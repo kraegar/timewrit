@@ -1669,6 +1669,29 @@
         const researchPill = tl.needs_research
           ? `<span class="tw-chip" style="font-size:10px;color:var(--amber);"><i class="fa-solid fa-magnifying-glass"></i> Needs Research</span>`
           : '';
+        const basemapLabels = {
+          default: 'Earth — Classic Street (Default)',
+          terrain: 'Earth — Historical Terrain',
+          satellite: 'Earth — Satellite',
+          minimal: 'Earth — Minimal Atlas',
+          parchment: 'Canvas — Parchment (No Earth Tiles)',
+          ocean: 'Canvas — Ocean Blue (No Earth Tiles)',
+          dark_canvas: 'Canvas — Dark Slate (No Earth Tiles)',
+          blank: 'Canvas — Clean Blank (No Earth Tiles)',
+        };
+        const canvasShort = {
+          parchment: 'Parchment Canvas',
+          ocean: 'Ocean Canvas',
+          dark_canvas: 'Dark Canvas',
+          blank: 'Blank Canvas',
+        };
+        const bmKey = tl.map_basemap || 'default';
+        const basemapPill = canvasShort[bmKey]
+          ? `<span class="tw-chip" style="font-size:10px;color:var(--amber);"><i class="fa-solid fa-scroll"></i> ${escapeHtml(canvasShort[bmKey])}</span>`
+          : '';
+        const basemapOptsHtml = Object.entries(basemapLabels).map(([val, lbl]) =>
+          `<option value="${val}" ${val === bmKey ? 'selected' : ''}>${escapeHtml(lbl)}</option>`
+        ).join('');
         const roleLabels = { owner: 'Owner', editor: 'Editor', viewer: 'Viewer' };
         const rolePill = tl.role && roleLabels[tl.role]
           ? `<span class="tw-collab-role tw-collab-role-${escapeHtml(tl.role)}">${escapeHtml(roleLabels[tl.role])}</span>`
@@ -1695,6 +1718,7 @@
                 ${privPill}
                 ${parentPill}
                 ${researchPill}
+                ${basemapPill}
                 ${sharedPill}
               </div>
             </div>
@@ -1713,6 +1737,10 @@
                 <label>Parent Timeline</label>
                 <select name="parent_id" class="tw-select" style="width:100%;">${parentOptsHtml}</select>
               </div>
+            </div>
+            <div class="tw-form-field">
+              <label>Map Basemap / Canvas</label>
+              <select name="map_basemap" class="tw-select" style="width:100%;">${basemapOptsHtml}</select>
             </div>
             <div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap;">
               ${tl.can_manage ? `<label class="tw-check-row" style="padding:0;"><input type="checkbox" name="is_private" ${tl.is_private ? 'checked' : ''}> Private (Visible only to you &amp; collaborators)</label>` : ''}
@@ -1824,6 +1852,7 @@
           const bodyPayload = {
             name: form.name.value,
             parent_id: form.parent_id && form.parent_id.value ? Number(form.parent_id.value) : null,
+            map_basemap: form.map_basemap ? form.map_basemap.value : 'default',
             description: form.description.value,
             needs_research: Boolean(form.needs_research && form.needs_research.checked),
             researcher_notes: form.researcher_notes ? form.researcher_notes.value : '',
@@ -1846,6 +1875,7 @@
             meta.parent_id = data.timeline.parent_id;
             meta.parent_name = data.timeline.parent_name;
             meta.description = data.timeline.description;
+            meta.map_basemap = data.timeline.map_basemap || 'default';
             meta.is_private = Boolean(data.timeline.is_private);
             meta.needs_research = Boolean(data.timeline.needs_research);
             meta.researcher_notes = data.timeline.researcher_notes || '';
@@ -1858,6 +1888,7 @@
             if (lbl) lbl.textContent = data.timeline.name;
           }
           if (window.TW.editor) window.TW.editor.showToast('Timeline updated!');
+          window.TW.views?.syncBasemapFromTimelines?.(true);
           if (window.TW.app) await window.TW.app.refresh({ preserveWindow: true });
           openTimelineOverview();
         } catch (err) {
