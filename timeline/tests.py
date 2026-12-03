@@ -4487,6 +4487,67 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         pdf_bytes = b''.join(pdf_resp.streaming_content)
         self.assertTrue(pdf_bytes.startswith(b'%PDF'))
 
+    def test_map_overlays_sorted_by_year_then_natural_title(self):
+        import io
+        from PIL import Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from .models import MapOverlay
+
+        self.client.force_login(self.staff_user)
+        tl = Timeline.objects.create(name='Bisbee Maps', owner=self.staff_user)
+
+        def make_ov(title, year_val, z_order=0):
+            buf = io.BytesIO()
+            Image.new('RGB', (8, 8), color='beige').save(buf, format='PNG')
+            ov = MapOverlay(
+                title=title,
+                timeline=tl,
+                z_order=z_order,
+                owner=self.staff_user,
+                map_date_granularity='year',
+                corners={'tl': [31.45, -109.95], 'tr': [31.45, -109.90], 'bl': [31.40, -109.95]},
+                image=SimpleUploadedFile(f'{title}.png', buf.getvalue(), content_type='image/png'),
+            )
+            if year_val is not None:
+                ov.map_date = date(year_val, 1, 1)
+            ov.save()
+            return ov
+
+        make_ov('Bisbee Sanborn - 10', 1901, z_order=1)
+        make_ov('Bisbee - Erie', 1901, z_order=9)
+        make_ov('Bisbee Sanborn - 3', 1901, z_order=5)
+        make_ov('Bisbee Sanborn - 10', 1908, z_order=0)
+        make_ov('Undated Survey', None, z_order=0)
+        make_ov('Bisbee - Erie', 1906, z_order=2)
+        make_ov('Bisbee Sanborn - 3', 1904, z_order=3)
+
+        resp = self.client.get(reverse('map_overlays_json'), {'timeline': [tl.id]})
+        self.assertEqual(resp.status_code, 200)
+        got = [(o['map_date'][:4] if o['map_date'] else None, o['title']) for o in resp.json()['overlays']]
+        expected = [
+            ('1901', 'Bisbee - Erie'),
+            ('1901', 'Bisbee Sanborn - 3'),
+            ('1901', 'Bisbee Sanborn - 10'),
+            ('1904', 'Bisbee Sanborn - 3'),
+            ('1906', 'Bisbee - Erie'),
+            ('1908', 'Bisbee Sanborn - 10'),
+            (None, 'Undated Survey'),
+        ]
+        self.assertEqual(got, expected)
+
+        opts_resp = self.client.get(reverse('editor_options_json'))
+        self.assertEqual(opts_resp.status_code, 200)
+        opt_names = [o['name'] for o in opts_resp.json()['map_overlays']]
+        self.assertEqual(opt_names, [
+            'Bisbee - Erie (1901)',
+            'Bisbee Sanborn - 3 (1901)',
+            'Bisbee Sanborn - 10 (1901)',
+            'Bisbee Sanborn - 3 (1904)',
+            'Bisbee - Erie (1906)',
+            'Bisbee Sanborn - 10 (1908)',
+            'Undated Survey',
+        ])
+
 
 
 

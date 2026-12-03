@@ -34,6 +34,7 @@ from .dates import (
     compute_age_jdn,
     date_to_jdn,
     format_year_short,
+    jdn_to_astro,
     jdn_to_iso,
     normalize_calendar_config,
     parse_historical_date,
@@ -101,6 +102,19 @@ def _get_active_calendar_config_for_timelines(timeline_ids):
 
 def _get_active_calendar_config_for_request(request):
     return _get_active_calendar_config_for_timelines(request.GET.getlist('timeline'))
+
+
+def _map_overlay_sort_key(ov):
+    """Sort key ordering MapOverlays by ascending year (dated first), then natural title."""
+    jdn = ov.get_historical_jdn('map_date')
+    year = jdn_to_astro(jdn)[0] if jdn is not None else 0
+    title = (ov.title or '').strip().lower()
+    natural_title = tuple(
+        (0, int(part)) if part.isdigit() else (1, part)
+        for part in re.split(r'(\d+)', title)
+        if part
+    )
+    return (jdn is None, year, natural_title, jdn or 0, ov.id or 0)
 
 
 def _resolve_source_id(raw_val):
@@ -349,7 +363,7 @@ def editor_options_json(request):
             }
             for e in TimelineEvent.objects.order_by('-start_date_jdn', 'title')
         ],
-        'map_overlays': [{'id': o.id, 'name': str(o)} for o in ov_qs],
+        'map_overlays': [{'id': o.id, 'name': str(o)} for o in sorted(ov_qs, key=_map_overlay_sort_key)],
         'attachments': [{'id': a.id, 'title': a.title, 'type': a.file_type} for a in Attachment.objects.order_by('title')],
     })
 
@@ -1869,10 +1883,7 @@ def map_overlays_json(request):
             Q(timeline__isnull=True) | Q(timeline__is_private=False) | Q(timeline__owner=request.user) | Q(timeline_id__in=viewable_tl_ids)
         )
 
-    overlays = sorted(
-        qs,
-        key=lambda o: (o.get_historical_jdn('map_date') is None, o.get_historical_jdn('map_date') or 0, o.z_order, (o.title or '').lower()),
-    )
+    overlays = sorted(qs, key=_map_overlay_sort_key)
     return JsonResponse({'overlays': [_serialize_map_overlay(o, request.user) for o in overlays]})
 
 
