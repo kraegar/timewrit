@@ -1,0 +1,216 @@
+<div id="m-source-modal" class="tw-modal-overlay hidden" style="z-index:120;">
+  <div class="tw-modal" style="max-width:560px;">
+    <div class="tw-modal-header">
+      <strong id="m-src-modal-title" style="font-size:15px;">
+        <i class="fa-solid fa-book-medical" style="color:var(--purple);margin-right:8px;"></i>Source
+      </strong>
+      <button type="button" id="m-src-close" class="tw-btn tw-btn-ghost tw-btn-icon" title="Close">
+        <i class="fa-solid fa-xmark"></i>
+      </button>
+    </div>
+    <form id="m-src-form" style="display:flex;flex-direction:column;min-height:0;flex:1;">
+      <div class="tw-modal-body" style="display:flex;flex-direction:column;gap:12px;">
+        <div id="m-src-error" class="hidden" style="padding:8px 12px;border-radius:8px;background:var(--rose-soft);color:var(--rose);font-size:12px;font-weight:600;"></div>
+        <div class="tw-form-field">
+          <label>Source Title *</label>
+          <input type="text" id="m-src-title" class="tw-input" placeholder="e.g. Tombstone Epitaph, Oct 27, 1881" required>
+        </div>
+        <div class="tw-form-field">
+          <label>Parent Source (Optional — Book, Archive, or Newspaper Run)</label>
+          <select id="m-src-parent" class="tw-select" style="width:100%;"></select>
+        </div>
+        <div class="tw-form-field">
+          <label>Historiographical Reliability Tier</label>
+          <select id="m-src-tier" class="tw-select" style="width:100%;">
+            {% for val, label in source_tiers %}
+            <option value="{{ val }}">{{ label }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="tw-form-row">
+          <div class="tw-form-field">
+            <label>Author / Publisher</label>
+            <input type="text" id="m-src-author" class="tw-input" placeholder="Optional">
+          </div>
+          <div class="tw-form-field">
+            <label>Publication Date</label>
+            <input type="text" id="m-src-pubdate" class="tw-input" placeholder="e.g. 1881 or Oct 27, 1881">
+          </div>
+        </div>
+        <div class="tw-form-field">
+          <label>Source URL</label>
+          <input type="url" id="m-src-url" class="tw-input" placeholder="https://... (optional)">
+        </div>
+        <div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap;">
+          <label class="tw-check-row" style="padding:0;"><input type="checkbox" id="m-src-private"> Private (Hidden from public visitors)</label>
+          <label class="tw-check-row" style="padding:0;"><input type="checkbox" id="m-src-research"> Needs Research</label>
+        </div>
+        <div class="tw-form-field">
+          <label>Tags</label>
+          <div id="m-src-tags" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
+        </div>
+        <div class="tw-form-field">
+          <label>Private Researcher Notes</label>
+          <textarea id="m-src-notes" rows="2" class="tw-textarea" placeholder="Internal notes for follow-up..."></textarea>
+        </div>
+      </div>
+      <div class="tw-modal-footer" style="justify-content:space-between;">
+        <a id="m-src-admin-link" href="#" target="_blank" class="tw-btn tw-btn-ghost hidden" style="font-size:11.5px;">
+          <i class="fa-solid fa-arrow-up-right-from-square"></i> Full Admin
+        </a>
+        <div style="display:flex;gap:8px;margin-left:auto;">
+          <button type="button" id="m-src-cancel" class="tw-btn">Cancel</button>
+          <button type="submit" id="m-src-submit" class="tw-btn tw-btn-primary">
+            <i class="fa-solid fa-check"></i> Save Source
+          </button>
+        </div>
+      </div>
+    </form>
+  </div>
+</div>
+
+<script>
+(function () {
+  const ALL_SOURCES = {{ all_sources_json|default:"[]"|safe }};
+  const ALL_TAGS = {{ all_tags_json|default:"[]"|safe }};
+
+  const modal = document.getElementById('m-source-modal');
+  const form = document.getElementById('m-src-form');
+  const errEl = document.getElementById('m-src-error');
+  const titleHead = document.getElementById('m-src-modal-title');
+  const adminLink = document.getElementById('m-src-admin-link');
+  const parentSel = document.getElementById('m-src-parent');
+  const tagsBox = document.getElementById('m-src-tags');
+  const submitBtn = document.getElementById('m-src-submit');
+
+  let editingSourceId = null;
+
+  function _csrf() {
+    const m = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/);
+    return m ? decodeURIComponent(m[1]) : "{{ csrf_token }}";
+  }
+
+  function _escapeHtml(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function _renderParentOpts(excludeId, selectedParentId) {
+    const opts = ['<option value="">— Top-Level Source —</option>'];
+    ALL_SOURCES.forEach(s => {
+      if (excludeId && Number(s.id) === Number(excludeId)) return;
+      const sel = selectedParentId && Number(s.id) === Number(selectedParentId) ? 'selected' : '';
+      opts.push(`<option value="${s.id}" ${sel}>${_escapeHtml(s.name)}</option>`);
+    });
+    parentSel.innerHTML = opts.join('');
+  }
+
+  function _renderTags(selectedIds) {
+    if (!ALL_TAGS.length) {
+      tagsBox.innerHTML = '<span style="font-size:11.5px;color:var(--text-muted);">No tags created yet.</span>';
+      return;
+    }
+    const selSet = new Set((selectedIds || []).map(Number));
+    tagsBox.innerHTML = ALL_TAGS.map(t => `
+      <label class="tw-chip" style="cursor:pointer;border-left:3px solid ${_escapeHtml(t.color || '#3B82F6')};">
+        <input type="checkbox" name="src-tag" value="${t.id}" ${selSet.has(Number(t.id)) ? 'checked' : ''}>
+        <span>${_escapeHtml(t.name)}</span>
+      </label>`).join('');
+  }
+
+  async function openSourceModal(sourceId = null) {
+    editingSourceId = sourceId ? Number(sourceId) : null;
+    errEl.classList.add('hidden');
+    errEl.textContent = '';
+    submitBtn.disabled = false;
+
+    if (!editingSourceId) {
+      titleHead.innerHTML = '<i class="fa-solid fa-book-medical" style="color:var(--purple);margin-right:8px;"></i>New Source';
+      adminLink.classList.add('hidden');
+      document.getElementById('m-src-title').value = '';
+      document.getElementById('m-src-tier').value = 'unspecified';
+      document.getElementById('m-src-author').value = '';
+      document.getElementById('m-src-pubdate').value = '';
+      document.getElementById('m-src-url').value = '';
+      document.getElementById('m-src-private').checked = false;
+      document.getElementById('m-src-research').checked = false;
+      document.getElementById('m-src-notes').value = '';
+      _renderParentOpts(null, null);
+      _renderTags([]);
+      modal.classList.remove('hidden');
+      document.getElementById('m-src-title').focus();
+      return;
+    }
+
+    titleHead.innerHTML = '<i class="fa-solid fa-pen-to-square" style="color:var(--purple);margin-right:8px;"></i>Edit Source';
+    adminLink.href = `/admin/timeline/source/${editingSourceId}/change/`;
+    adminLink.classList.remove('hidden');
+    modal.classList.remove('hidden');
+
+    try {
+      const resp = await fetch(`/api/sources/${editingSourceId}/`);
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Could not load source details');
+      const s = data.source;
+      document.getElementById('m-src-title').value = s.title || '';
+      document.getElementById('m-src-tier').value = s.source_tier || 'unspecified';
+      document.getElementById('m-src-author').value = s.author || '';
+      document.getElementById('m-src-pubdate').value = s.publication_date || '';
+      document.getElementById('m-src-url').value = s.url || '';
+      document.getElementById('m-src-private').checked = Boolean(s.is_private);
+      document.getElementById('m-src-research').checked = Boolean(s.needs_research);
+      document.getElementById('m-src-notes').value = s.researcher_notes || '';
+      _renderParentOpts(s.id, s.parent_id);
+      _renderTags(s.tag_ids || []);
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    }
+  }
+
+  function closeModal() {
+    modal.classList.add('hidden');
+  }
+
+  document.getElementById('m-src-close')?.addEventListener('click', closeModal);
+  document.getElementById('m-src-cancel')?.addEventListener('click', closeModal);
+  modal?.addEventListener('click', (e) => { if (e.target === modal) closeModal(); });
+
+  form?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    errEl.classList.add('hidden');
+    submitBtn.disabled = true;
+    try {
+      const tagIds = Array.from(tagsBox.querySelectorAll('input[name="src-tag"]:checked')).map(c => Number(c.value));
+      const payload = {
+        id: editingSourceId || undefined,
+        title: document.getElementById('m-src-title').value.trim(),
+        parent_id: parentSel.value ? Number(parentSel.value) : null,
+        source_tier: document.getElementById('m-src-tier').value,
+        author: document.getElementById('m-src-author').value.trim(),
+        publication_date: document.getElementById('m-src-pubdate').value.trim(),
+        url: document.getElementById('m-src-url').value.trim(),
+        is_private: document.getElementById('m-src-private').checked,
+        needs_research: document.getElementById('m-src-research').checked,
+        researcher_notes: document.getElementById('m-src-notes').value,
+        tag_ids: tagIds,
+      };
+      const resp = await fetch("{% url 'save_source_json' %}", {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': _csrf() },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Could not save source');
+      window.location.reload();
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+      submitBtn.disabled = false;
+    }
+  });
+
+  window.openSourceModal = openSourceModal;
+})();
+</script>

@@ -98,20 +98,182 @@
     return html;
   }
 
-  function _renderResearchQuestions(questions) {
-    if (!questions || !questions.length) return '';
-    const { renderMarkdown } = window.TW.utils;
-    return `
-      <div>
-        <div class="tw-section-label">Open Research Questions</div>
-        <div style="display:flex;flex-direction:column;gap:8px;">
-          ${questions.map(q => `
-            <div style="background:var(--purple-soft);border:1px solid rgba(124,58,237,.25);border-radius:8px;padding:10px 12px;font-size:12.5px;">
+  function _renderResearchQuestions(entityType, entityId, questions, canEdit = false) {
+    const list = questions || [];
+    if (!list.length && !canEdit) return '';
+    const { escapeHtml, renderMarkdown } = window.TW.utils;
+    const priorityStyles = {
+      high: 'color:var(--rose);background:var(--rose-soft);',
+      medium: 'color:var(--amber);background:var(--amber-soft);',
+      low: 'color:var(--text-muted);background:var(--bg-surface);',
+    };
+    const cardsHtml = list.length ? `
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        ${list.map(q => {
+          const isAnswered = q.status === 'answered';
+          const pStyle = priorityStyles[q.priority] || priorityStyles.medium;
+          return `
+            <div style="background:${isAnswered ? 'var(--bg-subtle)' : 'var(--purple-soft)'};border:1px solid ${isAnswered ? 'var(--border-subtle)' : 'rgba(124,58,237,.25)'};border-radius:8px;padding:9px 11px;font-size:12.5px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+                <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+                  <span class="tw-chip" style="font-size:10px;font-weight:700;${pStyle}">${escapeHtml(q.priority_label || q.priority || 'Medium')}</span>
+                  <span class="tw-chip" style="font-size:10px;${isAnswered ? 'color:var(--emerald);' : ''}">${escapeHtml(q.status_label || q.status || 'Open')}</span>
+                </div>
+                ${canEdit && q.id ? `
+                  <div style="display:inline-flex;align-items:center;gap:3px;flex-shrink:0;">
+                    <button type="button" data-edit-rq="${q.id}" data-rq-question="${escapeHtml(q.question)}" data-rq-answer="${escapeHtml(q.answer || '')}" data-rq-status="${escapeHtml(q.status || 'open')}" data-rq-priority="${escapeHtml(q.priority || 'medium')}" title="Edit / Answer question" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:2px 4px;font-size:11px;"><i class="fa-solid fa-pen"></i></button>
+                    <button type="button" data-delete-rq="${q.id}" title="Delete research question" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:0 4px;font-size:13px;line-height:1;">&times;</button>
+                  </div>` : ''}
+              </div>
               <div class="tw-prose" style="font-size:12.5px;">${renderMarkdown(q.question)}</div>
               ${q.answer ? `<div style="margin-top:6px;padding-top:6px;border-top:1px solid rgba(124,58,237,.2);font-size:12px;color:var(--text-secondary);"><strong>Answer:</strong> ${renderMarkdown(q.answer)}</div>` : ''}
+            </div>`;
+        }).join('')}
+      </div>` : `<div style="font-size:12px;color:var(--text-muted);font-style:italic;">No research questions logged yet.</div>`;
+
+    const formHtml = canEdit ? `
+      <form id="m-add-rq-form" class="hidden" style="margin-top:8px;padding:10px;background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:8px;display:flex;flex-direction:column;gap:7px;">
+        <input type="hidden" name="rq_id" value="">
+        <div id="m-rq-form-heading" style="font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase;">Add Research Question</div>
+        <div class="tw-form-row">
+          <select name="priority" class="tw-select" style="width:100%;font-size:12px;">
+            <option value="high">High Priority</option>
+            <option value="medium" selected>Medium Priority</option>
+            <option value="low">Low Priority</option>
+          </select>
+          <select name="status" class="tw-select" style="width:100%;font-size:12px;">
+            <option value="open" selected>Open</option>
+            <option value="answered">Answered / Resolved</option>
+            <option value="deferred">Deferred</option>
+          </select>
+        </div>
+        <textarea name="question" rows="2" class="tw-textarea" placeholder="What needs to be verified or investigated? *" required style="font-size:12.5px;"></textarea>
+        <textarea name="answer" rows="2" class="tw-textarea" placeholder="Findings / answer (optional)" style="font-size:12px;"></textarea>
+        <div style="display:flex;justify-content:flex-end;gap:6px;">
+          <button type="button" id="m-add-rq-cancel" class="tw-btn" style="padding:4px 9px;font-size:11.5px;">Cancel</button>
+          <button type="submit" id="m-add-rq-submit" class="tw-btn tw-btn-primary" style="padding:4px 10px;font-size:11.5px;">Save Question</button>
+        </div>
+      </form>` : '';
+
+    return `
+      <div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;">
+          <div class="tw-section-label" style="margin:0;">Research Questions${list.length ? ` (${list.length})` : ''}</div>
+          ${canEdit ? `<button type="button" class="tw-btn tw-btn-ghost" id="m-toggle-add-rq" style="padding:2px 8px;font-size:11px;color:var(--purple);"><i class="fa-solid fa-plus"></i> Add Question</button>` : ''}
+        </div>
+        ${cardsHtml}
+        ${formHtml}
+      </div>`;
+  }
+
+  function _wireResearchQuestionsWidget(entityType, entityId, onChanged) {
+    const toggleBtn = document.getElementById('m-toggle-add-rq');
+    const form = document.getElementById('m-add-rq-form');
+    const heading = document.getElementById('m-rq-form-heading');
+    const submitBtn = document.getElementById('m-add-rq-submit');
+    if (toggleBtn && form) {
+      toggleBtn.onclick = () => {
+        if (!form.classList.contains('hidden') && !form.rq_id.value) {
+          form.classList.add('hidden');
+          return;
+        }
+        form.rq_id.value = '';
+        form.priority.value = 'medium';
+        form.status.value = 'open';
+        form.question.value = '';
+        form.answer.value = '';
+        if (heading) heading.textContent = 'Add Research Question';
+        if (submitBtn) submitBtn.textContent = 'Save Question';
+        form.classList.remove('hidden');
+        form.question.focus();
+      };
+      document.getElementById('m-add-rq-cancel')?.addEventListener('click', () => form.classList.add('hidden'));
+      form.onsubmit = async (e) => {
+        e.preventDefault();
+        submitBtn.disabled = true;
+        try {
+          const resp = await fetch(window.TIMEWRIT_CONFIG.urls.saveResearchQuestion, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+            body: JSON.stringify({
+              id: form.rq_id.value ? Number(form.rq_id.value) : null,
+              entity_type: entityType,
+              entity_id: entityId,
+              priority: form.priority.value,
+              status: form.status.value,
+              question: form.question.value,
+              answer: form.answer.value,
+            }),
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.error || 'Could not save question');
+          window.TW.editor?.showToast(form.rq_id.value ? 'Question updated!' : 'Question added!');
+          if (onChanged) await onChanged();
+        } catch (err) {
+          window.TW.editor?.showToast(err.message, true);
+          submitBtn.disabled = false;
+        }
+      };
+
+      document.querySelectorAll('[data-edit-rq]').forEach(btn => {
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          form.rq_id.value = btn.dataset.editRq;
+          form.question.value = btn.dataset.rqQuestion || '';
+          form.answer.value = btn.dataset.rqAnswer || '';
+          form.status.value = btn.dataset.rqStatus || 'open';
+          form.priority.value = btn.dataset.rqPriority || 'medium';
+          if (heading) heading.textContent = 'Edit / Answer Research Question';
+          if (submitBtn) submitBtn.textContent = 'Update Question';
+          form.classList.remove('hidden');
+          form.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          form.answer.focus();
+        };
+      });
+    }
+
+    document.querySelectorAll('[data-delete-rq]').forEach(delBtn => {
+      delBtn.onclick = async (e) => {
+        e.stopPropagation();
+        const rqId = Number(delBtn.dataset.deleteRq);
+        if (!window.confirm('Delete this research question?')) return;
+        try {
+          const resp = await fetch(`/api/research-questions/${rqId}/delete/`, {
+            method: 'POST',
+            headers: { 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+          });
+          if (!resp.ok) throw new Error('Could not delete research question');
+          window.TW.editor?.showToast('Research question removed.');
+          if (onChanged) await onChanged();
+        } catch (err) {
+          window.TW.editor?.showToast(err.message, true);
+        }
+      };
+    });
+  }
+
+  function _renderResolvedDisputesSection(resolvedList, canEdit = false) {
+    if (!canEdit || !resolvedList || !resolvedList.length) return '';
+    const { escapeHtml } = window.TW.utils;
+    return `
+      <details style="margin-top:8px;border:1px solid var(--border-subtle);border-radius:8px;padding:6px 10px;background:var(--bg-subtle);">
+        <summary style="cursor:pointer;font-size:11px;font-weight:700;color:var(--text-muted);">
+          Resolved Competing Accounts (${resolvedList.length})
+        </summary>
+        <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">
+          ${resolvedList.map(d => `
+            <div style="padding:7px 9px;border-radius:6px;border:1px solid var(--border-subtle);background:var(--bg-surface);font-size:12px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:3px;">
+                <span style="font-weight:700;color:var(--text-secondary);">${escapeHtml(d.field_label || d.field_name)}${d.source ? ` · ${escapeHtml(d.source.title)}` : ''}</span>
+                <div style="display:inline-flex;gap:4px;">
+                  <button type="button" data-toggle-resolve-dispute="${d.id}" title="Reopen dispute" class="tw-btn tw-btn-ghost" style="padding:1px 6px;font-size:10.5px;color:var(--accent-text);">Reopen</button>
+                  <button type="button" data-delete-disputed-fact="${d.id}" title="Delete" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:0 4px;font-size:13px;">&times;</button>
+                </div>
+              </div>
+              <div style="color:var(--text-secondary);">${escapeHtml(d.alternative_value)}</div>
             </div>`).join('')}
         </div>
-      </div>`;
+      </details>`;
   }
 
   function _renderCommentsSection(entityType, entityId, comments) {
@@ -156,7 +318,8 @@
           <i class="fa-solid fa-scale-unbalanced"></i> + Add Competing Account
         </button>
         <form id="m-add-dispute-form" class="hidden" style="margin-top:8px;padding:10px;background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:8px;display:flex;flex-direction:column;gap:8px;">
-          <div style="font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase;">Record Conflicting Source Account</div>
+          <input type="hidden" name="fact_id" value="">
+          <div id="m-dispute-form-heading" style="font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase;">Record Conflicting Source Account</div>
           <div class="tw-form-row">
             <select name="field_name" class="tw-select" style="width:100%;font-size:12px;">
               ${fieldOptions.map(([val, label]) => `<option value="${escapeHtml(val)}">${escapeHtml(label)}</option>`).join('')}
@@ -169,7 +332,7 @@
           <input type="text" name="notes" class="tw-input" placeholder="Historiography note (optional — e.g. partisan paper, written 20 years later)" style="padding:5px 8px;font-size:12px;">
           <div style="display:flex;justify-content:flex-end;gap:6px;">
             <button type="button" id="m-add-dispute-cancel" class="tw-btn" style="padding:4px 9px;font-size:11.5px;">Cancel</button>
-            <button type="submit" class="tw-btn tw-btn-primary" style="padding:4px 10px;font-size:11.5px;">Save Account</button>
+            <button type="submit" id="m-add-dispute-submit" class="tw-btn tw-btn-primary" style="padding:4px 10px;font-size:11.5px;">Save Account</button>
           </div>
         </form>
       </div>`;
@@ -179,31 +342,59 @@
     const addDisputeBtn = document.getElementById('m-toggle-add-dispute');
     const addDisputeForm = document.getElementById('m-add-dispute-form');
     if (!addDisputeBtn || !addDisputeForm) return;
-    const { escapeHtml } = window.TW.utils;
+    const heading = document.getElementById('m-dispute-form-heading');
+    const submitBtn = document.getElementById('m-add-dispute-submit');
 
-    addDisputeBtn.onclick = async () => {
-      addDisputeForm.classList.toggle('hidden');
-      if (!addDisputeForm.classList.contains('hidden')) {
-        const sel = document.getElementById('m-dispute-source-select');
-        try {
-          const opts = await window.TW.editor.loadEditorOptions();
-          sel.innerHTML = window.TW.editor.buildEntityOptionsHtml(opts.sources || [], null, '— Optional Source —', '+ Add New Source…');
-          window.TW.editor.wireQuickCreateSelect(sel, 'source');
-        } catch {
-          sel.innerHTML = '<option value="">Failed to load sources</option>';
-        }
+    const loadDisputeSources = async (selectedId = null) => {
+      const sel = document.getElementById('m-dispute-source-select');
+      try {
+        const opts = await window.TW.editor.loadEditorOptions();
+        sel.innerHTML = window.TW.editor.buildEntityOptionsHtml(opts.sources || [], selectedId, '— Optional Source —', '+ Add New Source…');
+        window.TW.editor.wireQuickCreateSelect(sel, 'source');
+      } catch {
+        sel.innerHTML = '<option value="">Failed to load sources</option>';
       }
     };
+
+    addDisputeBtn.onclick = async () => {
+      if (!addDisputeForm.classList.contains('hidden') && !addDisputeForm.fact_id.value) {
+        addDisputeForm.classList.add('hidden');
+        return;
+      }
+      addDisputeForm.fact_id.value = '';
+      addDisputeForm.alternative_value.value = '';
+      addDisputeForm.notes.value = '';
+      if (heading) heading.textContent = 'Record Conflicting Source Account';
+      if (submitBtn) submitBtn.textContent = 'Save Account';
+      addDisputeForm.classList.remove('hidden');
+      await loadDisputeSources(null);
+    };
+
+    document.querySelectorAll('[data-edit-disputed-fact]').forEach(editBtn => {
+      editBtn.onclick = async (e) => {
+        e.stopPropagation();
+        addDisputeForm.fact_id.value = editBtn.dataset.editDisputedFact;
+        if (editBtn.dataset.dfField) addDisputeForm.field_name.value = editBtn.dataset.dfField;
+        addDisputeForm.alternative_value.value = editBtn.dataset.dfVal || '';
+        addDisputeForm.notes.value = editBtn.dataset.dfNotes || '';
+        if (heading) heading.textContent = 'Edit Competing Account';
+        if (submitBtn) submitBtn.textContent = 'Update Account';
+        addDisputeForm.classList.remove('hidden');
+        await loadDisputeSources(editBtn.dataset.dfSource || null);
+        addDisputeForm.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      };
+    });
+
     document.getElementById('m-add-dispute-cancel').onclick = () => addDisputeForm.classList.add('hidden');
     addDisputeForm.onsubmit = async (e) => {
       e.preventDefault();
-      const btn = addDisputeForm.querySelector('button[type="submit"]');
-      btn.disabled = true;
+      submitBtn.disabled = true;
       try {
         const resp = await fetch(window.TIMEWRIT_CONFIG.urls.saveDisputedFact, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
           body: JSON.stringify({
+            id: addDisputeForm.fact_id.value ? Number(addDisputeForm.fact_id.value) : null,
             entity_type: entityType,
             entity_id: entityId,
             field_name: addDisputeForm.field_name.value,
@@ -214,16 +405,35 @@
         });
         const data = await resp.json();
         if (!resp.ok) throw new Error(data.error || 'Could not save competing account');
-        if (window.TW.editor) window.TW.editor.showToast('Competing account recorded!');
+        if (window.TW.editor) window.TW.editor.showToast(addDisputeForm.fact_id.value ? 'Competing account updated!' : 'Competing account recorded!');
         if (onSaved) await onSaved();
       } catch (err) {
         if (window.TW.editor) window.TW.editor.showToast(err.message, true);
-        btn.disabled = false;
+        submitBtn.disabled = false;
       }
     };
   }
 
-  function _wireDisputedFactDeletes(onDeleted) {
+  function _wireDisputedFactDeletes(onChanged) {
+    document.querySelectorAll('[data-toggle-resolve-dispute]').forEach(resBtn => {
+      resBtn.onclick = async (e) => {
+        e.stopPropagation();
+        const factId = Number(resBtn.dataset.toggleResolveDispute);
+        try {
+          const resp = await fetch(`/api/disputed-facts/${factId}/toggle-resolved/`, {
+            method: 'POST',
+            headers: { 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) throw new Error(data.error || 'Could not update dispute status');
+          window.TW.editor?.showToast(data.is_resolved ? 'Dispute marked resolved.' : 'Dispute reopened.');
+          if (onChanged) await onChanged();
+        } catch (err) {
+          window.TW.editor?.showToast(err.message, true);
+        }
+      };
+    });
+
     document.querySelectorAll('[data-delete-disputed-fact]').forEach(delBtn => {
       delBtn.onclick = async (e) => {
         e.stopPropagation();
@@ -237,7 +447,7 @@
           const data = await resp.json().catch(() => ({}));
           if (!resp.ok) throw new Error(data.error || 'Could not remove competing account');
           if (window.TW.editor) window.TW.editor.showToast('Competing account removed.');
-          if (onDeleted) await onDeleted();
+          if (onChanged) await onChanged();
         } catch (err) {
           if (window.TW.editor) window.TW.editor.showToast(err.message, true);
         }
@@ -575,16 +785,17 @@
         ${evIsoDate ? `<button type="button" class="tw-btn tw-btn-ghost" data-snapshot-date="${escapeHtml(String(evIsoDate).split('T')[0])}" title="Open Time-Slice Snapshot for this date" style="padding:3px 8px;font-size:11px;color:var(--purple);"><i class="fa-solid fa-hourglass-half"></i> Snapshot</button>` : ''}
       </div>
       ${staleBanner}
-      ${renderDisputedFacts(ev.disputed_facts, 'start_date')}
-      ${renderDisputedFacts(ev.disputed_facts, 'end_date')}
-      ${locChips.length ? `<div><div class="tw-section-label">Location</div><div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">${locChips.join('')}</div>${renderDisputedFacts(ev.disputed_facts, 'location')}</div>` : ''}
+      ${renderDisputedFacts(ev.disputed_facts, 'start_date', canEditEv)}
+      ${renderDisputedFacts(ev.disputed_facts, 'end_date', canEditEv)}
+      ${locChips.length ? `<div><div class="tw-section-label">Location</div><div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">${locChips.join('')}</div>${renderDisputedFacts(ev.disputed_facts, 'location', canEditEv)}</div>` : ''}
       ${galleryHtml}
       <div>
         <div class="tw-section-label">Historical Account</div>
         ${(ev.description || !(ev.sourced_notes && ev.sourced_notes.length)) ? `<div class="tw-prose">${renderMarkdown(ev.description || '<em>No overview provided.</em>')}</div>` : ''}
         ${_renderSourcedNotesSection('timelineevent', ev.id, ev.sourced_notes, canEditEv)}
-        ${renderDisputedFacts(ev.disputed_facts, 'description')}
+        ${renderDisputedFacts(ev.disputed_facts, 'description', canEditEv)}
         ${addDisputeHtml}
+        ${_renderResolvedDisputesSection(ev.resolved_disputed_facts, canEditEv)}
         ${(ev.link || ev.wikipedia_url) ? `
           <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
             ${ev.wikipedia_url ? `<a href="${escapeHtml(ev.wikipedia_url)}" target="_blank" rel="noopener" class="tw-btn"><i class="fa-brands fa-wikipedia-w"></i> Wikipedia</a>` : ''}
@@ -597,6 +808,7 @@
       ${storiesHtml}
       ${_renderTagsAndAttachments(ev.tags, ev.attachments)}
       ${renderSourcesList(sourceRefs)}
+      ${_renderResearchQuestions('timelineevent', ev.id, ev.research_questions, canEditEv)}
       ${_renderCommentsSection('timelineevent', ev.id, ev.public_comments)}
       <div style="display:flex;justify-content:flex-end;">
         <button type="button" class="tw-btn tw-btn-ghost" data-open-history="TimelineEvent:${ev.id}"><i class="fa-solid fa-clock-rotate-left"></i> Revision History</button>
@@ -621,6 +833,11 @@
     });
 
     _wireSourcedNotesWidget('timelineevent', ev.id, async () => {
+      if (window.TW.app) await window.TW.app.refresh({ preserveWindow: true });
+      openEvent(ev.id);
+    });
+
+    _wireResearchQuestionsWidget('timelineevent', ev.id, async () => {
       if (window.TW.app) await window.TW.app.refresh({ preserveWindow: true });
       openEvent(ev.id);
     });
@@ -698,7 +915,7 @@
                     <strong>${escapeHtml(r.to_person)}</strong>
                     ${span ? `<span style="font-size:10.5px;color:var(--text-muted);">(${escapeHtml(span)})</span>` : ''}
                   </button>
-                  ${canAddRel && r.id ? `<button type="button" data-delete-rel="${r.id}" title="Remove relationship" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:0 3px;margin-left:2px;font-size:11px;">&times;</button>` : ''}
+                  ${canAddRel && r.id ? `<button type="button" data-edit-rel="${r.id}" title="Edit relationship" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:0 2px;margin-left:3px;font-size:10px;"><i class="fa-solid fa-pen"></i></button><button type="button" data-delete-rel="${r.id}" title="Remove relationship" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:0 3px;font-size:11px;">&times;</button>` : ''}
                 </span>`;
             }).join('')}
           </div>
@@ -722,7 +939,7 @@
                       <button type="button" data-open-person="${r.to_person_id}" class="tw-rel-person-btn">${escapeHtml(r.to_person)}</button>
                       ${span ? `<span style="font-size:11px;color:var(--text-muted);font-weight:600;"><i class="fa-regular fa-calendar" style="margin-right:3px;opacity:.7;"></i>${escapeHtml(span)}</span>` : ''}
                     </div>
-                    ${canAddRel && r.id ? `<button type="button" data-delete-rel="${r.id}" title="Remove relationship" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:0 4px;font-size:13px;line-height:1;flex-shrink:0;">&times;</button>` : ''}
+                    ${canAddRel && r.id ? `<div style="display:inline-flex;align-items:center;gap:2px;flex-shrink:0;"><button type="button" data-edit-rel="${r.id}" title="Edit relationship" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:2px 4px;font-size:10.5px;"><i class="fa-solid fa-pen"></i></button><button type="button" data-delete-rel="${r.id}" title="Remove relationship" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:0 4px;font-size:13px;line-height:1;">&times;</button></div>` : ''}
                   </div>
                   ${(r.notes || srcHtml) ? `
                     <div style="width:100%;display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:11.5px;color:var(--text-secondary);">
@@ -745,7 +962,9 @@
           </div>
           ${canAddRel ? `
           <form id="m-add-rel-form" class="hidden" style="margin-bottom:10px;padding:10px;background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:8px;display:flex;flex-direction:column;gap:8px;">
-            <div style="font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase;">Link Relationship for ${escapeHtml(p.name)}</div>
+            <input type="hidden" name="rel_id" value="">
+            <input type="hidden" name="edit_from_inverse" value="0">
+            <div id="m-rel-form-heading" style="font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase;">Link Relationship for ${escapeHtml(p.name)}</div>
             <div class="tw-form-row">
               <select name="relationship_type" class="tw-select" style="width:100%;" required>
                 <optgroup label="Family &amp; Kin">
@@ -783,9 +1002,35 @@
                 <option value="">Loading people...</option>
               </select>
             </div>
-            <div class="tw-form-row">
+            <div class="tw-form-row-3">
               <input type="date" name="start_date" class="tw-input" style="padding:5px 8px;font-size:12px;" title="Start date (e.g. marriage or partnership start)" aria-label="Start date">
+              <select name="start_date_precision" class="tw-select" style="width:100%;font-size:11.5px;" title="Start date precision">
+                <option value="exact">Exact</option>
+                <option value="circa">Circa (c.)</option>
+                <option value="before">Before</option>
+                <option value="after">After</option>
+                <option value="decade">Decade</option>
+              </select>
+              <select name="start_date_granularity" class="tw-select" style="width:100%;font-size:11.5px;" title="Start date resolution">
+                <option value="day">Day</option>
+                <option value="month">Month</option>
+                <option value="year">Year</option>
+              </select>
+            </div>
+            <div class="tw-form-row-3">
               <input type="date" name="end_date" class="tw-input" style="padding:5px 8px;font-size:12px;" title="End date (e.g. divorce or partnership end)" aria-label="End date">
+              <select name="end_date_precision" class="tw-select" style="width:100%;font-size:11.5px;" title="End date precision">
+                <option value="exact">Exact</option>
+                <option value="circa">Circa (c.)</option>
+                <option value="before">Before</option>
+                <option value="after">After</option>
+                <option value="decade">Decade</option>
+              </select>
+              <select name="end_date_granularity" class="tw-select" style="width:100%;font-size:11.5px;" title="End date resolution">
+                <option value="day">Day</option>
+                <option value="month">Month</option>
+                <option value="year">Year</option>
+              </select>
             </div>
             <div class="tw-form-row">
               <select name="source_id" id="m-rel-source-select" class="tw-select" style="width:100%;" title="Optional source citation">
@@ -795,7 +1040,7 @@
             </div>
             <div style="display:flex;justify-content:flex-end;gap:6px;">
               <button type="button" id="m-add-rel-cancel" class="tw-btn" style="padding:4px 9px;font-size:11.5px;">Cancel</button>
-              <button type="submit" class="tw-btn tw-btn-primary" style="padding:4px 10px;font-size:11.5px;">Save Link</button>
+              <button type="submit" id="m-add-rel-submit" class="tw-btn tw-btn-primary" style="padding:4px 10px;font-size:11.5px;">Save Link</button>
             </div>
           </form>` : ''}
           ${familyHtml}
@@ -831,20 +1076,21 @@
             ${p.burial_location ? `<div><strong>Burial:</strong> ${escapeHtml(p.burial_location)}</div>` : ''}
           </div>
         </div>
-        ${renderDisputedFacts(p.disputed_facts, 'name')}
-        ${renderDisputedFacts(p.disputed_facts, 'birth_date')}
-        ${renderDisputedFacts(p.disputed_facts, 'death_date')}
+        ${renderDisputedFacts(p.disputed_facts, 'name', canEditPerson)}
+        ${renderDisputedFacts(p.disputed_facts, 'birth_date', canEditPerson)}
+        ${renderDisputedFacts(p.disputed_facts, 'death_date', canEditPerson)}
         <div>
           <div class="tw-section-label">Biography</div>
           ${(p.description || !(p.sourced_notes && p.sourced_notes.length)) ? `<div class="tw-prose">${renderMarkdown(p.description || '<em>No biography recorded.</em>')}</div>` : ''}
           ${_renderSourcedNotesSection('person', p.id, p.sourced_notes, canEditPerson)}
-          ${renderDisputedFacts(p.disputed_facts, 'description')}
+          ${renderDisputedFacts(p.disputed_facts, 'description', canEditPerson)}
           ${_renderAddDisputeWidget([
             ['description', 'Biography'],
             ['birth_date', 'Birth Date'],
             ['death_date', 'Death Date'],
             ['name', 'Name'],
           ], canEditPerson)}
+          ${_renderResolvedDisputesSection(p.resolved_disputed_facts, canEditPerson)}
           ${(p.link || p.wikipedia_url) ? `
             <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
               ${p.wikipedia_url ? `<a href="${escapeHtml(p.wikipedia_url)}" target="_blank" rel="noopener" class="tw-btn"><i class="fa-brands fa-wikipedia-w"></i> Wikipedia</a>` : ''}
@@ -855,7 +1101,7 @@
         ${miniEventsHtml}
         ${_renderTagsAndAttachments(p.tags, p.attachments)}
         ${renderSourcesList(sourceRefs)}
-        ${_renderResearchQuestions(p.research_questions)}
+        ${_renderResearchQuestions('person', p.id, p.research_questions, canEditPerson)}
         ${_renderCommentsSection('person', p.id, p.public_comments)}
         <div style="display:flex;justify-content:flex-end;">
           <button type="button" class="tw-btn tw-btn-ghost" data-open-history="Person:${p.id}"><i class="fa-solid fa-clock-rotate-left"></i> Revision History</button>
@@ -874,57 +1120,109 @@
         treeBtn.onclick = () => openFamilyTreeModal(p.name, p.family_tree);
       }
 
-      // Wire inline Add / Delete Relationship for staff
+      // Wire inline Add / Edit / Delete Relationship for editors
       const addRelBtn = document.getElementById('m-toggle-add-rel');
       const addRelForm = document.getElementById('m-add-rel-form');
       if (addRelBtn && addRelForm) {
-        addRelBtn.onclick = async () => {
-          addRelForm.classList.toggle('hidden');
-          if (!addRelForm.classList.contains('hidden')) {
-            const sel = document.getElementById('m-rel-target-select');
-            const srcSel = document.getElementById('m-rel-source-select');
-            try {
-              const opts = await window.TW.editor.loadEditorOptions();
-              const others = (opts.people || []).filter(op => Number(op.id) !== Number(p.id));
-              sel.innerHTML = window.TW.editor.buildEntityOptionsHtml(others, null, 'Select person...', '+ Add New Person…');
-              window.TW.editor.wireQuickCreateSelect(sel, 'person');
-              if (srcSel) {
-                srcSel.innerHTML = window.TW.editor.buildEntityOptionsHtml(opts.sources || [], null, 'Optional source citation...', '+ Add New Source…');
-                window.TW.editor.wireQuickCreateSelect(srcSel, 'source');
-              }
-            } catch {
-              sel.innerHTML = '<option value="">Failed to load people</option>';
-              if (srcSel) srcSel.innerHTML = '<option value="">Optional source citation...</option>';
+        const relHeading = document.getElementById('m-rel-form-heading');
+        const relSubmitBtn = document.getElementById('m-add-rel-submit');
+
+        const loadRelSelects = async (selectedPersonId = null, selectedSourceId = null) => {
+          const sel = document.getElementById('m-rel-target-select');
+          const srcSel = document.getElementById('m-rel-source-select');
+          try {
+            const opts = await window.TW.editor.loadEditorOptions();
+            const others = (opts.people || []).filter(op => Number(op.id) !== Number(p.id));
+            sel.innerHTML = window.TW.editor.buildEntityOptionsHtml(others, selectedPersonId, 'Select person...', '+ Add New Person…');
+            window.TW.editor.wireQuickCreateSelect(sel, 'person');
+            if (srcSel) {
+              srcSel.innerHTML = window.TW.editor.buildEntityOptionsHtml(opts.sources || [], selectedSourceId, 'Optional source citation...', '+ Add New Source…');
+              window.TW.editor.wireQuickCreateSelect(srcSel, 'source');
             }
+          } catch {
+            sel.innerHTML = '<option value="">Failed to load people</option>';
+            if (srcSel) srcSel.innerHTML = '<option value="">Optional source citation...</option>';
           }
         };
+
+        addRelBtn.onclick = async () => {
+          if (!addRelForm.classList.contains('hidden') && !addRelForm.rel_id.value) {
+            addRelForm.classList.add('hidden');
+            return;
+          }
+          addRelForm.rel_id.value = '';
+          addRelForm.edit_from_inverse.value = '0';
+          addRelForm.relationship_type.value = 'parent';
+          addRelForm.start_date.value = '';
+          addRelForm.start_date_precision.value = 'exact';
+          addRelForm.start_date_granularity.value = 'day';
+          addRelForm.end_date.value = '';
+          addRelForm.end_date_precision.value = 'exact';
+          addRelForm.end_date_granularity.value = 'day';
+          addRelForm.notes.value = '';
+          if (relHeading) relHeading.textContent = `Link Relationship for ${p.name}`;
+          if (relSubmitBtn) relSubmitBtn.textContent = 'Save Link';
+          addRelForm.classList.remove('hidden');
+          await loadRelSelects(null, null);
+        };
+
+        document.querySelectorAll('[data-edit-rel]').forEach(editBtn => {
+          editBtn.onclick = async (e) => {
+            e.stopPropagation();
+            const relId = Number(editBtn.dataset.editRel);
+            const r = allRels.find(item => Number(item.id) === relId);
+            if (!r) return;
+            addRelForm.rel_id.value = String(r.id);
+            addRelForm.edit_from_inverse.value = r.is_from_self === false ? '1' : '0';
+            addRelForm.relationship_type.value = r.raw_type || r.type || 'other';
+            addRelForm.start_date.value = r.start_date || '';
+            addRelForm.start_date_precision.value = r.start_date_precision || 'exact';
+            addRelForm.start_date_granularity.value = r.start_date_granularity || 'day';
+            addRelForm.end_date.value = r.end_date || '';
+            addRelForm.end_date_precision.value = r.end_date_precision || 'exact';
+            addRelForm.end_date_granularity.value = r.end_date_granularity || 'day';
+            addRelForm.notes.value = r.notes || '';
+            if (relHeading) relHeading.textContent = `Edit Relationship (${r.to_person})`;
+            if (relSubmitBtn) relSubmitBtn.textContent = 'Update Link';
+            addRelForm.classList.remove('hidden');
+            await loadRelSelects(r.to_person_id, r.source ? r.source.id : null);
+            addRelForm.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          };
+        });
+
         document.getElementById('m-add-rel-cancel').onclick = () => addRelForm.classList.add('hidden');
         addRelForm.onsubmit = async (e) => {
           e.preventDefault();
-          const btn = addRelForm.querySelector('button[type="submit"]');
-          btn.disabled = true;
+          relSubmitBtn.disabled = true;
           try {
             const srcVal = addRelForm.source_id ? addRelForm.source_id.value : '';
+            const relIdVal = addRelForm.rel_id && addRelForm.rel_id.value ? Number(addRelForm.rel_id.value) : null;
             const resp = await fetch(window.TIMEWRIT_CONFIG.urls.saveRelationship, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
               body: JSON.stringify({
+                id: relIdVal,
+                edit_from_inverse: addRelForm.edit_from_inverse && addRelForm.edit_from_inverse.value === '1',
                 from_person_id: p.id,
                 to_person_id: Number(addRelForm.to_person_id.value),
                 relationship_type: addRelForm.relationship_type.value,
                 start_date: addRelForm.start_date.value || null,
+                start_date_precision: addRelForm.start_date_precision.value,
+                start_date_granularity: addRelForm.start_date_granularity.value,
                 end_date: addRelForm.end_date ? (addRelForm.end_date.value || null) : null,
+                end_date_precision: addRelForm.end_date_precision.value,
+                end_date_granularity: addRelForm.end_date_granularity.value,
                 source_id: srcVal ? Number(srcVal) : null,
                 notes: addRelForm.notes.value,
               }),
             });
             const data = await resp.json();
-            if (!resp.ok) throw new Error(data.error || 'Could not add relationship');
-            window.TW.editor.showToast('Relationship added!');
+            if (!resp.ok) throw new Error(data.error || 'Could not save relationship');
+            window.TW.editor.showToast(relIdVal ? 'Relationship updated!' : 'Relationship added!');
             openPerson(p.id);
           } catch (err) {
             window.TW.editor.showToast(err.message, true);
-            btn.disabled = false;
+            relSubmitBtn.disabled = false;
           }
         };
       }
@@ -950,6 +1248,7 @@
       _wireAddDisputeWidget('person', p.id, () => openPerson(p.id));
       _wireDisputedFactDeletes(() => openPerson(p.id));
       _wireSourcedNotesWidget('person', p.id, () => openPerson(p.id));
+      _wireResearchQuestionsWidget('person', p.id, () => openPerson(p.id));
     } catch (err) {
       _openDrawer('Person', 'Unavailable', null, `<p style="color:var(--rose);">${window.TW.utils.escapeHtml(err.message)}</p>`);
     }
@@ -1011,21 +1310,22 @@
             ${loc.established_date ? `<span><strong>Established:</strong> ${escapeHtml(formatDate(loc.established_date, loc.established_date_precision, loc.established_date_granularity))}</span>` : ''}
             ${loc.ceased_date ? `<span><strong>Ceased:</strong> ${escapeHtml(formatDate(loc.ceased_date, loc.ceased_date_precision, loc.ceased_date_granularity))}</span>` : ''}
           </div>` : ''}
-        ${renderDisputedFacts(loc.disputed_facts, 'name')}
-        ${renderDisputedFacts(loc.disputed_facts, 'established_date')}
-        ${renderDisputedFacts(loc.disputed_facts, 'ceased_date')}
+        ${renderDisputedFacts(loc.disputed_facts, 'name', canEditLoc)}
+        ${renderDisputedFacts(loc.disputed_facts, 'established_date', canEditLoc)}
+        ${renderDisputedFacts(loc.disputed_facts, 'ceased_date', canEditLoc)}
         ${aliasesHtml}
         <div>
           <div class="tw-section-label">Description</div>
           ${(loc.description || !(loc.sourced_notes && loc.sourced_notes.length)) ? `<div class="tw-prose">${renderMarkdown(loc.description || '<em>No description recorded.</em>')}</div>` : ''}
           ${_renderSourcedNotesSection('location', loc.id, loc.sourced_notes, canEditLoc)}
-          ${renderDisputedFacts(loc.disputed_facts, 'description')}
+          ${renderDisputedFacts(loc.disputed_facts, 'description', canEditLoc)}
           ${_renderAddDisputeWidget([
             ['description', 'Description'],
             ['established_date', 'Established Date'],
             ['ceased_date', 'Ceased Date'],
             ['name', 'Name'],
           ], canEditLoc)}
+          ${_renderResolvedDisputesSection(loc.resolved_disputed_facts, canEditLoc)}
           ${(loc.link || loc.wikipedia_url) ? `
             <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
               ${loc.wikipedia_url ? `<a href="${escapeHtml(loc.wikipedia_url)}" target="_blank" rel="noopener" class="tw-btn"><i class="fa-brands fa-wikipedia-w"></i> Wikipedia</a>` : ''}
@@ -1035,7 +1335,7 @@
         ${miniEventsHtml}
         ${_renderTagsAndAttachments(loc.tags, loc.attachments)}
         ${renderSourcesList(sourceRefs)}
-        ${_renderResearchQuestions(loc.research_questions)}
+        ${_renderResearchQuestions('location', loc.id, loc.research_questions, canEditLoc)}
         ${_renderCommentsSection('location', loc.id, loc.public_comments)}
         <div style="display:flex;justify-content:flex-end;">
           <button type="button" class="tw-btn tw-btn-ghost" data-open-history="Location:${loc.id}"><i class="fa-solid fa-clock-rotate-left"></i> Revision History</button>
@@ -1051,6 +1351,7 @@
       _wireAddDisputeWidget('location', loc.id, () => openLocation(loc.id));
       _wireDisputedFactDeletes(() => openLocation(loc.id));
       _wireSourcedNotesWidget('location', loc.id, () => openLocation(loc.id));
+      _wireResearchQuestionsWidget('location', loc.id, () => openLocation(loc.id));
     } catch (err) {
       _openDrawer('Location', 'Unavailable', null, `<p style="color:var(--rose);">${window.TW.utils.escapeHtml(err.message)}</p>`);
     }

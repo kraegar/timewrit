@@ -1,6 +1,7 @@
 import io
 import json
 import math
+import os
 import re
 from django.shortcuts import render, redirect, get_object_or_404
 from django.http import JsonResponse, HttpResponse, FileResponse
@@ -11,8 +12,9 @@ from fpdf.enums import XPos, YPos
 from .models import (
     TimelineEvent, Location, LocationAlias, Person, Timeline, TimelineCollaborator, COLLABORATOR_ROLE_CHOICES,
     PersonRelationship, Source, Tag, Story, StoryEvent, format_date_with_precision, PublicComment,
-    Attachment, HelpCategory, HelpTopic, UserPreference, DisputedFact, SourcedNote, MapOverlay, MapAnnotation,
+    Attachment, HelpCategory, HelpTopic, UserPreference, DisputedFact, ResearchQuestion, SourcedNote, MapOverlay, MapAnnotation,
     ANNOTATION_KIND_CHOICES, MAP_TYPE_CHOICES, SOURCE_TIER_CHOICES,
+    DATE_PRECISION_CHOICES, DATE_GRANULARITY_CHOICES,
 )
 from .permissions import (
     can_delete_entity,
@@ -254,7 +256,7 @@ def event_detail_json(request, event_id):
     """Returns fresh serialized Event details (including editable FK/M2M IDs for staff)."""
     event = get_object_or_404(
         TimelineEvent.objects.select_related('location', 'end_location', 'owner')
-        .prefetch_related('timelines', 'people', 'tags', 'additional_images', 'attachments', 'description_sources', 'disputed_facts', 'sourced_notes__source'),
+        .prefetch_related('timelines', 'people', 'tags', 'additional_images', 'attachments', 'description_sources', 'disputed_facts', 'research_questions', 'sourced_notes__source'),
         pk=event_id,
     )
     if not _can_view_private_record(event, request.user):
@@ -315,6 +317,7 @@ def editor_options_json(request):
             for e in TimelineEvent.objects.order_by('-start_date', 'title')
         ],
         'map_overlays': [{'id': o.id, 'name': str(o)} for o in ov_qs],
+        'attachments': [{'id': a.id, 'title': a.title, 'type': a.file_type} for a in Attachment.objects.order_by('title')],
     })
 
 
@@ -550,8 +553,36 @@ def save_location_json(request):
     return JsonResponse({'status': 'ok', 'id': loc.id, 'name': str(loc)})
 
 
+def source_detail_json(request, source_id):
+    """Returns full editable Source metadata for the inline Source editor modal."""
+    src = get_object_or_404(Source.objects.select_related('parent').prefetch_related('tags', 'attachments'), pk=source_id)
+    if not _can_view_private_record(src, request.user):
+        return JsonResponse({'error': 'Private source'}, status=403)
+    can_edit = _can_edit_entity(request.user, src)
+    from .serializers import serialize_attachments
+    data = {
+        'id': src.id,
+        'title': src.title,
+        'parent_id': src.parent_id,
+        'parent_title': src.parent.title if src.parent else None,
+        'source_tier': src.source_tier,
+        'source_tier_label': src.get_source_tier_display(),
+        'author': src.author or '',
+        'publication_date': src.publication_date or '',
+        'url': src.url or '',
+        'is_private': bool(src.is_private),
+        'tag_ids': list(src.tags.values_list('id', flat=True)),
+        'attachments': serialize_attachments(src.attachments, include_private=can_edit),
+        'can_edit': can_edit,
+    }
+    if can_edit:
+        data['needs_research'] = bool(src.needs_research)
+        data['researcher_notes'] = src.researcher_notes or ''
+    return JsonResponse({'source': data})
+
+
 def save_source_json(request):
-    """Staff-only quick-create endpoint for primary Citation Sources."""
+    """Inline create/update endpoint for Citation Sources."""
     if request.method != 'POST':
         return JsonResponse({'error': 'POST required'}, status=405)
     if not _can_edit_entity(request.user):
@@ -566,19 +597,60 @@ def save_source_json(request):
     if not title:
         return JsonResponse({'error': 'Source title is required.'}, status=400)
 
+    source_id = payload.get('id')
+    if source_id:
+        src = get_object_or_404(Source, pk=source_id)
+        if not _can_edit_entity(request.user, src):
+            return JsonResponse({'error': 'Permission denied'}, status=403)
+    else:
+        src = Source(owner=request.user)
+
     valid_tiers = {c[0] for c in SOURCE_TIER_CHOICES}
     tier = payload.get('source_tier') or 'unspecified'
     if tier not in valid_tiers:
         tier = 'unspecified'
 
-    src = Source.objects.create(
-        title=title,
-        source_tier=tier,
-        author=(payload.get('author') or '').strip() or None,
-        publication_date=(payload.get('publication_date') or '').strip() or None,
-        url=(payload.get('url') or '').strip() or None,
-        owner=request.user,
-    )
+    if 'parent_id' in payload:
+        raw_pid = payload.get('parent_id')
+        if raw_pid:
+            if not str(raw_pid).isdigit():
+                return JsonResponse({'error': 'Invalid parent source.'}, status=400)
+            parent_src = get_object_or_404(Source, pk=int(raw_pid))
+            if not is_global_researcher(request.user) and not _can_view_private_record(parent_src, request.user):
+                return JsonResponse({'error': 'You do not have access to the selected parent source.'}, status=403)
+            src.parent = parent_src
+        else:
+            src.parent = None
+
+    if 'is_private' in payload:
+        desired_priv = bool(payload.get('is_private'))
+        if src.pk and desired_priv != bool(src.is_private) and not (is_global_researcher(request.user) or src.owner_id == request.user.id):
+            return JsonResponse({'error': 'Only the source owner can change source privacy.'}, status=403)
+        src.is_private = desired_priv
+
+    src.title = title
+    src.source_tier = tier
+    if 'author' in payload or not src.pk:
+        src.author = (payload.get('author') or '').strip() or None
+    if 'publication_date' in payload or not src.pk:
+        src.publication_date = (payload.get('publication_date') or '').strip() or None
+    if 'url' in payload or not src.pk:
+        src.url = (payload.get('url') or '').strip() or None
+    if 'needs_research' in payload:
+        src.needs_research = bool(payload.get('needs_research'))
+    if 'researcher_notes' in payload:
+        src.researcher_notes = payload.get('researcher_notes') or ''
+
+    from django.core.exceptions import ValidationError
+    try:
+        src.clean()
+    except ValidationError as exc:
+        return JsonResponse({'error': '; '.join(exc.messages)}, status=400)
+
+    src.save()
+    if 'tag_ids' in payload:
+        src.tags.set(Tag.objects.filter(id__in=payload['tag_ids']))
+
     from django.core.cache import cache
     cache.clear()
     return JsonResponse({
@@ -587,8 +659,14 @@ def save_source_json(request):
             'id': src.id,
             'name': str(src),
             'title': src.title,
+            'parent_id': src.parent_id,
             'source_tier': src.source_tier,
             'source_tier_label': src.get_source_tier_display(),
+            'author': src.author or '',
+            'publication_date': src.publication_date or '',
+            'url': src.url or '',
+            'is_private': bool(src.is_private),
+            'needs_research': bool(src.needs_research),
         },
     })
 
@@ -628,7 +706,7 @@ def save_tag_json(request):
 
 
 def save_disputed_fact_json(request):
-    """Staff-only inline create endpoint for competing accounts / DisputedFact."""
+    """Inline create/update endpoint for competing accounts / DisputedFact."""
     if request.method != 'POST':
         return JsonResponse({'error': 'POST required'}, status=405)
     if not _can_edit_entity(request.user):
@@ -650,29 +728,69 @@ def save_disputed_fact_json(request):
     alt_value = (payload.get('alternative_value') or '').strip()
     valid_fields = {c[0] for c in DisputedFact.DISPUTED_FIELD_CHOICES}
 
-    ModelClass = model_map.get(entity_type)
-    if not ModelClass or not entity_id or not alt_value or field_name not in valid_fields:
-        return JsonResponse({'error': 'Valid entity, field, and competing account text are required.'}, status=400)
-
-    obj = get_object_or_404(ModelClass, pk=entity_id)
-    if not _can_edit_entity(request.user, obj):
-        return JsonResponse({'error': 'Permission denied'}, status=403)
-
     source_id = payload.get('source_id') or None
     source_obj = Source.objects.filter(pk=source_id).first() if source_id else None
 
-    df = DisputedFact.objects.create(
-        content_type=ContentType.objects.get_for_model(ModelClass),
-        object_id=obj.pk,
-        field_name=field_name,
-        alternative_value=alt_value,
-        source=source_obj,
-        notes=(payload.get('notes') or '').strip() or None,
-        owner=request.user,
-    )
+    fact_id = payload.get('id')
+    if fact_id:
+        df = get_object_or_404(DisputedFact, pk=fact_id)
+        target = df.content_object
+        if not (_can_edit_entity(request.user, df) or (target and _can_edit_entity(request.user, target))):
+            return JsonResponse({'error': 'Permission denied'}, status=403)
+        if not alt_value or field_name not in valid_fields:
+            return JsonResponse({'error': 'Valid field and competing account text are required.'}, status=400)
+        df.field_name = field_name
+        df.alternative_value = alt_value
+        df.source = source_obj
+        df.notes = (payload.get('notes') or '').strip() or None
+        if 'is_resolved' in payload:
+            df.is_resolved = bool(payload.get('is_resolved'))
+        df.save()
+    else:
+        ModelClass = model_map.get(entity_type)
+        if not ModelClass or not entity_id or not alt_value or field_name not in valid_fields:
+            return JsonResponse({'error': 'Valid entity, field, and competing account text are required.'}, status=400)
+
+        obj = get_object_or_404(ModelClass, pk=entity_id)
+        if not _can_edit_entity(request.user, obj):
+            return JsonResponse({'error': 'Permission denied'}, status=403)
+
+        df = DisputedFact.objects.create(
+            content_type=ContentType.objects.get_for_model(ModelClass),
+            object_id=obj.pk,
+            field_name=field_name,
+            alternative_value=alt_value,
+            source=source_obj,
+            notes=(payload.get('notes') or '').strip() or None,
+            is_resolved=bool(payload.get('is_resolved', False)),
+            owner=request.user,
+        )
     from django.core.cache import cache
     cache.clear()
-    return JsonResponse({'status': 'ok', 'id': df.id})
+    return JsonResponse({'status': 'ok', 'id': df.id, 'is_resolved': bool(df.is_resolved)})
+
+
+def toggle_disputed_fact_resolved_json(request, fact_id):
+    """Toggles (or explicitly sets) DisputedFact.is_resolved inline."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    df = get_object_or_404(DisputedFact, pk=fact_id)
+    target = df.content_object
+    if not (_can_edit_entity(request.user, df) or (target and _can_edit_entity(request.user, target))):
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+    desired = None
+    if request.body:
+        try:
+            body = json.loads(request.body.decode('utf-8'))
+            if isinstance(body, dict) and 'is_resolved' in body:
+                desired = bool(body['is_resolved'])
+        except Exception:
+            pass
+    df.is_resolved = (not df.is_resolved) if desired is None else desired
+    df.save(update_fields=['is_resolved'])
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({'status': 'ok', 'id': df.id, 'is_resolved': bool(df.is_resolved)})
 
 
 def delete_disputed_fact_json(request, fact_id):
@@ -684,6 +802,217 @@ def delete_disputed_fact_json(request, fact_id):
     if not (_can_edit_entity(request.user, df) or (target and _can_edit_entity(request.user, target))):
         return JsonResponse({'error': 'Permission denied'}, status=403)
     df.delete()
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({'status': 'ok'})
+
+
+def save_research_question_json(request):
+    """Inline create/update endpoint for ResearchQuestion across Event, Person, Location, or Story."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not can_use_workspace_editor(request.user):
+        return JsonResponse({'error': 'Editor access required'}, status=403)
+
+    try:
+        payload = json.loads(request.body.decode('utf-8'))
+    except Exception:
+        return JsonResponse({'error': 'Invalid JSON'}, status=400)
+
+    model_map = {
+        'timelineevent': TimelineEvent,
+        'person': Person,
+        'location': Location,
+        'story': Story,
+    }
+    entity_type = (payload.get('entity_type') or '').strip().lower()
+    entity_id = payload.get('entity_id')
+    question_text = (payload.get('question') or '').strip()
+    ModelClass = model_map.get(entity_type)
+    if not ModelClass or not entity_id or not question_text:
+        return JsonResponse({'error': 'Valid entity and research question text are required.'}, status=400)
+
+    target = get_object_or_404(ModelClass, pk=entity_id)
+    if not _can_edit_entity(request.user, target):
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+
+    valid_statuses = {c[0] for c in ResearchQuestion.STATUS_CHOICES}
+    valid_priorities = {c[0] for c in ResearchQuestion.PRIORITY_CHOICES}
+    status_val = (payload.get('status') or 'open').strip()
+    if status_val not in valid_statuses:
+        status_val = 'open'
+    priority_val = (payload.get('priority') or 'medium').strip()
+    if priority_val not in valid_priorities:
+        priority_val = 'medium'
+    answer_val = (payload.get('answer') or '').strip() or None
+
+    ct = ContentType.objects.get_for_model(ModelClass)
+    rq_id = payload.get('id')
+    if rq_id:
+        rq = get_object_or_404(ResearchQuestion, pk=rq_id, content_type=ct, object_id=target.pk)
+        rq.question = question_text
+        rq.answer = answer_val
+        rq.status = status_val
+        rq.priority = priority_val
+        rq.save()
+    else:
+        rq = ResearchQuestion.objects.create(
+            content_type=ct,
+            object_id=target.pk,
+            question=question_text,
+            answer=answer_val,
+            status=status_val,
+            priority=priority_val,
+            owner=request.user,
+        )
+
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({
+        'status': 'ok',
+        'id': rq.id,
+        'question': {
+            'id': rq.id,
+            'question': rq.question,
+            'answer': rq.answer or '',
+            'status': rq.status,
+            'status_label': rq.get_status_display(),
+            'priority': rq.priority,
+            'priority_label': rq.get_priority_display(),
+        },
+    })
+
+
+def delete_research_question_json(request, rq_id):
+    """Inline delete endpoint for ResearchQuestion."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    rq = get_object_or_404(ResearchQuestion, pk=rq_id)
+    target = rq.content_object
+    if not (_can_edit_entity(request.user, rq) or (target and _can_edit_entity(request.user, target))):
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+    rq.delete()
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({'status': 'ok'})
+
+
+def save_attachment_json(request):
+    """Inline upload or existing-attachment link endpoint for Event, Person, Location, or Source."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not can_use_workspace_editor(request.user):
+        return JsonResponse({'error': 'Editor access required'}, status=403)
+
+    if request.content_type and 'multipart/form-data' in request.content_type:
+        data = request.POST
+    else:
+        try:
+            data = json.loads(request.body.decode('utf-8'))
+        except Exception:
+            return JsonResponse({'error': 'Invalid payload'}, status=400)
+
+    model_map = {
+        'timelineevent': TimelineEvent,
+        'person': Person,
+        'location': Location,
+        'source': Source,
+    }
+    entity_type = (data.get('entity_type') or '').strip().lower()
+    entity_id = data.get('entity_id')
+    ModelClass = model_map.get(entity_type)
+    if not ModelClass or not entity_id:
+        return JsonResponse({'error': 'Valid entity type and ID are required.'}, status=400)
+
+    target = get_object_or_404(ModelClass, pk=entity_id)
+    if not _can_edit_entity(request.user, target):
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+
+    att_id = data.get('attachment_id')
+    if att_id:
+        att = get_object_or_404(Attachment, pk=att_id)
+    else:
+        uploaded = request.FILES.get('file')
+        if not uploaded:
+            return JsonResponse({'error': 'Choose a file to upload or pick an existing attachment.'}, status=400)
+        if uploaded.size > 25 * 1024 * 1024:
+            return JsonResponse({'error': 'Attachment exceeds 25 MB limit.'}, status=400)
+
+        valid_types = {c[0] for c in Attachment.FILE_TYPES}
+        ftype = (data.get('file_type') or '').strip().lower()
+        if ftype not in valid_types:
+            ext = os.path.splitext(uploaded.name or '')[1].lower()
+            if ext in ('.mp3', '.wav', '.ogg', '.m4a', '.flac', '.aac'):
+                ftype = 'audio'
+            elif ext in ('.mp4', '.webm', '.mov', '.avi', '.mkv'):
+                ftype = 'video'
+            elif ext in ('.pdf', '.doc', '.docx', '.txt', '.md', '.rtf', '.odt', '.csv', '.xls', '.xlsx'):
+                ftype = 'document'
+            else:
+                ftype = 'other'
+        title = (data.get('title') or '').strip()[:255] or os.path.basename(uploaded.name or 'Attachment')[:255]
+        desc = (data.get('description') or '').strip() or None
+        att = Attachment.objects.create(
+            title=title,
+            file=uploaded,
+            file_type=ftype,
+            description=desc,
+            owner=request.user,
+        )
+
+    target.attachments.add(att)
+    from django.core.cache import cache
+    cache.clear()
+    from .serializers import _safe_image_url
+    return JsonResponse({
+        'status': 'ok',
+        'attachment': {
+            'id': att.id,
+            'title': att.title,
+            'url': _safe_image_url(att.file),
+            'type': att.file_type,
+            'description': att.description,
+        },
+    })
+
+
+def unlink_attachment_json(request, att_id):
+    """Unlinks an Attachment from a parent entity, optionally deleting it if unreferenced elsewhere."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    try:
+        data = json.loads(request.body.decode('utf-8'))
+    except Exception:
+        return JsonResponse({'error': 'Invalid JSON'}, status=400)
+
+    model_map = {
+        'timelineevent': TimelineEvent,
+        'person': Person,
+        'location': Location,
+        'source': Source,
+    }
+    entity_type = (data.get('entity_type') or '').strip().lower()
+    entity_id = data.get('entity_id')
+    ModelClass = model_map.get(entity_type)
+    if not ModelClass or not entity_id:
+        return JsonResponse({'error': 'Valid entity type and ID are required.'}, status=400)
+
+    target = get_object_or_404(ModelClass, pk=entity_id)
+    att = get_object_or_404(Attachment, pk=att_id)
+    if not _can_edit_entity(request.user, target):
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+
+    target.attachments.remove(att)
+    if data.get('delete_if_unused'):
+        still_used = (
+            att.events.exists()
+            or att.people.exists()
+            or att.locations.exists()
+            or att.sources.exists()
+        )
+        if not still_used and can_delete_entity(request.user, att):
+            att.delete()
+
     from django.core.cache import cache
     cache.clear()
     return JsonResponse({'status': 'ok'})
@@ -1004,7 +1333,7 @@ def delete_event_gallery_image_json(request, image_id):
 
 
 def save_relationship_json(request):
-    """Staff-only inline create endpoint for PersonRelationship."""
+    """Inline create/update endpoint for PersonRelationship (supporting fuzzy date precision & granularity)."""
     if request.method != 'POST':
         return JsonResponse({'error': 'POST required'}, status=405)
     if not _can_edit_entity(request.user):
@@ -1019,6 +1348,8 @@ def save_relationship_json(request):
     to_id = payload.get('to_person_id')
     rel_type = (payload.get('relationship_type') or '').strip()
     valid_types = {choice[0] for choice in PersonRelationship.RELATIONSHIP_CHOICES}
+    valid_prec = {c[0] for c in DATE_PRECISION_CHOICES}
+    valid_gran = {c[0] for c in DATE_GRANULARITY_CHOICES}
 
     if not from_id or not to_id or rel_type not in valid_types:
         return JsonResponse({'error': 'Valid people and relationship type are required.'}, status=400)
@@ -1032,31 +1363,73 @@ def save_relationship_json(request):
 
     start_date = _parse_iso_date_or_none(payload.get('start_date'))
     end_date = _parse_iso_date_or_none(payload.get('end_date'))
+    start_prec = payload.get('start_date_precision') or 'exact'
+    start_gran = payload.get('start_date_granularity') or 'day'
+    end_prec = payload.get('end_date_precision') or 'exact'
+    end_gran = payload.get('end_date_granularity') or 'day'
+    if start_prec not in valid_prec:
+        start_prec = 'exact'
+    if start_gran not in valid_gran:
+        start_gran = 'day'
+    if end_prec not in valid_prec:
+        end_prec = 'exact'
+    if end_gran not in valid_gran:
+        end_gran = 'day'
+
     source_id = payload.get('source_id') or None
     source_obj = Source.objects.filter(pk=source_id).first() if source_id else None
     notes = (payload.get('notes') or '').strip() or None
 
-    rel, created = PersonRelationship.objects.get_or_create(
-        from_person=from_person,
-        to_person=to_person,
-        relationship_type=rel_type,
-        start_date=start_date,
-        end_date=end_date,
-        defaults={
-            'notes': notes,
-            'source': source_obj,
-        },
-    )
-    if not created:
-        updated_fields = []
-        if notes and not rel.notes:
-            rel.notes = notes
-            updated_fields.append('notes')
-        if source_obj and not rel.source_id:
-            rel.source = source_obj
-            updated_fields.append('source')
-        if updated_fields:
-            rel.save(update_fields=updated_fields)
+    rel_id = payload.get('id')
+    if rel_id:
+        rel = get_object_or_404(PersonRelationship.objects.select_related('from_person', 'to_person'), pk=rel_id)
+        if not (_can_edit_entity(request.user, rel.from_person) or _can_edit_entity(request.user, rel.to_person)):
+            return JsonResponse({'error': 'Permission denied'}, status=403)
+        if payload.get('edit_from_inverse'):
+            if rel.to_person_id != from_person.id:
+                return JsonResponse({'error': 'Relationship does not belong to this person.'}, status=400)
+            rel.from_person = to_person
+            rel.relationship_type = PersonRelationship.INVERSE_TYPES.get(rel_type, rel_type)
+        else:
+            if rel.from_person_id != from_person.id:
+                return JsonResponse({'error': 'Relationship does not belong to this person.'}, status=400)
+            rel.to_person = to_person
+            rel.relationship_type = rel_type
+        rel.start_date = start_date
+        rel.start_date_precision = start_prec
+        rel.start_date_granularity = start_gran
+        rel.end_date = end_date
+        rel.end_date_precision = end_prec
+        rel.end_date_granularity = end_gran
+        rel.source = source_obj
+        rel.notes = notes
+        rel.save()
+    else:
+        rel, created = PersonRelationship.objects.get_or_create(
+            from_person=from_person,
+            to_person=to_person,
+            relationship_type=rel_type,
+            start_date=start_date,
+            end_date=end_date,
+            defaults={
+                'start_date_precision': start_prec,
+                'start_date_granularity': start_gran,
+                'end_date_precision': end_prec,
+                'end_date_granularity': end_gran,
+                'notes': notes,
+                'source': source_obj,
+            },
+        )
+        if not created:
+            rel.start_date_precision = start_prec
+            rel.start_date_granularity = start_gran
+            rel.end_date_precision = end_prec
+            rel.end_date_granularity = end_gran
+            if notes is not None:
+                rel.notes = notes
+            if source_obj is not None:
+                rel.source = source_obj
+            rel.save()
 
     from django.core.cache import cache
     cache.clear()
@@ -1835,7 +2208,7 @@ def person_detail_json(request, person_id):
     Used by the frontend to fetch current person data on demand when clicking
     a person card, bypassing the stale JS dict built at page load.
     """
-    person = get_object_or_404(Person.objects.prefetch_related('sourced_notes__source'), pk=person_id)
+    person = get_object_or_404(Person.objects.prefetch_related('attachments', 'disputed_facts__source', 'research_questions', 'sourced_notes__source'), pk=person_id)
     if not _can_view_private_record(person, request.user):
         return JsonResponse({'error': 'Private person'}, status=403)
     sources_cache = {}
@@ -1864,7 +2237,7 @@ def location_detail_json(request, location_id):
     Returns a freshly serialized Location object for the given ID.
     Used by the frontend to fetch current location data on demand.
     """
-    location = get_object_or_404(Location.objects.prefetch_related('aliases', 'sourced_notes__source'), pk=location_id)
+    location = get_object_or_404(Location.objects.prefetch_related('aliases', 'attachments', 'disputed_facts__source', 'research_questions', 'sourced_notes__source'), pk=location_id)
     if not _can_view_private_record(location, request.user):
         return JsonResponse({'error': 'Private location'}, status=403)
     sources_cache = {}
@@ -2547,6 +2920,7 @@ def _get_filtered_events(request):
         'tags',
         'attachments',
         'disputed_facts',
+        'research_questions',
         'sourced_notes__source',
         'location__tags',
         'location__attachments',
@@ -2762,14 +3136,19 @@ def events_json(request):
         story_events_by_event[se.event_id].append(se)
 
     for event in events:
+        if not request.user.is_authenticated:
+            ev_can_edit = False
+        elif global_ed or getattr(event, 'owner_id', None) == request.user.id:
+            ev_can_edit = True
+        else:
+            ev_can_edit = any(tl.id in editable_tl_ids for tl in event.timelines.all())
         # 1. Serialize core event data (includes nested tags, attachments, and simple people/location refs)
         item = serialize_event(event, sources_cache, request_user=request.user)
-        if not request.user.is_authenticated:
-            item['can_edit'] = False
-        elif global_ed or getattr(event, 'owner_id', None) == request.user.id:
-            item['can_edit'] = True
-        else:
-            item['can_edit'] = any(tl.id in editable_tl_ids for tl in event.timelines.all())
+        item['can_edit'] = ev_can_edit
+        if ev_can_edit:
+            from .serializers import serialize_research_questions, serialize_resolved_disputed_facts
+            item['research_questions'] = serialize_research_questions(event.research_questions, request.user, include_private=True)
+            item['resolved_disputed_facts'] = serialize_resolved_disputed_facts(event.disputed_facts, sources_cache)
 
         # 2. Handle Story sequences (context-dependent sequence overrides)
         for se in story_events_by_event[event.id]:
@@ -3601,13 +3980,19 @@ def sources_library(request):
         stat.usages.sort(key=lambda x: (x['title'].lower(), x.get('via_source_title', '').lower()))
         stat.rolled_up_count = len(stat.rolled_up_usages)
         stat.total_usages = len(stat.usages)
+        stat.can_edit = _can_edit_entity(request.user, stat.obj)
         library_data.append(stat)
         
     library_data.sort(key=lambda x: str(x.obj))
+    all_sources_list = [{'id': s.id, 'name': str(s)} for s in sources]
+    all_tags_list = [{'id': t.id, 'name': t.name, 'color': t.color} for t in Tag.objects.order_by('name')]
     
     return render(request, 'timeline/modern/sources.html', {
         'sources': library_data,
         'source_tiers': SOURCE_TIER_CHOICES,
+        'can_edit_workspace': can_use_workspace_editor(request.user),
+        'all_sources_json': json.dumps(all_sources_list),
+        'all_tags_json': json.dumps(all_tags_list),
     })
 
 
@@ -3831,6 +4216,16 @@ def source_detail_view(request, source_id):
     cited_people = list(cited_people_qs)
     cited_locations = list(cited_locations_qs)
 
+    can_edit_source = _can_edit_entity(request.user, source)
+    all_src_qs = Source.objects.select_related('parent').order_by('title')
+    if is_public:
+        all_src_qs = all_src_qs.exclude(is_private=True)
+    all_sources_list = [{'id': s.id, 'name': str(s)} for s in all_src_qs]
+    all_tags_list = [{'id': t.id, 'name': t.name, 'color': t.color} for t in Tag.objects.order_by('name')]
+    from .serializers import serialize_attachments
+    source_attachments = serialize_attachments(source.attachments, include_private=can_edit_source)
+    existing_attachments = [{'id': a.id, 'title': a.title, 'type': a.file_type} for a in Attachment.objects.order_by('title')] if can_edit_source else []
+
     return render(request, 'timeline/modern/source_detail.html', {
         'source': source,
         'visible_parent': visible_parent,
@@ -3842,6 +4237,13 @@ def source_detail_view(request, source_id):
         'cited_overlays': cited_overlays,
         'cited_annotations': cited_annotations,
         'cited_notes': cited_notes,
+        'can_edit_source': can_edit_source,
+        'can_edit_workspace': can_use_workspace_editor(request.user),
+        'source_attachments': source_attachments,
+        'existing_attachments': existing_attachments,
+        'source_tiers': SOURCE_TIER_CHOICES,
+        'all_sources_json': json.dumps(all_sources_list),
+        'all_tags_json': json.dumps(all_tags_list),
         'stats': {
             'events_count': len(chronology),
             'corroborated_count': corroborated_count,

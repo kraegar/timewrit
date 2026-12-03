@@ -32,8 +32,13 @@
     <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
       <a href="{% url 'sources_library' %}" class="tw-btn"><i class="fa-solid fa-arrow-left"></i> Citation Library</a>
       <a href="/" class="tw-btn tw-btn-soft"><i class="fa-solid fa-timeline"></i> Workspace</a>
+      {% if can_edit_source %}
+      <button type="button" id="m-src-detail-edit-btn" class="tw-btn tw-btn-primary" onclick="window.openSourceModal && window.openSourceModal({{ source.id }})" title="Edit Source Metadata">
+        <i class="fa-solid fa-pen-to-square"></i> Edit Source
+      </button>
+      {% endif %}
       {% if user.is_authenticated and user.is_staff %}
-      <a href="/admin/timeline/source/{{ source.id }}/change/" target="_blank" class="tw-btn tw-btn-ghost" title="Edit Source in Admin"><i class="fa-solid fa-pen-to-square"></i></a>
+      <a href="/admin/timeline/source/{{ source.id }}/change/" target="_blank" class="tw-btn tw-btn-ghost" title="Edit Source in Full Admin"><i class="fa-solid fa-database"></i></a>
       {% endif %}
     </div>
   </div>
@@ -233,7 +238,7 @@
   </div>
   {% endif %}
 
-  {% if cited_people or cited_locations or cited_overlays or cited_annotations %}
+  {% if cited_people or cited_locations or cited_overlays or cited_annotations or source_attachments or can_edit_source %}
   <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;">
     {% if cited_people %}
     <div class="tw-card" style="padding:16px;">
@@ -278,7 +283,110 @@
       </div>
     </div>
     {% endif %}
+
+    {% if source_attachments or can_edit_source %}
+    <div class="tw-card" style="padding:16px;">
+      <div class="tw-section-label">Source Files &amp; Attachments ({{ source_attachments|length }})</div>
+      {% if source_attachments %}
+      <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px;">
+        {% for att in source_attachments %}
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;border:1px solid var(--border-subtle);border-radius:7px;background:var(--bg-subtle);font-size:12.5px;">
+          <a href="{{ att.url|default:'#' }}" target="_blank" rel="noopener" style="font-weight:600;color:var(--text-primary);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+            <i class="fa-solid fa-paperclip" style="color:var(--accent);margin-right:5px;"></i>{{ att.title }}
+          </a>
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+            <span class="tw-chip" style="font-size:10px;">{{ att.type }}</span>
+            {% if can_edit_source %}
+            <button type="button" class="tw-btn tw-btn-ghost m-src-att-unlink" data-att-id="{{ att.id }}" title="Remove attachment" style="padding:2px 6px;font-size:12px;color:var(--rose);">&times;</button>
+            {% endif %}
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+      {% else %}
+      <p style="margin:0 0 10px;font-size:12px;color:var(--text-muted);font-style:italic;">No PDFs, recordings, or files attached yet.</p>
+      {% endif %}
+      {% if can_edit_source %}
+      <form id="m-src-att-form" style="display:flex;flex-direction:column;gap:6px;padding:8px;border:1px solid var(--border-subtle);border-radius:8px;background:var(--bg-subtle);">
+        <input type="file" id="m-src-att-file" style="font-size:11.5px;" required>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <input type="text" id="m-src-att-title" class="tw-input" placeholder="Title (optional)" style="flex:1;min-width:120px;padding:4px 8px;font-size:12px;">
+          <select id="m-src-att-type" class="tw-select" style="font-size:12px;">
+            <option value="">Auto Type</option>
+            <option value="document">Document</option>
+            <option value="audio">Audio</option>
+            <option value="video">Video</option>
+            <option value="other">Other</option>
+          </select>
+          <button type="submit" id="m-src-att-submit" class="tw-btn tw-btn-soft" style="padding:4px 10px;font-size:11.5px;">
+            <i class="fa-solid fa-upload"></i> Attach File
+          </button>
+        </div>
+      </form>
+      {% endif %}
+    </div>
+    {% endif %}
   </div>
   {% endif %}
 </main>
+{% endblock %}
+
+{% block scripts %}
+{% if can_edit_source %}
+{% include 'timeline/modern/_source_modal.html' %}
+<script>
+(function () {
+  function _csrf() {
+    const m = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/);
+    return m ? decodeURIComponent(m[1]) : "{{ csrf_token }}";
+  }
+  const attForm = document.getElementById('m-src-att-form');
+  if (attForm) {
+    attForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fileInp = document.getElementById('m-src-att-file');
+      const file = fileInp && fileInp.files && fileInp.files[0];
+      if (!file) return;
+      const btn = document.getElementById('m-src-att-submit');
+      btn.disabled = true;
+      try {
+        const fd = new FormData();
+        fd.append('entity_type', 'source');
+        fd.append('entity_id', '{{ source.id }}');
+        fd.append('file', file);
+        fd.append('title', document.getElementById('m-src-att-title').value.trim());
+        fd.append('file_type', document.getElementById('m-src-att-type').value);
+        const resp = await fetch("{% url 'save_attachment_json' %}", {
+          method: 'POST',
+          headers: { 'X-CSRFToken': _csrf() },
+          body: fd,
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || 'Could not upload attachment');
+        window.location.reload();
+      } catch (err) {
+        window.alert(err.message);
+        btn.disabled = false;
+      }
+    });
+  }
+  document.querySelectorAll('.m-src-att-unlink').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      if (!window.confirm('Remove this attachment from the source?')) return;
+      try {
+        const resp = await fetch(`/api/attachments/${btn.dataset.attId}/unlink/`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-CSRFToken': _csrf() },
+          body: JSON.stringify({ entity_type: 'source', entity_id: {{ source.id }}, delete_if_unused: true }),
+        });
+        if (!resp.ok) throw new Error('Could not remove attachment');
+        window.location.reload();
+      } catch (err) {
+        window.alert(err.message);
+      }
+    });
+  });
+})();
+</script>
+{% endif %}
 {% endblock %}

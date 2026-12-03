@@ -91,9 +91,11 @@
     return `<span title="${escapeHtml(tip)}" style="cursor:help;display:inline-flex;align-items:center;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:700;letter-spacing:.02em;color:${fg};background:${bg};border:1px solid ${border};vertical-align:middle;">${escapeHtml(text)}</span>`;
   }
 
-  function renderDisputedFacts(disputedMap, fieldName) {
+  function renderDisputedFacts(disputedMap, fieldName, canEdit = null) {
     if (!disputedMap || !disputedMap[fieldName] || !disputedMap[fieldName].length) return '';
-    const canDelete = !!(window.TIMEWRIT_CONFIG && (window.TIMEWRIT_CONFIG.canEditWorkspace || window.TIMEWRIT_CONFIG.isStaff));
+    const hasEdit = canEdit !== null
+      ? Boolean(canEdit)
+      : Boolean(window.TIMEWRIT_CONFIG && (window.TIMEWRIT_CONFIG.canEditWorkspace || window.TIMEWRIT_CONFIG.isStaff));
     return disputedMap[fieldName].map(d => {
       const srcObj = d.source && typeof d.source === 'object' ? d.source : null;
       const srcTitle = srcObj && srcObj.title ? escapeHtml(srcObj.title) : 'Attributed Account';
@@ -101,8 +103,12 @@
       const srcLink = srcObj && srcObj.url
         ? ` <a href="${escapeHtml(srcObj.url)}" target="_blank" rel="noopener" style="color:var(--accent-text);" title="Open source"><i class="fa-solid fa-arrow-up-right-from-square" style="font-size:10px;"></i></a>`
         : '';
-      const delBtn = canDelete && d.id
-        ? `<button type="button" data-delete-disputed-fact="${d.id}" title="Remove competing account" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:0 4px;font-size:13px;line-height:1;">&times;</button>`
+      const actionsHtml = (hasEdit && d.id)
+        ? `<div style="display:inline-flex;align-items:center;gap:2px;flex-shrink:0;">
+             <button type="button" data-edit-disputed-fact="${d.id}" data-df-field="${escapeHtml(d.field_name || fieldName)}" data-df-source="${d.source_id || (srcObj && srcObj.id) || ''}" data-df-val="${escapeHtml(d.alternative_value || '')}" data-df-notes="${escapeHtml(d.notes || '')}" title="Edit competing account" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:2px 4px;font-size:11px;"><i class="fa-solid fa-pen"></i></button>
+             <button type="button" data-toggle-resolve-dispute="${d.id}" title="Mark dispute resolved" style="border:none;background:transparent;color:var(--emerald);cursor:pointer;padding:2px 4px;font-size:11.5px;"><i class="fa-solid fa-check"></i></button>
+             <button type="button" data-delete-disputed-fact="${d.id}" title="Remove competing account" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:0 4px;font-size:13px;line-height:1;">&times;</button>
+           </div>`
         : '';
       const notes = d.notes ? `<div style="margin-top:4px;font-size:11.5px;color:var(--text-secondary);font-style:italic;">${escapeHtml(d.notes)}</div>` : '';
       return `
@@ -113,7 +119,7 @@
               <strong>${srcTitle}</strong>${srcLink}
               ${tierBadge}
             </div>
-            ${delBtn}
+            ${actionsHtml}
           </div>
           <div style="font-size:12.5px;line-height:1.5;">${escapeHtml(d.alternative_value)}</div>
           ${notes}
