@@ -54,8 +54,9 @@
     const evidence = document.getElementById('m-evidence-select')?.value;
     const showBD = document.getElementById('m-show-births-deaths')?.checked;
 
-    if (startDate) params.set('start_date', startDate);
-    if (endDate) params.set('end_date', endDate);
+    const normDate = (v) => (window.TW.utils?.parseUserDateInput?.(v)?.iso || v);
+    if (startDate) params.set('start_date', normDate(startDate));
+    if (endDate) params.set('end_date', normDate(endDate));
     if (certainty) params.set('certainty', certainty);
     if (evidence) params.set('evidence', evidence);
     if (showBD === false) params.set('show_births_deaths', 'false');

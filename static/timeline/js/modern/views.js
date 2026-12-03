@@ -192,7 +192,7 @@
       _applyBasemapToEntry(entry, preferredKey, false);
     }
 
-    const { escapeHtml, formatDate } = window.TW.utils;
+    const { escapeHtml, formatDate, isoToTimeMs } = window.TW.utils;
     const allBounds = [];
     const locEvents = new Map();
 
@@ -205,7 +205,7 @@
 
       // Filter by playback timestamp when playback is active
       if (cutoffMs !== null) {
-        const evMs = new Date(ev.start).getTime();
+        const evMs = isoToTimeMs(ev.start);
         if (!Number.isNaN(evMs) && evMs > cutoffMs) return;
       }
 
@@ -576,14 +576,17 @@
           return b && b.pad(0.35).contains(coords);
         });
         if (nearby.length) {
-          const evDate = String(ev.start_date || ev.start || '').slice(0, 10);
-          const dated = nearby.filter(o => o.map_date);
+          const evDate = String(ev.start_date || ev.start || '').split('T')[0];
+          const { isoToTimeMs } = window.TW.utils;
+          const dated = nearby.filter(o => o.map_date && !Number.isNaN(isoToTimeMs(o.map_date)));
           if (evDate && dated.length) {
-            const evMs = new Date(evDate).getTime();
-            const sorted = dated.slice().sort((a, b) =>
-              Math.abs(new Date(a.map_date).getTime() - evMs) - Math.abs(new Date(b.map_date).getTime() - evMs)
-            );
-            return [sorted[0]];
+            const evMs = isoToTimeMs(evDate);
+            if (!Number.isNaN(evMs)) {
+              const sorted = dated.slice().sort((a, b) =>
+                Math.abs(isoToTimeMs(a.map_date) - evMs) - Math.abs(isoToTimeMs(b.map_date) - evMs)
+              );
+              return [sorted[0]];
+            }
           }
           return [nearby[0]];
         }
@@ -600,12 +603,13 @@
       bar.innerHTML = '';
       return;
     }
-    const { escapeHtml } = window.TW.utils;
+    const { escapeHtml, formatDate } = window.TW.utils;
     const primary = candidateOverlays[0];
     const opVal = Math.round((tourOverlayOpacity !== null ? tourOverlayOpacity : (primary.default_opacity ?? 0.75)) * 100);
+    const pDate = primary.map_date ? formatDate(primary.map_date, 'exact', primary.map_date_granularity || 'year') : (primary.map_date_label || '');
     const label = candidateOverlays.length > 1
       ? `${primary.title} (+${candidateOverlays.length - 1})`
-      : (primary.map_date_label ? `${primary.title} (${primary.map_date_label})` : primary.title);
+      : (pDate ? `${primary.title} (${pDate})` : primary.title);
 
     bar.innerHTML = `
       <i class="fa-solid fa-map" style="color:var(--accent);"></i>
@@ -1303,11 +1307,12 @@
     }).join('') : `<p style="margin:0;font-size:12.5px;color:var(--text-muted);font-style:italic;">No events within ±${data.window_days} days of this date.</p>`;
 
     const bestMap = window.TW.mapOverlays?.getBestOverlayForDate?.(data.date);
+    const bestMapDateStr = bestMap && bestMap.map_date ? formatDate(bestMap.map_date, 'exact', bestMap.map_date_granularity || 'year') : (bestMap?.map_date_label || '');
     const eraMapBannerHtml = bestMap ? `
       <div class="tw-card" style="padding:10px 14px;margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;background:var(--accent-soft);border-color:var(--accent-border);">
         <div style="display:flex;align-items:center;gap:8px;min-width:0;font-size:12.5px;">
           <i class="fa-solid fa-map" style="color:var(--accent);"></i>
-          <span>Historical map available for this era: <strong>${escapeHtml(bestMap.map_date_label ? `${bestMap.map_date_label} · ${bestMap.title}` : bestMap.title)}</strong></span>
+          <span>Historical map available for this era: <strong>${escapeHtml(bestMapDateStr ? `${bestMapDateStr} · ${bestMap.title}` : bestMap.title)}</strong></span>
         </div>
         <button type="button" class="tw-btn tw-btn-primary" data-snap-open-map="${bestMap.id}" style="padding:4px 12px;font-size:11.5px;">
           <i class="fa-solid fa-map-location-dot"></i> View on Map
@@ -1404,6 +1409,7 @@
       lastSnapshotData = data;
       if (dateInput && data.date && dateInput.value !== data.date) {
         dateInput.value = data.date;
+        dateInput.dispatchEvent(new Event('input'));
       }
       if (window.TW.app && window.TW.app.syncUrlState) {
         window.TW.app.syncUrlState();

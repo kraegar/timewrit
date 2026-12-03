@@ -479,14 +479,15 @@
       return;
     }
 
-    const { escapeHtml } = window.TW.utils;
+    const { escapeHtml, formatDate } = window.TW.utils;
     const allOff = activeIds.size === 0;
     const pills = [
       `<button type="button" class="tw-strip-btn ${allOff ? 'active' : ''}" data-strip-id="none">Base Only</button>`,
       ...overlays.map(ov => {
         const oid = Number(ov.id);
-        const label = ov.map_date_label
-          ? `${ov.map_date_label} · ${ov.title}`
+        const dateStr = ov.map_date ? formatDate(ov.map_date, 'exact', ov.map_date_granularity || 'year') : (ov.map_date_label || '');
+        const label = dateStr
+          ? `${dateStr} · ${ov.title}`
           : ov.title;
         const shortLabel = label.length > 28 ? `${label.slice(0, 26)}…` : label;
         const isSoloActive = activeIds.has(oid) && activeIds.size === 1;
@@ -524,13 +525,14 @@
       return;
     }
 
-    const { escapeHtml } = window.TW.utils;
+    const { escapeHtml, formatDate } = window.TW.utils;
     listEl.innerHTML = overlays.map(ov => {
       const oid = Number(ov.id);
       const checked = activeIds.has(oid);
       const opPct = Math.round((opacities[oid] ?? ov.default_opacity ?? 0.75) * 100);
-      const yearBadge = ov.map_date_label
-        ? `<span class="tw-ov-year">${escapeHtml(ov.map_date_label)}</span>`
+      const dateStr = ov.map_date ? formatDate(ov.map_date, 'exact', ov.map_date_granularity || 'year') : (ov.map_date_label || '');
+      const yearBadge = dateStr
+        ? `<span class="tw-ov-year">${escapeHtml(dateStr)}</span>`
         : '';
       const sketchBadge = ov.map_type === 'sketch'
         ? `<span class="tw-ov-sketch">Sketch</span>`
@@ -863,9 +865,17 @@
     const dateInp = document.getElementById('m-ov-date');
     if (dateInp) {
       if (overlayObj && overlayObj.map_date) {
-        if (overlayObj.map_date_granularity === 'year') dateInp.value = overlayObj.map_date.slice(0, 4);
-        else if (overlayObj.map_date_granularity === 'month') dateInp.value = overlayObj.map_date.slice(0, 7);
-        else dateInp.value = overlayObj.map_date;
+        const mIso = String(overlayObj.map_date);
+        const p = window.TW.utils.parseHistoricalIso(mIso);
+        if (p && overlayObj.map_date_granularity === 'year') {
+          dateInp.value = p.year <= 0 ? `${1 - p.year} BCE` : String(p.year).padStart(4, '0');
+        } else if (p && overlayObj.map_date_granularity === 'month') {
+          dateInp.value = p.year <= 0
+            ? `${1 - p.year}-${String(p.month).padStart(2, '0')} BCE`
+            : `${String(p.year).padStart(4, '0')}-${String(p.month).padStart(2, '0')}`;
+        } else {
+          dateInp.value = overlayObj.map_date;
+        }
       } else {
         dateInp.value = '';
       }
@@ -1788,11 +1798,12 @@
   // -------------------------------------------------------------------------
   function getBestOverlayForDate(isoDateStr) {
     if (!isoDateStr || !overlays.length) return null;
-    const targetMs = Date.parse(`${String(isoDateStr).slice(0, 10)}T00:00:00Z`);
+    const { isoToTimeMs, formatDate } = window.TW.utils;
+    const targetMs = isoToTimeMs(isoDateStr);
     if (Number.isNaN(targetMs)) return null;
 
     const dated = overlays
-      .map(o => ({ ov: o, ms: o.map_date ? Date.parse(`${String(o.map_date).slice(0, 10)}T00:00:00Z`) : NaN }))
+      .map(o => ({ ov: o, ms: o.map_date ? isoToTimeMs(o.map_date) : NaN }))
       .filter(x => !Number.isNaN(x.ms))
       .sort((a, b) => a.ms - b.ms);
     if (!dated.length) return null;

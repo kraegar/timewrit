@@ -8,6 +8,269 @@
     'July', 'August', 'September', 'October', 'November', 'December',
   ];
 
+  const DEFAULT_MONTH_MAP = {};
+  MONTHS.forEach((m, idx) => {
+    DEFAULT_MONTH_MAP[m.toLowerCase()] = idx + 1;
+    DEFAULT_MONTH_MAP[m.slice(0, 3).toLowerCase()] = idx + 1;
+  });
+  DEFAULT_MONTH_MAP.sept = 9;
+
+  const CALENDAR_PRESETS = {
+    gregorian: {
+      enabled: false,
+      name: 'Standard Gregorian (BCE/CE)',
+      preset: 'gregorian',
+      year_offset: 0,
+      hide_zero_year: true,
+      bce_label: 'BCE',
+      ce_label: 'CE',
+      show_ce_label: false,
+      months: [],
+      eras: [],
+    },
+    bc_ad: {
+      enabled: true,
+      name: 'Ancient History (BC / AD)',
+      preset: 'bc_ad',
+      year_offset: 0,
+      hide_zero_year: true,
+      bce_label: 'BC',
+      ce_label: 'AD',
+      show_ce_label: false,
+      months: [],
+      eras: [],
+    },
+    roman_auc: {
+      enabled: true,
+      name: 'Roman Ab Urbe Condita (AUC)',
+      preset: 'roman_auc',
+      year_offset: 753,
+      hide_zero_year: true,
+      bce_label: 'Before Founding',
+      ce_label: 'AUC',
+      show_ce_label: true,
+      months: [],
+      eras: [],
+    },
+    fantasy_ages: {
+      enabled: true,
+      name: 'Chronicle Ages (1st / 2nd / 3rd Age)',
+      preset: 'fantasy_ages',
+      year_offset: 0,
+      hide_zero_year: true,
+      bce_label: 'Before Ages',
+      ce_label: '',
+      show_ce_label: true,
+      months: [],
+      eras: [
+        { name: 'First Age', abbr: 'FA', start_year: 1, reset_numbering: true },
+        { name: 'Second Age', abbr: 'SA', start_year: 1001, reset_numbering: true },
+        { name: 'Third Age', abbr: 'TA', start_year: 2001, reset_numbering: true },
+      ],
+    },
+    dalereckoning: {
+      enabled: true,
+      name: 'Calendar of Harptos (DR)',
+      preset: 'dalereckoning',
+      year_offset: 0,
+      hide_zero_year: true,
+      bce_label: 'BDR',
+      ce_label: 'DR',
+      show_ce_label: true,
+      months: [
+        'Hammer', 'Alturiak', 'Ches', 'Tarsakh', 'Mirtul', 'Kythorn',
+        'Flamerule', 'Eleasis', 'Eleint', 'Marpenoth', 'Uktar', 'Nightal',
+      ],
+      eras: [],
+    },
+  };
+
+  function getActiveCalendarConfig() {
+    const selectedIds = (window.TW.api?.getSelectedTimelines?.() || []).map(Number);
+    const metaList = (window.TIMEWRIT_CONFIG && window.TIMEWRIT_CONFIG.timelinesMeta) || [];
+    for (const id of selectedIds) {
+      const tl = metaList.find(t => Number(t.id) === id);
+      if (tl && tl.calendar_config && tl.calendar_config.enabled) {
+        return tl.calendar_config;
+      }
+    }
+    return null;
+  }
+
+  function _daysInAstroMonth(year, month) {
+    if ([1, 3, 5, 7, 8, 10, 12].includes(month)) return 31;
+    if ([4, 6, 9, 11].includes(month)) return 30;
+    if (month === 2) {
+      const leap = (year % 4 === 0) && (year % 100 !== 0 || year % 400 === 0);
+      return leap ? 29 : 28;
+    }
+    return 0;
+  }
+
+  function parseHistoricalIso(isoStr) {
+    if (!isoStr) return null;
+    const raw = String(isoStr).trim().split('T')[0];
+    const m = raw.match(/^([+-]?\d{1,6})-(\d{1,2})-(\d{1,2})$/);
+    if (!m) return null;
+    const year = parseInt(m[1], 10);
+    const month = parseInt(m[2], 10);
+    const day = parseInt(m[3], 10);
+    const maxD = _daysInAstroMonth(year, month);
+    if (!maxD || day < 1 || day > maxD) return null;
+    return { year, month, day };
+  }
+
+  function partsToIso(year, month, day) {
+    const mm = String(month).padStart(2, '0');
+    const dd = String(day).padStart(2, '0');
+    if (year < 0) return `-${String(Math.abs(year)).padStart(4, '0')}-${mm}-${dd}`;
+    if (year > 9999) return `+${String(year).padStart(5, '0')}-${mm}-${dd}`;
+    return `${String(year).padStart(4, '0')}-${mm}-${dd}`;
+  }
+
+  function _displayYearToAstro(yearVal, eraToken, cal) {
+    const tok = String(eraToken || '').replace(/\./g, '').trim().toLowerCase();
+    const offset = cal ? Number(cal.year_offset || 0) : 0;
+    const hideZero = cal ? (cal.hide_zero_year !== false) : true;
+
+    if (cal && Array.isArray(cal.eras) && tok) {
+      for (const era of cal.eras) {
+        const abbr = String(era.abbr || '').toLowerCase();
+        const ename = String(era.name || '').toLowerCase();
+        if (tok === abbr || tok === ename) {
+          const shifted = era.reset_numbering !== false ? (Number(era.start_year) + yearVal - 1) : yearVal;
+          return shifted - offset;
+        }
+      }
+    }
+
+    const bceToks = new Set(['bce', 'bc']);
+    const ceToks = new Set(['ce', 'ad']);
+    if (cal) {
+      if (cal.bce_label) bceToks.add(String(cal.bce_label).replace(/\./g, '').trim().toLowerCase());
+      if (cal.ce_label) ceToks.add(String(cal.ce_label).replace(/\./g, '').trim().toLowerCase());
+    }
+
+    if (bceToks.has(tok)) {
+      if (hideZero && yearVal <= 0) return null;
+      const shifted = hideZero ? (1 - yearVal) : -Math.abs(yearVal);
+      return shifted - offset;
+    }
+    if (ceToks.has(tok)) return yearVal - offset;
+    if (tok) return null;
+    return yearVal - offset;
+  }
+
+  function parseUserDateInput(rawStr, calOverride = undefined) {
+    if (rawStr === null || rawStr === undefined) return null;
+    const s = String(rawStr).trim();
+    if (!s) return null;
+
+    // 1. Canonical astronomical ISO (always exact proleptic Gregorian)
+    const exactIso = parseHistoricalIso(s);
+    if (exactIso) {
+      return { ...exactIso, iso: partsToIso(exactIso.year, exactIso.month, exactIso.day), inferredGranularity: 'day' };
+    }
+    const partialIso = s.match(/^([+-]?\d{1,6})-(\d{1,2})$/);
+    if (partialIso) {
+      const y = parseInt(partialIso[1], 10);
+      const mo = parseInt(partialIso[2], 10);
+      if (mo >= 1 && mo <= 12) {
+        return { year: y, month: mo, day: 1, iso: partsToIso(y, mo, 1), inferredGranularity: 'month' };
+      }
+      return null;
+    }
+
+    const cal = calOverride !== undefined ? calOverride : getActiveCalendarConfig();
+    const activeCal = (cal && cal.enabled) ? cal : null;
+
+    if (/^[+-]\d{1,6}$/.test(s) || s === '0000' || s === '0') {
+      const y = parseInt(s, 10);
+      return { year: y, month: 1, day: 1, iso: partsToIso(y, 1, 1), inferredGranularity: 'year' };
+    }
+    if (/^\d{1,6}$/.test(s)) {
+      const y = parseInt(s, 10) - (activeCal ? Number(activeCal.year_offset || 0) : 0);
+      return { year: y, month: 1, day: 1, iso: partsToIso(y, 1, 1), inferredGranularity: 'year' };
+    }
+
+    const cleanS = s.replace(/^(?:c\.|ca\.|circa|bef\.|before|aft\.|after)\s+/i, '').trim();
+    const noYearWord = cleanS.replace(/^year\s+/i, '').trim();
+
+    let m = noYearWord.match(/^(\d{1,6})(?:-(\d{1,2})(?:-(\d{1,2}))?)?\s+([A-Za-z][A-Za-z0-9.\s-]{0,30})$/);
+    if (m) {
+      const yRaw = parseInt(m[1], 10);
+      const mo = m[2] ? parseInt(m[2], 10) : 1;
+      const d = m[3] ? parseInt(m[3], 10) : 1;
+      const gran = m[3] ? 'day' : (m[2] ? 'month' : 'year');
+      const y = _displayYearToAstro(yRaw, m[4], activeCal);
+      if (y !== null && _daysInAstroMonth(y, mo) >= d && d >= 1) {
+        return { year: y, month: mo, day: d, iso: partsToIso(y, mo, d), inferredGranularity: gran };
+      }
+    }
+
+    const monthLookup = { ...DEFAULT_MONTH_MAP };
+    if (activeCal && Array.isArray(activeCal.months) && activeCal.months.length === 12) {
+      activeCal.months.forEach((mn, idx) => {
+        const clean = String(mn || '').trim().toLowerCase();
+        if (clean) {
+          monthLookup[clean] = idx + 1;
+          if (clean.length >= 3 && !monthLookup[clean.slice(0, 3)]) {
+            monthLookup[clean.slice(0, 3)] = idx + 1;
+          }
+        }
+      });
+    }
+
+    m = noYearWord.match(/^([A-Za-z\u00C0-\u024F'-]+)\s+(?:(\d{1,2})\s*,?\s+)?(\d{1,6})(?:\s+([A-Za-z][A-Za-z0-9.\s-]{0,30}))?$/);
+    if (m && monthLookup[m[1].toLowerCase()]) {
+      const mo = monthLookup[m[1].toLowerCase()];
+      const d = m[2] ? parseInt(m[2], 10) : 1;
+      const gran = m[2] ? 'day' : 'month';
+      const y = _displayYearToAstro(parseInt(m[3], 10), m[4], activeCal);
+      if (y !== null && _daysInAstroMonth(y, mo) >= d && d >= 1) {
+        return { year: y, month: mo, day: d, iso: partsToIso(y, mo, d), inferredGranularity: gran };
+      }
+    }
+
+    m = noYearWord.match(/^(\d{1,2})\s+([A-Za-z\u00C0-\u024F'-]+),?\s+(\d{1,6})(?:\s+([A-Za-z][A-Za-z0-9.\s-]{0,30}))?$/);
+    if (m && monthLookup[m[2].toLowerCase()]) {
+      const mo = monthLookup[m[2].toLowerCase()];
+      const d = parseInt(m[1], 10);
+      const y = _displayYearToAstro(parseInt(m[3], 10), m[4], activeCal);
+      if (y !== null && _daysInAstroMonth(y, mo) >= d && d >= 1) {
+        return { year: y, month: mo, day: d, iso: partsToIso(y, mo, d), inferredGranularity: 'day' };
+      }
+    }
+
+    return null;
+  }
+
+  function isoToJsDate(isoStr) {
+    const p = parseHistoricalIso(isoStr);
+    if (!p) return null;
+    const d = new Date(0);
+    d.setUTCFullYear(p.year, p.month - 1, p.day);
+    d.setUTCHours(12, 0, 0, 0);
+    return d;
+  }
+
+  function isoToTimeMs(isoStr) {
+    const d = isoToJsDate(isoStr);
+    return d ? d.getTime() : NaN;
+  }
+
+  function jsDateToIso(jsDate) {
+    if (!jsDate || Number.isNaN(jsDate.getTime())) return null;
+    return partsToIso(jsDate.getUTCFullYear(), jsDate.getUTCMonth() + 1, jsDate.getUTCDate());
+  }
+
+  function addDaysToIso(isoStr, deltaDays) {
+    const d = isoToJsDate(isoStr);
+    if (!d) return null;
+    d.setUTCDate(d.getUTCDate() + Number(deltaDays || 0));
+    return jsDateToIso(d);
+  }
+
   function escapeHtml(str) {
     if (str === null || str === undefined) return '';
     return String(str)
@@ -26,31 +289,108 @@
     return typeof DOMPurify !== 'undefined' ? DOMPurify.sanitize(html) : html;
   }
 
-  function formatDate(isoStr, precision = 'exact', granularity = 'day') {
+  function _resolveDisplayYear(astroYear, cal) {
+    if (!cal || !cal.enabled) {
+      if (astroYear <= 0) return { dispYear: 1 - astroYear, suffix: 'BCE', isBefore: true, eraName: '' };
+      return { dispYear: astroYear, suffix: '', isBefore: false, eraName: '' };
+    }
+    const shifted = astroYear + Number(cal.year_offset || 0);
+    const hideZero = cal.hide_zero_year !== false;
+    const eras = Array.isArray(cal.eras) ? cal.eras : [];
+    if (eras.length) {
+      let chosen = null;
+      for (const era of eras) {
+        if (shifted >= Number(era.start_year)) chosen = era;
+      }
+      if (chosen) {
+        const dispYear = chosen.reset_numbering !== false ? (shifted - Number(chosen.start_year) + 1) : shifted;
+        const suffix = cal.show_ce_label !== false ? (chosen.abbr || chosen.name || '') : '';
+        return { dispYear, suffix, isBefore: false, eraName: chosen.name || chosen.abbr || '' };
+      }
+    }
+    if (shifted <= 0) {
+      const dispYear = hideZero ? (1 - shifted) : shifted;
+      return { dispYear, suffix: cal.bce_label || 'BCE', isBefore: true, eraName: '' };
+    }
+    const suffix = cal.show_ce_label ? (cal.ce_label || '') : '';
+    return { dispYear: shifted, suffix, isBefore: false, eraName: cal.name || '' };
+  }
+
+  function _monthName(month, cal) {
+    if (cal && cal.enabled && Array.isArray(cal.months) && cal.months.length === 12) {
+      return cal.months[month - 1] || MONTHS[month - 1];
+    }
+    return MONTHS[month - 1] || '';
+  }
+
+  function formatDate(isoStr, precision = 'exact', granularity = 'day', calOverride = undefined) {
     if (!isoStr) return '';
-    const parts = String(isoStr).split('T')[0].split('-');
-    if (parts.length < 3) return isoStr;
-    const year = parseInt(parts[0], 10);
-    const month = parseInt(parts[1], 10);
-    const day = parseInt(parts[2], 10);
+    const parsed = parseHistoricalIso(isoStr) || parseUserDateInput(isoStr, calOverride);
+    if (!parsed) return String(isoStr);
+    const { year, month, day } = parsed;
+    const cal = calOverride !== undefined ? calOverride : getActiveCalendarConfig();
+    const { dispYear, suffix, isBefore } = _resolveDisplayYear(year, cal);
+    const suffixPart = suffix ? ` ${suffix}` : '';
 
     if (precision === 'decade') {
-      return `${Math.floor(year / 10) * 10}s`;
+      const decade = Math.floor(Math.abs(dispYear) / 10) * 10;
+      if (dispYear < 0 && !isBefore) return `-${decade}s${suffixPart}`;
+      return `${decade}s${suffixPart}`;
     }
 
     let base;
     if (granularity === 'year') {
-      base = `${year}`;
+      base = `${dispYear}${suffixPart}`;
     } else if (granularity === 'month') {
-      base = `${MONTHS[month - 1] || ''} ${year}`.trim();
+      base = `${_monthName(month, cal)} ${dispYear}${suffixPart}`.trim();
     } else {
-      base = `${MONTHS[month - 1] || ''} ${day}, ${year}`.trim();
+      base = `${_monthName(month, cal)} ${day}, ${dispYear}${suffixPart}`.trim();
     }
 
     if (precision === 'circa') return `c. ${base}`;
     if (precision === 'before') return `bef. ${base}`;
     if (precision === 'after') return `aft. ${base}`;
     return base;
+  }
+
+  function formatAxisLabel(dateObj, scale, isMajor = false, calOverride = undefined) {
+    if (!dateObj) return '';
+    let y; let m; let d; let hh; let mm;
+    if (typeof dateObj.year === 'function' && typeof dateObj.month === 'function') {
+      y = dateObj.year();
+      m = dateObj.month() + 1;
+      d = dateObj.date();
+      hh = dateObj.hour();
+      mm = dateObj.minute();
+    } else {
+      const dt = dateObj instanceof Date ? dateObj : new Date(dateObj);
+      if (Number.isNaN(dt.getTime())) return '';
+      y = dt.getFullYear();
+      m = dt.getMonth() + 1;
+      d = dt.getDate();
+      hh = dt.getHours();
+      mm = dt.getMinutes();
+    }
+    const cal = calOverride !== undefined ? calOverride : getActiveCalendarConfig();
+    const { dispYear, suffix, eraName } = _resolveDisplayYear(y, cal);
+    const suffixPart = suffix ? ` ${suffix}` : '';
+    const monthFull = _monthName(m, cal);
+    const monthShort = monthFull.slice(0, 3);
+
+    if (isMajor) {
+      if (scale === 'year') return (cal && cal.enabled && eraName && !suffix) ? eraName : '';
+      if (scale === 'month' || scale === 'week') return `${dispYear}${suffixPart}`;
+      if (scale === 'day' || scale === 'weekday') return `${monthFull} ${dispYear}${suffixPart}`;
+      return `${monthShort} ${d}, ${dispYear}${suffixPart}`;
+    }
+
+    if (scale === 'year') return `${dispYear}${suffixPart}`;
+    if (scale === 'month') return monthShort;
+    if (scale === 'week') return `${monthShort} ${d}`;
+    if (scale === 'day' || scale === 'weekday') return d === 1 ? `${d} ${monthShort}` : `${d}`;
+    if (scale === 'hour') return `${String(hh).padStart(2, '0')}:00`;
+    if (scale === 'minute' || scale === 'second') return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+    return `${dispYear}${suffixPart}`;
   }
 
   function renderStatusBadge(status) {
@@ -65,16 +405,53 @@
   }
 
   function computeAgeAtDate(birthIso, eventIso) {
-    if (!birthIso || !eventIso) return null;
-    const bParts = String(birthIso).split('T')[0].split('-').map(n => parseInt(n, 10));
-    const eParts = String(eventIso).split('T')[0].split('-').map(n => parseInt(n, 10));
-    if (bParts.length < 3 || eParts.length < 3) return null;
-    if (bParts.some(Number.isNaN) || eParts.some(Number.isNaN)) return null;
-    let age = eParts[0] - bParts[0];
-    if (eParts[1] < bParts[1] || (eParts[1] === bParts[1] && eParts[2] < bParts[2])) {
+    const b = parseHistoricalIso(birthIso);
+    const e = parseHistoricalIso(eventIso);
+    if (!b || !e) return null;
+    let age = e.year - b.year;
+    if (e.month < b.month || (e.month === b.month && e.day < b.day)) {
       age -= 1;
     }
     return age >= 0 ? age : null;
+  }
+
+  function wireHistoricalDateInputs(rootEl = document) {
+    if (!rootEl || typeof rootEl.querySelectorAll !== 'function') return;
+    rootEl.querySelectorAll('input[data-hist-date]').forEach(inp => {
+      if (inp.dataset.histWired) return;
+      inp.dataset.histWired = '1';
+      let hint = inp.parentElement?.querySelector(`.tw-date-preview[data-for="${inp.name || inp.id || ''}"]`);
+      if (!hint && !inp.classList.contains('m-bk-start') && !inp.classList.contains('m-bk-end') && !inp.classList.contains('m-alias-from') && !inp.classList.contains('m-alias-to')) {
+        hint = document.createElement('div');
+        hint.className = 'tw-date-preview';
+        hint.style.cssText = 'font-size:10.5px;color:var(--text-muted);min-height:14px;margin-top:2px;';
+        inp.insertAdjacentElement('afterend', hint);
+      }
+      const update = () => {
+        const raw = (inp.value || '').trim();
+        if (!raw) {
+          inp.style.borderColor = '';
+          if (hint) hint.textContent = '';
+          return;
+        }
+        const parsed = parseUserDateInput(raw);
+        if (!parsed) {
+          inp.style.borderColor = 'var(--rose)';
+          if (hint) {
+            hint.style.color = 'var(--rose)';
+            hint.textContent = 'Use YYYY-MM-DD or e.g. "44 BCE" / "March 15, 44 BCE"';
+          }
+        } else {
+          inp.style.borderColor = '';
+          if (hint) {
+            hint.style.color = 'var(--text-muted)';
+            hint.textContent = `→ ${formatDate(parsed.iso, 'exact', parsed.inferredGranularity)}`;
+          }
+        }
+      };
+      inp.addEventListener('input', update);
+      update();
+    });
   }
 
   function renderSourceTierBadge(tier, label) {
@@ -161,9 +538,20 @@
   }
 
   window.TW.utils = {
+    CALENDAR_PRESETS,
     escapeHtml,
     renderMarkdown,
+    getActiveCalendarConfig,
+    parseHistoricalIso,
+    partsToIso,
+    parseUserDateInput,
+    isoToJsDate,
+    isoToTimeMs,
+    jsDateToIso,
+    addDaysToIso,
     formatDate,
+    formatAxisLabel,
+    wireHistoricalDateInputs,
     computeAgeAtDate,
     renderStatusBadge,
     renderSourceTierBadge,

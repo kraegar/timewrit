@@ -323,8 +323,8 @@
       <div class="tw-filter-card">
         <h4>Date Range &amp; Certainty</h4>
         <div style="display:flex;flex-direction:column;gap:6px;">
-          <input type="date" id="m-start-date" class="tw-input" style="padding:5px 8px;font-size:12px;" title="From Date">
-          <input type="date" id="m-end-date" class="tw-input" style="padding:5px 8px;font-size:12px;" title="To Date">
+          <input type="text" data-hist-date="1" id="m-start-date" class="tw-input" style="padding:5px 8px;font-size:12px;" placeholder="From (YYYY-MM-DD or 44 BCE)" title="From Date">
+          <input type="text" data-hist-date="1" id="m-end-date" class="tw-input" style="padding:5px 8px;font-size:12px;" placeholder="To (YYYY-MM-DD or 1890)" title="To Date">
           <select id="m-certainty-select" class="tw-select" style="width:100%;">
             <option value="">Certainty: All</option>
             <option value="certain">Exact Dates Only</option>
@@ -574,7 +574,7 @@
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             <button type="button" class="tw-btn tw-btn-ghost" data-snap-step="-365" title="Back 1 Year" style="padding:5px 8px;font-size:11.5px;">-1y</button>
             <button type="button" class="tw-btn tw-btn-ghost" data-snap-step="-30" title="Back 30 Days" style="padding:5px 8px;font-size:11.5px;">-30d</button>
-            <input type="date" id="m-snapshot-date" class="tw-input" style="width:155px;padding:5px 8px;font-size:12.5px;font-weight:600;">
+            <input type="text" data-hist-date="1" id="m-snapshot-date" class="tw-input" style="width:175px;padding:5px 8px;font-size:12.5px;font-weight:600;" placeholder="YYYY-MM-DD or 44 BCE">
             <button type="button" class="tw-btn tw-btn-ghost" data-snap-step="30" title="Forward 30 Days" style="padding:5px 8px;font-size:11.5px;">+30d</button>
             <button type="button" class="tw-btn tw-btn-ghost" data-snap-step="365" title="Forward 1 Year" style="padding:5px 8px;font-size:11.5px;">+1y</button>
             <select id="m-snapshot-window" class="tw-select" title="Nearby Event Window">
@@ -828,7 +828,7 @@
               <div class="tw-form-row">
                 <div class="tw-form-field">
                   <label>Map Year / Date</label>
-                  <input type="text" id="m-ov-date" class="tw-input" placeholder="1882, 1882-05, or 1882-05-15">
+                  <input type="text" data-hist-date="1" id="m-ov-date" class="tw-input" placeholder="1882, 44 BCE, or 1882-05-15">
                 </div>
                 <div class="tw-form-field">
                   <label>Map Type</label>

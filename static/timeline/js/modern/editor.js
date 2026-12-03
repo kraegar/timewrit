@@ -392,14 +392,21 @@
       </details>`;
   }
 
+  function _normDateVal(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return null;
+    const parsed = window.TW.utils?.parseUserDateInput?.(s);
+    return parsed ? parsed.iso : s;
+  }
+
   function _buildLocationAliasRowHtml(alias) {
     const { escapeHtml } = window.TW.utils;
     const a = alias || {};
     return `
       <div class="tw-alias-editor-row" data-alias-id="${a.id ? Number(a.id) : ''}">
         <input type="text" class="tw-input m-alias-name" value="${escapeHtml(a.name || '')}" placeholder="Historical name *" style="padding:4px 8px;font-size:12px;">
-        <input type="date" class="tw-input m-alias-from" value="${escapeHtml(a.valid_from || '')}" title="Valid from (inclusive)" aria-label="Valid from" style="padding:4px 6px;font-size:11.5px;">
-        <input type="date" class="tw-input m-alias-to" value="${escapeHtml(a.valid_to || '')}" title="Valid to (inclusive)" aria-label="Valid to" style="padding:4px 6px;font-size:11.5px;">
+        <input type="text" data-hist-date="1" class="tw-input m-alias-from" value="${escapeHtml(a.valid_from || '')}" placeholder="From (YYYY-MM-DD / BCE)" title="Valid from (inclusive)" aria-label="Valid from" style="padding:4px 6px;font-size:11.5px;">
+        <input type="text" data-hist-date="1" class="tw-input m-alias-to" value="${escapeHtml(a.valid_to || '')}" placeholder="To (YYYY-MM-DD / BCE)" title="Valid to (inclusive)" aria-label="Valid to" style="padding:4px 6px;font-size:11.5px;">
         <button type="button" class="tw-btn tw-btn-ghost m-alias-remove" title="Remove alias" style="padding:3px 7px;font-size:12px;color:var(--rose);">&times;</button>
       </div>`;
   }
@@ -435,6 +442,7 @@
       if (!row) return;
       listEl.appendChild(row);
       bindRow(row);
+      window.TW.utils.wireHistoricalDateInputs(row);
       row.querySelector('.m-alias-name')?.focus();
     });
   }
@@ -450,8 +458,8 @@
       items.push({
         id: rawId && /^\d+$/.test(rawId) ? Number(rawId) : null,
         name,
-        valid_from: row.querySelector('.m-alias-from')?.value || null,
-        valid_to: row.querySelector('.m-alias-to')?.value || null,
+        valid_from: _normDateVal(row.querySelector('.m-alias-from')?.value),
+        valid_to: _normDateVal(row.querySelector('.m-alias-to')?.value),
       });
     });
     return items;
@@ -753,7 +761,7 @@
           <div class="tw-form-row-3">
             <div class="tw-form-field">
               <label>Start Date *</label>
-              <input type="date" name="start_date" class="tw-input" value="${escapeHtml(ev.start_date || '')}" required>
+              <input type="text" data-hist-date="1" name="start_date" class="tw-input" value="${escapeHtml(ev.start_date || '')}" placeholder="YYYY-MM-DD or 44 BCE" required>
             </div>
             <div class="tw-form-field">
               <label>Precision</label>
@@ -768,7 +776,7 @@
           <div class="tw-form-row-3">
             <div class="tw-form-field">
               <label>End Date</label>
-              <input type="date" name="end_date" class="tw-input" value="${escapeHtml(ev.end_date || '')}">
+              <input type="text" data-hist-date="1" name="end_date" class="tw-input" value="${escapeHtml(ev.end_date || '')}" placeholder="YYYY-MM-DD or 44 BCE">
             </div>
             <div class="tw-form-field">
               <label>Precision</label>
@@ -881,6 +889,7 @@
         </form>`;
 
       const body = _openEditorShell(isNew ? 'Create Event' : 'Editing Event', isNew ? 'New Historical Event' : (ev.event_title || ev.content), adminUrl, html);
+      window.TW.utils.wireHistoricalDateInputs(body);
       _wireSourcedNotesEditor(body, opts.sources, 'event');
       if (!isNew) _wireAttachmentsEditor(body, 'timelineevent', eventId);
       body.querySelector('#m-edit-cancel').onclick = () => isNew ? window.TW.inspector.closeDrawer() : window.TW.inspector.openEvent(eventId);
@@ -968,10 +977,10 @@
           status: form.status.value,
           is_private: form.is_private.checked,
           needs_research: form.needs_research.checked,
-          start_date: form.start_date.value,
+          start_date: _normDateVal(form.start_date.value),
           start_date_precision: form.start_date_precision.value,
           start_date_granularity: form.start_date_granularity.value,
-          end_date: form.end_date.value || null,
+          end_date: _normDateVal(form.end_date.value),
           end_date_precision: form.end_date_precision.value,
           end_date_granularity: form.end_date_granularity.value,
           location_id: form.location_id.value ? Number(form.location_id.value) : null,
@@ -1065,7 +1074,7 @@
           <div class="tw-form-row-3">
             <div class="tw-form-field">
               <label>Birth Date</label>
-              <input type="date" name="birth_date" class="tw-input" value="${escapeHtml(p.birth_date || '')}">
+              <input type="text" data-hist-date="1" name="birth_date" class="tw-input" value="${escapeHtml(p.birth_date || '')}" placeholder="YYYY-MM-DD or 44 BCE">
             </div>
             <div class="tw-form-field">
               <label>Precision</label>
@@ -1085,7 +1094,7 @@
           <div class="tw-form-row-3">
             <div class="tw-form-field">
               <label>Death Date</label>
-              <input type="date" name="death_date" class="tw-input" value="${escapeHtml(p.death_date || '')}">
+              <input type="text" data-hist-date="1" name="death_date" class="tw-input" value="${escapeHtml(p.death_date || '')}" placeholder="YYYY-MM-DD or 44 BCE">
             </div>
             <div class="tw-form-field">
               <label>Precision</label>
@@ -1164,6 +1173,7 @@
         </form>`;
 
       const body = _openEditorShell(isNew ? 'Create Person' : 'Editing Person', isNew ? 'New Historical Person' : p.name, adminUrl, html);
+      window.TW.utils.wireHistoricalDateInputs(body);
       _wireSourcedNotesEditor(body, opts.sources, 'person');
       if (!isNew) _wireAttachmentsEditor(body, 'person', personId);
       if (!isNew && p.can_delete) _wireDeleteEntity(body, `people/${personId}`, 'Person');
@@ -1192,13 +1202,13 @@
           status: form.status.value,
           is_private: form.is_private.checked,
           needs_research: form.needs_research.checked,
-          birth_date: form.birth_date.value || null,
+          birth_date: _normDateVal(form.birth_date.value),
           birth_date_precision: form.birth_date_precision.value,
           birth_date_granularity: form.birth_date_granularity.value,
           birth_date_source_id: form.birth_date_source_id?.value ? Number(form.birth_date_source_id.value) : null,
           birth_location_id: form.birth_location_id.value ? Number(form.birth_location_id.value) : null,
           birth_location_source_id: form.birth_location_source_id?.value ? Number(form.birth_location_source_id.value) : null,
-          death_date: form.death_date.value || null,
+          death_date: _normDateVal(form.death_date.value),
           death_date_precision: form.death_date_precision.value,
           death_date_granularity: form.death_date_granularity.value,
           death_date_source_id: form.death_date_source_id?.value ? Number(form.death_date_source_id.value) : null,
@@ -1291,7 +1301,7 @@
           <div class="tw-form-row-3">
             <div class="tw-form-field">
               <label>Established</label>
-              <input type="date" name="established_date" class="tw-input" value="${escapeHtml(loc.established_date || '')}">
+              <input type="text" data-hist-date="1" name="established_date" class="tw-input" value="${escapeHtml(loc.established_date || '')}" placeholder="YYYY-MM-DD or 44 BCE">
             </div>
             <div class="tw-form-field">
               <label>Precision</label>
@@ -1306,7 +1316,7 @@
           <div class="tw-form-row-3">
             <div class="tw-form-field">
               <label>Ceased</label>
-              <input type="date" name="ceased_date" class="tw-input" value="${escapeHtml(loc.ceased_date || '')}">
+              <input type="text" data-hist-date="1" name="ceased_date" class="tw-input" value="${escapeHtml(loc.ceased_date || '')}" placeholder="YYYY-MM-DD or 44 BCE">
             </div>
             <div class="tw-form-field">
               <label>Precision</label>
@@ -1374,6 +1384,7 @@
         </form>`;
 
       const body = _openEditorShell(isNew ? 'Create Location' : 'Editing Location', isNew ? 'New Historical Location' : loc.name, adminUrl, html);
+      window.TW.utils.wireHistoricalDateInputs(body);
       _wireSourcedNotesEditor(body, opts.sources, 'location');
       _wireLocationAliasesEditor(body);
       if (!isNew) _wireAttachmentsEditor(body, 'location', locationId);
@@ -1409,11 +1420,11 @@
           status: form.status.value,
           is_private: form.is_private.checked,
           needs_research: form.needs_research.checked,
-          established_date: form.established_date.value || null,
+          established_date: _normDateVal(form.established_date.value),
           established_date_precision: form.established_date_precision.value,
           established_date_granularity: form.established_date_granularity.value,
           established_date_source_id: form.established_date_source_id?.value ? Number(form.established_date_source_id.value) : null,
-          ceased_date: form.ceased_date.value || null,
+          ceased_date: _normDateVal(form.ceased_date.value),
           ceased_date_precision: form.ceased_date_precision.value,
           ceased_date_granularity: form.ceased_date_granularity.value,
           ceased_date_source_id: form.ceased_date_source_id?.value ? Number(form.ceased_date_source_id.value) : null,
@@ -1539,6 +1550,7 @@
           parent_name: rawTl.parent_name || null,
           description: rawTl.description || '',
           map_basemap: rawTl.map_basemap || 'default',
+          calendar_config: rawTl.calendar_config || {},
           is_private: Boolean(rawTl.is_private),
           needs_research: Boolean(rawTl.needs_research),
           researcher_notes: rawTl.researcher_notes || '',
@@ -1671,11 +1683,11 @@
         <div class="tw-form-row">
           <div class="tw-form-field">
             <label>Birth Date</label>
-            <input type="date" name="birth_date" class="tw-input">
+            <input type="text" data-hist-date="1" name="birth_date" class="tw-input" placeholder="YYYY-MM-DD or 44 BCE">
           </div>
           <div class="tw-form-field">
             <label>Death Date</label>
-            <input type="date" name="death_date" class="tw-input">
+            <input type="text" data-hist-date="1" name="death_date" class="tw-input" placeholder="YYYY-MM-DD or 44 BCE">
           </div>
         </div>`;
     } else if (kind === 'timeline') {
@@ -1741,7 +1753,7 @@
         <div class="tw-form-row">
           <div class="tw-form-field">
             <label>Start Date *</label>
-            <input type="date" name="start_date" class="tw-input" required>
+            <input type="text" data-hist-date="1" name="start_date" class="tw-input" placeholder="YYYY-MM-DD or 44 BCE" required>
           </div>
           <div class="tw-form-field">
             <label>Location</label>
@@ -1753,6 +1765,8 @@
           <select name="timeline_id" class="tw-select" style="width:100%;" required>${_entitySelect(tls, defaultTlId, '— Select Timeline * —', null)}</select>
         </div>`;
     }
+
+    window.TW.utils.wireHistoricalDateInputs(fieldsEl);
 
     if (!qcWired) {
       qcWired = true;
@@ -1795,8 +1809,8 @@
             url = window.TIMEWRIT_CONFIG.urls.savePerson;
             bodyPayload = {
               name: form.name.value.trim(),
-              birth_date: form.birth_date.value || null,
-              death_date: form.death_date.value || null,
+              birth_date: _normDateVal(form.birth_date.value),
+              death_date: _normDateVal(form.death_date.value),
             };
           } else if (k === 'timeline') {
             url = window.TIMEWRIT_CONFIG.urls.createTimeline;
@@ -1819,7 +1833,7 @@
             const tlVal = form.timeline_id && form.timeline_id.value ? Number(form.timeline_id.value) : null;
             bodyPayload = {
               title: form.title.value.trim(),
-              start_date: form.start_date.value,
+              start_date: _normDateVal(form.start_date.value),
               timeline_ids: tlVal ? [tlVal] : [],
               location_id: form.location_id && form.location_id.value ? Number(form.location_id.value) : null,
             };
@@ -1920,8 +1934,8 @@
     tr.innerHTML = `
       <td class="m-bulk-idx" style="padding:5px 4px;color:var(--text-muted);font-weight:600;text-align:center;"></td>
       <td style="padding:4px;"><input type="text" class="tw-input m-bk-title" value="${escapeHtml(seed.title || '')}" placeholder="Event title" style="padding:5px 7px;font-size:12px;"></td>
-      <td style="padding:4px;"><input type="date" class="tw-input m-bk-start" value="${escapeHtml(seed.start_date || '')}" style="padding:5px 6px;font-size:11.5px;"></td>
-      <td style="padding:4px;"><input type="date" class="tw-input m-bk-end" value="${escapeHtml(seed.end_date || '')}" style="padding:5px 6px;font-size:11.5px;"></td>
+      <td style="padding:4px;"><input type="text" data-hist-date="1" class="tw-input m-bk-start" value="${escapeHtml(seed.start_date || '')}" placeholder="YYYY-MM-DD / BCE" style="padding:5px 6px;font-size:11.5px;"></td>
+      <td style="padding:4px;"><input type="text" data-hist-date="1" class="tw-input m-bk-end" value="${escapeHtml(seed.end_date || '')}" placeholder="Optional" style="padding:5px 6px;font-size:11.5px;"></td>
       <td style="padding:4px;"><select class="tw-select m-bk-loc" data-qc-kind="location" style="width:100%;font-size:11.5px;">${_entitySelect(bulkOptions.locations, seed.location_id, '— Location —', '+ Add New Location…')}</select></td>
       <td style="padding:4px;position:relative;">
         <button type="button" class="tw-btn m-bk-people-btn" style="width:100%;justify-content:space-between;padding:5px 7px;font-size:11.5px;">
@@ -2016,6 +2030,7 @@
     };
 
     tbody.appendChild(tr);
+    window.TW.utils.wireHistoricalDateInputs(tr);
     _renumberBulkRows();
   }
 
@@ -2066,8 +2081,8 @@
 
         const rows = trs.map(tr => ({
           title: tr.querySelector('.m-bk-title').value,
-          start_date: tr.querySelector('.m-bk-start').value,
-          end_date: tr.querySelector('.m-bk-end').value,
+          start_date: _normDateVal(tr.querySelector('.m-bk-start').value) || '',
+          end_date: _normDateVal(tr.querySelector('.m-bk-end').value) || '',
           location_id: tr.querySelector('.m-bk-loc').value ? Number(tr.querySelector('.m-bk-loc').value) : null,
           person_ids: Array.from(tr.querySelectorAll('.m-bk-p-cb:checked')).map(c => Number(c.value)),
           source_id: tr.querySelector('.m-bk-src').value ? Number(tr.querySelector('.m-bk-src').value) : null,

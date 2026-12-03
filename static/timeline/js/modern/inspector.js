@@ -1003,7 +1003,7 @@
               </select>
             </div>
             <div class="tw-form-row-3">
-              <input type="date" name="start_date" class="tw-input" style="padding:5px 8px;font-size:12px;" title="Start date (e.g. marriage or partnership start)" aria-label="Start date">
+              <input type="text" data-hist-date="1" name="start_date" class="tw-input" style="padding:5px 8px;font-size:12px;" placeholder="Start (YYYY-MM-DD / BCE)" title="Start date (e.g. marriage or partnership start)" aria-label="Start date">
               <select name="start_date_precision" class="tw-select" style="width:100%;font-size:11.5px;" title="Start date precision">
                 <option value="exact">Exact</option>
                 <option value="circa">Circa (c.)</option>
@@ -1018,7 +1018,7 @@
               </select>
             </div>
             <div class="tw-form-row-3">
-              <input type="date" name="end_date" class="tw-input" style="padding:5px 8px;font-size:12px;" title="End date (e.g. divorce or partnership end)" aria-label="End date">
+              <input type="text" data-hist-date="1" name="end_date" class="tw-input" style="padding:5px 8px;font-size:12px;" placeholder="End (YYYY-MM-DD / BCE)" title="End date (e.g. divorce or partnership end)" aria-label="End date">
               <select name="end_date_precision" class="tw-select" style="width:100%;font-size:11.5px;" title="End date precision">
                 <option value="exact">Exact</option>
                 <option value="circa">Circa (c.)</option>
@@ -1163,6 +1163,7 @@
           if (relHeading) relHeading.textContent = `Link Relationship for ${p.name}`;
           if (relSubmitBtn) relSubmitBtn.textContent = 'Save Link';
           addRelForm.classList.remove('hidden');
+          window.TW.utils.wireHistoricalDateInputs(addRelForm);
           await loadRelSelects(null, null);
         };
 
@@ -1185,6 +1186,9 @@
             if (relHeading) relHeading.textContent = `Edit Relationship (${r.to_person})`;
             if (relSubmitBtn) relSubmitBtn.textContent = 'Update Link';
             addRelForm.classList.remove('hidden');
+            window.TW.utils.wireHistoricalDateInputs(addRelForm);
+            addRelForm.start_date.dispatchEvent(new Event('input'));
+            addRelForm.end_date?.dispatchEvent(new Event('input'));
             await loadRelSelects(r.to_person_id, r.source ? r.source.id : null);
             addRelForm.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
           };
@@ -1197,6 +1201,11 @@
           try {
             const srcVal = addRelForm.source_id ? addRelForm.source_id.value : '';
             const relIdVal = addRelForm.rel_id && addRelForm.rel_id.value ? Number(addRelForm.rel_id.value) : null;
+            const normD = (v) => {
+              const s = String(v || '').trim();
+              if (!s) return null;
+              return window.TW.utils.parseUserDateInput(s)?.iso || s;
+            };
             const resp = await fetch(window.TIMEWRIT_CONFIG.urls.saveRelationship, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
@@ -1206,10 +1215,10 @@
                 from_person_id: p.id,
                 to_person_id: Number(addRelForm.to_person_id.value),
                 relationship_type: addRelForm.relationship_type.value,
-                start_date: addRelForm.start_date.value || null,
+                start_date: normD(addRelForm.start_date.value),
                 start_date_precision: addRelForm.start_date_precision.value,
                 start_date_granularity: addRelForm.start_date_granularity.value,
-                end_date: addRelForm.end_date ? (addRelForm.end_date.value || null) : null,
+                end_date: addRelForm.end_date ? normD(addRelForm.end_date.value) : null,
                 end_date_precision: addRelForm.end_date_precision.value,
                 end_date_granularity: addRelForm.end_date_granularity.value,
                 source_id: srcVal ? Number(srcVal) : null,
@@ -1689,6 +1698,14 @@
         const basemapPill = canvasShort[bmKey]
           ? `<span class="tw-chip" style="font-size:10px;color:var(--amber);"><i class="fa-solid fa-scroll"></i> ${escapeHtml(canvasShort[bmKey])}</span>`
           : '';
+        const cc = (tl.calendar_config && typeof tl.calendar_config === 'object') ? tl.calendar_config : {};
+        const calPill = cc.enabled
+          ? `<span class="tw-chip" style="font-size:10px;color:var(--purple);"><i class="fa-solid fa-calendar-days"></i> Calendar: ${escapeHtml(cc.name || cc.preset || 'Custom')}</span>`
+          : '';
+        const ccMonthsStr = Array.isArray(cc.months) && cc.months.length === 12 ? cc.months.join(', ') : '';
+        const ccErasStr = Array.isArray(cc.eras) && cc.eras.length
+          ? cc.eras.map(er => `${er.name || ''} | ${er.abbr || ''} | ${er.start_year}${er.reset_numbering === false ? ' | keep' : ' | reset'}`).join('\n')
+          : '';
         const basemapOptsHtml = Object.entries(basemapLabels).map(([val, lbl]) =>
           `<option value="${val}" ${val === bmKey ? 'selected' : ''}>${escapeHtml(lbl)}</option>`
         ).join('');
@@ -1719,6 +1736,7 @@
                 ${parentPill}
                 ${researchPill}
                 ${basemapPill}
+                ${calPill}
                 ${sharedPill}
               </div>
             </div>
@@ -1754,6 +1772,63 @@
               <label>Private Researcher Notes</label>
               <textarea name="researcher_notes" rows="2" class="tw-textarea">${escapeHtml(tl.researcher_notes || '')}</textarea>
             </div>
+            <details class="tw-cal-skin-box" style="border:1px solid var(--border-subtle);border-radius:8px;padding:8px 10px;background:var(--bg-subtle);" ${cc.enabled ? 'open' : ''}>
+              <summary style="cursor:pointer;font-size:12px;font-weight:700;color:var(--text-primary);display:flex;align-items:center;gap:6px;">
+                <i class="fa-solid fa-calendar-days" style="color:var(--purple);"></i>
+                <span>Calendar &amp; Era Skin (Optional — BCE or Custom World Calendar)</span>
+              </summary>
+              <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
+                <label class="tw-check-row" style="padding:0;font-size:12px;font-weight:600;">
+                  <input type="checkbox" name="cc_enabled" ${cc.enabled ? 'checked' : ''}>
+                  <span>Enable Custom Calendar / Era Display Skin</span>
+                </label>
+                <div class="tw-form-row">
+                  <div class="tw-form-field">
+                    <label>Preset</label>
+                    <select name="cc_preset" class="tw-select" style="width:100%;">
+                      <option value="gregorian" ${(cc.preset || 'gregorian') === 'gregorian' ? 'selected' : ''}>Standard Gregorian (BCE/CE)</option>
+                      <option value="bc_ad" ${cc.preset === 'bc_ad' ? 'selected' : ''}>Ancient History (BC / AD)</option>
+                      <option value="roman_auc" ${cc.preset === 'roman_auc' ? 'selected' : ''}>Roman Ab Urbe Condita (AUC)</option>
+                      <option value="fantasy_ages" ${cc.preset === 'fantasy_ages' ? 'selected' : ''}>Chronicle Ages (FA / SA / TA)</option>
+                      <option value="dalereckoning" ${cc.preset === 'dalereckoning' ? 'selected' : ''}>Calendar of Harptos (DR / BDR)</option>
+                      <option value="custom" ${cc.preset === 'custom' ? 'selected' : ''}>Custom</option>
+                    </select>
+                  </div>
+                  <div class="tw-form-field">
+                    <label>Calendar Name</label>
+                    <input type="text" name="cc_name" class="tw-input" value="${escapeHtml(cc.name || '')}" placeholder="e.g. Dalereckoning">
+                  </div>
+                </div>
+                <div class="tw-form-row-3">
+                  <div class="tw-form-field">
+                    <label>Before-Epoch Label</label>
+                    <input type="text" name="cc_bce_label" class="tw-input" value="${escapeHtml(cc.bce_label || 'BCE')}" placeholder="BCE / BC / BDR">
+                  </div>
+                  <div class="tw-form-field">
+                    <label>After-Epoch Label</label>
+                    <input type="text" name="cc_ce_label" class="tw-input" value="${escapeHtml(cc.ce_label !== undefined ? cc.ce_label : 'CE')}" placeholder="CE / AD / DR">
+                  </div>
+                  <div class="tw-form-field">
+                    <label>Year Offset</label>
+                    <input type="number" name="cc_year_offset" class="tw-input" value="${Number(cc.year_offset || 0)}">
+                  </div>
+                </div>
+                <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:11.5px;">
+                  <label class="tw-check-row" style="padding:0;"><input type="checkbox" name="cc_show_ce_label" ${cc.show_ce_label ? 'checked' : ''}> Always show after-epoch label</label>
+                  <label class="tw-check-row" style="padding:0;"><input type="checkbox" name="cc_hide_zero_year" ${cc.hide_zero_year !== false ? 'checked' : ''}> No Year 0 (1 BCE → 1 CE)</label>
+                </div>
+                <div class="tw-form-field">
+                  <label>Custom 12 Month Names (comma-separated, optional)</label>
+                  <input type="text" name="cc_months" class="tw-input" value="${escapeHtml(ccMonthsStr)}" placeholder="Hammer, Alturiak, Ches, Tarsakh, Mirtul, Kythorn, ...">
+                  <span class="m-cc-months-msg" style="font-size:10.5px;color:var(--text-muted);"></span>
+                </div>
+                <div class="tw-form-field">
+                  <label>Multi-Era Cutoffs (optional, one per line: <code>Name | Abbr | Start Year | reset/keep</code>)</label>
+                  <textarea name="cc_eras" rows="2" class="tw-textarea" placeholder="First Age | FA | 1 | reset">${escapeHtml(ccErasStr)}</textarea>
+                </div>
+                <div class="m-cc-preview" style="font-size:11.5px;padding:6px 8px;border-radius:6px;background:var(--bg-surface);border:1px solid var(--border-subtle);color:var(--text-secondary);"></div>
+              </div>
+            </details>
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
               ${tl.can_manage ? `<button type="button" class="tw-btn tw-btn-danger m-tl-delete-btn" data-tl-id="${tl.id}" data-tl-name="${escapeHtml(tl.name)}" style="font-size:11.5px;"><i class="fa-solid fa-trash"></i> Delete Timeline</button>` : '<span></span>'}
               <div style="display:flex;gap:8px;margin-left:auto;">
@@ -1842,7 +1917,83 @@
         }
       });
     });
+    const _readCalCfgFromForm = (form) => {
+      if (!form.cc_enabled) return {};
+      const monthsRaw = (form.cc_months?.value || '').trim();
+      const months = monthsRaw ? monthsRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
+      const eras = (form.cc_eras?.value || '').split(/\r?\n/).map(line => line.trim()).filter(Boolean).map(line => {
+        const parts = line.split('|').map(p => p.trim());
+        const startYear = parseInt(parts[2], 10);
+        if (!parts[0] && !parts[1]) return null;
+        if (Number.isNaN(startYear)) return null;
+        return {
+          name: parts[0] || parts[1],
+          abbr: parts[1] || parts[0].slice(0, 6),
+          start_year: startYear,
+          reset_numbering: (parts[3] || 'reset').toLowerCase() !== 'keep',
+        };
+      }).filter(Boolean);
+      return {
+        enabled: Boolean(form.cc_enabled.checked),
+        preset: form.cc_preset ? form.cc_preset.value : 'custom',
+        name: form.cc_name ? form.cc_name.value.trim() : '',
+        bce_label: form.cc_bce_label ? (form.cc_bce_label.value.trim() || 'BCE') : 'BCE',
+        ce_label: form.cc_ce_label ? form.cc_ce_label.value.trim() : 'CE',
+        year_offset: form.cc_year_offset ? Number(form.cc_year_offset.value || 0) : 0,
+        show_ce_label: Boolean(form.cc_show_ce_label && form.cc_show_ce_label.checked),
+        hide_zero_year: Boolean(!form.cc_hide_zero_year || form.cc_hide_zero_year.checked),
+        months: months.length === 12 ? months : [],
+        eras,
+      };
+    };
+
+    const _updateCalPreview = (form) => {
+      const prevEl = form.querySelector('.m-cc-preview');
+      const monthsMsg = form.querySelector('.m-cc-months-msg');
+      const monthsRaw = (form.cc_months?.value || '').trim();
+      const monthParts = monthsRaw ? monthsRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
+      if (monthsMsg) {
+        if (!monthsRaw) {
+          monthsMsg.textContent = 'Leave blank for standard Gregorian month names.';
+          monthsMsg.style.color = 'var(--text-muted)';
+        } else if (monthParts.length === 12) {
+          monthsMsg.textContent = '12 custom months valid.';
+          monthsMsg.style.color = 'var(--emerald)';
+        } else {
+          monthsMsg.textContent = `Entered ${monthParts.length} months (need exact 12 to override).`;
+          monthsMsg.style.color = 'var(--amber)';
+        }
+      }
+      if (!prevEl) return;
+      const cfg = _readCalCfgFromForm(form);
+      const { formatDate, escapeHtml } = window.TW.utils;
+      const samples = ['-0043-03-15', '0001-01-01', '1492-07-04'];
+      prevEl.innerHTML = `<strong>Preview:</strong> ${samples.map(s => escapeHtml(formatDate(s, 'exact', 'day', cfg))).join(' &middot; ')}`;
+    };
+
     body.querySelectorAll('.m-tl-edit-form').forEach(form => {
+      _updateCalPreview(form);
+      form.querySelector('select[name="cc_preset"]')?.addEventListener('change', (e) => {
+        const presetKey = e.target.value;
+        const preset = window.TW.utils.CALENDAR_PRESETS?.[presetKey];
+        if (preset) {
+          form.cc_enabled.checked = Boolean(preset.enabled);
+          form.cc_name.value = preset.name || '';
+          form.cc_bce_label.value = preset.bce_label || 'BCE';
+          form.cc_ce_label.value = preset.ce_label || '';
+          form.cc_year_offset.value = String(preset.year_offset || 0);
+          form.cc_show_ce_label.checked = Boolean(preset.show_ce_label);
+          form.cc_hide_zero_year.checked = preset.hide_zero_year !== false;
+          form.cc_months.value = (preset.months || []).join(', ');
+          form.cc_eras.value = (preset.eras || []).map(er =>
+            `${er.name} | ${er.abbr} | ${er.start_year} | ${er.reset_numbering === false ? 'keep' : 'reset'}`
+          ).join('\n');
+        }
+        _updateCalPreview(form);
+      });
+      form.querySelector('.tw-cal-skin-box')?.addEventListener('input', () => _updateCalPreview(form));
+      form.querySelector('.tw-cal-skin-box')?.addEventListener('change', () => _updateCalPreview(form));
+
       form.addEventListener('submit', async (e) => {
         e.preventDefault();
         const tlId = Number(form.dataset.tlId);
@@ -1853,6 +2004,7 @@
             name: form.name.value,
             parent_id: form.parent_id && form.parent_id.value ? Number(form.parent_id.value) : null,
             map_basemap: form.map_basemap ? form.map_basemap.value : 'default',
+            calendar_config: _readCalCfgFromForm(form),
             description: form.description.value,
             needs_research: Boolean(form.needs_research && form.needs_research.checked),
             researcher_notes: form.researcher_notes ? form.researcher_notes.value : '',
@@ -1876,6 +2028,7 @@
             meta.parent_name = data.timeline.parent_name;
             meta.description = data.timeline.description;
             meta.map_basemap = data.timeline.map_basemap || 'default';
+            meta.calendar_config = data.timeline.calendar_config || {};
             meta.is_private = Boolean(data.timeline.is_private);
             meta.needs_research = Boolean(data.timeline.needs_research);
             meta.researcher_notes = data.timeline.researcher_notes || '';

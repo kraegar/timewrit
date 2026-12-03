@@ -170,33 +170,37 @@ def resolve_location_name(location, event_date=None):
         return location
     if not event_date:
         return location.name
-    
+
+    from .dates import _coerce_jdn
+    event_jdn = _coerce_jdn(event_date)
+    if event_jdn is None:
+        return location.name
+
     try:
         # Use .all() which is prefetched in the view
         aliases = location.aliases.all()
     except AttributeError:
         return location.name
-        
+
     for alias in aliases:
-        valid_from = alias.valid_from
-        valid_to = alias.valid_to
-        
+        valid_from_jdn = alias.get_historical_jdn('valid_from')
+        valid_to_jdn = alias.get_historical_jdn('valid_to')
+
         # If both are null, it's a permanent alias or we don't know the range
-        if not valid_from and not valid_to:
+        if valid_from_jdn is None and valid_to_jdn is None:
             return alias.name
-            
-        # Check ranges if they exist
+
         is_after_start = True
-        if valid_from and event_date < valid_from:
+        if valid_from_jdn is not None and event_jdn < valid_from_jdn:
             is_after_start = False
-            
+
         is_before_end = True
-        if valid_to and event_date > valid_to:
+        if valid_to_jdn is not None and event_jdn > valid_to_jdn:
             is_before_end = False
-            
+
         if is_after_start and is_before_end:
             return alias.name
-             
+
     return location.name
 
 def resolve_location_full_name(location, event_date=None, _seen=None):
@@ -221,8 +225,8 @@ def serialize_location_alias(alias):
     return {
         'id': alias.id,
         'name': alias.name,
-        'valid_from': alias.valid_from.isoformat() if alias.valid_from else None,
-        'valid_to': alias.valid_to.isoformat() if alias.valid_to else None,
+        'valid_from': alias.get_historical_iso('valid_from'),
+        'valid_to': alias.get_historical_iso('valid_to'),
     }
 
 def serialize_location(location, sources_cache=None, event_date=None, request_user=None, include_private=False):
@@ -250,11 +254,11 @@ def serialize_location(location, sources_cache=None, event_date=None, request_us
         'image': image_url,
         'link': location.link,
         'wikipedia_url': location.wikipedia_url,
-        'established_date': location.established_date.isoformat() if location.established_date else None,
+        'established_date': location.get_historical_iso('established_date'),
         'established_date_precision': location.established_date_precision,
         'established_date_granularity': location.established_date_granularity,
         'established_date_source': serialize_source(location.established_date_source, sources_cache, include_private),
-        'ceased_date': location.ceased_date.isoformat() if location.ceased_date else None,
+        'ceased_date': location.get_historical_iso('ceased_date'),
         'ceased_date_precision': location.ceased_date_precision,
         'ceased_date_granularity': location.ceased_date_granularity,
         'ceased_date_source': serialize_source(location.ceased_date_source, sources_cache, include_private),
@@ -307,6 +311,8 @@ def serialize_person(person, sources_cache=None, include_details=True, relations
             rel_src = r.get('source')
             if rel_src and is_public and getattr(rel_src, 'is_private', False):
                 rel_src = None
+            rel_start_iso = r.get('start_date_iso') or (r['start_date'].isoformat() if r.get('start_date') else None)
+            rel_end_iso = r.get('end_date_iso') or (r['end_date'].isoformat() if r.get('end_date') else None)
             relationships_data.append({
                 'id': r.get('id'),
                 'to_person': to_p.name,
@@ -317,13 +323,13 @@ def serialize_person(person, sources_cache=None, include_details=True, relations
                 ),
                 'is_familial': r.get('is_familial', r['relationship_type'] in PersonRelationship.FAMILIAL_TYPES),
                 # Legacy UI Compatibility
-                'start': r['start_date'].isoformat() if r.get('start_date') else None,
-                'end': r['end_date'].isoformat() if r.get('end_date') else None,
+                'start': rel_start_iso,
+                'end': rel_end_iso,
                 # Deep Archive Parity
-                'start_date': r['start_date'].isoformat() if r.get('start_date') else None,
+                'start_date': rel_start_iso,
                 'start_date_precision': r.get('start_date_precision', 'exact'),
                 'start_date_granularity': r.get('start_date_granularity', 'day'),
-                'end_date': r['end_date'].isoformat() if r.get('end_date') else None,
+                'end_date': rel_end_iso,
                 'end_date_precision': r.get('end_date_precision', 'exact'),
                 'end_date_granularity': r.get('end_date_granularity', 'day'),
                 'notes': r.get('notes'),
@@ -343,13 +349,13 @@ def serialize_person(person, sources_cache=None, include_details=True, relations
             'image': _safe_image_url(person.image),
             'link': person.link,
             'wikipedia_url': person.wikipedia_url,
-            'birth_date': person.birth_date.isoformat() if person.birth_date else None,
+            'birth_date': person.get_historical_iso('birth_date'),
             'birth_date_precision': person.birth_date_precision,
             'birth_date_granularity': person.birth_date_granularity,
             'birth_date_source': serialize_source(person.birth_date_source, sources_cache, include_private),
             'birth_location_name': person.birth_location.name if person.birth_location else None,
             'birth_location_source': serialize_source(person.birth_location_source, sources_cache, include_private),
-            'death_date': person.death_date.isoformat() if person.death_date else None,
+            'death_date': person.get_historical_iso('death_date'),
             'death_date_precision': person.death_date_precision,
             'death_date_granularity': person.death_date_granularity,
             'death_date_source': serialize_source(person.death_date_source, sources_cache, include_private),
@@ -386,6 +392,7 @@ def serialize_timeline(timeline, include_private=False):
         'parent_name': timeline.parent.name if timeline.parent else None,
         'description': timeline.description,
         'map_basemap': getattr(timeline, 'map_basemap', 'default') or 'default',
+        'calendar_config': getattr(timeline, 'calendar_config', None) or {},
         'is_default': timeline.is_default,
         'is_private': timeline.is_private,
         'owner': timeline.owner.username if timeline.owner else None,
@@ -403,10 +410,10 @@ def serialize_person_relationship(rel):
         'from_person_name': rel.from_person.name,
         'to_person_name': rel.to_person.name,
         'relationship_type': rel.relationship_type,
-        'start_date': rel.start_date.isoformat() if rel.start_date else None,
+        'start_date': rel.get_historical_iso('start_date'),
         'start_date_precision': rel.start_date_precision,
         'start_date_granularity': rel.start_date_granularity,
-        'end_date': rel.end_date.isoformat() if rel.end_date else None,
+        'end_date': rel.get_historical_iso('end_date'),
         'end_date_precision': rel.end_date_precision,
         'end_date_granularity': rel.end_date_granularity,
         'notes': rel.notes,
@@ -463,12 +470,14 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
         if url and url != featured_url:
             images.append({'url': url, 'path': path, 'caption': img.caption or event.title})
 
+    start_iso = event.get_historical_iso('start_date')
+    end_iso = event.get_historical_iso('end_date')
     data = {
         'id': event.id,
         # Legacy UI Compatibility (Vis.js requires 'content' and 'start')
         'content': event.title,
-        'start': event.start_date.isoformat(),
-        'end': event.end_date.isoformat() if event.end_date else None,
+        'start': start_iso,
+        'end': end_iso,
         # Tooltip for vis.js
         'title': event.description[:100] + '...' if event.description else event.title,
 
@@ -477,11 +486,11 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
         'parent_id': event.parent_id,
         'parent_title': event.parent.title if event.parent else None,
         'description': event.description,
-        'start_date': event.start_date.isoformat(),
+        'start_date': start_iso,
         'start_date_precision': event.start_date_precision,
         'start_date_granularity': event.start_date_granularity,
         'start_date_source': serialize_source(event.start_date_source, sources_cache, include_private),
-        'end_date': event.end_date.isoformat() if event.end_date else None,
+        'end_date': end_iso,
         'end_date_precision': event.end_date_precision,
         'end_date_granularity': event.end_date_granularity,
         'end_date_source': serialize_source(event.end_date_source, sources_cache, include_private),

@@ -594,16 +594,22 @@
 
     const snapDateInput = document.getElementById('m-snapshot-date');
     const snapWinSelect = document.getElementById('m-snapshot-window');
-    snapDateInput?.addEventListener('change', () => window.TW.views.renderSnapshot());
+    window.TW.utils.wireHistoricalDateInputs(document);
+    snapDateInput?.addEventListener('change', () => {
+      const parsed = window.TW.utils.parseUserDateInput(snapDateInput.value);
+      if (parsed) snapDateInput.value = parsed.iso;
+      window.TW.views.renderSnapshot();
+    });
     snapWinSelect?.addEventListener('change', () => window.TW.views.renderSnapshot());
     document.querySelectorAll('[data-snap-step]').forEach(btn => {
       btn.addEventListener('click', () => {
         if (!snapDateInput || !snapDateInput.value) return;
-        const deltaDays = Number(btn.dataset.snapStep);
-        const dt = new Date(snapDateInput.value + 'T00:00:00Z');
-        if (Number.isNaN(dt.getTime())) return;
-        dt.setUTCDate(dt.getUTCDate() + deltaDays);
-        snapDateInput.value = dt.toISOString().split('T')[0];
+        const parsed = window.TW.utils.parseUserDateInput(snapDateInput.value);
+        const baseIso = parsed ? parsed.iso : snapDateInput.value;
+        const nextIso = window.TW.utils.addDaysToIso(baseIso, Number(btn.dataset.snapStep));
+        if (!nextIso) return;
+        snapDateInput.value = nextIso;
+        snapDateInput.dispatchEvent(new Event('input'));
         window.TW.views.renderSnapshot();
       });
     });
