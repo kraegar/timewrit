@@ -1102,7 +1102,9 @@
       personSel.dataset.qcKind = 'person';
     }
     if (evSel) {
-      evSel.innerHTML = buildEntityOptionsHtml(opts.events, annotationObj?.event_id || null, '— None (Freeform) —', null);
+      evSel.innerHTML = buildEntityOptionsHtml(opts.events, annotationObj?.event_id || null, '— None (Freeform) —', '+ Add New Event…');
+      evSel.dataset.prevValue = evSel.value || '';
+      wireQuickCreateSelect(evSel, 'event');
     }
     if (locSel) {
       locSel.innerHTML = buildEntityOptionsHtml(opts.locations, annotationObj?.location_id || null, '— None (Freeform) —', '+ Add New Location…');
@@ -1235,7 +1237,7 @@
     });
 
     evSel?.addEventListener('change', () => {
-      if (evSel.value) {
+      if (evSel.value && evSel.value !== '__new__') {
         const txt = evSel.options[evSel.selectedIndex]?.textContent || '';
         _maybePrefillLabel(txt.replace(/\s*\(\d{4}\)$/, ''));
       }
@@ -1334,7 +1336,7 @@
           ? Number(document.getElementById('m-ann-overlay').value)
           : null,
         person_ids: modalState.selectedPeople.map(p => Number(p.id)),
-        event_id: evSel?.value ? Number(evSel.value) : null,
+        event_id: (evSel?.value && evSel.value !== '__new__') ? Number(evSel.value) : null,
         location_id: (locSel?.value && locSel.value !== '__new__') ? Number(locSel.value) : null,
         source_id: (document.getElementById('m-ann-source').value && document.getElementById('m-ann-source').value !== '__new__')
           ? Number(document.getElementById('m-ann-source').value)

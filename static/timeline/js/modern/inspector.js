@@ -1726,9 +1726,12 @@
               <label>Private Researcher Notes</label>
               <textarea name="researcher_notes" rows="2" class="tw-textarea">${escapeHtml(tl.researcher_notes || '')}</textarea>
             </div>
-            <div style="display:flex;justify-content:flex-end;gap:8px;">
-              <button type="button" class="tw-btn m-tl-edit-cancel">Cancel</button>
-              <button type="submit" class="tw-btn tw-btn-primary"><i class="fa-solid fa-check"></i> Save Timeline</button>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              ${tl.can_manage ? `<button type="button" class="tw-btn tw-btn-danger m-tl-delete-btn" data-tl-id="${tl.id}" data-tl-name="${escapeHtml(tl.name)}" style="font-size:11.5px;"><i class="fa-solid fa-trash"></i> Delete Timeline</button>` : '<span></span>'}
+              <div style="display:flex;gap:8px;margin-left:auto;">
+                <button type="button" class="tw-btn m-tl-edit-cancel">Cancel</button>
+                <button type="submit" class="tw-btn tw-btn-primary"><i class="fa-solid fa-check"></i> Save Timeline</button>
+              </div>
             </div>
           </form>
           ${showCollabBox ? `
@@ -1775,6 +1778,40 @@
     body.querySelectorAll('.m-tl-edit-cancel').forEach(btn => {
       btn.addEventListener('click', () => {
         btn.closest('.m-tl-edit-form')?.classList.add('hidden');
+      });
+    });
+    body.querySelectorAll('.m-tl-delete-btn').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const tlId = Number(btn.dataset.tlId);
+        const tlName = btn.dataset.tlName || 'this timeline';
+        if (!window.confirm(`Delete timeline "${tlName}"? Events belonging only to it will remain unlinked unless deleted separately.`)) return;
+        btn.disabled = true;
+        try {
+          const resp = await fetch(`/api/timelines/${tlId}/delete/`, {
+            method: 'POST',
+            headers: { 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.error || 'Unable to delete timeline');
+
+          const metaArr = window.TIMEWRIT_CONFIG?.timelinesMeta;
+          if (Array.isArray(metaArr)) {
+            const idx = metaArr.findIndex(t => Number(t.id) === tlId);
+            if (idx !== -1) metaArr.splice(idx, 1);
+          }
+          document.querySelector(`[data-tl-row="${tlId}"]`)?.remove();
+          if (window.TW.editor) window.TW.editor.showToast('Timeline deleted.');
+          if (window.TW.app) await window.TW.app.refresh({ preserveWindow: true });
+          const remainingSelected = window.TW.api?.getSelectedTimelines?.() || [];
+          if (remainingSelected.length) {
+            openTimelineOverview();
+          } else {
+            closeDrawer();
+          }
+        } catch (err) {
+          if (window.TW.editor) window.TW.editor.showToast(err.message, true);
+          btn.disabled = false;
+        }
       });
     });
     body.querySelectorAll('.m-tl-edit-form').forEach(form => {

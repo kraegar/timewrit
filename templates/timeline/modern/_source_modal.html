@@ -55,9 +55,14 @@
         </div>
       </div>
       <div class="tw-modal-footer" style="justify-content:space-between;">
-        <a id="m-src-admin-link" href="#" target="_blank" class="tw-btn tw-btn-ghost hidden" style="font-size:11.5px;">
-          <i class="fa-solid fa-arrow-up-right-from-square"></i> Full Admin
-        </a>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <a id="m-src-admin-link" href="#" target="_blank" class="tw-btn tw-btn-ghost hidden" style="font-size:11.5px;">
+            <i class="fa-solid fa-arrow-up-right-from-square"></i> Full Admin
+          </a>
+          <button type="button" id="m-src-delete" class="tw-btn tw-btn-danger hidden" style="font-size:11.5px;">
+            <i class="fa-solid fa-trash"></i> Delete Source
+          </button>
+        </div>
         <div style="display:flex;gap:8px;margin-left:auto;">
           <button type="button" id="m-src-cancel" class="tw-btn">Cancel</button>
           <button type="submit" id="m-src-submit" class="tw-btn tw-btn-primary">
@@ -79,6 +84,7 @@
   const errEl = document.getElementById('m-src-error');
   const titleHead = document.getElementById('m-src-modal-title');
   const adminLink = document.getElementById('m-src-admin-link');
+  const deleteBtn = document.getElementById('m-src-delete');
   const parentSel = document.getElementById('m-src-parent');
   const tagsBox = document.getElementById('m-src-tags');
   const submitBtn = document.getElementById('m-src-submit');
@@ -124,6 +130,10 @@
     errEl.classList.add('hidden');
     errEl.textContent = '';
     submitBtn.disabled = false;
+    if (deleteBtn) {
+      deleteBtn.classList.add('hidden');
+      deleteBtn.disabled = false;
+    }
 
     if (!editingSourceId) {
       titleHead.innerHTML = '<i class="fa-solid fa-book-medical" style="color:var(--purple);margin-right:8px;"></i>New Source';
@@ -163,6 +173,9 @@
       document.getElementById('m-src-notes').value = s.researcher_notes || '';
       _renderParentOpts(s.id, s.parent_id);
       _renderTags(s.tag_ids || []);
+      if (deleteBtn && s.can_delete) {
+        deleteBtn.classList.remove('hidden');
+      }
     } catch (err) {
       errEl.textContent = err.message;
       errEl.classList.remove('hidden');
@@ -176,6 +189,30 @@
   document.getElementById('m-src-close')?.addEventListener('click', closeModal);
   document.getElementById('m-src-cancel')?.addEventListener('click', closeModal);
   modal?.addEventListener('click', (e) => { if (e.target === modal) closeModal(); });
+
+  deleteBtn?.addEventListener('click', async () => {
+    if (!editingSourceId) return;
+    if (!window.confirm('Delete this source? Existing citations referencing it will be cleared.')) return;
+    errEl.classList.add('hidden');
+    deleteBtn.disabled = true;
+    try {
+      const resp = await fetch(`/api/sources/${editingSourceId}/delete/`, {
+        method: 'POST',
+        headers: { 'X-CSRFToken': _csrf() },
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Could not delete source');
+      if (window.location.pathname === `/sources/${editingSourceId}/`) {
+        window.location.href = "{% url 'sources_library' %}";
+      } else {
+        window.location.reload();
+      }
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+      deleteBtn.disabled = false;
+    }
+  });
 
   form?.addEventListener('submit', async (e) => {
     e.preventDefault();

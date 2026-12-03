@@ -1034,10 +1034,16 @@
           <section class="tw-sb-section">
             <div class="tw-sb-section-head">
               <span><i class="fa-solid fa-book-open" style="color:var(--emerald);margin-right:6px;"></i>Story Details</span>
-              <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:500;cursor:pointer;text-transform:none;letter-spacing:0;">
-                <input type="checkbox" id="m-sb-private">
-                <span>Private (staff only)</span>
-              </label>
+              <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
+                <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:500;cursor:pointer;text-transform:none;letter-spacing:0;">
+                  <input type="checkbox" id="m-sb-private">
+                  <span>Private (staff only)</span>
+                </label>
+                <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:500;cursor:pointer;text-transform:none;letter-spacing:0;">
+                  <input type="checkbox" id="m-sb-research">
+                  <span>Needs Research</span>
+                </label>
+              </div>
             </div>
             <div class="tw-sb-grid-2">
               <div class="tw-form-field">
@@ -1075,9 +1081,17 @@
             </div>
 
             <details class="tw-sb-media-details">
-              <summary><i class="fa-solid fa-tags" style="margin-right:5px;"></i>Tags (optional)</summary>
+              <summary style="display:flex;justify-content:space-between;align-items:center;">
+                <span><i class="fa-solid fa-tags" style="margin-right:5px;"></i>Tags (optional)</span>
+                <button type="button" id="m-sb-add-tag" class="tw-btn tw-btn-ghost" style="padding:2px 6px;font-size:11px;color:var(--accent-text);">+ New Tag</button>
+              </summary>
               <div id="m-sb-tags" style="margin-top:8px;"></div>
             </details>
+
+            <div class="tw-form-field">
+              <label for="m-sb-notes">Private Researcher Notes</label>
+              <textarea id="m-sb-notes" rows="2" class="tw-textarea" placeholder="Internal notes for follow-up..."></textarea>
+            </div>
           </section>
 
           <section class="tw-sb-section">
