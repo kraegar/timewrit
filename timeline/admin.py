@@ -358,7 +358,21 @@ class EventAttachmentInline(admin.TabularInline):
 class StoryEventInline(admin.TabularInline):
     model = StoryEvent
     extra = 1
-    autocomplete_fields = ('story', 'event')
+    fields = ('story', 'sequence', 'heading')
+    autocomplete_fields = ('story',)
+
+
+class StoryStepInline(admin.StackedInline):
+    model = StoryEvent
+    extra = 1
+    autocomplete_fields = ('event',)
+    fields = (
+        ('sequence', 'event', 'heading'),
+        'narrative',
+        'replace_event_description',
+        ('image', 'image_caption'),
+        ('map_overlay', 'map_zoom'),
+    )
 
 @admin.register(TimelineEvent)
 class TimelineEventAdmin(SimpleHistoryAdmin, OwnedAdmin):
@@ -449,10 +463,10 @@ class StoryAdmin(OwnedAdmin):
     list_filter = (DiscoveryFilter, 'owner', 'needs_research', 'is_private', 'tags')
     filter_horizontal = ('tags',)
     actions = ['clone_to_my_collection']
-    inlines = [ResearchQuestionInline, StoryEventInline, PublicCommentInline]
+    inlines = [ResearchQuestionInline, StoryStepInline, PublicCommentInline]
     fieldsets = (
         ('Story Details', {
-            'fields': ('title', 'description', 'color', 'is_private', 'tags')
+            'fields': ('title', 'description', 'cover_image', 'conclusion', 'color', 'is_private', 'tags')
         }),
         ('Research & Internal Notes', {
             'fields': ('needs_research', 'researcher_notes')

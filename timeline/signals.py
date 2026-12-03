@@ -7,7 +7,7 @@ from django.db.models.signals import post_delete, pre_save
 from django.dispatch import receiver
 from PIL import Image, ImageOps
 
-from .models import Attachment, EventImage, HelpImage, Location, MapOverlay, Person, TimelineEvent
+from .models import Attachment, EventImage, HelpImage, Location, MapOverlay, Person, Story, StoryEvent, TimelineEvent
 
 logger = logging.getLogger(__name__)
 
@@ -16,7 +16,7 @@ JPEG_QUALITY = 85
 MAX_MAP_OVERLAY_DIMENSION = 4096
 MAP_OVERLAY_QUALITY = 88
 
-IMAGE_MODELS = (TimelineEvent, Person, Location, EventImage, HelpImage, MapOverlay)
+IMAGE_MODELS = (TimelineEvent, Person, Location, EventImage, HelpImage, MapOverlay, Story, StoryEvent)
 FILE_MODELS = (
     (TimelineEvent, 'image'),
     (Person, 'image'),
@@ -24,6 +24,8 @@ FILE_MODELS = (
     (EventImage, 'image'),
     (HelpImage, 'image'),
     (MapOverlay, 'image'),
+    (Story, 'cover_image'),
+    (StoryEvent, 'image'),
     (Attachment, 'file'),
 )
 
@@ -112,7 +114,7 @@ def _optimize_uploaded_image(field_file, max_dim=MAX_IMAGE_DIMENSION, quality=JP
 
 def _handle_pre_save(sender, instance, field_name):
     # 1. Optimize newly uploaded image if oversized
-    if field_name == 'image':
+    if field_name in ('image', 'cover_image'):
         field_val = getattr(instance, field_name, None)
         if field_val and not getattr(field_val, '_committed', True):
             max_dim = MAX_MAP_OVERLAY_DIMENSION if sender is MapOverlay else MAX_IMAGE_DIMENSION

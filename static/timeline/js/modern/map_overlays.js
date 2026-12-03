@@ -1980,6 +1980,27 @@
     document.getElementById('m-pick-bar')?.classList.remove('hidden');
   }
 
+  function createOverlayLayer(ov, opacityOverride = null) {
+    const LayerCls = _getOverlayClass();
+    if (!LayerCls || !ov || !_cornersValid(ov.corners) || !ov.image_url) return null;
+    const opacity = opacityOverride !== null && opacityOverride !== undefined
+      ? Number(opacityOverride)
+      : (ov.default_opacity ?? 0.75);
+    return new LayerCls(ov.image_url, ov.corners.tl, ov.corners.tr, ov.corners.bl, {
+      opacity,
+      zIndex: ov.z_order ?? 0,
+    });
+  }
+
+  function getOverlayBounds(ov) {
+    if (typeof L === 'undefined' || !ov || !_cornersValid(ov.corners)) return null;
+    const tl = ov.corners.tl;
+    const tr = ov.corners.tr;
+    const bl = ov.corners.bl;
+    const br = [tr[0] + bl[0] - tl[0], tr[1] + bl[1] - tl[1]];
+    return L.latLngBounds([tl, tr, bl, br]);
+  }
+
   window.TW.mapOverlays = {
     loadForActiveTimelines,
     onMapRendered,
@@ -1998,6 +2019,8 @@
     startCoordPicker,
     cancelCoordPicker,
     isPickingCoords,
+    createOverlayLayer,
+    getOverlayBounds,
     getOverlays: () => overlays.slice(),
     getActiveOverlayIds: () => new Set(activeIds),
   };

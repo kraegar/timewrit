@@ -1369,6 +1369,219 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         self.assertEqual(ged_resp.status_code, 200)
         self.assertNotIn('1 MARR', ged_resp.content.decode('utf-8'))
 
+    def test_story_tour_narrative_stops_overlays_privacy_and_deep_copy(self):
+        import json
+        import re
+        import tempfile
+        import zlib
+        from PIL import Image
+        from django.contrib.contenttypes.models import ContentType
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.test import override_settings
+        from .models import DisputedFact, MapAnnotation, MapOverlay, Source, Story, StoryEvent
+        from .tasks import run_full_deep_copy
+
+        buf = io.BytesIO()
+        Image.new('RGB', (480, 320), color=(200, 185, 160)).save(buf, format='PNG')
+        buf.seek(0)
+
+        with tempfile.TemporaryDirectory() as tmp_media:
+            with override_settings(MEDIA_ROOT=tmp_media):
+                tl = Timeline.objects.create(name="Tour TL", owner=self.staff_user, is_private=False)
+                pub_src = Source.objects.create(title="Coroner Inquest Record", source_tier="primary", owner=self.staff_user, is_private=False)
+                priv_src = Source.objects.create(title="Secret Diary Tour Source", source_tier="primary", owner=self.staff_user, is_private=True)
+                pub_person = Person.objects.create(name="Virgil Earp", owner=self.staff_user, is_private=False)
+                priv_person = Person.objects.create(name="Secret Tour Witness", owner=self.staff_user, is_private=True)
+                pub_loc = Location.objects.create(name="O.K. Corral", coordinates="31.7131,-110.0679", owner=self.staff_user, is_private=False)
+
+                ov_pub = MapOverlay.objects.create(
+                    title="Sanborn 1882 Tour Sheet",
+                    timeline=tl,
+                    source=pub_src,
+                    map_date=date(1882, 1, 1),
+                    image=SimpleUploadedFile('tour_ov.png', buf.getvalue(), content_type='image/png'),
+                    corners={'tl': [31.7145, -110.070], 'tr': [31.7145, -110.065], 'bl': [31.7105, -110.070]},
+                    owner=self.staff_user,
+                    is_private=False,
+                )
+
+                pub_ev = TimelineEvent.objects.create(
+                    title=" confrontation on Fremont Street",
+                    start_date=date(1881, 10, 26),
+                    description="Public research event summary.",
+                    start_date_source=pub_src,
+                    location=pub_loc,
+                    owner=self.staff_user,
+                    is_private=False,
+                )
+                pub_ev.timelines.add(tl)
+                pub_ev.people.add(pub_person, priv_person)
+                pub_ev.description_sources.add(priv_src)
+
+                DisputedFact.objects.create(
+                    content_type=ContentType.objects.get_for_model(TimelineEvent),
+                    object_id=pub_ev.id,
+                    field_name='location',
+                    alternative_value='Allen Street alley',
+                    source=pub_src,
+                    owner=self.staff_user,
+                )
+                DisputedFact.objects.create(
+                    content_type=ContentType.objects.get_for_model(TimelineEvent),
+                    object_id=pub_ev.id,
+                    field_name='description',
+                    alternative_value='PRIVATE TOUR DISPUTE MUST NOT LEAK',
+                    source=priv_src,
+                    owner=self.staff_user,
+                )
+
+                priv_ev = TimelineEvent.objects.create(
+                    title="Private Unpublished Draft Event",
+                    start_date=date(1881, 10, 27),
+                    owner=self.staff_user,
+                    is_private=True,
+                )
+                priv_ev.timelines.add(tl)
+
+                ann_pub = MapAnnotation.objects.create(
+                    timeline=tl,
+                    overlay=ov_pub,
+                    kind='pin',
+                    label='Fly Street Corner',
+                    geometry={'point': [31.7130, -110.0680]},
+                    source=pub_src,
+                    owner=self.staff_user,
+                    is_private=False,
+                )
+
+                story = Story.objects.create(
+                    title="The Road to Fremont Street",
+                    description="Introductory essay on Tombstone tensions.",
+                    conclusion="Aftermath and legal reckoning.",
+                    cover_image=SimpleUploadedFile('cover.png', buf.getvalue(), content_type='image/png'),
+                    owner=self.staff_user,
+                    is_private=False,
+                )
+                priv_story = Story.objects.create(
+                    title="Private Story Arc",
+                    description="Secret draft story.",
+                    owner=self.staff_user,
+                    is_private=True,
+                )
+
+                # Multiple narrative-only slides (event=None) + framed event stop + private event stop
+                se_ch1 = StoryEvent.objects.create(
+                    story=story,
+                    event=None,
+                    sequence=1,
+                    heading="Chapter I: Autumn Tensions",
+                    narrative="Prologue bridging earlier robberies.",
+                )
+                se_ch2 = StoryEvent.objects.create(
+                    story=story,
+                    event=None,
+                    sequence=2,
+                    heading="Chapter II: Wednesday Afternoon",
+                    narrative="Marshals walk west on Fremont Street.",
+                    image=SimpleUploadedFile('stop.png', buf.getvalue(), content_type='image/png'),
+                    image_caption="Archival street sketch",
+                    map_overlay=ov_pub,
+                    map_zoom=17,
+                )
+                se_ev = StoryEvent.objects.create(
+                    story=story,
+                    event=pub_ev,
+                    sequence=3,
+                    heading="Chapter III: Thirty Seconds",
+                    narrative="Curated tour commentary replacing dry notes.",
+                    replace_event_description=True,
+                    map_overlay=ov_pub,
+                    map_zoom=18,
+                )
+                StoryEvent.objects.create(story=story, event=priv_ev, sequence=4)
+                StoryEvent.objects.create(story=priv_story, event=pub_ev, sequence=1)
+
+                # 1. Anonymous GET story_tour_json returns 200, narrative stops, overlays, annotations, and excludes private records
+                self.client.logout()
+                resp_tour = self.client.get(reverse('story_tour_json', args=[story.id]))
+                self.assertEqual(resp_tour.status_code, 200)
+                payload = resp_tour.json()
+
+                self.assertEqual(payload['story']['title'], 'The Road to Fremont Street')
+                self.assertEqual(payload['story']['conclusion'], 'Aftermath and legal reckoning.')
+                self.assertTrue(payload['story']['cover_image'])
+
+                steps = payload['steps']
+                self.assertEqual(len(steps), 3)  # priv_ev stop excluded
+                self.assertTrue(steps[0]['is_narrative_only'])
+                self.assertEqual(steps[0]['heading'], 'Chapter I: Autumn Tensions')
+                self.assertTrue(steps[1]['is_narrative_only'])
+                self.assertEqual(steps[1]['map_overlay_id'], ov_pub.id)
+                self.assertEqual(steps[1]['map_zoom'], 17)
+                self.assertFalse(steps[2]['is_narrative_only'])
+                self.assertTrue(steps[2]['replace_event_description'])
+                self.assertEqual(steps[2]['map_zoom'], 18)
+                self.assertEqual(steps[2]['event']['people'], ['Virgil Earp'])
+                self.assertEqual([d['name'] for d in steps[2]['event']['people_details']], ['Virgil Earp'])
+
+                src_titles = {s['title'] for s in payload['sources']}
+                self.assertIn('Coroner Inquest Record', src_titles)
+                self.assertNotIn('Secret Diary Tour Source', src_titles)
+                self.assertNotIn('PRIVATE TOUR DISPUTE MUST NOT LEAK', json.dumps(payload))
+                self.assertIn(ov_pub.id, {o['id'] for o in payload['overlays']})
+                self.assertIn(ann_pub.id, {a['id'] for a in payload['annotations']})
+
+                # Private story blocked anonymously
+                resp_priv_tour = self.client.get(reverse('story_tour_json', args=[priv_story.id]))
+                self.assertEqual(resp_priv_tour.status_code, 403)
+
+                # 2. Markdown & PDF exports handle narrative-only stops + conclusion cleanly
+                md_resp = self.client.get(reverse('export_markdown'), {'timeline': [tl.id]})
+                self.assertEqual(md_resp.status_code, 200)
+                md_text = md_resp.content.decode('utf-8')
+                self.assertIn('Chapter I: Autumn Tensions', md_text)
+                self.assertIn('Aftermath and legal reckoning.', md_text)
+                self.assertNotIn('Private Story Arc', md_text)
+
+                pdf_resp = self.client.get(reverse('export_pdf'), {'timeline': [tl.id]})
+                self.assertEqual(pdf_resp.status_code, 200)
+                pdf_bytes = b"".join(pdf_resp.streaming_content)
+                pdf_resp.close()
+                raw_texts = []
+                for raw_stream in re.findall(rb'stream\r?\n(.*?)\r?\nendstream', pdf_bytes, re.DOTALL):
+                    try:
+                        chunk = zlib.decompress(raw_stream).decode('latin-1', errors='replace')
+                    except zlib.error:
+                        chunk = raw_stream.decode('latin-1', errors='replace')
+                    parts = [
+                        p.replace('\\(', '(').replace('\\)', ')').replace('\\\\', '\\')
+                        for p in re.findall(r'\(((?:\\.|[^\\()])*)\)', chunk)
+                    ]
+                    raw_texts.append("".join(parts))
+                pdf_text = "\n".join(raw_texts)
+                self.assertIn('Chapter I: Autumn Tensions', pdf_text)
+                self.assertIn('Aftermath and legal reckoning.', pdf_text)
+
+                # 3. Deep Copy preserves cover, conclusion, narrative-only stops & re-points StoryEvent.map_overlay
+                cloned_tl = run_full_deep_copy(tl.id, self.other_user.id)
+                self.assertIsNotNone(cloned_tl)
+                cloned_story = Story.objects.get(owner=self.other_user, cloned_from=story)
+                self.assertEqual(cloned_story.conclusion, 'Aftermath and legal reckoning.')
+                cloned_steps = list(StoryEvent.objects.filter(story=cloned_story).order_by('sequence', 'id'))
+                self.assertEqual(len(cloned_steps), 4)
+                narrative_clones = [s for s in cloned_steps if s.event_id is None]
+                self.assertEqual(len(narrative_clones), 2)
+                self.assertEqual(narrative_clones[0].heading, 'Chapter I: Autumn Tensions')
+                cloned_ov = MapOverlay.objects.get(timeline=cloned_tl)
+                self.assertEqual(narrative_clones[1].map_overlay_id, cloned_ov.id)
+                self.assertEqual(narrative_clones[1].map_zoom, 17)
+
+                # 4. Workspace template includes upgraded Tour controls
+                idx_resp = self.client.get(reverse('index'))
+                idx_html = idx_resp.content.decode('utf-8')
+                for marker in ('id="m-tour-jump"', 'id="m-tour-share"', 'id="m-tour-overlay-bar"'):
+                    self.assertIn(marker, idx_html)
+
     def test_timeslice_snapshot_api(self):
         from .models import LocationAlias
 

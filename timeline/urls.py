@@ -40,6 +40,7 @@ urlpatterns = [
     path('admin/cloning-guide/', admin_views.cloning_guide, name='cloning_guide'),
     path('admin/research-board/', admin_views.research_board_view, name='research_board'),
     path('api/history/<str:model_name>/<int:obj_id>/', views.get_history, name='get_history'),
+    path('api/stories/<int:story_id>/tour/', views.story_tour_json, name='story_tour_json'),
     path('api/network-graph/', views.network_graph_api, name='network_graph_api'),
     path('api/export-json/', views.export_json, name='export_json'),
     path('api/backup-json/', views.backup_all_json, name='backup_json'),

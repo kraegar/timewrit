@@ -658,7 +658,11 @@
         if (window.TW.mapOverlays?.handleEscape()) {
           return;
         }
-        window.TW.inspector.closeDrawer();
+        const inspectorEl = document.getElementById('m-inspector');
+        if (inspectorEl && inspectorEl.classList.contains('open')) {
+          window.TW.inspector.closeDrawer();
+          return;
+        }
         window.TW.views.closeStoryTour();
         const welcomeModal = document.getElementById('m-welcome-modal');
         if (welcomeModal && !welcomeModal.classList.contains('hidden')) {
@@ -709,6 +713,7 @@
 
     const wantSplitMap = urlParams.get('split_map') === '1';
     const openParam = urlParams.get('open');
+    const tourParam = urlParams.get('tour');
     if (openParam) currentOpenParam = openParam;
 
     refresh().then(() => {
@@ -722,7 +727,15 @@
         else if (kind === 'person') window.TW.inspector.openPerson(id);
         else if (kind === 'location') window.TW.inspector.openLocation(id);
       }
-      _maybeShowWelcomeModal(Boolean(openParam));
+      if (tourParam) {
+        if (tourParam.startsWith('story:')) {
+          const sid = Number(tourParam.split(':')[1]);
+          if (sid) window.TW.views.openStoryTour(sid);
+        } else if (tourParam === 'visible') {
+          window.TW.views.openStoryTour(null);
+        }
+      }
+      _maybeShowWelcomeModal(Boolean(openParam || tourParam));
     });
   }
 

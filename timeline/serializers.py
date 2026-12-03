@@ -365,6 +365,8 @@ def serialize_story(story, request_user=None, include_private=False):
         'id': story.id,
         'title': story.title,
         'description': story.description,
+        'cover_image': _safe_image_url(story.cover_image),
+        'conclusion': story.conclusion,
         'color': story.color,
         'tags': serialize_tags(story.tags),
         'owner': story.owner.username if story.owner else None,

@@ -1334,6 +1334,189 @@ def location_detail_json(request, location_id):
     return JsonResponse({'location': data, 'sources': list(sources_cache.values())})
 
 
+def story_tour_json(request, story_id):
+    """
+    Returns full narrative deck metadata for Guided Story Tour mode:
+    Story header/cover/conclusion, ordered StoryEvent steps (including
+    narrative-only interludes), cited sources, and scoped MapOverlays + MapAnnotations.
+    """
+    is_public = not request.user.is_authenticated
+    story = get_object_or_404(Story, pk=story_id)
+    if story.is_private and is_public:
+        return JsonResponse({'error': 'Private story'}, status=403)
+
+    people_qs = Person.objects.all() if not is_public else Person.objects.exclude(is_private=True)
+    steps_qs = (
+        StoryEvent.objects.filter(story=story)
+        .select_related(
+            'event',
+            'event__parent',
+            'event__location',
+            'event__end_location',
+            'event__start_date_source',
+            'event__end_date_source',
+            'event__location_source',
+            'event__end_location_source',
+            'map_overlay',
+            'map_overlay__timeline',
+            'map_overlay__source',
+        )
+        .prefetch_related(
+            'event__timelines',
+            'event__additional_images',
+            'event__description_sources',
+            'event__tags',
+            'event__attachments',
+            'event__disputed_facts__source',
+            models.Prefetch('event__people', queryset=people_qs),
+        )
+        .order_by('sequence', 'id')
+    )
+
+    sources_cache = {}
+    overlays_by_id = {}
+    timeline_ids = set()
+    steps_data = []
+
+    def _safe_file_url(f):
+        if not f:
+            return None
+        try:
+            return f.url
+        except Exception:
+            return None
+
+    for step in steps_qs:
+        ev = step.event
+        if ev and is_public and ev.is_private:
+            continue
+
+        ev_data = None
+        if ev:
+            for tl in ev.timelines.all():
+                if not (is_public and tl.is_private):
+                    timeline_ids.add(tl.id)
+            ev_data = serialize_event(
+                ev,
+                sources_cache=sources_cache,
+                request_user=request.user,
+                include_private=False,
+            )
+            visible_people = [p for p in ev.people.all() if not (is_public and p.is_private)]
+            ev_data['people'] = [p.name for p in visible_people]
+            ev_data['people_details'] = [{'id': p.id, 'name': p.name} for p in visible_people]
+            if ev.location and is_public and ev.location.is_private:
+                ev_data['location'] = None
+                ev_data['location_name'] = None
+                ev_data['location_source'] = None
+            if ev.end_location and is_public and ev.end_location.is_private:
+                ev_data['end_location'] = None
+                ev_data['end_location_name'] = None
+                ev_data['end_location_source'] = None
+
+        step_overlay = None
+        if step.map_overlay_id and step.map_overlay:
+            ov = step.map_overlay
+            ov_allowed = _can_view_private_record(ov, request.user) and (
+                not ov.timeline_id or _can_view_private_record(ov.timeline, request.user)
+            )
+            if ov_allowed:
+                step_overlay = _serialize_map_overlay(ov, request.user)
+                overlays_by_id[ov.id] = step_overlay
+
+        steps_data.append({
+            'id': step.id,
+            'sequence': step.sequence,
+            'is_narrative_only': ev is None,
+            'heading': step.heading or '',
+            'narrative': step.narrative or '',
+            'replace_event_description': bool(step.replace_event_description),
+            'image': _safe_file_url(step.image),
+            'image_caption': step.image_caption or '',
+            'map_zoom': step.map_zoom,
+            'map_overlay_id': step_overlay['id'] if step_overlay else None,
+            'map_overlay': step_overlay,
+            'event': ev_data,
+        })
+
+    if is_public:
+        private_source_ids = {sid for sid, sdata in sources_cache.items() if sdata.get('is_private')}
+        for sid in private_source_ids:
+            sources_cache.pop(sid, None)
+        if private_source_ids:
+            for st in steps_data:
+                ev_d = st.get('event')
+                if not ev_d:
+                    continue
+                for sk in ('start_date_source', 'end_date_source', 'location_source', 'end_location_source'):
+                    if ev_d.get(sk) and ev_d[sk].get('id') in private_source_ids:
+                        ev_d[sk] = None
+                ev_d['description_sources'] = [
+                    sid for sid in (ev_d.get('description_sources') or [])
+                    if sid not in private_source_ids
+                ]
+                filtered_disputes = {}
+                for fname, dlist in (ev_d.get('disputed_facts') or {}).items():
+                    kept = [
+                        d for d in dlist
+                        if not (d.get('source') and d['source'].get('id') in private_source_ids)
+                    ]
+                    if kept:
+                        filtered_disputes[fname] = kept
+                ev_d['disputed_facts'] = filtered_disputes
+
+    # Include visible MapOverlays from timelines referenced by this Story's events
+    if timeline_ids:
+        ov_qs = MapOverlay.objects.select_related('timeline', 'source').filter(timeline_id__in=timeline_ids)
+        if is_public:
+            ov_qs = ov_qs.filter(is_private=False).filter(
+                Q(timeline__isnull=True) | Q(timeline__is_private=False)
+            )
+        elif not request.user.is_superuser:
+            ov_qs = ov_qs.filter(Q(is_private=False) | Q(owner=request.user)).filter(
+                Q(timeline__isnull=True) | Q(timeline__is_private=False) | Q(timeline__owner=request.user)
+            )
+        for ov in ov_qs:
+            if ov.id not in overlays_by_id:
+                overlays_by_id[ov.id] = _serialize_map_overlay(ov, request.user)
+
+    overlays_list = sorted(
+        overlays_by_id.values(),
+        key=lambda o: (not o.get('map_date'), o.get('map_date') or '9999-99-99', o.get('z_order', 0), (o.get('title') or '').lower()),
+    )
+
+    annotations_list = []
+    if timeline_ids or overlays_by_id:
+        ann_qs = (
+            MapAnnotation.objects.select_related('timeline', 'overlay', 'event', 'location', 'source')
+            .prefetch_related('people')
+            .filter(Q(timeline_id__in=timeline_ids) | Q(overlay_id__in=list(overlays_by_id.keys())))
+        )
+        if is_public:
+            ann_qs = ann_qs.filter(is_private=False).filter(
+                Q(timeline__isnull=True) | Q(timeline__is_private=False)
+            ).filter(
+                Q(overlay__isnull=True) | Q(overlay__is_private=False)
+            )
+        elif not request.user.is_superuser:
+            ann_qs = ann_qs.filter(Q(is_private=False) | Q(owner=request.user)).filter(
+                Q(timeline__isnull=True) | Q(timeline__is_private=False) | Q(timeline__owner=request.user)
+            ).filter(
+                Q(overlay__isnull=True) | Q(overlay__is_private=False) | Q(overlay__owner=request.user)
+            )
+        annotations_list = [_serialize_map_annotation(a, request.user) for a in ann_qs.order_by('created_at', 'id')]
+
+    story_data = serialize_story(story, request_user=request.user, include_private=False)
+
+    return JsonResponse({
+        'story': story_data,
+        'steps': steps_data,
+        'sources': sorted(sources_cache.values(), key=lambda s: (s.get('title') or '').lower()),
+        'overlays': overlays_list,
+        'annotations': annotations_list,
+    })
+
+
 def index(request):
     """
     Main view for the timeline application.
@@ -2107,15 +2290,29 @@ def export_markdown(request):
                     md_content += f"> {story.description}\n\n"
 
                 story_events = StoryEvent.objects.filter(
-                    story=story, event__id__in=event_ids
-                ).select_related('event').order_by('sequence', 'event__start_date')
+                    story=story
+                ).filter(
+                    Q(event__id__in=event_ids) | Q(event__isnull=True)
+                ).select_related('event').order_by('sequence', 'id')
                 if story_events.exists():
                     md_content += "### Story Timeline:\n"
                     for se in story_events:
-                        ev = se.event
-                        date = format_date_with_precision(ev.start_date, ev.start_date_precision or 'exact', ev.start_date_granularity or 'day')
-                        md_content += f"- **{date}**: {ev.title}\n"
+                        if se.event:
+                            ev = se.event
+                            date = format_date_with_precision(ev.start_date, ev.start_date_precision or 'exact', ev.start_date_granularity or 'day')
+                            prefix = f"{se.heading} — " if se.heading else ""
+                            md_content += f"- {prefix}**{date}**: {ev.title}\n"
+                            if se.narrative:
+                                md_content += f"  > {se.narrative}\n"
+                        else:
+                            title_part = se.heading or "Narrative Interlude"
+                            md_content += f"- **{title_part}**\n"
+                            if se.narrative:
+                                md_content += f"  > {se.narrative}\n"
                     md_content += "\n"
+
+                if story.conclusion:
+                    md_content += f"**Conclusion:**\n\n> {story.conclusion}\n\n"
 
                 md_content += "\n---\n\n"
 
@@ -2867,7 +3064,8 @@ def backup_all_json(request):
     from collections import defaultdict
     story_events_by_event = defaultdict(list)
     for se in StoryEvent.objects.all().select_related('story'):
-        story_events_by_event[se.event_id].append(se)
+        if se.event_id:
+            story_events_by_event[se.event_id].append(se)
 
     for e in TimelineEvent.objects.all().prefetch_related('timelines', 'people', 'tags', 'attachments', 'additional_images'):
         item = serialize_event(e, sources_cache=sources_cache, request_user=request.user, include_private=True)
@@ -3483,19 +3681,32 @@ def export_pdf(request):
                     pdf.body_text(story.description, indent=True)
 
                 story_events = StoryEvent.objects.filter(
-                    story=story, event__id__in=event_ids
-                ).select_related('event').order_by('sequence', 'event__start_date')
+                    story=story
+                ).filter(
+                    Q(event__id__in=event_ids) | Q(event__isnull=True)
+                ).select_related('event').order_by('sequence', 'id')
 
                 if story_events.exists():
                     pdf.set_font(pdf.font_name, 'I', 9)
                     pdf.cell(0, 5, "Story Timeline:", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
                     for se in story_events:
-                        ev = se.event
-                        date = format_date_with_precision(ev.start_date, ev.start_date_precision or 'exact', ev.start_date_granularity or 'day')
                         pdf.set_font(pdf.font_name, '', 9)
-                        pdf.set_x(pdf.get_x() + 5) # Indent
-                        pdf.write(5, pdf.s(f"- {date}: {ev.title}\n"))
-                        pdf.set_x(pdf.get_x() - 5) # Revert indent for next line if needed
+                        pdf.set_x(pdf.l_margin + 5)
+                        if se.event:
+                            ev = se.event
+                            date = format_date_with_precision(ev.start_date, ev.start_date_precision or 'exact', ev.start_date_granularity or 'day')
+                            prefix = f"{se.heading} -- " if se.heading else ""
+                            pdf.multi_cell(max(20, pdf.epw - 5), 5, pdf.s(f"- {prefix}{date}: {ev.title}"), markdown=False, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+                        else:
+                            label = se.heading or "Narrative Interlude"
+                            pdf.multi_cell(max(20, pdf.epw - 5), 5, pdf.s(f"- {label}"), markdown=False, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+                        if se.narrative:
+                            pdf.body_text(se.narrative, indent=True)
+                if story.conclusion:
+                    pdf.set_font(pdf.font_name, 'B', 9)
+                    pdf.set_x(pdf.l_margin)
+                    pdf.cell(0, 5, "Conclusion:", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+                    pdf.body_text(story.conclusion, indent=True)
                 pdf.ln(8)
 
     if 'bibliography' in show_sections:
