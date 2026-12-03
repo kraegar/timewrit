@@ -7,7 +7,7 @@ from django.db.models.signals import post_delete, pre_save
 from django.dispatch import receiver
 from PIL import Image, ImageOps
 
-from .models import Attachment, EventImage, HelpImage, Location, MapOverlay, Person, Story, StoryEvent, TimelineEvent
+from .models import Attachment, EventImage, HelpImage, Location, MapAnnotation, MapOverlay, Person, Story, StoryEvent, TimelineEvent
 
 logger = logging.getLogger(__name__)
 
@@ -16,7 +16,7 @@ JPEG_QUALITY = 85
 MAX_MAP_OVERLAY_DIMENSION = 4096
 MAP_OVERLAY_QUALITY = 88
 
-IMAGE_MODELS = (TimelineEvent, Person, Location, EventImage, HelpImage, MapOverlay, Story, StoryEvent)
+IMAGE_MODELS = (TimelineEvent, Person, Location, EventImage, HelpImage, MapOverlay, MapAnnotation, Story, StoryEvent)
 FILE_MODELS = (
     (TimelineEvent, 'image'),
     (Person, 'image'),
@@ -24,6 +24,7 @@ FILE_MODELS = (
     (EventImage, 'image'),
     (HelpImage, 'image'),
     (MapOverlay, 'image'),
+    (MapAnnotation, 'image'),
     (Story, 'cover_image'),
     (StoryEvent, 'image'),
     (Attachment, 'file'),

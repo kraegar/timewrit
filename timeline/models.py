@@ -1247,6 +1247,7 @@ class MapOverlay(models.Model):
 
 ANNOTATION_KIND_CHOICES = [
     ('pin', 'Pin / Label'),
+    ('photo', 'Photo / View'),
     ('path', 'Path / Arrow'),
     ('zone', 'Zone / Area'),
 ]
@@ -1254,7 +1255,7 @@ ANNOTATION_KIND_CHOICES = [
 
 class MapAnnotation(models.Model):
     """
-    Tactical or historiographical map markup (pin/label, path/arrow, or zone)
+    Tactical or historiographical map markup (pin/label, photo/view, path/arrow, or zone)
     stored in geographic [lat, lng] coordinates. Can be completely freeform
     and/or linked to any combination of People, Event, Location, Source, and
     an optional MapOverlay (for overlay-specific visibility).
@@ -1277,15 +1278,21 @@ class MapAnnotation(models.Model):
     kind = models.CharField(max_length=16, choices=ANNOTATION_KIND_CHOICES, default='pin')
     label = models.CharField(max_length=255)
     notes = models.TextField(blank=True, null=True)
+    image = models.ImageField(
+        upload_to='map_annotation_photos/',
+        blank=True,
+        null=True,
+        help_text="Optional photograph attached to a Photo / View map pin",
+    )
     color = models.CharField(max_length=32, default='#2563eb')
     style = models.JSONField(
         default=dict,
         blank=True,
-        help_text='Visual flags such as {"show_label": true, "dashed": false, "arrow": true, "icon": "pin"}',
+        help_text='Visual flags such as {"show_label": true, "dashed": false, "arrow": true, "icon": "pin", "bearing": 90}',
     )
     geometry = models.JSONField(
         default=dict,
-        help_text='{"point": [lat, lng]} for pin, or {"points": [[lat, lng], ...]} for path/zone',
+        help_text='{"point": [lat, lng]} for pin/photo, or {"points": [[lat, lng], ...]} for path/zone',
     )
     people = models.ManyToManyField(Person, blank=True, related_name='map_annotations')
     event = models.ForeignKey(

@@ -649,6 +649,11 @@
         searchInput?.focus();
         searchInput?.select();
       } else if (e.key === 'Escape') {
+        const lightboxEl = document.getElementById('m-lightbox');
+        if (lightboxEl && !lightboxEl.classList.contains('hidden')) {
+          lightboxEl.classList.add('hidden');
+          return;
+        }
         const qcModal = document.getElementById('m-quick-create-modal');
         if (qcModal && !qcModal.classList.contains('hidden')) {
           window.TW.editor?.closeQuickCreateModal(true);

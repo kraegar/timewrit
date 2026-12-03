@@ -2651,3 +2651,155 @@ class SecurityPrivacyAndRegressionTests(TestCase):
                 self.assertFalse(Story.objects.filter(pk=story_id).exists())
                 self.assertFalse(StoryEvent.objects.filter(story_id=story_id).exists())
                 self.assertTrue(TimelineEvent.objects.filter(pk=ev.id).exists())
+
+    def test_map_photo_pin_crud_bearing_privacy_and_cloning(self):
+        import json
+        import tempfile
+        from PIL import Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.test import override_settings
+        from .models import MapAnnotation, Source
+        from .tasks import run_full_deep_copy
+
+        def _make_png(rgb, name):
+            buf = io.BytesIO()
+            Image.new('RGB', (64, 48), color=rgb).save(buf, format='PNG')
+            buf.seek(0)
+            return SimpleUploadedFile(name, buf.read(), content_type='image/png')
+
+        with tempfile.TemporaryDirectory() as tmp_media:
+            with override_settings(MEDIA_ROOT=tmp_media):
+                tl = Timeline.objects.create(name='Tombstone Views', owner=self.staff_user)
+                loc = Location.objects.create(name='Allen Street', coordinates='31.7128,-110.0677', owner=self.staff_user)
+                src = Source.objects.create(title='C.S. Fly Cabinet Card', source_tier='primary', owner=self.staff_user)
+
+                self.client.force_login(self.staff_user)
+
+                # 1. Creating a photo pin WITHOUT an image returns 400
+                r_no_img = self.client.post(
+                    reverse('save_map_annotation_json'),
+                    data=json.dumps({
+                        'kind': 'photo',
+                        'label': 'Missing Photo',
+                        'timeline_id': tl.id,
+                        'geometry': {'point': [31.7128, -110.0677]},
+                    }),
+                    content_type='application/json',
+                )
+                self.assertEqual(r_no_img.status_code, 400)
+
+                # 2. Create public Photo pin + private Photo pin via multipart upload
+                create_resp = self.client.post(
+                    reverse('save_map_annotation_json'),
+                    data={
+                        'payload': json.dumps({
+                            'kind': 'photo',
+                            'label': 'Looking East on Allen Street (c. 1882)',
+                            'notes': 'Camera positioned opposite Oriental Saloon.',
+                            'timeline_id': tl.id,
+                            'location_id': loc.id,
+                            'source_id': src.id,
+                            'color': '#d97706',
+                            'style': {'bearing': 90, 'show_label': False},
+                            'geometry': {'point': [31.7128, -110.0677]},
+                            'is_private': False,
+                        }),
+                        'image': _make_png((180, 120, 60), 'allen_1882.png'),
+                    },
+                )
+                self.assertEqual(create_resp.status_code, 200)
+                created_ann = create_resp.json()['annotation']
+                photo_id = created_ann['id']
+                self.assertEqual(created_ann['kind'], 'photo')
+                self.assertTrue(bool(created_ann['image']))
+                self.assertEqual(created_ann['style']['bearing'], 90)
+                self.assertEqual(created_ann['style']['icon'], 'camera')
+                self.assertFalse(created_ann['style']['show_label'])
+
+                priv_resp = self.client.post(
+                    reverse('save_map_annotation_json'),
+                    data={
+                        'payload': json.dumps({
+                            'kind': 'photo',
+                            'label': 'Private Field Recon Photo',
+                            'timeline_id': tl.id,
+                            'geometry': {'point': [31.7135, -110.0680]},
+                            'is_private': True,
+                        }),
+                        'image': _make_png((50, 50, 50), 'priv_photo.png'),
+                    },
+                )
+                self.assertEqual(priv_resp.status_code, 200)
+
+                # Visible in map_annotations_json for staff and anonymous (public only)
+                staff_anns = self.client.get(reverse('map_annotations_json'), {'timeline': [tl.id]}).json()['annotations']
+                self.assertEqual(len(staff_anns), 2)
+
+                self.client.logout()
+                anon_anns = self.client.get(reverse('map_annotations_json'), {'timeline': [tl.id]}).json()['annotations']
+                self.assertEqual(len(anon_anns), 1)
+                self.assertEqual(anon_anns[0]['id'], photo_id)
+                self.assertTrue(bool(anon_anns[0]['image']))
+                self.assertEqual(anon_anns[0]['style']['bearing'], 90)
+
+                # 3. Partial JSON reshape preserves ann.image & style.bearing
+                self.client.force_login(self.staff_user)
+                reshape_resp = self.client.post(
+                    reverse('save_map_annotation_json'),
+                    data=json.dumps({
+                        'id': photo_id,
+                        'geometry': {'point': [31.7130, -110.0675]},
+                    }),
+                    content_type='application/json',
+                )
+                self.assertEqual(reshape_resp.status_code, 200)
+                reshaped = reshape_resp.json()['annotation']
+                self.assertEqual(reshaped['geometry'], {'point': [31.7130, -110.0675]})
+                self.assertTrue(bool(reshaped['image']))
+                self.assertEqual(reshaped['style']['bearing'], 90)
+
+                # 4. Clearing photo without replacement returns 400; replacing photo succeeds (200)
+                r_bad_clear = self.client.post(
+                    reverse('save_map_annotation_json'),
+                    data=json.dumps({'id': photo_id, 'clear_image': True}),
+                    content_type='application/json',
+                )
+                self.assertEqual(r_bad_clear.status_code, 400)
+
+                ann_obj = MapAnnotation.objects.get(pk=photo_id)
+                old_img_name = ann_obj.image.name
+                r_replace = self.client.post(
+                    reverse('save_map_annotation_json'),
+                    data={
+                        'payload': json.dumps({
+                            'id': photo_id,
+                            'label': 'Looking East on Allen Street (Replacement)',
+                        }),
+                        'image': _make_png((30, 140, 200), 'allen_replaced.png'),
+                    },
+                )
+                self.assertEqual(r_replace.status_code, 200)
+                ann_obj.refresh_from_db()
+                self.assertNotEqual(ann_obj.image.name, old_img_name)
+                self.assertFalse(ann_obj.image.storage.exists(old_img_name))
+                self.assertTrue(ann_obj.image.storage.exists(ann_obj.image.name))
+
+                # 5. Sources library counts cited photo pin as 'Map Photo'
+                sources_resp = self.client.get(reverse('sources_library'))
+                self.assertEqual(sources_resp.status_code, 200)
+                self.assertIn('Map Photo', sources_resp.content.decode('utf-8'))
+
+                # 6. Deep-copy cloning copies photo pin + bearing; deleting clone preserves original file
+                cloned_tl = run_full_deep_copy(tl.id, self.other_user.id)
+                cloned_ann = MapAnnotation.objects.get(timeline=cloned_tl, kind='photo', label='Looking East on Allen Street (Replacement)')
+                self.assertEqual(cloned_ann.style['bearing'], 90)
+                self.assertEqual(cloned_ann.image.name, ann_obj.image.name)
+
+                cloned_ann.delete()
+                ann_obj.refresh_from_db()
+                self.assertTrue(ann_obj.image.storage.exists(ann_obj.image.name))
+
+                # 7. Workspace renders '+ Photo' control and photo modal fields for staff
+                home_html = self.client.get(reverse('index')).content.decode('utf-8')
+                self.assertIn('id="m-draw-photo-btn"', home_html)
+                self.assertIn('id="m-ann-photo-wrap"', home_html)
