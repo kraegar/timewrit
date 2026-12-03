@@ -2478,3 +2478,40 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
   .tw-context-pill { display: none; }
   .tw-inspector { width: 100vw; }
 }
+
+/* ==========================================================================
+   Non-Earth Map Canvas Basemaps (Parchment, Ocean, Dark Slate, Blank)
+   ========================================================================== */
+.leaflet-container.tw-canvas-parchment {
+  background-color: #efe2c4;
+  background-image:
+    linear-gradient(to right, rgba(120, 86, 44, 0.08) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(120, 86, 44, 0.08) 1px, transparent 1px),
+    radial-gradient(circle at 50% 45%, #f6eedb 0%, #e5d5b3 100%);
+  background-size: 64px 64px, 64px 64px, 100% 100%;
+}
+
+.leaflet-container.tw-canvas-ocean {
+  background-color: #9ec5df;
+  background-image:
+    linear-gradient(to right, rgba(30, 64, 110, 0.09) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(30, 64, 110, 0.09) 1px, transparent 1px),
+    radial-gradient(circle at 50% 45%, #bfd9ea 0%, #8eb7d4 100%);
+  background-size: 64px 64px, 64px 64px, 100% 100%;
+}
+
+.leaflet-container.tw-canvas-dark {
+  background-color: #131c2e;
+  background-image:
+    linear-gradient(to right, rgba(148, 163, 184, 0.08) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.08) 1px, transparent 1px),
+    radial-gradient(circle at 50% 45%, #1e293b 0%, #0f172a 100%);
+  background-size: 64px 64px, 64px 64px, 100% 100%;
+}
+
+.leaflet-container.tw-canvas-blank {
+  background: #f8fafc;
+}
+html.dark .leaflet-container.tw-canvas-blank {
+  background: #111827;
+}

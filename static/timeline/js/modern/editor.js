@@ -1538,6 +1538,7 @@
           parent_id: rawTl.parent_id || null,
           parent_name: rawTl.parent_name || null,
           description: rawTl.description || '',
+          map_basemap: rawTl.map_basemap || 'default',
           is_private: Boolean(rawTl.is_private),
           needs_research: Boolean(rawTl.needs_research),
           researcher_notes: rawTl.researcher_notes || '',
@@ -1691,6 +1692,19 @@
           <label>Parent Timeline (Optional — Nest Under)</label>
           <select name="parent_id" class="tw-select" style="width:100%;">${_entitySelect(tls, null, '— Top-Level Timeline —', null)}</select>
         </div>
+        <div class="tw-form-field">
+          <label>Map Basemap / Canvas</label>
+          <select name="map_basemap" class="tw-select" style="width:100%;">
+            <option value="default" selected>Earth — Classic Street (Default)</option>
+            <option value="terrain">Earth — Historical Terrain</option>
+            <option value="satellite">Earth — Satellite</option>
+            <option value="minimal">Earth — Minimal Atlas</option>
+            <option value="parchment">Canvas — Parchment (No Earth Tiles)</option>
+            <option value="ocean">Canvas — Ocean Blue (No Earth Tiles)</option>
+            <option value="dark_canvas">Canvas — Dark Slate (No Earth Tiles)</option>
+            <option value="blank">Canvas — Clean Blank (No Earth Tiles)</option>
+          </select>
+        </div>
         <div style="display:flex;gap:16px;align-items:center;">
           <label class="tw-check-row" style="padding:0;"><input type="checkbox" name="is_private"> Private</label>
           <label class="tw-check-row" style="padding:0;"><input type="checkbox" name="needs_research"> Needs Research</label>
@@ -1789,6 +1803,7 @@
             bodyPayload = {
               name: form.name.value.trim(),
               parent_id: form.parent_id && form.parent_id.value ? Number(form.parent_id.value) : null,
+              map_basemap: form.map_basemap ? form.map_basemap.value : 'default',
               is_private: Boolean(form.is_private && form.is_private.checked),
               needs_research: Boolean(form.needs_research && form.needs_research.checked),
               description: form.description.value,

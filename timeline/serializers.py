@@ -385,6 +385,7 @@ def serialize_timeline(timeline, include_private=False):
         'name': timeline.name,
         'parent_name': timeline.parent.name if timeline.parent else None,
         'description': timeline.description,
+        'map_basemap': getattr(timeline, 'map_basemap', 'default') or 'default',
         'is_default': timeline.is_default,
         'is_private': timeline.is_private,
         'owner': timeline.owner.username if timeline.owner else None,
