@@ -38,48 +38,89 @@ TimeWrit is a historical research, historiography, worldbuilding, and 4-dimensio
 
 ## 🚀 Installation & Setup
 
-### Prerequisites
-* **Git**
-* **Python 3.12** *(recommended)* — On Windows, install from [python.org/downloads](https://www.python.org/downloads/) and check **"Add python.exe to PATH"** during installation.
+You don't need any prior coding, Git, or Python experience to run TimeWrit on your computer. Follow the steps below once to install it, and after that you'll just double-click one file to open and automatically update it.
 
-### Quick Start (Recommended)
+### Windows (Step-by-Step Guide)
 
-#### Windows
-```bat
-git clone https://github.com/kraegar/timewrit.git
-cd timewrit
-install.bat
-launch.bat
-```
-*(You can also double-click `install.bat` for initial setup and double-click `launch.bat` anytime afterward to open TimeWrit.)*
+#### Step 1 — Install Python 3.12
+1. Go to the **[Python 3.12.10 download page](https://www.python.org/downloads/release/python-31210/)**.  
+   *(Important: use **Python 3.12** rather than the newest 3.13/3.14 button on Python's homepage, so prebuilt Windows packages install cleanly.)*
+2. Scroll down to the **Files** table and download **Windows installer (64-bit)**.
+3. Open the installer. On the very first screen, **check the box at the bottom labeled `Add python.exe to PATH`**, then click **Install Now**.
 
-#### macOS / Linux
-```bash
-git clone https://github.com/kraegar/timewrit.git
-cd timewrit
-./install.sh
-./launch.sh
-```
+#### Step 2 — Install Git
+1. Download and install **[Git for Windows](https://git-scm.com/downloads)** (you can leave every option at its default and just click **Next** through the installer).
+2. *(Why not click GitHub's "Download ZIP" button? Installing via Git lets TimeWrit update itself automatically whenever you launch it.)*
 
-**What the helper scripts do:**
-* **`install.bat` / `install.sh`**: Validates your Python version (preferring Python 3.12), creates `.venv`, installs dependencies from `requirements.txt`, creates `.env` from `.env.example` with a generated `SECRET_KEY`, runs database migrations, and optionally walks you through creating your admin user. *(Pass `-y` / `--yes` to accept prompts automatically, or `--no-pause` on Windows.)*
-* **`launch.bat` / `launch.sh`**: Checks for updates, installs new packages if `requirements.txt` changed, automatically backs up `db.sqlite3` before applying pending migrations, opens your browser, and starts TimeWrit at `http://127.0.0.1:8000/`.
-  * Optional flags: `--no-update` (skip `git pull` and `pip` checks), `--no-browser` (don't auto-open a browser tab).
+#### Step 3 — Download TimeWrit
+1. Open **File Explorer** and go to the folder where you want TimeWrit saved (for example, your **Documents** folder).
+2. Click the address bar at the top of File Explorer (where it shows the current folder path), type `cmd`, and press **Enter**. A black Command Prompt window will open in that folder.
+3. Copy and paste this command into the window and press **Enter**:
+   ```bat
+   git clone https://github.com/kraegar/timewrit.git
+   ```
+   This creates a new `timewrit` folder and downloads the app into it. You can close the Command Prompt window afterward.
 
-### 🔄 Keeping a Local Install Up to Date
+#### Step 4 — Run the One-Time Installer (`install.bat`)
+1. Open the new `timewrit` folder in File Explorer and double-click **`install.bat`**.  
+   *(If Windows Defender SmartScreen shows "Windows protected your PC", click **More info → Run anyway**.)*
+2. Wait 1–2 minutes while it checks Python, sets up `.venv`, downloads packages, and initializes your local database.
+3. At the end, it will ask **`No admin account found. Create one now? (Y/n):`**. Press **Enter** (or `Y` then **Enter**) to create your personal local login so you can create and edit timelines:
+   * **Username**: pick any username you like (for example, your first name).
+   * **Email address**: optional — just press **Enter** to leave it blank.
+   * **Password**: type a password and press **Enter**, then type it again to confirm. **Nothing will appear on screen while you type your password (no dots or stars) — this is completely normal.**
+4. Once you see **`TimeWrit installation complete!`**, press any key to close the installer window.
 
-Simply run **`launch.bat`** (Windows) or **`./launch.sh`** (macOS / Linux) whenever you start TimeWrit:
-1. Pulls the latest changes (`git pull --ff-only`, continuing safely offline or if you have local edits).
-2. Re-runs `pip install -r requirements.txt` automatically whenever `requirements.txt` changed.
-3. If new database migrations exist, backs up `db.sqlite3` to `data/backups/` first, then runs `python manage.py migrate`.
-4. Starts the server and opens `http://127.0.0.1:8000/`.
+#### Step 5 — Launch TimeWrit (`launch.bat`)
+1. Inside the `timewrit` folder, double-click **`launch.bat`**.
+2. It will check for updates, start the local server, and automatically open **`http://127.0.0.1:8000/`** in your web browser.
+3. **Keep the black `launch.bat` window open while you use TimeWrit** (minimizing it is fine). Closing that window — or pressing `Ctrl+C` inside it — stops TimeWrit when you're done.
 
-> **Tip:** Your local database (`db.sqlite3`), uploaded images/maps (`media/`), and configuration (`.env`) are listed in `.gitignore`, so pulling updates never overwrites your research data. After an update, press **`Ctrl+F5`** (Windows/Linux) or **`Cmd+Shift+R`** (macOS) in your browser if cached scripts or styles look stale.
+> **Tip — Create a Desktop Shortcut:** Right-click **`launch.bat`** → **Show more options** *(Windows 11)* → **Send to** → **Desktop (create shortcut)** so you can open TimeWrit with one click anytime.
+
+---
 
 <details>
-<summary>Manual Setup & Update Commands (PowerShell / Command Prompt / Bash)</summary>
+<summary><strong>macOS / Linux (Step-by-Step Guide)</strong></summary>
 
-#### Initial Setup
+1. **Install Python 3.12**:
+   * **macOS**: Download and run the **macOS 64-bit universal2 installer** from the **[Python 3.12.10 download page](https://www.python.org/downloads/release/python-31210/)**.
+   * **Linux**: Install Python 3.12 (with `venv`) via your distro's package manager (or `python3.10+`).
+2. **Open Terminal**:
+   * **macOS**: Press `Cmd + Space`, type `Terminal`, and press **Enter**.  
+     *(Note: The first time you run `git` on macOS, a popup may ask to install Apple's **Command Line Developer Tools** — click **Install**, wait for it to finish, then run the `git clone` command again.)*
+3. **Download, install, and launch**:
+   ```bash
+   cd ~/Documents
+   git clone https://github.com/kraegar/timewrit.git
+   cd timewrit
+   ./install.sh
+   ./launch.sh
+   ```
+4. During `./install.sh`, press **Enter** when asked to create your local admin account. **Nothing appears on screen while typing your password — that is normal.**
+5. After `./launch.sh` starts, TimeWrit opens at **`http://127.0.0.1:8000/`**. **Keep the Terminal window open while using TimeWrit** (close it or press `Ctrl+C` when finished).
+
+</details>
+
+### 🔄 Keeping TimeWrit Up to Date (and Your Data Safe)
+
+Every time you double-click **`launch.bat`** (Windows) or run **`./launch.sh`** (macOS / Linux), TimeWrit automatically:
+1. Checks GitHub for updates (`git pull --ff-only`, continuing safely even if you're offline).
+2. Installs any newly added packages if `requirements.txt` changed.
+3. Automatically saves a backup of your database (`db.sqlite3`) into `data/backups/` before applying any new database updates.
+4. Opens TimeWrit at **`http://127.0.0.1:8000/`**.
+
+> **Your work is safe:** Your timelines, people, notes, and uploaded maps/photos (`db.sqlite3`, `media/`, and `.env`) are listed in `.gitignore`, so updates never overwrite or delete your research. After an update, if anything in the browser looks stale, press **`Ctrl+F5`** (Windows/Linux) or **`Cmd+Shift+R`** (macOS) to refresh cached files.
+
+<details>
+<summary>Developer Options, PowerShell Notes & Manual Setup</summary>
+
+#### Script Flags & PowerShell
+* If you run the Windows scripts from **PowerShell** instead of double-clicking or Command Prompt, prefix them with `.\` (e.g., `.\install.bat` and `.\launch.bat`).
+* **`install.bat` / `install.sh` flags**: `-y` / `--yes` (accept prompts automatically), `--no-pause` *(Windows only)*.
+* **`launch.bat` / `launch.sh` flags**: `--no-update` (skip `git pull` and `pip` checks), `--no-browser` (don't auto-open a browser tab), `--no-pause` *(Windows only)*.
+
+#### Manual Setup (Without Helper Scripts)
 1. Clone the repository:
    ```bash
    git clone https://github.com/kraegar/timewrit.git
@@ -112,22 +153,16 @@ Simply run **`launch.bat`** (Windows) or **`./launch.sh`** (macOS / Linux) whene
    ```
    Then open **http://127.0.0.1:8000/** in your browser.
 
-#### Manual Update (`git pull`)
-With your virtual environment activated:
+#### Manual Update & Tests
 ```bash
 git pull
 pip install -r requirements.txt
 python manage.py migrate
-python manage.py runserver
-```
-
-</details>
-
-### Running Checks & Tests
-```bash
 python manage.py check
 python manage.py test timeline
 ```
+
+</details>
 
 ---
 
