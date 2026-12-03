@@ -2309,6 +2309,144 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
 }
 
 /* ==========================================================================
+   Sourced Notes & Claims (.tw-sn-*)
+   ========================================================================== */
+.tw-sn-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.tw-sn-card {
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.tw-sn-card.is-quote {
+  border-left: 3px solid var(--accent);
+}
+.tw-sn-card.is-note {
+  border-left: 3px solid var(--amber);
+}
+.tw-sn-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.tw-sn-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.tw-sn-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  padding: 1px 7px;
+  border-radius: 999px;
+}
+.tw-sn-period {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.tw-sn-type-badge {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--accent-text);
+}
+.tw-sn-card.is-note .tw-sn-type-badge {
+  color: var(--amber);
+}
+.tw-sn-body {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-primary);
+}
+.tw-sn-body p:first-child {
+  margin-top: 0;
+}
+.tw-sn-body p:last-child {
+  margin-bottom: 0;
+}
+.tw-sn-card.is-quote .tw-sn-body {
+  font-style: italic;
+  color: var(--text-secondary);
+}
+.tw-sn-footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.tw-sn-footer a.tw-sn-src-link {
+  color: var(--accent-text);
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.tw-sn-footer a.tw-sn-src-link:hover {
+  text-decoration: underline;
+}
+.tw-sn-unsourced {
+  font-size: 11px;
+  font-style: italic;
+  color: var(--text-muted);
+}
+.tw-sn-editor-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.tw-sn-editor-row {
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.tw-sn-editor-top {
+  display: grid;
+  grid-template-columns: 110px 1fr 115px auto;
+  gap: 6px;
+  align-items: center;
+}
+.tw-sn-editor-cite {
+  display: grid;
+  grid-template-columns: 1.35fr 1fr;
+  gap: 6px;
+  align-items: center;
+}
+.tw-sn-order-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+@media (max-width: 640px) {
+  .tw-sn-editor-top {
+    grid-template-columns: 1fr 1fr;
+  }
+  .tw-sn-editor-cite {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ==========================================================================
    Responsive Breakpoints (Split-Screen Friendly — No 1000px Lock!)
    ========================================================================== */
 @media (max-width: 1120px) {

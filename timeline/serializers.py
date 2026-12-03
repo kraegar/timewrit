@@ -51,6 +51,28 @@ def serialize_disputed_facts(disputed_facts_manager, sources_cache=None):
             })
     return dict(disputes)
 
+
+def serialize_sourced_notes(notes_manager, sources_cache=None, include_private=False, request_user=None):
+    is_public = (not include_private) and not (request_user and getattr(request_user, 'is_authenticated', False))
+    items = []
+    for note in notes_manager.all():
+        src = note.source
+        if src and is_public and getattr(src, 'is_private', False):
+            src = None
+        items.append({
+            'id': note.id,
+            'note_type': note.note_type or 'fact',
+            'note_type_label': note.get_note_type_display(),
+            'label': note.label or '',
+            'date_context': note.date_context or '',
+            'text': note.text or '',
+            'source_id': src.id if src else None,
+            'source': serialize_source(src, sources_cache, include_private) if src else None,
+            'citation_detail': note.citation_detail or '',
+            'sequence': note.sequence,
+        })
+    return items
+
 def serialize_public_comments(comments_manager):
     return [
         {
@@ -213,6 +235,7 @@ def serialize_location(location, sources_cache=None, event_date=None, request_us
         'attachments': serialize_attachments(location.attachments, include_private),
         'aliases': [serialize_location_alias(a) for a in location.aliases.all()],
         'disputed_facts': serialize_disputed_facts(location.disputed_facts, sources_cache),
+        'sourced_notes': serialize_sourced_notes(location.sourced_notes, sources_cache, include_private=include_private, request_user=request_user),
         'public_comments': serialize_public_comments(location.public_comments),
         'research_questions': serialize_research_questions(location.research_questions, request_user),
         'is_private': location.is_private,
@@ -307,6 +330,7 @@ def serialize_person(person, sources_cache=None, include_details=True, relations
             'tags': serialize_tags(person.tags),
             'attachments': serialize_attachments(person.attachments, include_private),
             'disputed_facts': serialize_disputed_facts(person.disputed_facts, sources_cache),
+            'sourced_notes': serialize_sourced_notes(person.sourced_notes, sources_cache, include_private=include_private, request_user=request_user),
             'public_comments': serialize_public_comments(person.public_comments),
             'research_questions': serialize_research_questions(person.research_questions, request_user)
         })
@@ -452,6 +476,7 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
         'description_sources': [serialize_source(s, sources_cache, include_private)['id'] for s in event.description_sources.all()],
         'attachments': serialize_attachments(event.attachments, include_private),
         'disputed_facts': serialize_disputed_facts(event.disputed_facts, sources_cache),
+        'sourced_notes': serialize_sourced_notes(event.sourced_notes, sources_cache, include_private=include_private, request_user=request_user),
         'images': images,
         'link': event.link,
         'wikipedia_url': event.wikipedia_url,

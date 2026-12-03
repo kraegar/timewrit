@@ -3202,3 +3202,283 @@ class SecurityPrivacyAndRegressionTests(TestCase):
                 cloned_story = Story.objects.get(timeline=cloned_tl, cloned_from=story_narrative)
                 self.assertEqual(cloned_story.owner_id, outsider_user.id)
                 self.assertEqual(StoryEvent.objects.filter(story=cloned_story).count(), 1)
+
+    def test_sourced_notes_crud_permissions_serialization_search_and_exports(self):
+        import json
+        from django.contrib.auth import get_user_model
+        from django.contrib.contenttypes.models import ContentType
+        from .models import Source, SourcedNote, TimelineCollaborator
+
+        User = get_user_model()
+        src_pub = Source.objects.create(
+            title='Tombstone Epitaph (1881)',
+            source_tier='contemporary',
+            author='John P. Clum',
+            owner=self.staff_user,
+        )
+        src_priv = Source.objects.create(
+            title='Private Diary Excerpt',
+            source_tier='primary',
+            is_private=True,
+            owner=self.staff_user,
+        )
+        tl = Timeline.objects.create(name='Cochise Research', owner=self.staff_user)
+
+        editor_user = User.objects.create_user(username='sn_editor', password='pw', is_staff=False)
+        viewer_user = User.objects.create_user(username='sn_viewer', password='pw', is_staff=False)
+        TimelineCollaborator.objects.create(timeline=tl, user=editor_user, role='editor', added_by=self.staff_user)
+        TimelineCollaborator.objects.create(timeline=tl, user=viewer_user, role='viewer', added_by=self.staff_user)
+
+        # 1. Batch create via save_person_json, save_location_json, save_event_json (empty description allowed!)
+        self.client.force_login(self.staff_user)
+        p_resp = self.client.post(
+            reverse('save_person_json'),
+            data=json.dumps({
+                'name': 'Doc Holliday',
+                'description': '',
+                'sourced_notes': [
+                    {
+                        'note_type': 'fact',
+                        'label': 'Occupation',
+                        'date_context': '1880',
+                        'text': 'Practiced dentistry briefly before moving west.',
+                        'source_id': src_pub.id,
+                        'citation_detail': 'p. 14',
+                    },
+                    {
+                        'note_type': 'quote',
+                        'label': 'Appearance',
+                        'text': 'Thin as a lath and pale as death.',
+                        'source_id': src_priv.id,
+                        'citation_detail': 'folio 3v',
+                    },
+                ],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(p_resp.status_code, 200)
+        p_id = p_resp.json()['id']
+
+        loc_resp = self.client.post(
+            reverse('save_location_json'),
+            data=json.dumps({
+                'name': 'Fly Studio',
+                'description': '',
+                'sourced_notes': [
+                    {
+                        'note_type': 'fact',
+                        'label': 'Architecture',
+                        'date_context': '1881',
+                        'text': 'Two-story wooden boarding house and photography gallery.',
+                        'source_id': src_pub.id,
+                        'citation_detail': 'col. 2',
+                    },
+                ],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(loc_resp.status_code, 200)
+        loc_id = loc_resp.json()['id']
+
+        ev_resp = self.client.post(
+            reverse('save_event_json'),
+            data=json.dumps({
+                'title': 'Fremont Street Confrontation',
+                'start_date': '1881-10-26',
+                'description': '',
+                'timeline_ids': [tl.id],
+                'person_ids': [p_id],
+                'location_id': loc_id,
+                'sourced_notes': [
+                    {
+                        'note_type': 'quote',
+                        'label': 'Eyewitness Account',
+                        'date_context': 'Oct 26, 1881',
+                        'text': 'All stood within fifteen paces along Fremont Street.',
+                        'source_id': src_pub.id,
+                        'citation_detail': 'p. 1, col. 4',
+                    },
+                ],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(ev_resp.status_code, 200)
+        ev_id = ev_resp.json()['id']
+
+        # Verify batch update: preserve ID, reorder, remove 2nd note
+        p_detail = self.client.get(reverse('person_detail_json', args=[p_id])).json()['person']
+        self.assertEqual(len(p_detail['sourced_notes']), 2)
+        first_note_id = p_detail['sourced_notes'][0]['id']
+        second_note_id = p_detail['sourced_notes'][1]['id']
+
+        p_update = self.client.post(
+            reverse('save_person_json'),
+            data=json.dumps({
+                'id': p_id,
+                'name': 'Doc Holliday',
+                'sourced_notes': [
+                    {
+                        'id': second_note_id,
+                        'note_type': 'quote',
+                        'label': 'Appearance',
+                        'text': 'Thin as a lath and pale as death (revised).',
+                        'source_id': src_priv.id,
+                        'citation_detail': 'folio 3v',
+                    },
+                ],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(p_update.status_code, 200)
+        p_after = self.client.get(reverse('person_detail_json', args=[p_id])).json()['person']
+        self.assertEqual([n['id'] for n in p_after['sourced_notes']], [second_note_id])
+        self.assertIn('(revised)', p_after['sourced_notes'][0]['text'])
+        self.assertFalse(SourcedNote.objects.filter(pk=first_note_id).exists())
+
+        # Omitting sourced_notes preserves existing notes
+        p_omit = self.client.post(
+            reverse('save_person_json'),
+            data=json.dumps({'id': p_id, 'name': 'Doc Holliday'}),
+            content_type='application/json',
+        )
+        self.assertEqual(p_omit.status_code, 200)
+        self.assertEqual(Person.objects.get(pk=p_id).sourced_notes.count(), 1)
+
+        # 2. Direct inline add/update/delete endpoints + collaborator permissions
+        self.client.logout()
+        self.assertEqual(
+            self.client.post(
+                reverse('save_sourced_note_json'),
+                data=json.dumps({'entity_type': 'person', 'entity_id': p_id, 'text': 'Anon hack'}),
+                content_type='application/json',
+            ).status_code,
+            403,
+        )
+
+        self.client.force_login(self.other_user)
+        self.assertEqual(
+            self.client.post(
+                reverse('save_sourced_note_json'),
+                data=json.dumps({'entity_type': 'person', 'entity_id': p_id, 'text': 'Unrelated staff hack'}),
+                content_type='application/json',
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(reverse('delete_sourced_note_json', args=[second_note_id])).status_code,
+            403,
+        )
+
+        self.client.force_login(viewer_user)
+        self.assertEqual(
+            self.client.post(
+                reverse('save_sourced_note_json'),
+                data=json.dumps({'entity_type': 'timelineevent', 'entity_id': ev_id, 'text': 'Viewer hack'}),
+                content_type='application/json',
+            ).status_code,
+            403,
+        )
+
+        # Editor collaborator on tl can add/delete sourced notes on linked event & team-owned person/location
+        self.client.force_login(editor_user)
+        r_ed_ev = self.client.post(
+            reverse('save_sourced_note_json'),
+            data=json.dumps({
+                'entity_type': 'timelineevent',
+                'entity_id': ev_id,
+                'note_type': 'note',
+                'label': 'Aftermath',
+                'date_context': 'Nov 1881',
+                'text': 'Hearing lasted a full month.',
+                'source_id': src_pub.id,
+                'citation_detail': 'p. 88',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(r_ed_ev.status_code, 200)
+        ed_note_id = r_ed_ev.json()['id']
+
+        r_ed_p = self.client.post(
+            reverse('save_sourced_note_json'),
+            data=json.dumps({
+                'entity_type': 'person',
+                'entity_id': p_id,
+                'note_type': 'fact',
+                'label': 'Residence',
+                'text': 'Boarded near Fly Studio.',
+                'source_id': src_pub.id,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(r_ed_p.status_code, 200)
+        ed_p_note_id = r_ed_p.json()['id']
+
+        # Edit existing note inline, then delete it
+        self.assertEqual(
+            self.client.post(
+                reverse('save_sourced_note_json'),
+                data=json.dumps({
+                    'id': ed_p_note_id,
+                    'entity_type': 'person',
+                    'entity_id': p_id,
+                    'note_type': 'fact',
+                    'label': 'Residence',
+                    'text': 'Roomed at Mrs. Flys boarding house.',
+                    'source_id': src_pub.id,
+                }),
+                content_type='application/json',
+            ).status_code,
+            200,
+        )
+        self.assertEqual(SourcedNote.objects.get(pk=ed_p_note_id).text, 'Roomed at Mrs. Flys boarding house.')
+        self.assertEqual(self.client.post(reverse('delete_sourced_note_json', args=[ed_p_note_id])).status_code, 200)
+        self.assertFalse(SourcedNote.objects.filter(pk=ed_p_note_id).exists())
+
+        # 3. Serialization privacy & public source scrubbing
+        self.client.logout()
+        pub_p = self.client.get(reverse('person_detail_json', args=[p_id])).json()['person']
+        self.assertEqual(len(pub_p['sourced_notes']), 1)
+        self.assertIsNone(pub_p['sourced_notes'][0]['source'])
+        self.assertIsNone(pub_p['sourced_notes'][0]['source_id'])
+
+        pub_loc = self.client.get(reverse('location_detail_json', args=[loc_id])).json()['location']
+        self.assertEqual(pub_loc['sourced_notes'][0]['source']['source_tier'], 'contemporary')
+        self.assertEqual(pub_loc['sourced_notes'][0]['citation_detail'], 'col. 2')
+
+        pub_evs = self.client.get(reverse('events_json'), {'timeline': [tl.id]}).json()['events']
+        self.assertEqual(len(pub_evs), 1)
+        self.assertEqual(len(pub_evs[0]['sourced_notes']), 2)
+
+        # 4. Source detail cross-examination, Sources Library, Global Search & Markdown Export
+        sd_resp = self.client.get(reverse('source_detail', args=[src_pub.id]))
+        self.assertEqual(sd_resp.status_code, 200)
+        self.assertContains(sd_resp, 'All stood within fifteen paces along Fremont Street.')
+        self.assertContains(sd_resp, 'Two-story wooden boarding house and photography gallery.')
+        self.assertContains(sd_resp, 'Attributed Statements &amp; Quotes')
+
+        lib_resp = self.client.get(reverse('sources_library'))
+        self.assertEqual(lib_resp.status_code, 200)
+        self.assertContains(lib_resp, 'Fly Studio (Architecture, col. 2)')
+
+        # Global search matches sourced_notes text and label, while excluding private entities for public
+        Person.objects.filter(pk=p_id).update(is_private=True)
+        gs_resp = self.client.get(reverse('global_search_json'), {'q': 'boarding'})
+        self.assertEqual(gs_resp.status_code, 200)
+        gs_data = gs_resp.json()['results']
+        self.assertEqual([x['id'] for x in gs_data['locations']], [loc_id])
+        gs_priv = self.client.get(reverse('global_search_json'), {'q': 'lath'}).json()['results']
+        self.assertEqual(gs_priv['people'], [])
+        Person.objects.filter(pk=p_id).update(is_private=False)
+
+        md_resp = self.client.get(reverse('export_markdown'), {'timeline': [tl.id]})
+        self.assertEqual(md_resp.status_code, 200)
+        md_text = md_resp.content.decode('utf-8')
+        self.assertIn('All stood within fifteen paces along Fremont Street.', md_text)
+        self.assertIn('p. 1, col. 4', md_text)
+        self.assertIn('Two-story wooden boarding house and photography gallery.', md_text)
+        self.assertIn('Thin as a lath and pale as death (revised).', md_text)
+        # Private diary source scrubbed from public Markdown export
+        self.assertNotIn('Private Diary Excerpt', md_text)
+        # Clean up extra event note check
+        self.assertTrue(SourcedNote.objects.filter(pk=ed_note_id).exists())
+

@@ -11,7 +11,7 @@ from fpdf.enums import XPos, YPos
 from .models import (
     TimelineEvent, Location, Person, Timeline, TimelineCollaborator, COLLABORATOR_ROLE_CHOICES,
     PersonRelationship, Source, Tag, Story, StoryEvent, format_date_with_precision, PublicComment,
-    Attachment, HelpCategory, HelpTopic, UserPreference, DisputedFact, MapOverlay, MapAnnotation,
+    Attachment, HelpCategory, HelpTopic, UserPreference, DisputedFact, SourcedNote, MapOverlay, MapAnnotation,
     ANNOTATION_KIND_CHOICES, MAP_TYPE_CHOICES, SOURCE_TIER_CHOICES,
 )
 from .permissions import (
@@ -213,7 +213,7 @@ def event_detail_json(request, event_id):
     """Returns fresh serialized Event details (including editable FK/M2M IDs for staff)."""
     event = get_object_or_404(
         TimelineEvent.objects.select_related('location', 'end_location', 'owner')
-        .prefetch_related('timelines', 'people', 'tags', 'additional_images', 'attachments', 'description_sources', 'disputed_facts'),
+        .prefetch_related('timelines', 'people', 'tags', 'additional_images', 'attachments', 'description_sources', 'disputed_facts', 'sourced_notes__source'),
         pk=event_id,
     )
     if not _can_view_private_record(event, request.user):
@@ -347,6 +347,8 @@ def save_event_json(request):
         event.tags.set(Tag.objects.filter(id__in=payload['tag_ids']))
     if 'description_source_ids' in payload:
         event.description_sources.set(Source.objects.filter(id__in=payload['description_source_ids']))
+    if 'sourced_notes' in payload:
+        _sync_entity_sourced_notes(event, payload.get('sourced_notes'), request.user)
 
     from django.core.cache import cache
     cache.clear()
@@ -403,6 +405,8 @@ def save_person_json(request):
         person.tags.set(Tag.objects.filter(id__in=payload['tag_ids']))
     if 'description_source_ids' in payload:
         person.description_sources.set(Source.objects.filter(id__in=payload['description_source_ids']))
+    if 'sourced_notes' in payload:
+        _sync_entity_sourced_notes(person, payload.get('sourced_notes'), request.user)
 
     from django.core.cache import cache
     cache.clear()
@@ -463,6 +467,8 @@ def save_location_json(request):
         loc.tags.set(Tag.objects.filter(id__in=payload['tag_ids']))
     if 'description_source_ids' in payload:
         loc.description_sources.set(Source.objects.filter(id__in=payload['description_source_ids']))
+    if 'sourced_notes' in payload:
+        _sync_entity_sourced_notes(loc, payload.get('sourced_notes'), request.user)
 
     from django.core.cache import cache
     cache.clear()
@@ -569,6 +575,152 @@ def delete_disputed_fact_json(request, fact_id):
     if not (_can_edit_entity(request.user, df) or (target and _can_edit_entity(request.user, target))):
         return JsonResponse({'error': 'Permission denied'}, status=403)
     df.delete()
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({'status': 'ok'})
+
+
+def _sync_entity_sourced_notes(obj, raw_notes, user):
+    """
+    Replaces/syncs ordered SourcedNote rows for a Person, Location, or TimelineEvent.
+    Updates existing rows matching IDs on the same entity, creates new rows, and
+    removes any rows omitted from `raw_notes`.
+    """
+    ct = ContentType.objects.get_for_model(obj.__class__)
+    existing = {n.id: n for n in SourcedNote.objects.filter(content_type=ct, object_id=obj.pk)}
+    valid_types = {c[0] for c in SourcedNote._meta.get_field('note_type').choices}
+    kept_ids = set()
+
+    for idx, row in enumerate(raw_notes or []):
+        if not isinstance(row, dict):
+            continue
+        text = (row.get('text') or '').strip()
+        if not text:
+            continue
+        note_type = (row.get('note_type') or 'fact').strip()
+        if note_type not in valid_types:
+            note_type = 'fact'
+        label = (row.get('label') or '').strip()[:100] or None
+        date_context = (row.get('date_context') or '').strip()[:100] or None
+        citation_detail = (row.get('citation_detail') or '').strip()[:255] or None
+        raw_src = row.get('source_id')
+        src_obj = Source.objects.filter(pk=raw_src).first() if raw_src else None
+
+        raw_id = row.get('id')
+        note_obj = None
+        if raw_id is not None and str(raw_id).isdigit():
+            note_obj = existing.get(int(raw_id))
+
+        if note_obj is not None:
+            note_obj.note_type = note_type
+            note_obj.label = label
+            note_obj.date_context = date_context
+            note_obj.text = text
+            note_obj.source = src_obj
+            note_obj.citation_detail = citation_detail
+            note_obj.sequence = idx
+            note_obj.save()
+        else:
+            note_obj = SourcedNote.objects.create(
+                content_type=ct,
+                object_id=obj.pk,
+                note_type=note_type,
+                label=label,
+                date_context=date_context,
+                text=text,
+                source=src_obj,
+                citation_detail=citation_detail,
+                sequence=idx,
+                owner=user,
+            )
+        kept_ids.add(note_obj.id)
+
+    for old_id, old_note in existing.items():
+        if old_id not in kept_ids:
+            old_note.delete()
+
+
+def save_sourced_note_json(request):
+    """Inline create/update endpoint for SourcedNote attached to Person, Location, or TimelineEvent."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not can_use_workspace_editor(request.user):
+        return JsonResponse({'error': 'Editor access required'}, status=403)
+
+    try:
+        payload = _parse_save_payload(request)
+    except Exception:
+        return JsonResponse({'error': 'Invalid JSON'}, status=400)
+
+    model_map = {
+        'timelineevent': TimelineEvent,
+        'person': Person,
+        'location': Location,
+    }
+    entity_type = (payload.get('entity_type') or '').strip().lower()
+    entity_id = payload.get('entity_id')
+    text = (payload.get('text') or '').strip()
+    ModelClass = model_map.get(entity_type)
+    if not ModelClass or not entity_id or not text:
+        return JsonResponse({'error': 'Valid entity and statement/quote text are required.'}, status=400)
+
+    obj = get_object_or_404(ModelClass, pk=entity_id)
+    if not _can_edit_entity(request.user, obj):
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+
+    valid_types = {c[0] for c in SourcedNote._meta.get_field('note_type').choices}
+    note_type = (payload.get('note_type') or 'fact').strip()
+    if note_type not in valid_types:
+        note_type = 'fact'
+    label = (payload.get('label') or '').strip()[:100] or None
+    date_context = (payload.get('date_context') or '').strip()[:100] or None
+    citation_detail = (payload.get('citation_detail') or '').strip()[:255] or None
+    source_id = payload.get('source_id') or None
+    source_obj = Source.objects.filter(pk=source_id).first() if source_id else None
+
+    ct = ContentType.objects.get_for_model(ModelClass)
+    note_id = payload.get('id')
+    if note_id:
+        note = get_object_or_404(SourcedNote, pk=note_id, content_type=ct, object_id=obj.pk)
+        note.note_type = note_type
+        note.label = label
+        note.date_context = date_context
+        note.text = text
+        note.source = source_obj
+        note.citation_detail = citation_detail
+        note.save()
+    else:
+        max_seq = SourcedNote.objects.filter(content_type=ct, object_id=obj.pk).aggregate(
+            m=models.Max('sequence')
+        )['m']
+        next_seq = 0 if max_seq is None else max_seq + 1
+        note = SourcedNote.objects.create(
+            content_type=ct,
+            object_id=obj.pk,
+            note_type=note_type,
+            label=label,
+            date_context=date_context,
+            text=text,
+            source=source_obj,
+            citation_detail=citation_detail,
+            sequence=next_seq,
+            owner=request.user,
+        )
+
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({'status': 'ok', 'id': note.id})
+
+
+def delete_sourced_note_json(request, note_id):
+    """Inline delete endpoint for SourcedNote."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    note = get_object_or_404(SourcedNote, pk=note_id)
+    target = note.content_object
+    if not (_can_edit_entity(request.user, note) or (target and _can_edit_entity(request.user, target))):
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+    note.delete()
     from django.core.cache import cache
     cache.clear()
     return JsonResponse({'status': 'ok'})
@@ -1512,7 +1664,7 @@ def person_detail_json(request, person_id):
     Used by the frontend to fetch current person data on demand when clicking
     a person card, bypassing the stale JS dict built at page load.
     """
-    person = get_object_or_404(Person, pk=person_id)
+    person = get_object_or_404(Person.objects.prefetch_related('sourced_notes__source'), pk=person_id)
     if not _can_view_private_record(person, request.user):
         return JsonResponse({'error': 'Private person'}, status=403)
     sources_cache = {}
@@ -1536,7 +1688,7 @@ def location_detail_json(request, location_id):
     Returns a freshly serialized Location object for the given ID.
     Used by the frontend to fetch current location data on demand.
     """
-    location = get_object_or_404(Location, pk=location_id)
+    location = get_object_or_404(Location.objects.prefetch_related('sourced_notes__source'), pk=location_id)
     if not _can_view_private_record(location, request.user):
         return JsonResponse({'error': 'Private location'}, status=403)
     sources_cache = {}
@@ -2212,6 +2364,7 @@ def _get_filtered_events(request):
         'tags',
         'attachments',
         'disputed_facts',
+        'sourced_notes__source',
         'location__tags',
         'location__attachments',
         'location__description_sources',
@@ -2220,11 +2373,13 @@ def _get_filtered_events(request):
         'location__owner',
         'location__aliases',
         'location__disputed_facts',
+        'location__sourced_notes__source',
         'end_location__tags',
         'end_location__attachments',
         'end_location__description_sources',
         'end_location__aliases',
         'end_location__disputed_facts',
+        'end_location__sourced_notes__source',
         models.Prefetch('people', queryset=people_qs.select_related(
             'birth_location', 'death_location',
             'birth_date_source', 'birth_location_source',
@@ -2234,6 +2389,7 @@ def _get_filtered_events(request):
             'tags',
             'attachments',
             'disputed_facts',
+            'sourced_notes__source',
             models.Prefetch('relationships_from', queryset=PersonRelationship.objects.all().select_related('to_person', 'source'))
         ))
     )
@@ -2626,6 +2782,57 @@ def _disputed_facts_by_entity(model_cls, object_ids, is_public=False):
     return grouped
 
 
+def _sourced_notes_by_entity(model_cls, object_ids, is_public=False):
+    """Bulk-fetches ordered SourcedNote rows keyed by object_id for the given model class."""
+    ids = list(object_ids)
+    if not ids:
+        return {}
+    ct = ContentType.objects.get_for_model(model_cls)
+    qs = (
+        SourcedNote.objects.filter(content_type=ct, object_id__in=ids)
+        .select_related('source', 'source__parent')
+        .order_by('sequence', 'id')
+    )
+    grouped = defaultdict(list)
+    for note in qs:
+        if is_public and note.source and note.source.is_private:
+            note.source = None
+        grouped[note.object_id].append(note)
+    return grouped
+
+
+def _format_sourced_notes_md(notes, tracker):
+    """Formats ordered SourcedNote items in Markdown with footnotes and pinpoint citations."""
+    if not notes:
+        return ""
+    lines = []
+    for n in notes:
+        prefix_parts = []
+        if n.label:
+            prefix_parts.append(f"**{n.label.strip()}**")
+        if n.date_context:
+            prefix_parts.append(f"*({n.date_context.strip()})*")
+        prefix = " ".join(prefix_parts)
+        text = (n.text or '').strip()
+        if n.note_type == 'quote':
+            body = f'"{text}"'
+        else:
+            body = text
+        cite_str = ""
+        ref = tracker.ref(n.source)
+        detail = f", {n.citation_detail.strip()}" if n.citation_detail and n.citation_detail.strip() else ""
+        if n.source and not (tracker.is_public and n.source.is_private):
+            cite_str = f" — *{n.source.title}*{detail}{ref}"
+        elif detail:
+            cite_str = f" *({n.citation_detail.strip()})*"
+        if prefix:
+            lines.append(f"- {prefix}: {body}{cite_str}\n")
+        else:
+            lines.append(f"- {body}{cite_str}\n")
+    lines.append("\n")
+    return "".join(lines)
+
+
 def _format_disputes_md(disputes, tracker):
     """Formats a Competing Accounts Markdown block and registers cited sources."""
     if not disputes:
@@ -2735,6 +2942,7 @@ def export_markdown(request):
     else:
         event_ids = [e.id for e in events_list]
         event_disputes = _disputed_facts_by_entity(TimelineEvent, event_ids, is_public=is_public)
+        event_notes = _sourced_notes_by_entity(TimelineEvent, event_ids, is_public=is_public)
 
         for event in events_list:
             date_label = format_date_with_precision(event.start_date, event.start_date_precision or 'exact', event.start_date_granularity or 'day')
@@ -2772,7 +2980,9 @@ def export_markdown(request):
                 md_content += f"**📖 Stories:** {stories_list}\n\n"
 
             desc_sources = tracker.multi_ref(event.description_sources.all())
-            md_content += f"> {event.description}{desc_sources}\n\n"
+            if event.description:
+                md_content += f"> {event.description}{desc_sources}\n\n"
+            md_content += _format_sourced_notes_md(event_notes.get(event.id), tracker)
             md_content += _format_disputes_md(event_disputes.get(event.id), tracker)
 
             if event.link:
@@ -2788,6 +2998,7 @@ def export_markdown(request):
         person_ids = [p.id for p in people_list]
         if people_list:
             person_disputes = _disputed_facts_by_entity(Person, person_ids, is_public=is_public)
+            person_notes = _sourced_notes_by_entity(Person, person_ids, is_public=is_public)
             md_content += "# 👥 People Appendix\n\n"
             for person in people_list:
                 name_display = person.name
@@ -2836,6 +3047,7 @@ def export_markdown(request):
                 desc_sources = tracker.multi_ref(person.description_sources.all())
                 if person.description:
                     md_content += f"> {person.description}{desc_sources}\n\n"
+                md_content += _format_sourced_notes_md(person_notes.get(person.id), tracker)
                 md_content += _format_disputes_md(person_disputes.get(person.id), tracker)
 
             md_content += "\n---\n\n"
@@ -2853,6 +3065,7 @@ def export_markdown(request):
 
         if locations_list:
             loc_disputes = _disputed_facts_by_entity(Location, [l.id for l in locations_list], is_public=is_public)
+            loc_notes = _sourced_notes_by_entity(Location, [l.id for l in locations_list], is_public=is_public)
             md_content += "# 📍 Locations Appendix\n\n"
             for loc in locations_list:
                 md_content += f"## 🗺️ {loc.name}\n"
@@ -2871,6 +3084,7 @@ def export_markdown(request):
                 if loc.description:
                     desc_sources = tracker.multi_ref(loc.description_sources.all())
                     md_content += f"> {loc.description}{desc_sources}\n\n"
+                md_content += _format_sourced_notes_md(loc_notes.get(loc.id), tracker)
                 md_content += _format_disputes_md(loc_disputes.get(loc.id), tracker)
 
             md_content += "\n---\n\n"
@@ -3137,6 +3351,43 @@ def sources_library(request):
             'link': f'/admin/timeline/person/{rel.from_person_id}/change/',
         })
 
+    # Sourced Notes & Claims across Events, People, and Locations
+    sn_qs = SourcedNote.objects.select_related('content_type', 'source').filter(source__isnull=False)
+    for sn in sn_qs:
+        sid = sn.source_id
+        if sid not in source_stats:
+            continue
+        target = sn.content_object
+        if not target:
+            continue
+        if is_public and getattr(target, 'is_private', False):
+            continue
+        model_name = sn.content_type.model
+        if model_name == 'timelineevent':
+            open_kind = 'event'
+            source_stats[sid].event_count += 1
+            type_label = 'Event Quote' if sn.note_type == 'quote' else 'Event Note'
+        elif model_name == 'person':
+            open_kind = 'person'
+            source_stats[sid].person_count += 1
+            type_label = 'Person Quote' if sn.note_type == 'quote' else 'Person Note'
+        elif model_name == 'location':
+            open_kind = 'location'
+            source_stats[sid].loc_count += 1
+            type_label = 'Location Quote' if sn.note_type == 'quote' else 'Location Note'
+        else:
+            continue
+        target_label = getattr(target, 'title', None) or getattr(target, 'name', str(target))
+        detail_bits = [sn.label, sn.citation_detail]
+        suffix = f" ({', '.join(b for b in detail_bits if b)})" if any(detail_bits) else ""
+        source_stats[sid].usages.append({
+            'type': type_label,
+            'open_kind': open_kind,
+            'title': f"{target_label}{suffix}",
+            'id': target.pk,
+            'link': f'/admin/timeline/{model_name}/{target.pk}/change/',
+        })
+
     # Roll up direct citations from visible child sources into visible ancestor sources (cycle-safe)
     for stat in source_stats.values():
         stat.direct_usages = list(stat.usages)
@@ -3237,14 +3488,20 @@ def source_detail_view(request, source_id):
         DisputedFact.objects.filter(source_id__in=scope_source_ids).select_related('content_type')
     )
     disputed_event_ids = {df.object_id for df in disputed_by_this_source if df.content_type_id == event_ct.id}
+    notes_by_this_source = list(
+        SourcedNote.objects.filter(source_id__in=scope_source_ids)
+        .select_related('content_type', 'source')
+        .order_by('sequence', 'id')
+    )
+    notes_event_ids = {sn.object_id for sn in notes_by_this_source if sn.content_type_id == event_ct.id}
     direct_event_ids = set(events_qs.values_list('id', flat=True))
-    extra_event_ids = disputed_event_ids - direct_event_ids
+    extra_event_ids = (disputed_event_ids | notes_event_ids) - direct_event_ids
 
     all_events_qs = TimelineEvent.objects.filter(
         pk__in=(direct_event_ids | extra_event_ids)
     ).select_related(
         'location', 'start_date_source', 'end_date_source', 'location_source', 'end_location_source'
-    ).prefetch_related('description_sources', 'disputed_facts__source').order_by('start_date', 'title')
+    ).prefetch_related('description_sources', 'disputed_facts__source', 'sourced_notes__source').order_by('start_date', 'title')
     if is_public:
         all_events_qs = all_events_qs.exclude(is_private=True)
 
@@ -3261,6 +3518,13 @@ def source_detail_view(request, source_id):
         for s in ev.description_sources.all():
             if s.id not in scope_source_ids and not (is_public and s.is_private):
                 other_sources[s.id] = s
+
+        this_source_notes = []
+        for sn in ev.sourced_notes.all():
+            if sn.source_id in scope_source_ids:
+                this_source_notes.append(sn)
+            elif sn.source and not (is_public and sn.source.is_private):
+                other_sources[sn.source.id] = sn.source
 
         this_source_claims = []
         other_source_disputes = []
@@ -3282,7 +3546,7 @@ def source_detail_view(request, source_id):
             ev.end_date_source_id,
             ev.location_source_id,
             ev.end_location_source_id,
-        } | {s.id for s in ev.description_sources.all()} | {df.source_id for df in this_source_claims}
+        } | {s.id for s in ev.description_sources.all()} | {df.source_id for df in this_source_claims} | {sn.source_id for sn in this_source_notes}
         via_children = []
         seen_child_titles = set()
         for sid in ev_source_ids:
@@ -3297,6 +3561,7 @@ def source_detail_view(request, source_id):
             'event': ev,
             'is_direct': is_direct,
             'via_children': via_children,
+            'this_source_notes': this_source_notes,
             'this_source_claims': this_source_claims,
             'corroborating_sources': sorted(other_sources.values(), key=lambda s: s.title.lower()),
             'other_source_disputes': other_source_disputes,
@@ -3316,6 +3581,7 @@ def source_detail_view(request, source_id):
         Q(death_date_source_id__in=scope_source_ids) | Q(death_location_source_id__in=scope_source_ids) |
         Q(burial_location_source_id__in=scope_source_ids) | Q(description_sources__id__in=scope_source_ids) |
         Q(pk__in=[df.object_id for df in disputed_by_this_source if df.content_type_id == person_ct.id]) |
+        Q(pk__in=[sn.object_id for sn in notes_by_this_source if sn.content_type_id == person_ct.id]) |
         Q(pk__in=rel_person_ids)
     ).distinct().order_by('name')
     if is_public:
@@ -3324,10 +3590,40 @@ def source_detail_view(request, source_id):
     cited_locations_qs = Location.objects.filter(
         Q(coordinates_source_id__in=scope_source_ids) | Q(established_date_source_id__in=scope_source_ids) |
         Q(ceased_date_source_id__in=scope_source_ids) | Q(description_sources__id__in=scope_source_ids) |
-        Q(pk__in=[df.object_id for df in disputed_by_this_source if df.content_type_id == loc_ct.id])
+        Q(pk__in=[df.object_id for df in disputed_by_this_source if df.content_type_id == loc_ct.id]) |
+        Q(pk__in=[sn.object_id for sn in notes_by_this_source if sn.content_type_id == loc_ct.id])
     ).distinct().order_by('name')
     if is_public:
         cited_locations_qs = cited_locations_qs.exclude(is_private=True)
+
+    cited_notes = []
+    for sn in notes_by_this_source:
+        target = sn.content_object
+        if not target:
+            continue
+        if is_public and getattr(target, 'is_private', False):
+            continue
+        if sn.content_type_id == event_ct.id:
+            entity_type_label = 'Event'
+            open_url = f"/?open=event:{target.pk}"
+            entity_name = target.title
+        elif sn.content_type_id == person_ct.id:
+            entity_type_label = 'Person'
+            open_url = f"/?open=person:{target.pk}"
+            entity_name = target.name
+        elif sn.content_type_id == loc_ct.id:
+            entity_type_label = 'Location'
+            open_url = f"/?open=location:{target.pk}"
+            entity_name = target.name
+        else:
+            continue
+        cited_notes.append({
+            'note': sn,
+            'entity_type_label': entity_type_label,
+            'entity_name': entity_name,
+            'open_url': open_url,
+            'via_child': descendant_by_id[sn.source_id].title if sn.source_id in descendant_by_id else None,
+        })
 
     cited_overlays_qs = MapOverlay.objects.select_related('timeline', 'source').filter(
         source_id__in=scope_source_ids
@@ -3362,6 +3658,7 @@ def source_detail_view(request, source_id):
         'cited_locations': cited_locations,
         'cited_overlays': cited_overlays,
         'cited_annotations': cited_annotations,
+        'cited_notes': cited_notes,
         'stats': {
             'events_count': len(chronology),
             'corroborated_count': corroborated_count,
@@ -3645,14 +3942,14 @@ def backup_all_json(request):
     timelines = [serialize_timeline(tl, include_private=True) for tl in Timeline.objects.all()]
     
     # 2. People & Relationships
-    people = [serialize_person(p, sources_cache, include_private=True) for p in Person.objects.all()]
+    people = [serialize_person(p, sources_cache, include_private=True) for p in Person.objects.prefetch_related('sourced_notes__source').all()]
     relationships = [
         serialize_person_relationship(r)
         for r in PersonRelationship.objects.select_related('from_person', 'to_person', 'source').all()
     ]
     
     # 3. Locations
-    locations = [serialize_location(l, sources_cache, include_private=True) for l in Location.objects.all()]
+    locations = [serialize_location(l, sources_cache, include_private=True) for l in Location.objects.prefetch_related('sourced_notes__source').all()]
     
     # 4. Stories & StoryEvents
     stories = [serialize_story(s, request_user=request.user, include_private=True) for s in Story.objects.all()]
@@ -3666,7 +3963,7 @@ def backup_all_json(request):
         if se.event_id:
             story_events_by_event[se.event_id].append(se)
 
-    for e in TimelineEvent.objects.all().prefetch_related('timelines', 'people', 'tags', 'attachments', 'additional_images'):
+    for e in TimelineEvent.objects.all().prefetch_related('timelines', 'people', 'tags', 'attachments', 'additional_images', 'sourced_notes__source'):
         item = serialize_event(e, sources_cache=sources_cache, request_user=request.user, include_private=True)
         for se in story_events_by_event[e.id]:
             item['stories'].append({
@@ -4135,6 +4432,7 @@ def export_pdf(request):
         person_ids = [p.id for p in people_list]
         if people_list:
             person_disputes = _disputed_facts_by_entity(Person, person_ids, is_public=is_public)
+            person_notes = _sourced_notes_by_entity(Person, person_ids, is_public=is_public)
             pdf.add_page()
             pdf.chapter_title('People Appendix')
             for person in people_list:
@@ -4242,6 +4540,7 @@ def export_pdf(request):
 
         if locations_list:
             loc_disputes = _disputed_facts_by_entity(Location, [l.id for l in locations_list], is_public=is_public)
+            loc_notes = _sourced_notes_by_entity(Location, [l.id for l in locations_list], is_public=is_public)
             pdf.add_page()
             pdf.chapter_title('Locations Appendix')
             for loc in locations_list:
@@ -4376,7 +4675,10 @@ def global_search_json(request):
 
     # 1. Events - Deduplicate by Title alone to handle varied dates for same event
     events_qs = TimelineEvent.objects.filter(
-        Q(title__icontains=query) | Q(description__icontains=query)
+        Q(title__icontains=query)
+        | Q(description__icontains=query)
+        | Q(sourced_notes__text__icontains=query)
+        | Q(sourced_notes__label__icontains=query)
     )
     if is_public:
         events_qs = events_qs.exclude(is_private=True)
@@ -4392,7 +4694,10 @@ def global_search_json(request):
 
     # 2. People - Deduplicate by Name
     people_qs = Person.objects.filter(
-        Q(name__icontains=query) | Q(disambiguation__icontains=query)
+        Q(name__icontains=query)
+        | Q(disambiguation__icontains=query)
+        | Q(sourced_notes__text__icontains=query)
+        | Q(sourced_notes__label__icontains=query)
     )
     if is_public:
         people_qs = people_qs.exclude(is_private=True)
@@ -4407,7 +4712,10 @@ def global_search_json(request):
 
     # 3. Locations - Deduplicate by Name
     locations_qs = Location.objects.filter(
-        Q(name__icontains=query) | Q(aliases__name__icontains=query)
+        Q(name__icontains=query)
+        | Q(aliases__name__icontains=query)
+        | Q(sourced_notes__text__icontains=query)
+        | Q(sourced_notes__label__icontains=query)
     )
     if is_public:
         locations_qs = locations_qs.exclude(is_private=True)

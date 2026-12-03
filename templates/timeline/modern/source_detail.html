@@ -115,6 +115,22 @@
         </p>
         {% endif %}
 
+        {% if item.this_source_notes %}
+        <div style="display:flex;flex-direction:column;gap:6px;margin:8px 0;">
+          {% for sn in item.this_source_notes %}
+          <div style="padding:8px 11px;border-radius:7px;background:var(--bg-subtle);border-left:3px solid {% if sn.note_type == 'quote' %}var(--accent){% else %}var(--emerald){% endif %};font-size:12.5px;">
+            <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:3px;">
+              {% if sn.label %}<span style="font-size:11px;font-weight:700;color:var(--text-primary);">{{ sn.label }}</span>{% endif %}
+              {% if sn.date_context %}<span class="tw-chip" style="font-size:10.5px;">{{ sn.date_context }}</span>{% endif %}
+              {% if sn.note_type == 'quote' %}<span style="font-size:10px;font-weight:700;text-transform:uppercase;color:var(--accent-text);">Direct Quote</span>{% endif %}
+              {% if sn.citation_detail %}<span style="font-size:11px;color:var(--text-muted);">{{ sn.citation_detail }}</span>{% endif %}
+            </div>
+            <div style="{% if sn.note_type == 'quote' %}font-style:italic;{% endif %}line-height:1.55;">{{ sn.text }}</div>
+          </div>
+          {% endfor %}
+        </div>
+        {% endif %}
+
         {% if item.this_source_claims %}
         <div style="display:flex;flex-direction:column;gap:6px;margin:8px 0;">
           {% for df in item.this_source_claims %}
@@ -179,6 +195,43 @@
     </div>
     {% endif %}
   </div>
+
+  {% if cited_notes %}
+  <div style="margin-bottom:28px;">
+    <div class="tw-section-label" style="margin-bottom:12px;">Attributed Statements &amp; Quotes ({{ cited_notes|length }})</div>
+    <div style="display:flex;flex-direction:column;gap:10px;">
+      {% for item in cited_notes %}
+      <div class="tw-card" style="padding:12px 16px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px;">
+          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+            <a href="{{ item.open_url }}" class="tw-chip tw-chip-btn" style="font-size:11px;font-weight:700;">
+              {{ item.entity_type_label }}: {{ item.entity_name }}
+            </a>
+            {% if item.note.label %}
+            <span style="font-size:11.5px;font-weight:700;color:var(--text-primary);">{{ item.note.label }}</span>
+            {% endif %}
+            {% if item.note.date_context %}
+            <span class="tw-chip" style="font-size:10.5px;">{{ item.note.date_context }}</span>
+            {% endif %}
+            {% if item.note.note_type == 'quote' %}
+            <span class="tw-chip" style="font-size:10px;color:var(--accent-text);background:var(--accent-soft);">Quote</span>
+            {% elif item.note.note_type == 'note' %}
+            <span class="tw-chip" style="font-size:10px;">Analysis</span>
+            {% endif %}
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-muted);">
+            {% if item.via_child %}<span>via {{ item.via_child }}</span>{% endif %}
+            {% if item.note.citation_detail %}<strong>{{ item.note.citation_detail }}</strong>{% endif %}
+          </div>
+        </div>
+        <div style="font-size:13px;line-height:1.6;color:var(--text-secondary);{% if item.note.note_type == 'quote' %}font-style:italic;border-left:3px solid var(--accent);padding-left:10px;{% endif %}">
+          {{ item.note.text }}
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+  {% endif %}
 
   {% if cited_people or cited_locations or cited_overlays or cited_annotations %}
   <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;">

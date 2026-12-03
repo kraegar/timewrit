@@ -9,6 +9,7 @@ from .models import (
     Person,
     ResearchQuestion,
     Source,
+    SourcedNote,
     Story,
     StoryEvent,
     Timeline,
@@ -183,7 +184,8 @@ def _linked_timeline_ids_for_entity(obj, scoped_tl_ids):
             | Q(start_date_source=obj)
             | Q(end_date_source=obj)
             | Q(location_source=obj)
-            | Q(end_location_source=obj),
+            | Q(end_location_source=obj)
+            | Q(sourced_notes__source=obj),
             timelines__id__in=scoped_tl_ids,
         ).values_list('timelines__id', flat=True)
         ov_tls = MapOverlay.objects.filter(source=obj, timeline_id__in=scoped_tl_ids).values_list('timeline_id', flat=True)
@@ -243,7 +245,7 @@ def can_edit_entity(user, obj=None):
             return False
         owner_id = getattr(obj, 'owner_id', None)
         return owner_id is None or owner_id in get_timeline_team_user_ids(linked_tl_ids)
-    if isinstance(obj, (DisputedFact, ResearchQuestion)):
+    if isinstance(obj, (DisputedFact, ResearchQuestion, SourcedNote)):
         target = getattr(obj, 'content_object', None)
         return bool(target and can_edit_entity(user, target))
     if isinstance(obj, Attachment):

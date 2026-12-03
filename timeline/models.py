@@ -234,6 +234,7 @@ class Location(models.Model):
     tags = models.ManyToManyField(Tag, blank=True, related_name='locations')
     
     disputed_facts = GenericRelation('DisputedFact')
+    sourced_notes = GenericRelation('SourcedNote')
     public_comments = GenericRelation('PublicComment')
     research_questions = GenericRelation('ResearchQuestion')
     history = HistoricalRecords(excluded_fields=['updated_at'])
@@ -299,6 +300,7 @@ class Person(models.Model):
     tags = models.ManyToManyField(Tag, blank=True, related_name='people')
     
     disputed_facts = GenericRelation('DisputedFact')
+    sourced_notes = GenericRelation('SourcedNote')
     public_comments = GenericRelation('PublicComment')
     research_questions = GenericRelation('ResearchQuestion')
     history = HistoricalRecords(excluded_fields=['updated_at'])
@@ -831,7 +833,7 @@ class TimelineEvent(models.Model):
         related_name='sub_events',
         help_text="Optional parent event (e.g. a battle or expedition containing this event)",
     )
-    description = models.TextField(help_text=MARKDOWN_HELP_TEXT)
+    description = models.TextField(blank=True, default='', help_text=MARKDOWN_HELP_TEXT)
     description_sources = models.ManyToManyField('Source', blank=True, related_name='+')
     start_date = models.DateField(help_text="Requires at least a start date", db_index=True)
     start_date_precision = models.CharField(max_length=10, choices=DATE_PRECISION_CHOICES, default='exact', blank=True, null=True)
@@ -861,6 +863,7 @@ class TimelineEvent(models.Model):
     tags = models.ManyToManyField(Tag, blank=True, related_name='tagged_events')
     
     disputed_facts = GenericRelation('DisputedFact')
+    sourced_notes = GenericRelation('SourcedNote')
     public_comments = GenericRelation('PublicComment')
     research_questions = GenericRelation('ResearchQuestion')
     history = HistoricalRecords(excluded_fields=['updated_at'])
@@ -1159,6 +1162,72 @@ class ResearchQuestion(models.Model):
         ordering = ['-created_at']
         indexes = [
             models.Index(fields=["content_type", "object_id"]),
+        ]
+
+
+SOURCED_NOTE_TYPE_CHOICES = [
+    ('fact', 'Statement / Fact'),
+    ('quote', 'Direct Quote'),
+    ('note', 'Analysis / Note'),
+]
+
+
+class SourcedNote(models.Model):
+    """
+    Individual, source-attributed statement, verbatim quote, or historiographical
+    note attached to a Person, Location, or TimelineEvent.
+    """
+    content_type = models.ForeignKey(ContentType, on_delete=models.CASCADE)
+    object_id = models.PositiveIntegerField()
+    content_object = GenericForeignKey('content_type', 'object_id')
+
+    note_type = models.CharField(max_length=16, choices=SOURCED_NOTE_TYPE_CHOICES, default='fact')
+    label = models.CharField(
+        max_length=100,
+        blank=True,
+        null=True,
+        help_text="Optional topic/category (e.g. Occupation, Appearance, Ownership, Architecture)",
+    )
+    date_context = models.CharField(
+        max_length=100,
+        blank=True,
+        null=True,
+        help_text="Optional period or date context (e.g. '1880', 'Spring 1882')",
+    )
+    text = models.TextField(help_text="Statement, observation, or verbatim quote (Markdown supported)")
+    source = models.ForeignKey(
+        'Source',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='sourced_notes',
+    )
+    citation_detail = models.CharField(
+        max_length=255,
+        blank=True,
+        null=True,
+        help_text="Optional pinpoint reference (e.g. 'p. 42', 'col. 3', '1880 Census, sheet 14')",
+    )
+    sequence = models.IntegerField(default=0, help_text="Display order within this entity")
+
+    owner = models.ForeignKey(User, on_delete=models.CASCADE, related_name='sourced_notes', null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
+
+    history = HistoricalRecords(excluded_fields=['updated_at'])
+
+    def __str__(self):
+        snippet = (self.text or '').strip()
+        if len(snippet) > 60:
+            snippet = snippet[:57] + '...'
+        if self.label:
+            return f"[{self.label}] {snippet}"
+        return snippet or f"SourcedNote #{self.pk}"
+
+    class Meta:
+        ordering = ['sequence', 'id']
+        indexes = [
+            models.Index(fields=['content_type', 'object_id']),
         ]
 # ---------------------------------------------------------------------------
 # Help & Documentation

@@ -245,6 +245,171 @@
     });
   }
 
+  const _SN_SUGGESTIONS = {
+    person: ['Occupation', 'Appearance', 'Personality', 'Residence', 'Military Service', 'Education', 'Legal / Politics', 'Quote'],
+    location: ['Architecture', 'Ownership', 'Condition', 'Layout', 'Signage', 'Use / Function', 'Geography', 'Quote'],
+    timelineevent: ['Eyewitness Account', 'Casualties', 'Weather', 'Weaponry', 'Aftermath', 'Discrepancy', 'Timeline Detail', 'Quote'],
+  };
+
+  function _renderSourcedNotesSection(entityType, entityId, notes, canEdit = false) {
+    const items = notes || [];
+    if (!items.length && !canEdit) return '';
+    const { escapeHtml, renderMarkdown, renderSourceTierBadge } = window.TW.utils;
+    const suggestions = _SN_SUGGESTIONS[entityType] || _SN_SUGGESTIONS.timelineevent;
+    const listId = `m-sn-datalist-${entityType}`;
+
+    const cardsHtml = items.length ? `
+      <div class="tw-sn-list">
+        ${items.map(n => {
+          const typeCls = n.note_type === 'quote' ? 'is-quote' : (n.note_type === 'note' ? 'is-note' : '');
+          const typeBadge = n.note_type === 'quote'
+            ? '<span class="tw-sn-type-badge"><i class="fa-solid fa-quote-left" style="font-size:9px;margin-right:3px;"></i>Quote</span>'
+            : (n.note_type === 'note' ? '<span class="tw-sn-type-badge">Analysis</span>' : '');
+          const srcObj = n.source && typeof n.source === 'object' ? n.source : null;
+          const pinpoint = n.citation_detail ? `<span>, ${escapeHtml(n.citation_detail)}</span>` : '';
+          let footerHtml = '';
+          if (srcObj && srcObj.id) {
+            const tierBadge = renderSourceTierBadge(srcObj.source_tier, srcObj.source_tier_label);
+            footerHtml = `
+              <div class="tw-sn-footer">
+                <a href="/sources/${srcObj.id}/" class="tw-sn-src-link" title="Open source cross-examination">
+                  <i class="fa-solid fa-book" style="font-size:9.5px;"></i>
+                  <span>${escapeHtml(srcObj.title)}</span>
+                </a>${pinpoint}
+                ${tierBadge}
+              </div>`;
+          } else if (n.citation_detail) {
+            footerHtml = `<div class="tw-sn-footer"><span>${escapeHtml(n.citation_detail)}</span></div>`;
+          } else {
+            footerHtml = `<div class="tw-sn-footer"><span class="tw-sn-unsourced">Unsourced entry</span></div>`;
+          }
+
+          return `
+            <div class="tw-sn-card ${typeCls}">
+              ${(n.label || n.date_context || typeBadge || canEdit) ? `
+                <div class="tw-sn-header">
+                  <div class="tw-sn-meta">
+                    ${n.label ? `<span class="tw-sn-label">${escapeHtml(n.label)}</span>` : ''}
+                    ${n.date_context ? `<span class="tw-sn-period"><i class="fa-regular fa-calendar" style="margin-right:3px;opacity:.7;"></i>${escapeHtml(n.date_context)}</span>` : ''}
+                    ${typeBadge}
+                  </div>
+                  ${canEdit && n.id ? `<button type="button" data-delete-sourced-note="${n.id}" title="Remove entry" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:0 4px;font-size:13px;line-height:1;flex-shrink:0;">&times;</button>` : ''}
+                </div>` : ''}
+              <div class="tw-sn-body tw-prose">${renderMarkdown(n.text || '')}</div>
+              ${footerHtml}
+            </div>`;
+        }).join('')}
+      </div>` : `<div style="font-size:12px;color:var(--text-muted);font-style:italic;">No sourced entries yet. Add individual claims or quotes below.</div>`;
+
+    const addWidget = canEdit ? `
+      <form id="m-add-sn-form" class="hidden" style="margin-top:8px;padding:10px;background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:8px;display:flex;flex-direction:column;gap:7px;">
+        <div style="font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase;">Add Sourced Fact or Quote</div>
+        <div class="tw-sn-editor-top" style="grid-template-columns:115px 1fr 110px;">
+          <select name="note_type" class="tw-select" style="width:100%;font-size:12px;">
+            <option value="fact">Statement / Fact</option>
+            <option value="quote">Direct Quote</option>
+            <option value="note">Analysis / Note</option>
+          </select>
+          <input type="text" name="label" list="${listId}" class="tw-input" placeholder="Topic (e.g. Occupation, Architecture)" style="padding:5px 8px;font-size:12px;">
+          <input type="text" name="date_context" class="tw-input" placeholder="Period (e.g. 1881)" style="padding:5px 8px;font-size:12px;">
+        </div>
+        <datalist id="${listId}">
+          ${suggestions.map(s => `<option value="${escapeHtml(s)}">`).join('')}
+        </datalist>
+        <textarea name="text" rows="2" class="tw-textarea" placeholder="State one fact or paste an excerpt... *" required style="font-size:12.5px;"></textarea>
+        <div class="tw-sn-editor-cite">
+          <select name="source_id" id="m-sn-source-select" class="tw-select" style="width:100%;font-size:12px;">
+            <option value="">Loading sources...</option>
+          </select>
+          <input type="text" name="citation_detail" class="tw-input" placeholder="Page / pinpoint (e.g. p. 42, col. 3)" style="padding:5px 8px;font-size:12px;">
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:6px;">
+          <button type="button" id="m-add-sn-cancel" class="tw-btn" style="padding:4px 9px;font-size:11.5px;">Cancel</button>
+          <button type="submit" class="tw-btn tw-btn-primary" style="padding:4px 10px;font-size:11.5px;">Save Entry</button>
+        </div>
+      </form>` : '';
+
+    return `
+      <div style="margin-top:10px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;">
+          <div class="tw-section-label" style="margin:0;">Sourced Facts &amp; Quotes${items.length ? ` (${items.length})` : ''}</div>
+          ${canEdit ? `<button type="button" class="tw-btn tw-btn-ghost" id="m-toggle-add-sn" style="padding:2px 8px;font-size:11px;color:var(--accent-text);"><i class="fa-solid fa-plus"></i> Add Entry</button>` : ''}
+        </div>
+        ${cardsHtml}
+        ${addWidget}
+      </div>`;
+  }
+
+  function _wireSourcedNotesWidget(entityType, entityId, onChanged) {
+    const toggleBtn = document.getElementById('m-toggle-add-sn');
+    const form = document.getElementById('m-add-sn-form');
+    if (toggleBtn && form) {
+      toggleBtn.onclick = async () => {
+        form.classList.toggle('hidden');
+        if (!form.classList.contains('hidden')) {
+          const sel = document.getElementById('m-sn-source-select');
+          try {
+            const opts = await window.TW.editor.loadEditorOptions();
+            sel.innerHTML = window.TW.editor.buildEntityOptionsHtml(opts.sources || [], null, '— Optional Source —', '+ Add New Source…');
+            window.TW.editor.wireQuickCreateSelect(sel, 'source');
+          } catch {
+            if (sel) sel.innerHTML = '<option value="">Optional source...</option>';
+          }
+          form.querySelector('textarea[name="text"]')?.focus();
+        }
+      };
+      document.getElementById('m-add-sn-cancel')?.addEventListener('click', () => form.classList.add('hidden'));
+      form.onsubmit = async (e) => {
+        e.preventDefault();
+        const btn = form.querySelector('button[type="submit"]');
+        btn.disabled = true;
+        try {
+          const resp = await fetch(window.TIMEWRIT_CONFIG.urls.saveSourcedNote, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+            body: JSON.stringify({
+              entity_type: entityType,
+              entity_id: entityId,
+              note_type: form.note_type.value,
+              label: form.label.value,
+              date_context: form.date_context.value,
+              text: form.text.value,
+              source_id: form.source_id.value ? Number(form.source_id.value) : null,
+              citation_detail: form.citation_detail.value,
+            }),
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.error || 'Could not save entry');
+          if (window.TW.editor) window.TW.editor.showToast('Sourced entry added!');
+          if (onChanged) await onChanged();
+        } catch (err) {
+          if (window.TW.editor) window.TW.editor.showToast(err.message, true);
+          btn.disabled = false;
+        }
+      };
+    }
+
+    document.querySelectorAll('[data-delete-sourced-note]').forEach(delBtn => {
+      delBtn.onclick = async (e) => {
+        e.stopPropagation();
+        const noteId = Number(delBtn.dataset.deleteSourcedNote);
+        if (!window.confirm('Remove this sourced entry?')) return;
+        try {
+          const resp = await fetch(`/api/sourced-notes/${noteId}/delete/`, {
+            method: 'POST',
+            headers: { 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) throw new Error(data.error || 'Could not remove entry');
+          if (window.TW.editor) window.TW.editor.showToast('Sourced entry removed.');
+          if (onChanged) await onChanged();
+        } catch (err) {
+          if (window.TW.editor) window.TW.editor.showToast(err.message, true);
+        }
+      };
+    });
+  }
+
   // -------------------------------------------------------------------------
   // Event Inspector
   // -------------------------------------------------------------------------
@@ -263,12 +428,14 @@
         (list || []).forEach(d => { if (d && d.source) disputedSources.push(d.source); });
       });
     }
+    const noteSources = (ev.sourced_notes || []).map(n => n.source).filter(Boolean);
     const sourceRefs = [
       ev.start_date_source,
       ev.end_date_source,
       ev.location_source,
       ev.end_location_source,
       ...(ev.description_sources || []),
+      ...noteSources,
       ...disputedSources,
     ].filter(Boolean);
 
@@ -414,7 +581,8 @@
       ${galleryHtml}
       <div>
         <div class="tw-section-label">Historical Account</div>
-        <div class="tw-prose">${renderMarkdown(ev.description || '<em>No description provided.</em>')}</div>
+        ${(ev.description || !(ev.sourced_notes && ev.sourced_notes.length)) ? `<div class="tw-prose">${renderMarkdown(ev.description || '<em>No overview provided.</em>')}</div>` : ''}
+        ${_renderSourcedNotesSection('timelineevent', ev.id, ev.sourced_notes, canEditEv)}
         ${renderDisputedFacts(ev.disputed_facts, 'description')}
         ${addDisputeHtml}
         ${(ev.link || ev.wikipedia_url) ? `
@@ -452,6 +620,11 @@
       openEvent(ev.id);
     });
 
+    _wireSourcedNotesWidget('timelineevent', ev.id, async () => {
+      if (window.TW.app) await window.TW.app.refresh({ preserveWindow: true });
+      openEvent(ev.id);
+    });
+
     const snapBtn = document.querySelector('#m-inspector-body [data-snapshot-date]');
     if (snapBtn && window.TW.app && window.TW.app.openSnapshotAtDate) {
       snapBtn.onclick = () => {
@@ -475,10 +648,12 @@
       const birthStr = p.birth_date ? formatDate(p.birth_date, p.birth_date_precision, p.birth_date_granularity) : 'Unknown';
       const deathStr = p.death_date ? formatDate(p.death_date, p.death_date_precision, p.death_date_granularity) : '—';
       const relSources = (p.relationships || []).map(r => r.source).filter(Boolean);
+      const noteSources = (p.sourced_notes || []).map(n => n.source).filter(Boolean);
       const sourceRefs = [
         p.birth_date_source, p.birth_location_source,
         p.death_date_source, p.death_location_source,
         p.burial_location_source, ...(p.description_sources || []),
+        ...noteSources,
         ...relSources,
       ].filter(Boolean);
 
@@ -661,7 +836,8 @@
         ${renderDisputedFacts(p.disputed_facts, 'death_date')}
         <div>
           <div class="tw-section-label">Biography</div>
-          <div class="tw-prose">${renderMarkdown(p.description || '<em>No biography recorded.</em>')}</div>
+          ${(p.description || !(p.sourced_notes && p.sourced_notes.length)) ? `<div class="tw-prose">${renderMarkdown(p.description || '<em>No biography recorded.</em>')}</div>` : ''}
+          ${_renderSourcedNotesSection('person', p.id, p.sourced_notes, canEditPerson)}
           ${renderDisputedFacts(p.disputed_facts, 'description')}
           ${_renderAddDisputeWidget([
             ['description', 'Biography'],
@@ -773,6 +949,7 @@
       });
       _wireAddDisputeWidget('person', p.id, () => openPerson(p.id));
       _wireDisputedFactDeletes(() => openPerson(p.id));
+      _wireSourcedNotesWidget('person', p.id, () => openPerson(p.id));
     } catch (err) {
       _openDrawer('Person', 'Unavailable', null, `<p style="color:var(--rose);">${window.TW.utils.escapeHtml(err.message)}</p>`);
     }
@@ -788,9 +965,11 @@
       if (!loc) return;
       const { escapeHtml, formatDate, renderMarkdown, renderStatusBadge, renderDisputedFacts, renderSourcesList } = window.TW.utils;
 
+      const noteSources = (loc.sourced_notes || []).map(n => n.source).filter(Boolean);
       const sourceRefs = [
         loc.coordinates_source, loc.established_date_source, loc.ceased_date_source,
         ...(loc.description_sources || []),
+        ...noteSources,
       ].filter(Boolean);
 
       const aliasesHtml = (loc.aliases && loc.aliases.length) ? `
@@ -838,7 +1017,8 @@
         ${aliasesHtml}
         <div>
           <div class="tw-section-label">Description</div>
-          <div class="tw-prose">${renderMarkdown(loc.description || '<em>No description recorded.</em>')}</div>
+          ${(loc.description || !(loc.sourced_notes && loc.sourced_notes.length)) ? `<div class="tw-prose">${renderMarkdown(loc.description || '<em>No description recorded.</em>')}</div>` : ''}
+          ${_renderSourcedNotesSection('location', loc.id, loc.sourced_notes, canEditLoc)}
           ${renderDisputedFacts(loc.disputed_facts, 'description')}
           ${_renderAddDisputeWidget([
             ['description', 'Description'],
@@ -870,6 +1050,7 @@
       );
       _wireAddDisputeWidget('location', loc.id, () => openLocation(loc.id));
       _wireDisputedFactDeletes(() => openLocation(loc.id));
+      _wireSourcedNotesWidget('location', loc.id, () => openLocation(loc.id));
     } catch (err) {
       _openDrawer('Location', 'Unavailable', null, `<p style="color:var(--rose);">${window.TW.utils.escapeHtml(err.message)}</p>`);
     }
