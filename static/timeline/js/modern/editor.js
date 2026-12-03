@@ -363,6 +363,100 @@
     return items;
   }
 
+  function _tagsFieldHtml(tagsList, selectedIds) {
+    return `
+      <div class="tw-form-field">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <label>Tags</label>
+          <button type="button" class="tw-btn tw-btn-ghost" data-qc-add-checklist="tag" data-qc-target="tag_ids" style="padding:2px 6px;font-size:11px;color:var(--accent-text);">+ New Tag</button>
+        </div>
+        ${_multiChecklist('tag_ids', tagsList, selectedIds, true, 'tag')}
+      </div>`;
+  }
+
+  function _fieldCitationsHtml(fields, sourcesList) {
+    const { escapeHtml } = window.TW.utils;
+    const linkedCount = (fields || []).filter(f => Boolean(f.value)).length;
+    return `
+      <details class="tw-sb-media-details" ${linkedCount > 0 ? 'open' : ''}>
+        <summary><i class="fa-solid fa-book-bookmark" style="margin-right:5px;color:var(--purple);"></i>Field Citations (${linkedCount} linked)</summary>
+        <div class="tw-field-cite-grid">
+          ${(fields || []).map(f => `
+            <div class="tw-form-field">
+              <label>${escapeHtml(f.label)}</label>
+              <select name="${escapeHtml(f.name)}" data-qc-kind="source" class="tw-select" style="width:100%;font-size:12px;">
+                ${_entitySelect(sourcesList, f.value, '— None —', '+ Add New Source…')}
+              </select>
+            </div>`).join('')}
+        </div>
+      </details>`;
+  }
+
+  function _buildLocationAliasRowHtml(alias) {
+    const { escapeHtml } = window.TW.utils;
+    const a = alias || {};
+    return `
+      <div class="tw-alias-editor-row" data-alias-id="${a.id ? Number(a.id) : ''}">
+        <input type="text" class="tw-input m-alias-name" value="${escapeHtml(a.name || '')}" placeholder="Historical name *" style="padding:4px 8px;font-size:12px;">
+        <input type="date" class="tw-input m-alias-from" value="${escapeHtml(a.valid_from || '')}" title="Valid from (inclusive)" aria-label="Valid from" style="padding:4px 6px;font-size:11.5px;">
+        <input type="date" class="tw-input m-alias-to" value="${escapeHtml(a.valid_to || '')}" title="Valid to (inclusive)" aria-label="Valid to" style="padding:4px 6px;font-size:11.5px;">
+        <button type="button" class="tw-btn tw-btn-ghost m-alias-remove" title="Remove alias" style="padding:3px 7px;font-size:12px;color:var(--rose);">&times;</button>
+      </div>`;
+  }
+
+  function _locationAliasesEditorHtml(aliases) {
+    const rowsHtml = (aliases || []).map(a => _buildLocationAliasRowHtml(a)).join('');
+    return `
+      <div class="tw-form-field">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <label>Historical Names &amp; Aliases</label>
+          <button type="button" class="tw-btn tw-btn-ghost m-alias-add-row" style="padding:2px 8px;font-size:11px;color:var(--accent-text);">
+            <i class="fa-solid fa-plus"></i> Add Historical Name
+          </button>
+        </div>
+        <div class="tw-sn-editor-list m-alias-editor-list">
+          ${rowsHtml}
+        </div>
+      </div>`;
+  }
+
+  function _wireLocationAliasesEditor(container) {
+    const listEl = container.querySelector('.m-alias-editor-list');
+    const addBtn = container.querySelector('.m-alias-add-row');
+    if (!listEl || !addBtn) return;
+    const bindRow = (row) => {
+      row.querySelector('.m-alias-remove')?.addEventListener('click', () => row.remove());
+    };
+    listEl.querySelectorAll('.tw-alias-editor-row').forEach(bindRow);
+    addBtn.addEventListener('click', () => {
+      const wrap = document.createElement('div');
+      wrap.innerHTML = _buildLocationAliasRowHtml({});
+      const row = wrap.firstElementChild;
+      if (!row) return;
+      listEl.appendChild(row);
+      bindRow(row);
+      row.querySelector('.m-alias-name')?.focus();
+    });
+  }
+
+  function _collectLocationAliasesPayload(form) {
+    const listEl = form.querySelector('.m-alias-editor-list');
+    if (!listEl) return [];
+    const items = [];
+    listEl.querySelectorAll('.tw-alias-editor-row').forEach(row => {
+      const name = (row.querySelector('.m-alias-name')?.value || '').trim();
+      if (!name) return;
+      const rawId = row.dataset.aliasId;
+      items.push({
+        id: rawId && /^\d+$/.test(rawId) ? Number(rawId) : null,
+        name,
+        valid_from: row.querySelector('.m-alias-from')?.value || null,
+        valid_to: row.querySelector('.m-alias-to')?.value || null,
+      });
+    });
+    return items;
+  }
+
   function _openEditorShell(eyebrow, title, adminUrl, formHtml) {
     const drawer = document.getElementById('m-inspector');
     const backdrop = document.getElementById('m-inspector-backdrop');
@@ -544,6 +638,13 @@
 
           ${_sourcedNotesEditorHtml(ev.sourced_notes, opts.sources, 'event')}
 
+          ${_fieldCitationsHtml([
+            { name: 'start_date_source_id', label: 'Start Date Source', value: ev.start_date_source_id || (ev.start_date_source && ev.start_date_source.id) },
+            { name: 'end_date_source_id', label: 'End Date Source', value: ev.end_date_source_id || (ev.end_date_source && ev.end_date_source.id) },
+            { name: 'location_source_id', label: 'Location Source', value: ev.location_source_id || (ev.location_source && ev.location_source.id) },
+            { name: 'end_location_source_id', label: 'Destination Source', value: ev.end_location_source_id || (ev.end_location_source && ev.end_location_source.id) },
+          ], opts.sources)}
+
           <div class="tw-form-row">
             <div class="tw-form-field">
               <div style="display:flex;justify-content:space-between;align-items:center;">
@@ -560,6 +661,8 @@
               ${_multiChecklist('person_ids', opts.people, ev.person_ids, true, 'person')}
             </div>
           </div>
+
+          ${_tagsFieldHtml(opts.tags, ev.tag_ids)}
 
           ${_sourcesFieldHtml(opts.sources, ev.description_source_ids)}
 
@@ -686,6 +789,10 @@
           end_date_granularity: form.end_date_granularity.value,
           location_id: form.location_id.value ? Number(form.location_id.value) : null,
           end_location_id: form.end_location_id.value ? Number(form.end_location_id.value) : null,
+          start_date_source_id: form.start_date_source_id?.value ? Number(form.start_date_source_id.value) : null,
+          end_date_source_id: form.end_date_source_id?.value ? Number(form.end_date_source_id.value) : null,
+          location_source_id: form.location_source_id?.value ? Number(form.location_source_id.value) : null,
+          end_location_source_id: form.end_location_source_id?.value ? Number(form.end_location_source_id.value) : null,
           description: form.description.value,
           sourced_notes: _collectSourcedNotesPayload(form),
           link: form.link.value,
@@ -693,6 +800,7 @@
           researcher_notes: form.researcher_notes.value,
           timeline_ids: Array.from(form.querySelectorAll('input[name="timeline_ids"]:checked')).map(c => Number(c.value)),
           person_ids: Array.from(form.querySelectorAll('input[name="person_ids"]:checked')).map(c => Number(c.value)),
+          tag_ids: Array.from(form.querySelectorAll('input[name="tag_ids"]:checked')).map(c => Number(c.value)),
           description_source_ids: Array.from(form.querySelectorAll('input[name="description_source_ids"]:checked')).map(c => Number(c.value)),
         };
 
@@ -762,6 +870,11 @@
             </div>
           </div>
 
+          <div id="m-person-gender-custom-wrap" class="tw-form-field ${(p.gender === 'other') ? '' : 'hidden'}">
+            <label>Custom Gender Identity</label>
+            <input type="text" name="gender_custom" class="tw-input" value="${escapeHtml(p.gender_custom || '')}" placeholder="Specific gender identity">
+          </div>
+
           <div class="tw-form-row-3">
             <div class="tw-form-field">
               <label>Birth Date</label>
@@ -817,6 +930,16 @@
 
           ${_sourcedNotesEditorHtml(p.sourced_notes, opts.sources, 'person')}
 
+          ${_fieldCitationsHtml([
+            { name: 'birth_date_source_id', label: 'Birth Date Source', value: p.birth_date_source_id || (p.birth_date_source && p.birth_date_source.id) },
+            { name: 'birth_location_source_id', label: 'Birth Location Source', value: p.birth_location_source_id || (p.birth_location_source && p.birth_location_source.id) },
+            { name: 'death_date_source_id', label: 'Death Date Source', value: p.death_date_source_id || (p.death_date_source && p.death_date_source.id) },
+            { name: 'death_location_source_id', label: 'Death Location Source', value: p.death_location_source_id || (p.death_location_source && p.death_location_source.id) },
+            { name: 'burial_location_source_id', label: 'Burial Site Source', value: p.burial_location_source_id || (p.burial_location_source && p.burial_location_source.id) },
+          ], opts.sources)}
+
+          ${_tagsFieldHtml(opts.tags, p.tag_ids)}
+
           ${_sourcesFieldHtml(opts.sources, p.description_source_ids)}
 
           <div class="tw-form-row">
@@ -850,6 +973,13 @@
 
       const body = _openEditorShell(isNew ? 'Create Person' : 'Editing Person', isNew ? 'New Historical Person' : p.name, adminUrl, html);
       _wireSourcedNotesEditor(body, opts.sources, 'person');
+      const genderSel = body.querySelector('select[name="gender"]');
+      const genderCustomWrap = body.querySelector('#m-person-gender-custom-wrap');
+      if (genderSel && genderCustomWrap) {
+        genderSel.addEventListener('change', () => {
+          genderCustomWrap.classList.toggle('hidden', genderSel.value !== 'other');
+        });
+      }
       body.querySelector('#m-edit-cancel').onclick = () => isNew ? window.TW.inspector.closeDrawer() : window.TW.inspector.openPerson(personId);
       body.querySelector('#m-inline-edit-form').onsubmit = async (e) => {
         e.preventDefault();
@@ -864,23 +994,30 @@
           name: form.name.value,
           disambiguation: form.disambiguation.value,
           gender: form.gender.value,
+          gender_custom: form.gender.value === 'other' && form.gender_custom ? form.gender_custom.value : '',
           status: form.status.value,
           is_private: form.is_private.checked,
           needs_research: form.needs_research.checked,
           birth_date: form.birth_date.value || null,
           birth_date_precision: form.birth_date_precision.value,
           birth_date_granularity: form.birth_date_granularity.value,
+          birth_date_source_id: form.birth_date_source_id?.value ? Number(form.birth_date_source_id.value) : null,
           birth_location_id: form.birth_location_id.value ? Number(form.birth_location_id.value) : null,
+          birth_location_source_id: form.birth_location_source_id?.value ? Number(form.birth_location_source_id.value) : null,
           death_date: form.death_date.value || null,
           death_date_precision: form.death_date_precision.value,
           death_date_granularity: form.death_date_granularity.value,
+          death_date_source_id: form.death_date_source_id?.value ? Number(form.death_date_source_id.value) : null,
           death_location_id: form.death_location_id.value ? Number(form.death_location_id.value) : null,
+          death_location_source_id: form.death_location_source_id?.value ? Number(form.death_location_source_id.value) : null,
           burial_location: form.burial_location.value,
+          burial_location_source_id: form.burial_location_source_id?.value ? Number(form.burial_location_source_id.value) : null,
           description: form.description.value,
           sourced_notes: _collectSourcedNotesPayload(form),
           link: form.link.value,
           wikipedia_url: form.wikipedia_url.value,
           researcher_notes: form.researcher_notes.value,
+          tag_ids: Array.from(form.querySelectorAll('input[name="tag_ids"]:checked')).map(c => Number(c.value)),
           description_source_ids: Array.from(form.querySelectorAll('input[name="description_source_ids"]:checked')).map(c => Number(c.value)),
         };
 
@@ -996,6 +1133,16 @@
 
           ${_sourcedNotesEditorHtml(loc.sourced_notes, opts.sources, 'location')}
 
+          ${_locationAliasesEditorHtml(loc.aliases)}
+
+          ${_fieldCitationsHtml([
+            { name: 'coordinates_source_id', label: 'Coordinates Source', value: loc.coordinates_source_id || (loc.coordinates_source && loc.coordinates_source.id) },
+            { name: 'established_date_source_id', label: 'Established Date Source', value: loc.established_date_source_id || (loc.established_date_source && loc.established_date_source.id) },
+            { name: 'ceased_date_source_id', label: 'Ceased Date Source', value: loc.ceased_date_source_id || (loc.ceased_date_source && loc.ceased_date_source.id) },
+          ], opts.sources)}
+
+          ${_tagsFieldHtml(opts.tags, loc.tag_ids)}
+
           ${_sourcesFieldHtml(opts.sources, loc.description_source_ids)}
 
           <div class="tw-form-row">
@@ -1029,6 +1176,7 @@
 
       const body = _openEditorShell(isNew ? 'Create Location' : 'Editing Location', isNew ? 'New Historical Location' : loc.name, adminUrl, html);
       _wireSourcedNotesEditor(body, opts.sources, 'location');
+      _wireLocationAliasesEditor(body);
       body.querySelector('#m-loc-pick-map-btn')?.addEventListener('click', () => {
         const coordInp = body.querySelector('input[name="coordinates"]');
         window.TW.mapOverlays?.startCoordPicker({
@@ -1056,20 +1204,25 @@
           name: form.name.value,
           parent_id: form.parent_id.value ? Number(form.parent_id.value) : null,
           coordinates: form.coordinates.value,
+          coordinates_source_id: form.coordinates_source_id?.value ? Number(form.coordinates_source_id.value) : null,
           status: form.status.value,
           is_private: form.is_private.checked,
           needs_research: form.needs_research.checked,
           established_date: form.established_date.value || null,
           established_date_precision: form.established_date_precision.value,
           established_date_granularity: form.established_date_granularity.value,
+          established_date_source_id: form.established_date_source_id?.value ? Number(form.established_date_source_id.value) : null,
           ceased_date: form.ceased_date.value || null,
           ceased_date_precision: form.ceased_date_precision.value,
           ceased_date_granularity: form.ceased_date_granularity.value,
+          ceased_date_source_id: form.ceased_date_source_id?.value ? Number(form.ceased_date_source_id.value) : null,
           description: form.description.value,
           sourced_notes: _collectSourcedNotesPayload(form),
+          aliases: _collectLocationAliasesPayload(form),
           link: form.link.value,
           wikipedia_url: form.wikipedia_url.value,
           researcher_notes: form.researcher_notes.value,
+          tag_ids: Array.from(form.querySelectorAll('input[name="tag_ids"]:checked')).map(c => Number(c.value)),
           description_source_ids: Array.from(form.querySelectorAll('input[name="description_source_ids"]:checked')).map(c => Number(c.value)),
         };
 
@@ -1104,6 +1257,7 @@
     location: { label: 'Location', cacheKey: 'locations', icon: 'fa-location-dot', color: 'var(--amber)' },
     person:   { label: 'Person',   cacheKey: 'people',    icon: 'fa-user-plus',    color: 'var(--emerald)' },
     timeline: { label: 'Timeline', cacheKey: 'timelines', icon: 'fa-layer-group',  color: 'var(--accent)' },
+    tag:      { label: 'Tag',      cacheKey: 'tags',      icon: 'fa-tag',          color: 'var(--accent)' },
   };
 
   function closeQuickCreateModal(triggerCancel = true) {
@@ -1179,9 +1333,17 @@
         tlMetaList.push({
           id: rawTl.id,
           name: rawName,
+          parent_id: rawTl.parent_id || null,
+          parent_name: rawTl.parent_name || null,
           description: rawTl.description || '',
+          is_private: Boolean(rawTl.is_private),
+          needs_research: Boolean(rawTl.needs_research),
+          researcher_notes: rawTl.researcher_notes || '',
           owner: rawTl.owner || '',
+          role: rawTl.role || 'owner',
           can_edit: true,
+          can_manage: Boolean(rawTl.can_manage !== false),
+          collaborator_count: Number(rawTl.collaborator_count || 0),
         });
       }
       const tlList = document.getElementById('m-timelines-list');
@@ -1198,6 +1360,23 @@
             <span class="m-tl-label-name">${escapeHtml(rawName)}</span>
           </span>`;
         tlList.appendChild(row);
+      }
+    }
+
+    // 5. For newly created Tags, also update Story Builder tag chips if present
+    if (kind === 'tag') {
+      const sbTags = document.getElementById('m-sb-tags');
+      if (sbTags && !sbTags.querySelector(`input[value="${entry.id}"]`)) {
+        let wrap = sbTags.querySelector('div');
+        if (!wrap) {
+          sbTags.innerHTML = '<div style="display:flex;flex-wrap:wrap;gap:6px;"></div>';
+          wrap = sbTags.querySelector('div');
+        }
+        const lbl = document.createElement('label');
+        lbl.className = 'tw-chip';
+        lbl.style.cursor = 'pointer';
+        lbl.innerHTML = `<input type="checkbox" name="sb-tag" value="${entry.id}"><span>${escapeHtml(entry.name)}</span>`;
+        wrap?.appendChild(lbl);
       }
     }
   }
@@ -1291,14 +1470,38 @@
           </div>
         </div>`;
     } else if (kind === 'timeline') {
+      const tls = (optionsCache && optionsCache.timelines)
+        || (bulkOptions && bulkOptions.timelines)
+        || (window.TIMEWRIT_CONFIG && window.TIMEWRIT_CONFIG.timelinesMeta)
+        || [];
       fieldsEl.innerHTML = `
         <div class="tw-form-field">
           <label>Timeline Name *</label>
           <input type="text" name="name" class="tw-input" value="${escapeHtml(initialName)}" placeholder="e.g. Lincoln County War" required>
         </div>
         <div class="tw-form-field">
+          <label>Parent Timeline (Optional — Nest Under)</label>
+          <select name="parent_id" class="tw-select" style="width:100%;">${_entitySelect(tls, null, '— Top-Level Timeline —', null)}</select>
+        </div>
+        <div style="display:flex;gap:16px;align-items:center;">
+          <label class="tw-check-row" style="padding:0;"><input type="checkbox" name="is_private"> Private</label>
+          <label class="tw-check-row" style="padding:0;"><input type="checkbox" name="needs_research"> Needs Research</label>
+        </div>
+        <div class="tw-form-field">
           <label>Description</label>
           <textarea name="description" rows="2" class="tw-textarea" placeholder="Optional scope or research summary"></textarea>
+        </div>`;
+    } else if (kind === 'tag') {
+      fieldsEl.innerHTML = `
+        <div class="tw-form-row">
+          <div class="tw-form-field">
+            <label>Tag Name *</label>
+            <input type="text" name="name" class="tw-input" value="${escapeHtml(initialName)}" placeholder="e.g. Gunfight, Banking, Law Enforcement" required>
+          </div>
+          <div class="tw-form-field">
+            <label>Color</label>
+            <input type="color" name="color" value="#3B82F6" style="width:100%;height:36px;padding:3px;border-radius:var(--radius-sm);border:1px solid var(--border-strong);background:var(--bg-surface);cursor:pointer;">
+          </div>
         </div>`;
     }
 
@@ -1348,7 +1551,16 @@
             url = window.TIMEWRIT_CONFIG.urls.createTimeline;
             bodyPayload = {
               name: form.name.value.trim(),
+              parent_id: form.parent_id && form.parent_id.value ? Number(form.parent_id.value) : null,
+              is_private: Boolean(form.is_private && form.is_private.checked),
+              needs_research: Boolean(form.needs_research && form.needs_research.checked),
               description: form.description.value,
+            };
+          } else if (k === 'tag') {
+            url = window.TIMEWRIT_CONFIG.urls.saveTag;
+            bodyPayload = {
+              name: form.name.value.trim(),
+              color: form.color ? form.color.value : '#3B82F6',
             };
           }
 
@@ -1365,6 +1577,8 @@
             createdItem = { id: data.source.id, name: data.source.name };
           } else if (k === 'timeline') {
             createdItem = { id: data.timeline.id, name: data.timeline.name, raw: data.timeline };
+          } else if (k === 'tag') {
+            createdItem = { id: data.tag.id, name: data.tag.name, color: data.tag.color };
           } else {
             createdItem = { id: data.id, name: data.name || bodyPayload.name };
           }

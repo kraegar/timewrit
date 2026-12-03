@@ -15,6 +15,7 @@ urlpatterns = [
     path('api/people/save/', views.save_person_json, name='save_person_json'),
     path('api/locations/save/', views.save_location_json, name='save_location_json'),
     path('api/sources/save/', views.save_source_json, name='save_source_json'),
+    path('api/tags/save/', views.save_tag_json, name='save_tag_json'),
     path('api/disputed-facts/save/', views.save_disputed_fact_json, name='save_disputed_fact_json'),
     path('api/disputed-facts/<int:fact_id>/delete/', views.delete_disputed_fact_json, name='delete_disputed_fact_json'),
     path('api/sourced-notes/save/', views.save_sourced_note_json, name='save_sourced_note_json'),

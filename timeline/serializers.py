@@ -191,6 +191,7 @@ def resolve_location_full_name(location, event_date=None, _seen=None):
 
 def serialize_location_alias(alias):
     return {
+        'id': alias.id,
         'name': alias.name,
         'valid_from': alias.valid_from.isoformat() if alias.valid_from else None,
         'valid_to': alias.valid_to.isoformat() if alias.valid_to else None,
