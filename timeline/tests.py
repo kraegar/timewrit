@@ -4229,6 +4229,265 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         meta_by_id = {m['id']: m for m in json.loads(idx.context['timelines_meta_json'])}
         self.assertEqual(meta_by_id[tl_id]['map_basemap'], 'parchment')
 
+    def test_bce_dates_and_custom_calendar_skin(self):
+        import json
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from PIL import Image
+        import io
+        from .dates import (
+            astro_to_jdn,
+            compute_age_jdn,
+            format_historical_date,
+            jdn_to_astro,
+            jdn_to_iso,
+            parse_historical_date,
+            CALENDAR_PRESETS,
+        )
+        from .serializers import serialize_timeline
+
+        # 1. Astronomical JDN invariants across BCE, Year 0 (1 BCE), CE, and far future
+        for yr in (-10000, -752, -43, -1, 0, 1, 44, 1582, 1881, 12000):
+            for mo, dy in ((1, 1), (2, 28), (3, 1), (12, 31)):
+                self.assertEqual(jdn_to_astro(astro_to_jdn(yr, mo, dy)), (yr, mo, dy))
+        self.assertEqual(jdn_to_astro(astro_to_jdn(0, 2, 29)), (0, 2, 29))
+        self.assertEqual(astro_to_jdn(1, 1, 1) - astro_to_jdn(0, 12, 31), 1)
+
+        # 2. Parsing & formatting BCE/CE + cross-era age math
+        jdn_ides, g_ides = parse_historical_date('March 15, 44 BCE')
+        self.assertEqual(g_ides, 'day')
+        self.assertEqual(jdn_to_iso(jdn_ides), '-0043-03-15')
+        self.assertEqual(format_historical_date(jdn_ides, 'exact', g_ides), 'March 15, 44 BCE')
+        self.assertEqual(format_historical_date(jdn_ides, 'decade', 'day'), '40s BCE')
+
+        jdn_y1_bce, _ = parse_historical_date('0000-01-01')
+        self.assertEqual(format_historical_date(jdn_y1_bce, 'exact', 'day'), 'January 1, 1 BCE')
+
+        jdn_b_caesar, _ = parse_historical_date('July 12, 100 BCE')
+        self.assertEqual(compute_age_jdn(jdn_b_caesar, jdn_ides), 55)
+        jdn_b10_bce, _ = parse_historical_date('March 15, 10 BCE')
+        jdn_10_ce, _ = parse_historical_date('March 15, 10 CE')
+        self.assertEqual(compute_age_jdn(jdn_b10_bce, jdn_10_ce), 19)
+
+        # 3. End-to-end API flow with BCE Timeline, People, Location + Aliases, Events, Relationship, MapOverlay
+        self.client.force_login(self.staff_user)
+        tl_resp = self.client.post(
+            reverse('create_timeline_json'),
+            data=json.dumps({
+                'name': 'Ancient Rome & Republic',
+                'calendar_config': CALENDAR_PRESETS['bc_ad'],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(tl_resp.status_code, 200)
+        tl_id = tl_resp.json()['timeline']['id']
+
+        loc_resp = self.client.post(
+            reverse('save_location_json'),
+            data=json.dumps({
+                'name': 'Rome',
+                'coordinates': '41.9028, 12.4964',
+                'established_date': 'April 21, 753 BCE',
+                'aliases': [
+                    {'name': 'Roma Quadrata', 'valid_from': '753 BCE', 'valid_to': '510 BCE'},
+                    {'name': 'Urbs Roma', 'valid_from': '509 BCE', 'valid_to': '27 BCE'},
+                ],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(loc_resp.status_code, 200)
+        loc_id = loc_resp.json()['id']
+
+        caesar_resp = self.client.post(
+            reverse('save_person_json'),
+            data=json.dumps({
+                'name': 'Julius Caesar',
+                'birth_date': 'July 12, 100 BCE',
+                'birth_location_id': loc_id,
+                'death_date': 'March 15, 44 BCE',
+                'death_location_id': loc_id,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(caesar_resp.status_code, 200)
+        caesar_id = caesar_resp.json()['id']
+
+        brutus_resp = self.client.post(
+            reverse('save_person_json'),
+            data=json.dumps({
+                'name': 'Marcus Junius Brutus',
+                'birth_date': '85 BCE',
+                'death_date': '42 BCE',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(brutus_resp.status_code, 200)
+        brutus_id = brutus_resp.json()['id']
+
+        rel_resp = self.client.post(
+            reverse('save_relationship_json'),
+            data=json.dumps({
+                'from_person_id': caesar_id,
+                'to_person_id': brutus_id,
+                'relationship_type': 'ally',
+                'start_date': '46 BCE',
+                'end_date': 'March 15, 44 BCE',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(rel_resp.status_code, 200)
+
+        ev_found_resp = self.client.post(
+            reverse('save_event_json'),
+            data=json.dumps({
+                'title': 'Founding of Rome',
+                'start_date': '-0752-04-21',
+                'timeline_ids': [tl_id],
+                'location_id': loc_id,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(ev_found_resp.status_code, 200)
+        self.assertEqual(ev_found_resp.json()['name'], 'Founding of Rome (753 BC)')
+
+        ev_ides_resp = self.client.post(
+            reverse('save_event_json'),
+            data=json.dumps({
+                'title': 'Assassination of Julius Caesar',
+                'start_date': 'March 15, 44 BCE',
+                'timeline_ids': [tl_id],
+                'location_id': loc_id,
+                'person_ids': [caesar_id, brutus_id],
+                'status': 'verified',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(ev_ides_resp.status_code, 200)
+        ev_ides_id = ev_ides_resp.json()['id']
+        ev_ides_obj = TimelineEvent.objects.get(pk=ev_ides_id)
+        self.assertIsNone(ev_ides_obj.start_date)
+        self.assertEqual(ev_ides_obj.start_date_jdn, jdn_ides)
+
+        # Chronological ordering across BCE + Year 0 + CE in bulk_save & events_json
+        bulk_resp = self.client.post(
+            reverse('bulk_save_events_json'),
+            data=json.dumps({
+                'timeline_ids': [tl_id],
+                'rows': [
+                    {'title': 'Crossing the Rubicon', 'start_date': 'January 10, 49 BCE', 'location_id': loc_id},
+                    {'title': 'Year One BCE Marker', 'start_date': '0000-06-01'},
+                    {'title': 'Augustan Settlement', 'start_date': '0014-08-19'},
+                ],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(bulk_resp.status_code, 200)
+
+        ev_list_resp = self.client.get(reverse('events_json'), {'timeline': [tl_id], 'show_births_deaths': 'false'})
+        self.assertEqual(ev_list_resp.status_code, 200)
+        titles = [e['event_title'] for e in ev_list_resp.json()['events']]
+        self.assertEqual(titles, [
+            'Founding of Rome',
+            'Crossing the Rubicon',
+            'Assassination of Julius Caesar',
+            'Year One BCE Marker',
+            'Augustan Settlement',
+        ])
+
+        # editor_options_json must not crash on start_date=None BCE events
+        opts_resp = self.client.get(reverse('editor_options_json'))
+        self.assertEqual(opts_resp.status_code, 200)
+        opt_names = {e['id']: e['name'] for e in opts_resp.json()['events']}
+        self.assertEqual(opt_names[ev_ides_id], 'Assassination of Julius Caesar (44 BCE)')
+
+        # MapOverlay with BCE map_date
+        buf = io.BytesIO()
+        Image.new('RGB', (16, 16), color='tan').save(buf, format='PNG')
+        buf.seek(0)
+        ov_resp = self.client.post(
+            reverse('save_map_overlay_json'),
+            {
+                'payload': json.dumps({
+                    'timeline_id': tl_id,
+                    'title': 'Republican Rome Sketch',
+                    'map_date': '44 BCE',
+                    'corners': {'tl': [41.92, 12.46], 'tr': [41.92, 12.52], 'bl': [41.88, 12.46]},
+                }),
+                'image': SimpleUploadedFile('rome.png', buf.read(), content_type='image/png'),
+            },
+        )
+        self.assertEqual(ov_resp.status_code, 200)
+        self.assertEqual(ov_resp.json()['overlay']['map_date'], '-0043-01-01')
+
+        # 4. timeslice_json on March 15, 44 BCE (-0043-03-15)
+        snap_resp = self.client.get(reverse('timeslice_json'), {'timeline': [tl_id], 'date': '-0043-03-15'})
+        self.assertEqual(snap_resp.status_code, 200)
+        snap = snap_resp.json()
+        self.assertEqual(snap['date'], '-0043-03-15')
+        alive_by_id = {p['id']: p for p in snap['people']}
+        self.assertEqual(alive_by_id[caesar_id]['age'], 55)
+        loc_by_id = {l['id']: l for l in snap['locations']}
+        self.assertEqual(loc_by_id[loc_id]['period_name'], 'Urbs Roma')
+        self.assertTrue(any(e['id'] == ev_ides_id and e['diff_days'] == 0 for e in snap['events']))
+
+        # 5. Custom Calendar Skin (Harptos / Dalereckoning + custom eras + year_offset) + Exports
+        custom_cfg = {
+            'enabled': True,
+            'preset': 'custom',
+            'name': 'Dalereckoning',
+            'year_offset': 100,
+            'hide_zero_year': True,
+            'bce_label': 'BDR',
+            'ce_label': 'DR',
+            'show_ce_label': True,
+            'months': [
+                'Hammer', 'Alturiak', 'Ches', 'Tarsakh', 'Mirtul', 'Kythorn',
+                'Flamerule', 'Eleasis', 'Eleint', 'Marpenoth', 'Uktar', 'Nightal',
+            ],
+            'eras': [],
+        }
+        save_cc_resp = self.client.post(
+            reverse('save_timeline_json', args=[tl_id]),
+            data=json.dumps({
+                'name': 'Forgotten Realms Chronicle',
+                'calendar_config': custom_cfg,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(save_cc_resp.status_code, 200)
+        self.assertTrue(save_cc_resp.json()['timeline']['calendar_config']['enabled'])
+        tl_obj = Timeline.objects.get(pk=tl_id)
+        self.assertEqual(serialize_timeline(tl_obj)['calendar_config']['name'], 'Dalereckoning')
+
+        idx = self.client.get(reverse('index'))
+        self.assertEqual(idx.status_code, 200)
+        meta_by_id = {m['id']: m for m in json.loads(idx.context['timelines_meta_json'])}
+        self.assertEqual(meta_by_id[tl_id]['calendar_config']['months'][2], 'Ches')
+
+        # Event on astro 1400-03-15 -> display with offset 100 & month Ches = "Ches 15, 1500 DR"
+        dr_ev_resp = self.client.post(
+            reverse('save_event_json'),
+            data=json.dumps({
+                'title': 'Fall of Castle Cormanthor',
+                'start_date': '15 Ches 1500 DR',
+                'timeline_ids': [tl_id],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(dr_ev_resp.status_code, 200)
+        self.assertEqual(dr_ev_resp.json()['name'], 'Fall of Castle Cormanthor (1500 DR)')
+
+        md_resp = self.client.get(reverse('export_markdown'), {'timeline': [tl_id]})
+        self.assertEqual(md_resp.status_code, 200)
+        md_text = md_resp.content.decode('utf-8')
+        self.assertIn('Ches 15, 1500 DR', md_text)
+        self.assertIn('Ches 15, 57 DR', md_text)  # -43 + 100 = 57 DR (March 15, 44 BCE)
+
+        pdf_resp = self.client.get(reverse('export_pdf'), {'timeline': [tl_id]})
+        self.assertEqual(pdf_resp.status_code, 200)
+        pdf_bytes = b''.join(pdf_resp.streaming_content)
+        self.assertTrue(pdf_bytes.startswith(b'%PDF'))
+
+
 
 
 

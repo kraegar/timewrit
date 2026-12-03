@@ -30,6 +30,14 @@ from .permissions import (
     is_global_researcher,
 )
 from .importers.csv_importer import EventImporter, PersonImporter, LocationImporter
+from .dates import (
+    compute_age_jdn,
+    date_to_jdn,
+    format_year_short,
+    jdn_to_iso,
+    normalize_calendar_config,
+    parse_historical_date,
+)
 from .serializers import serialize_event, serialize_person, serialize_story, serialize_location
 from django_ratelimit.decorators import ratelimit
 from django.contrib.contenttypes.models import ContentType
@@ -74,6 +82,27 @@ def _parse_iso_date_or_none(val):
     return parse_date(str(val).strip())
 
 
+def _parse_historical_jdn_or_none(val, calendar_config=None):
+    jdn, _ = parse_historical_date(val, calendar_config=calendar_config)
+    return jdn
+
+
+def _get_active_calendar_config_for_timelines(timeline_ids):
+    ids = [int(x) for x in (timeline_ids or []) if str(x).isdigit()]
+    if not ids:
+        return None
+    tls = list(Timeline.objects.filter(id__in=ids).only('id', 'calendar_config'))
+    for tl in tls:
+        cfg = getattr(tl, 'calendar_config', None) or {}
+        if isinstance(cfg, dict) and cfg.get('enabled'):
+            return cfg
+    return None
+
+
+def _get_active_calendar_config_for_request(request):
+    return _get_active_calendar_config_for_timelines(request.GET.getlist('timeline'))
+
+
 def _resolve_source_id(raw_val):
     """Returns a valid Source primary key (int) or None."""
     if not raw_val or not str(raw_val).isdigit():
@@ -92,22 +121,20 @@ def _sync_location_aliases(location, raw_aliases):
         name = (row.get('name') or '').strip()[:255]
         if not name:
             continue
-        valid_from = _parse_iso_date_or_none(row.get('valid_from'))
-        valid_to = _parse_iso_date_or_none(row.get('valid_to'))
+        valid_from_jdn = _parse_historical_jdn_or_none(row.get('valid_from'))
+        valid_to_jdn = _parse_historical_jdn_or_none(row.get('valid_to'))
         raw_id = row.get('id')
         alias = existing.get(int(raw_id)) if (raw_id is not None and str(raw_id).isdigit()) else None
         if alias is not None:
             alias.name = name
-            alias.valid_from = valid_from
-            alias.valid_to = valid_to
+            alias.set_historical_date('valid_from', valid_from_jdn)
+            alias.set_historical_date('valid_to', valid_to_jdn)
             alias.save()
         else:
-            alias = LocationAlias.objects.create(
-                location=location,
-                name=name,
-                valid_from=valid_from,
-                valid_to=valid_to,
-            )
+            alias = LocationAlias(location=location, name=name)
+            alias.set_historical_date('valid_from', valid_from_jdn)
+            alias.set_historical_date('valid_to', valid_to_jdn)
+            alias.save()
         kept_ids.add(alias.id)
 
     for old_id, old_alias in existing.items():
@@ -173,6 +200,8 @@ CLONE_SYNC_FIELDS = [
 
 
 def _format_sync_val(obj, field):
+    if field in ('start_date', 'end_date') and hasattr(obj, 'get_historical_iso'):
+        return obj.get_historical_iso(field) or ''
     val = getattr(obj, field, None)
     if val is None:
         return ''
@@ -296,7 +325,7 @@ def editor_options_json(request):
     if not can_use_workspace_editor(request.user):
         return JsonResponse({'error': 'Editor access required'}, status=403)
     tl_qs = Timeline.objects.select_related('parent').order_by('name')
-    ov_qs = MapOverlay.objects.select_related('timeline').order_by('map_date', 'title')
+    ov_qs = MapOverlay.objects.select_related('timeline').order_by('map_date_jdn', 'title')
     if not is_global_researcher(request.user):
         editable_tl_ids = get_editable_timeline_ids(request.user)
         viewable_tl_ids = get_viewable_private_timeline_ids(request.user)
@@ -314,8 +343,11 @@ def editor_options_json(request):
         'tags': [{'id': t.id, 'name': t.name, 'color': t.color} for t in Tag.objects.order_by('name')],
         'sources': [{'id': s.id, 'name': str(s)} for s in Source.objects.select_related('parent').order_by('title')],
         'events': [
-            {'id': e.id, 'name': f"{e.title} ({e.start_date.year})"}
-            for e in TimelineEvent.objects.order_by('-start_date', 'title')
+            {
+                'id': e.id,
+                'name': f"{e.title} ({format_year_short(e.get_historical_jdn('start_date'))})" if e.get_historical_jdn('start_date') is not None else e.title,
+            }
+            for e in TimelineEvent.objects.order_by('-start_date_jdn', 'title')
         ],
         'map_overlays': [{'id': o.id, 'name': str(o)} for o in ov_qs],
         'attachments': [{'id': a.id, 'title': a.title, 'type': a.file_type} for a in Attachment.objects.order_by('title')],
@@ -335,10 +367,6 @@ def save_event_json(request):
         return JsonResponse({'error': 'Invalid payload'}, status=400)
 
     title = (payload.get('title') or '').strip()
-    start_date = _parse_iso_date_or_none(payload.get('start_date'))
-    if not title or not start_date:
-        return JsonResponse({'error': 'Title and valid Start Date are required.'}, status=400)
-
     event_id = payload.get('id')
     if event_id:
         event = get_object_or_404(TimelineEvent, pk=event_id)
@@ -346,6 +374,12 @@ def save_event_json(request):
             return JsonResponse({'error': 'Permission denied'}, status=403)
     else:
         event = TimelineEvent(owner=request.user)
+
+    tl_ids_for_cal = payload.get('timeline_ids') if 'timeline_ids' in payload else (list(event.timelines.values_list('id', flat=True)) if event.pk else [])
+    cal_cfg = _get_active_calendar_config_for_timelines(tl_ids_for_cal)
+    start_jdn = _parse_historical_jdn_or_none(payload.get('start_date'), calendar_config=cal_cfg)
+    if not title or start_jdn is None:
+        return JsonResponse({'error': 'Title and valid Start Date are required.'}, status=400)
 
     new_timeline_ids = None
     if 'timeline_ids' in payload:
@@ -364,10 +398,11 @@ def save_event_json(request):
     event.title = title
     event.parent_id = payload.get('parent_id') or None
     event.description = payload.get('description') or ''
-    event.start_date = start_date
+    event.set_historical_date('start_date', start_jdn)
     event.start_date_precision = payload.get('start_date_precision') or 'exact'
     event.start_date_granularity = payload.get('start_date_granularity') or 'day'
-    event.end_date = _parse_iso_date_or_none(payload.get('end_date'))
+    end_jdn = _parse_historical_jdn_or_none(payload.get('end_date'), calendar_config=cal_cfg)
+    event.set_historical_date('end_date', end_jdn)
     event.end_date_precision = payload.get('end_date_precision') or 'exact'
     event.end_date_granularity = payload.get('end_date_granularity') or 'day'
     event.location_id = payload.get('location_id') or None
@@ -409,7 +444,9 @@ def save_event_json(request):
 
     from django.core.cache import cache
     cache.clear()
-    year_suffix = f" ({event.start_date.year})" if event.start_date else ""
+    s_jdn = event.get_historical_jdn('start_date')
+    year_label = format_year_short(s_jdn, calendar_config=cal_cfg) if s_jdn is not None else ""
+    year_suffix = f" ({year_label})" if year_label else ""
     return JsonResponse({'status': 'ok', 'id': event.id, 'name': f"{event.title}{year_suffix}"})
 
 
@@ -447,7 +484,7 @@ def save_person_json(request):
     person.status = payload.get('status') or 'unverified'
     person.is_private = bool(payload.get('is_private', False))
     person.description = payload.get('description') or ''
-    person.birth_date = _parse_iso_date_or_none(payload.get('birth_date'))
+    person.set_historical_date('birth_date', _parse_historical_jdn_or_none(payload.get('birth_date')))
     person.birth_date_precision = payload.get('birth_date_precision') or 'exact'
     person.birth_date_granularity = payload.get('birth_date_granularity') or 'day'
     if 'birth_date_source_id' in payload:
@@ -455,7 +492,7 @@ def save_person_json(request):
     person.birth_location_id = payload.get('birth_location_id') or None
     if 'birth_location_source_id' in payload:
         person.birth_location_source_id = _resolve_source_id(payload.get('birth_location_source_id'))
-    person.death_date = _parse_iso_date_or_none(payload.get('death_date'))
+    person.set_historical_date('death_date', _parse_historical_jdn_or_none(payload.get('death_date')))
     person.death_date_precision = payload.get('death_date_precision') or 'exact'
     person.death_date_granularity = payload.get('death_date_granularity') or 'day'
     if 'death_date_source_id' in payload:
@@ -517,12 +554,12 @@ def save_location_json(request):
     loc.status = payload.get('status') or 'unverified'
     loc.is_private = bool(payload.get('is_private', False))
     loc.description = payload.get('description') or ''
-    loc.established_date = _parse_iso_date_or_none(payload.get('established_date'))
+    loc.set_historical_date('established_date', _parse_historical_jdn_or_none(payload.get('established_date')))
     loc.established_date_precision = payload.get('established_date_precision') or 'exact'
     loc.established_date_granularity = payload.get('established_date_granularity') or 'day'
     if 'established_date_source_id' in payload:
         loc.established_date_source_id = _resolve_source_id(payload.get('established_date_source_id'))
-    loc.ceased_date = _parse_iso_date_or_none(payload.get('ceased_date'))
+    loc.set_historical_date('ceased_date', _parse_historical_jdn_or_none(payload.get('ceased_date')))
     loc.ceased_date_precision = payload.get('ceased_date_precision') or 'exact'
     loc.ceased_date_granularity = payload.get('ceased_date_granularity') or 'day'
     if 'ceased_date_source_id' in payload:
@@ -1200,6 +1237,7 @@ def bulk_save_events_json(request):
         default_source_id = None
 
     valid_statuses = {c[0] for c in TimelineEvent._meta.get_field('status').choices}
+    cal_cfg = _get_active_calendar_config_for_timelines(timeline_ids)
     parsed_rows = []
     row_errors = []
 
@@ -1221,17 +1259,15 @@ def bulk_save_events_json(request):
         if not start_raw:
             row_errors.append({'row_index': idx, 'message': f'Row {idx + 1}: Start date is required.'})
             continue
-        try:
-            start_d = date_cls.fromisoformat(start_raw[:10])
-        except ValueError:
+        start_jdn, _ = parse_historical_date(start_raw, calendar_config=cal_cfg)
+        if start_jdn is None:
             row_errors.append({'row_index': idx, 'message': f'Row {idx + 1}: Invalid start date.'})
             continue
 
-        end_d = None
+        end_jdn = None
         if end_raw:
-            try:
-                end_d = date_cls.fromisoformat(end_raw[:10])
-            except ValueError:
+            end_jdn, _ = parse_historical_date(end_raw, calendar_config=cal_cfg)
+            if end_jdn is None:
                 row_errors.append({'row_index': idx, 'message': f'Row {idx + 1}: Invalid end date.'})
                 continue
 
@@ -1248,8 +1284,8 @@ def bulk_save_events_json(request):
 
         parsed_rows.append({
             'title': title,
-            'start_date': start_d,
-            'end_date': end_d,
+            'start_jdn': start_jdn,
+            'end_jdn': end_jdn,
             'location_id': loc_id,
             'source_id': src_id,
             'person_ids': person_ids,
@@ -1270,15 +1306,16 @@ def bulk_save_events_json(request):
     with transaction.atomic():
         timelines_qs = list(Timeline.objects.filter(pk__in=timeline_ids)) if timeline_ids else []
         for r in parsed_rows:
-            ev = TimelineEvent.objects.create(
+            ev = TimelineEvent(
                 title=r['title'],
-                start_date=r['start_date'],
-                end_date=r['end_date'],
                 location_id=r['location_id'],
                 status=r['status'],
                 description=r['description'],
                 owner=request.user,
             )
+            ev.set_historical_date('start_date', r['start_jdn'])
+            ev.set_historical_date('end_date', r['end_jdn'])
+            ev.save()
             if timelines_qs:
                 ev.timelines.set(timelines_qs)
             if r['person_ids']:
@@ -1364,8 +1401,8 @@ def save_relationship_json(request):
     if not _can_edit_entity(request.user, from_person):
         return JsonResponse({'error': 'Permission denied'}, status=403)
 
-    start_date = _parse_iso_date_or_none(payload.get('start_date'))
-    end_date = _parse_iso_date_or_none(payload.get('end_date'))
+    start_jdn = _parse_historical_jdn_or_none(payload.get('start_date'))
+    end_jdn = _parse_historical_jdn_or_none(payload.get('end_date'))
     start_prec = payload.get('start_date_precision') or 'exact'
     start_gran = payload.get('start_date_granularity') or 'day'
     end_prec = payload.get('end_date_precision') or 'exact'
@@ -1398,32 +1435,39 @@ def save_relationship_json(request):
                 return JsonResponse({'error': 'Relationship does not belong to this person.'}, status=400)
             rel.to_person = to_person
             rel.relationship_type = rel_type
-        rel.start_date = start_date
+        rel.set_historical_date('start_date', start_jdn)
         rel.start_date_precision = start_prec
         rel.start_date_granularity = start_gran
-        rel.end_date = end_date
+        rel.set_historical_date('end_date', end_jdn)
         rel.end_date_precision = end_prec
         rel.end_date_granularity = end_gran
         rel.source = source_obj
         rel.notes = notes
         rel.save()
     else:
-        rel, created = PersonRelationship.objects.get_or_create(
+        rel = PersonRelationship.objects.filter(
             from_person=from_person,
             to_person=to_person,
             relationship_type=rel_type,
-            start_date=start_date,
-            end_date=end_date,
-            defaults={
-                'start_date_precision': start_prec,
-                'start_date_granularity': start_gran,
-                'end_date_precision': end_prec,
-                'end_date_granularity': end_gran,
-                'notes': notes,
-                'source': source_obj,
-            },
-        )
-        if not created:
+            start_date_jdn=start_jdn,
+            end_date_jdn=end_jdn,
+        ).first()
+        if rel is None:
+            rel = PersonRelationship(
+                from_person=from_person,
+                to_person=to_person,
+                relationship_type=rel_type,
+                start_date_precision=start_prec,
+                start_date_granularity=start_gran,
+                end_date_precision=end_prec,
+                end_date_granularity=end_gran,
+                notes=notes,
+                source=source_obj,
+            )
+            rel.set_historical_date('start_date', start_jdn)
+            rel.set_historical_date('end_date', end_jdn)
+            rel.save()
+        else:
             rel.start_date_precision = start_prec
             rel.start_date_granularity = start_gran
             rel.end_date_precision = end_prec
@@ -1498,6 +1542,11 @@ def save_timeline_json(request, timeline_id):
         if bm not in {c[0] for c in MAP_BASEMAP_CHOICES}:
             return JsonResponse({'error': 'Invalid map basemap choice.'}, status=400)
         timeline.map_basemap = bm
+    if 'calendar_config' in payload:
+        raw_cc = payload.get('calendar_config')
+        if raw_cc is not None and not isinstance(raw_cc, dict):
+            return JsonResponse({'error': 'Invalid calendar_config payload.'}, status=400)
+        timeline.calendar_config = normalize_calendar_config(raw_cc) if raw_cc else {}
     if 'needs_research' in payload:
         timeline.needs_research = bool(payload.get('needs_research'))
     if 'researcher_notes' in payload:
@@ -1522,6 +1571,7 @@ def save_timeline_json(request, timeline_id):
             'parent_name': timeline.parent.name if timeline.parent else None,
             'description': timeline.description or '',
             'map_basemap': timeline.map_basemap or 'default',
+            'calendar_config': timeline.calendar_config or {},
             'is_private': bool(timeline.is_private),
             'needs_research': bool(timeline.needs_research),
             'researcher_notes': timeline.researcher_notes or '',
@@ -1663,12 +1713,15 @@ def create_timeline_json(request):
     bm = (payload.get('map_basemap') or 'default').strip()
     if bm not in {c[0] for c in MAP_BASEMAP_CHOICES}:
         return JsonResponse({'error': 'Invalid map basemap choice.'}, status=400)
+    raw_cc = payload.get('calendar_config')
+    cal_cfg = normalize_calendar_config(raw_cc) if isinstance(raw_cc, dict) else {}
 
     tl = Timeline(
         name=name,
         parent=parent_tl,
         description=(payload.get('description') or ''),
         map_basemap=bm,
+        calendar_config=cal_cfg,
         is_private=bool(payload.get('is_private', False)),
         needs_research=bool(payload.get('needs_research', False)),
         researcher_notes=(payload.get('researcher_notes') or ''),
@@ -1693,6 +1746,7 @@ def create_timeline_json(request):
             'parent_name': tl.parent.name if tl.parent else None,
             'description': tl.description or '',
             'map_basemap': tl.map_basemap or 'default',
+            'calendar_config': tl.calendar_config or {},
             'is_private': bool(tl.is_private),
             'needs_research': bool(tl.needs_research),
             'researcher_notes': tl.researcher_notes or '',
@@ -1731,28 +1785,19 @@ def save_default_timelines_json(request):
     })
 
 
-def _parse_flexible_map_date(raw_val):
+def _parse_flexible_map_date(raw_val, calendar_config=None):
     """
-    Parses YYYY, YYYY-MM, or YYYY-MM-DD into (date, granularity).
-    Returns (None, 'year') for blank input. Raises ValueError on malformed dates.
+    Parses YYYY, YYYY-MM, YYYY-MM-DD, BCE strings (e.g. '44 BCE', '-0043-03-15'),
+    or custom calendar strings into ``(jdn, granularity)``.
+    Returns ``(None, 'year')`` for blank input. Raises ValueError on malformed dates.
     """
     s = str(raw_val or '').strip()
     if not s:
         return None, 'year'
-    if re.fullmatch(r'\d{4}', s):
-        yr = int(s)
-        if yr < 1 or yr > 9999:
-            raise ValueError('Year out of valid range.')
-        return date_cls(yr, 1, 1), 'year'
-    if re.fullmatch(r'\d{4}-\d{2}', s):
-        d = _parse_iso_date_or_none(f'{s}-01')
-        if not d:
-            raise ValueError('Invalid YYYY-MM map date.')
-        return d, 'month'
-    d = _parse_iso_date_or_none(s)
-    if not d:
-        raise ValueError('Use YYYY, YYYY-MM, or YYYY-MM-DD for map date.')
-    return d, 'day'
+    jdn, inferred_gran = parse_historical_date(s, calendar_config=calendar_config)
+    if jdn is None:
+        raise ValueError('Use YYYY, YYYY-MM, YYYY-MM-DD, or a BCE date (e.g. "44 BCE") for map date.')
+    return jdn, (inferred_gran or 'year')
 
 
 def _validate_overlay_corners(raw_corners):
@@ -1794,9 +1839,9 @@ def _serialize_map_overlay(ov, user):
         'source_id': src.id if src else None,
         'source_title': str(src) if src else '',
         'source_tier': src.source_tier if src else '',
-        'map_date': ov.map_date.isoformat() if ov.map_date else '',
+        'map_date': ov.get_historical_iso('map_date') or '',
         'map_date_granularity': ov.map_date_granularity or 'year',
-        'map_date_label': ov.format_map_date(),
+        'map_date_label': ov.format_map_date(ov.timeline.calendar_config if ov.timeline_id else None),
         'image_url': ov.image.url if ov.image else '',
         'corners': ov.corners or {},
         'default_opacity': ov.default_opacity,
@@ -1826,7 +1871,7 @@ def map_overlays_json(request):
 
     overlays = sorted(
         qs,
-        key=lambda o: (o.map_date is None, o.map_date or date_cls.max, o.z_order, (o.title or '').lower()),
+        key=lambda o: (o.get_historical_jdn('map_date') is None, o.get_historical_jdn('map_date') or 0, o.z_order, (o.title or '').lower()),
     )
     return JsonResponse({'overlays': [_serialize_map_overlay(o, request.user) for o in overlays]})
 
@@ -1899,13 +1944,14 @@ def save_map_overlay_json(request):
         ov.source = Source.objects.filter(pk=int(sid)).first() if sid and str(sid).isdigit() else None
 
     if creating or 'map_date' in payload:
+        cal_cfg = (ov.timeline.calendar_config or None) if ov.timeline_id else None
         try:
-            parsed_date, inferred_gran = _parse_flexible_map_date(payload.get('map_date', ''))
+            parsed_jdn, inferred_gran = _parse_flexible_map_date(payload.get('map_date', ''), calendar_config=cal_cfg)
         except ValueError as exc:
             return JsonResponse({'error': str(exc)}, status=400)
-        ov.map_date = parsed_date
+        ov.set_historical_date('map_date', parsed_jdn)
         explicit_gran = payload.get('map_date_granularity')
-        if parsed_date and explicit_gran in {'day', 'month', 'year'}:
+        if parsed_jdn is not None and explicit_gran in {'day', 'month', 'year'}:
             ov.map_date_granularity = explicit_gran
         else:
             ov.map_date_granularity = inferred_gran
@@ -2848,6 +2894,7 @@ def index(request):
             'parent_name': tl.parent.name if tl.parent else None,
             'description': tl.description or '',
             'map_basemap': tl.map_basemap or 'default',
+            'calendar_config': tl.calendar_config or {},
             'owner': tl.owner.username if tl.owner else 'Public',
             'is_default': tl.is_default,
             'is_private': bool(tl.is_private),
@@ -3035,16 +3082,14 @@ def _get_filtered_events(request):
             people__in=people_in_scope
         ).distinct()
 
-        # Static guard against extreme outliers
+        # Static guard against extreme outliers (supports BCE & distant eras via JDN)
         if events.exists():
-            date_stats = events.aggregate(min_date=models.Min('start_date'))
-            min_d = date_stats['min_date']
-            if min_d:
-                try:
-                    cushion_date = min_d.replace(year=max(1, min_d.year - 200))
-                    auto_events = auto_events.filter(start_date__gte=cushion_date)
-                except (ValueError, OverflowError):
-                    auto_events = auto_events.filter(start_date__year__gte=1000)
+            date_stats = events.aggregate(min_jdn=models.Min('start_date_jdn'))
+            min_jdn = date_stats['min_jdn']
+            if min_jdn is not None:
+                auto_events = auto_events.filter(start_date_jdn__gte=min_jdn - 200 * 365)
+            else:
+                auto_events = auto_events.filter(start_date__year__gte=1000)
         else:
             auto_events = auto_events.filter(start_date__year__gte=1000)
             
@@ -3091,14 +3136,23 @@ def _get_filtered_events(request):
         ).distinct()
 
     # 2.6 Date Mask
+    cal_cfg = _get_active_calendar_config_for_request(request)
     start_filter = request.GET.get('start_date')
     end_filter = request.GET.get('end_date')
 
     if start_filter:
-        events = events.filter(Q(start_date__gte=start_filter) | Q(end_date__gte=start_filter))
-    
+        start_filter_jdn = _parse_historical_jdn_or_none(start_filter, calendar_config=cal_cfg)
+        if start_filter_jdn is not None:
+            events = events.filter(Q(start_date_jdn__gte=start_filter_jdn) | Q(end_date_jdn__gte=start_filter_jdn))
+        else:
+            events = events.filter(Q(start_date__gte=start_filter) | Q(end_date__gte=start_filter))
+
     if end_filter:
-        events = events.filter(start_date__lte=end_filter)
+        end_filter_jdn = _parse_historical_jdn_or_none(end_filter, calendar_config=cal_cfg)
+        if end_filter_jdn is not None:
+            events = events.filter(start_date_jdn__lte=end_filter_jdn)
+        else:
+            events = events.filter(start_date__lte=end_filter)
         
     # 2.7 Certainty Mask
     certainty = request.GET.get('certainty')
@@ -3141,7 +3195,7 @@ def _get_filtered_events(request):
                 matched_ids.append(ev.id)
         events = events.filter(pk__in=matched_ids)
 
-    return events.order_by('start_date', 'title')
+    return events.order_by('start_date_jdn', 'title')
 @cache_page(60)  # Cache for 60 seconds
 @vary_on_cookie
 def events_json(request):
@@ -3505,7 +3559,7 @@ def _render_disputes_pdf(pdf, disputes, tracker):
     pdf.ln(1)
 
 
-def _format_person_relationships(rels, tracker):
+def _format_person_relationships(rels, tracker, calendar_config=None):
     """Formats familial and historical relationships with optional date spans and source refs."""
     formatted = []
     for r in rels:
@@ -3513,25 +3567,27 @@ def _format_person_relationships(rels, tracker):
             r['relationship_type'], r['relationship_type'].replace('_', ' ').title()
         )
         entry = f"{label}: {r['to_person'].name}"
-        start_d = r.get('start_date')
-        end_d = r.get('end_date')
-        if start_d or end_d:
+        start_val = r.get('start_date_jdn') if r.get('start_date_jdn') is not None else r.get('start_date')
+        end_val = r.get('end_date_jdn') if r.get('end_date_jdn') is not None else r.get('end_date')
+        if start_val is not None or end_val is not None:
             s_str = (
                 format_date_with_precision(
-                    start_d,
+                    start_val,
                     r.get('start_date_precision') or 'exact',
                     r.get('start_date_granularity') or 'day',
+                    calendar_config=calendar_config,
                 )
-                if start_d
+                if start_val is not None
                 else '?'
             )
             e_str = (
                 format_date_with_precision(
-                    end_d,
+                    end_val,
                     r.get('end_date_precision') or 'exact',
                     r.get('end_date_granularity') or 'day',
+                    calendar_config=calendar_config,
                 )
-                if end_d
+                if end_val is not None
                 else ''
             )
             span = f"{s_str}–{e_str}" if e_str else s_str
@@ -3547,6 +3603,7 @@ def export_markdown(request):
     locations, stories, competing accounts, and a tiered bibliography.
     """
     is_public = not request.user.is_authenticated
+    cal_cfg = _get_active_calendar_config_for_request(request)
     events = _get_filtered_events(request)
     events_list = list(events)
 
@@ -3563,10 +3620,12 @@ def export_markdown(request):
         event_notes = _sourced_notes_by_entity(TimelineEvent, event_ids, is_public=is_public)
 
         for event in events_list:
-            date_label = format_date_with_precision(event.start_date, event.start_date_precision or 'exact', event.start_date_granularity or 'day')
+            s_jdn = event.get_historical_jdn('start_date')
+            e_jdn = event.get_historical_jdn('end_date')
+            date_label = format_date_with_precision(s_jdn, event.start_date_precision or 'exact', event.start_date_granularity or 'day', calendar_config=cal_cfg)
             date_label += tracker.ref(event.start_date_source)
-            if event.end_date:
-                end_label = format_date_with_precision(event.end_date, event.end_date_precision or 'exact', event.end_date_granularity or 'day')
+            if e_jdn is not None:
+                end_label = format_date_with_precision(e_jdn, event.end_date_precision or 'exact', event.end_date_granularity or 'day', calendar_config=cal_cfg)
                 end_label += tracker.ref(event.end_date_source)
                 date_label += f" — {end_label}"
 
@@ -3629,8 +3688,9 @@ def export_markdown(request):
                     md_content += f"**⚧ Gender:** {person.get_gender_display()}\n"
 
                 birth_info = ""
-                if person.birth_date:
-                    date = format_date_with_precision(person.birth_date, person.birth_date_precision or 'exact', person.birth_date_granularity or 'day')
+                b_jdn = person.get_historical_jdn('birth_date')
+                if b_jdn is not None:
+                    date = format_date_with_precision(b_jdn, person.birth_date_precision or 'exact', person.birth_date_granularity or 'day', calendar_config=cal_cfg)
                     date += tracker.ref(person.birth_date_source)
                     b_loc = person.birth_location if (person.birth_location and not (is_public and person.birth_location.is_private)) else None
                     loc_source = tracker.ref(person.birth_location_source) if b_loc else ""
@@ -3638,8 +3698,9 @@ def export_markdown(request):
                     birth_info = f"**👶 Birth:** {date}{loc}\n"
 
                 death_info = ""
-                if person.death_date:
-                    date = format_date_with_precision(person.death_date, person.death_date_precision or 'exact', person.death_date_granularity or 'day')
+                d_jdn = person.get_historical_jdn('death_date')
+                if d_jdn is not None:
+                    date = format_date_with_precision(d_jdn, person.death_date_precision or 'exact', person.death_date_granularity or 'day', calendar_config=cal_cfg)
                     date += tracker.ref(person.death_date_source)
                     d_loc = person.death_location if (person.death_location and not (is_public and person.death_location.is_private)) else None
                     loc_source = tracker.ref(person.death_location_source) if d_loc else ""
@@ -3659,7 +3720,7 @@ def export_markdown(request):
                     if not (is_public and getattr(r['to_person'], 'is_private', False))
                 ]
                 if rels:
-                    rel_strings = _format_person_relationships(rels, tracker)
+                    rel_strings = _format_person_relationships(rels, tracker, calendar_config=cal_cfg)
                     md_content += f"**🔗 Relationships:** {', '.join(rel_strings)}\n\n"
 
                 desc_sources = tracker.multi_ref(person.description_sources.all())
@@ -3689,10 +3750,12 @@ def export_markdown(request):
                 md_content += f"## 🗺️ {loc.name}\n"
 
                 meta_info = []
-                if loc.established_date:
-                    meta_info.append(f"Est: {format_date_with_precision(loc.established_date, loc.established_date_precision or 'exact')}{tracker.ref(loc.established_date_source)}")
-                if loc.ceased_date:
-                    meta_info.append(f"Ceased: {format_date_with_precision(loc.ceased_date, loc.ceased_date_precision or 'exact')}{tracker.ref(loc.ceased_date_source)}")
+                est_jdn = loc.get_historical_jdn('established_date')
+                ceased_jdn = loc.get_historical_jdn('ceased_date')
+                if est_jdn is not None:
+                    meta_info.append(f"Est: {format_date_with_precision(est_jdn, loc.established_date_precision or 'exact', loc.established_date_granularity or 'day', calendar_config=cal_cfg)}{tracker.ref(loc.established_date_source)}")
+                if ceased_jdn is not None:
+                    meta_info.append(f"Ceased: {format_date_with_precision(ceased_jdn, loc.ceased_date_precision or 'exact', loc.ceased_date_granularity or 'day', calendar_config=cal_cfg)}{tracker.ref(loc.ceased_date_source)}")
                 if loc.coordinates:
                     meta_info.append(f"Coords: `{loc.coordinates}`{tracker.ref(loc.coordinates_source)}")
 
@@ -3730,7 +3793,7 @@ def export_markdown(request):
                     for se in story_events:
                         if se.event:
                             ev = se.event
-                            date = format_date_with_precision(ev.start_date, ev.start_date_precision or 'exact', ev.start_date_granularity or 'day')
+                            date = format_date_with_precision(ev.get_historical_jdn('start_date'), ev.start_date_precision or 'exact', ev.start_date_granularity or 'day', calendar_config=cal_cfg)
                             prefix = f"{se.heading} — " if se.heading else ""
                             md_content += f"- {prefix}**{date}**: {ev.title}\n"
                             if se.narrative:
@@ -4125,7 +4188,7 @@ def source_detail_view(request, source_id):
         pk__in=(direct_event_ids | extra_event_ids)
     ).select_related(
         'location', 'start_date_source', 'end_date_source', 'location_source', 'end_location_source'
-    ).prefetch_related('description_sources', 'disputed_facts__source', 'sourced_notes__source').order_by('start_date', 'title')
+    ).prefetch_related('description_sources', 'disputed_facts__source', 'sourced_notes__source').order_by('start_date_jdn', 'title')
     if is_public:
         all_events_qs = all_events_qs.exclude(is_private=True)
 
@@ -4256,7 +4319,7 @@ def source_detail_view(request, source_id):
         cited_overlays_qs = cited_overlays_qs.exclude(is_private=True).filter(
             Q(timeline__isnull=True) | Q(timeline__is_private=False)
         )
-    cited_overlays = list(cited_overlays_qs.order_by('map_date', 'title'))
+    cited_overlays = list(cited_overlays_qs.order_by('map_date_jdn', 'title'))
 
     cited_annotations_qs = MapAnnotation.objects.select_related('timeline', 'overlay', 'source').filter(
         source_id__in=scope_source_ids
@@ -4776,14 +4839,16 @@ def export_gedcom(request):
         elif p.gender == 'female': sex = 'F'
         elif p.gender in ['non-binary', 'intersex']: sex = 'X'
         lines.append(f"1 SEX {sex}")
-        if p.birth_date:
+        b_jdn = p.get_historical_jdn('birth_date')
+        if b_jdn is not None:
             lines.append("1 BIRT")
-            lines.append(f"2 DATE {format_date_with_precision(p.birth_date, p.birth_date_precision or 'exact')}")
+            lines.append(f"2 DATE {format_date_with_precision(b_jdn, p.birth_date_precision or 'exact', p.birth_date_granularity or 'day')}")
             if p.birth_location:
                 lines.append(f"2 PLAC {p.birth_location.name}")
-        if p.death_date:
+        d_jdn = p.get_historical_jdn('death_date')
+        if d_jdn is not None:
             lines.append("1 DEAT")
-            lines.append(f"2 DATE {format_date_with_precision(p.death_date, p.death_date_precision or 'exact')}")
+            lines.append(f"2 DATE {format_date_with_precision(d_jdn, p.death_date_precision or 'exact', p.death_date_granularity or 'day')}")
             if p.death_location:
                 lines.append(f"2 PLAC {p.death_location.name}")
         
@@ -4946,6 +5011,7 @@ def export_pdf(request):
     user-selected configuration, including competing accounts and tiered bibliography.
     """
     is_public = not request.user.is_authenticated
+    cal_cfg = _get_active_calendar_config_for_request(request)
     events = _get_filtered_events(request)
     events_list = list(events)
     event_ids = [e.id for e in events_list]
@@ -4982,10 +5048,12 @@ def export_pdf(request):
             event_disputes = _disputed_facts_by_entity(TimelineEvent, event_ids, is_public=is_public)
             for event in events_list:
                 # Individual Event Block
-                date_label = format_date_with_precision(event.start_date, event.start_date_precision or 'exact', event.start_date_granularity or 'day')
+                s_jdn = event.get_historical_jdn('start_date')
+                e_jdn = event.get_historical_jdn('end_date')
+                date_label = format_date_with_precision(s_jdn, event.start_date_precision or 'exact', event.start_date_granularity or 'day', calendar_config=cal_cfg)
                 date_label += tracker.ref(event.start_date_source)
-                if event.end_date:
-                    end_label = format_date_with_precision(event.end_date, event.end_date_precision or 'exact', event.end_date_granularity or 'day')
+                if e_jdn is not None:
+                    end_label = format_date_with_precision(e_jdn, event.end_date_precision or 'exact', event.end_date_granularity or 'day', calendar_config=cal_cfg)
                     end_label += tracker.ref(event.end_date_source)
                     date_label += f" — {end_label}"
 
@@ -5104,8 +5172,9 @@ def export_pdf(request):
                     pdf.multi_cell(pdf.epw, 5, pdf.s(f"Gender: {person.get_gender_display()}"), markdown=False, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
                 # Life dates
-                if person.birth_date:
-                    date = format_date_with_precision(person.birth_date, person.birth_date_precision or 'exact', person.birth_date_granularity or 'day')
+                b_jdn = person.get_historical_jdn('birth_date')
+                if b_jdn is not None:
+                    date = format_date_with_precision(b_jdn, person.birth_date_precision or 'exact', person.birth_date_granularity or 'day', calendar_config=cal_cfg)
                     date += tracker.ref(person.birth_date_source)
                     b_loc = person.birth_location if (person.birth_location and not (is_public and person.birth_location.is_private)) else None
                     loc_source = tracker.ref(person.birth_location_source) if b_loc else ""
@@ -5114,8 +5183,9 @@ def export_pdf(request):
                     pdf.set_x(pdf.l_margin)
                     pdf.multi_cell(pdf.epw, 5, pdf.s(f"Birth: {date}{loc}"), markdown=False, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
-                if person.death_date:
-                    date = format_date_with_precision(person.death_date, person.death_date_precision or 'exact', person.death_date_granularity or 'day')
+                d_jdn = person.get_historical_jdn('death_date')
+                if d_jdn is not None:
+                    date = format_date_with_precision(d_jdn, person.death_date_precision or 'exact', person.death_date_granularity or 'day', calendar_config=cal_cfg)
                     date += tracker.ref(person.death_date_source)
                     d_loc = person.death_location if (person.death_location and not (is_public and person.death_location.is_private)) else None
                     loc_source = tracker.ref(person.death_location_source) if d_loc else ""
@@ -5135,7 +5205,7 @@ def export_pdf(request):
                     if not (is_public and getattr(r['to_person'], 'is_private', False))
                 ]
                 if rels:
-                    rel_strings = _format_person_relationships(rels, tracker)
+                    rel_strings = _format_person_relationships(rels, tracker, calendar_config=cal_cfg)
                     pdf.set_font(pdf.font_name, 'B', 9)
                     pdf.set_x(pdf.l_margin)
                     pdf.multi_cell(pdf.epw, 5, pdf.s(f"Relationships: {', '.join(rel_strings)}"), markdown=False, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
@@ -5188,10 +5258,12 @@ def export_pdf(request):
                 pdf.section_title(pdf.s(loc.name))
 
                 meta = []
-                if loc.established_date:
-                    meta.append(f"Est: {format_date_with_precision(loc.established_date, loc.established_date_precision or 'exact')}{tracker.ref(loc.established_date_source)}")
-                if loc.ceased_date:
-                    meta.append(f"Ceased: {format_date_with_precision(loc.ceased_date, loc.ceased_date_precision or 'exact')}{tracker.ref(loc.ceased_date_source)}")
+                est_jdn = loc.get_historical_jdn('established_date')
+                ceased_jdn = loc.get_historical_jdn('ceased_date')
+                if est_jdn is not None:
+                    meta.append(f"Est: {format_date_with_precision(est_jdn, loc.established_date_precision or 'exact', loc.established_date_granularity or 'day', calendar_config=cal_cfg)}{tracker.ref(loc.established_date_source)}")
+                if ceased_jdn is not None:
+                    meta.append(f"Ceased: {format_date_with_precision(ceased_jdn, loc.ceased_date_precision or 'exact', loc.ceased_date_granularity or 'day', calendar_config=cal_cfg)}{tracker.ref(loc.ceased_date_source)}")
                 if loc.coordinates:
                     meta.append(f"Coords: {loc.coordinates}{tracker.ref(loc.coordinates_source)}")
 
@@ -5233,7 +5305,7 @@ def export_pdf(request):
                         pdf.set_x(pdf.l_margin + 5)
                         if se.event:
                             ev = se.event
-                            date = format_date_with_precision(ev.start_date, ev.start_date_precision or 'exact', ev.start_date_granularity or 'day')
+                            date = format_date_with_precision(ev.get_historical_jdn('start_date'), ev.start_date_precision or 'exact', ev.start_date_granularity or 'day', calendar_config=cal_cfg)
                             prefix = f"{se.heading} -- " if se.heading else ""
                             pdf.multi_cell(max(20, pdf.epw - 5), 5, pdf.s(f"- {prefix}{date}: {ev.title}"), markdown=False, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
                         else:
@@ -5415,17 +5487,21 @@ def global_search_json(request):
     return JsonResponse({'results': results})
 
 
-def _resolve_period_location_name(location, target_date):
-    """Returns (period_name, is_alias) for a Location on target_date using LocationAlias."""
+def _resolve_period_location_name(location, target_jdn):
+    """Returns (period_name, is_alias) for a Location at target_jdn (or date) using LocationAlias."""
     if not location:
         return None, False
+    if not isinstance(target_jdn, int):
+        target_jdn = date_to_jdn(target_jdn)
     best_alias = None
     for alias in location.aliases.all():
-        if alias.valid_from and alias.valid_from > target_date:
+        vf = alias.get_historical_jdn('valid_from')
+        vt = alias.get_historical_jdn('valid_to')
+        if vf is not None and target_jdn is not None and vf > target_jdn:
             continue
-        if alias.valid_to and alias.valid_to < target_date:
+        if vt is not None and target_jdn is not None and vt < target_jdn:
             continue
-        if best_alias is None or (alias.valid_from and not best_alias.valid_from):
+        if best_alias is None or (vf is not None and best_alias.get_historical_jdn('valid_from') is None):
             best_alias = alias
     if best_alias and best_alias.name:
         return best_alias.name, (best_alias.name != location.name)
@@ -5435,16 +5511,16 @@ def _resolve_period_location_name(location, target_date):
 def timeslice_json(request):
     """
     Time-Slice Snapshot API scoped strictly to the selected timelines.
+    Supports both CE and BCE dates via astronomical JDN arithmetic.
     Returns:
       - people alive on `date` (with exact age + last known location on/before `date`)
       - active locations on `date` (with period-accurate LocationAlias names)
       - events occurring within ±window_days (default 90) or ongoing on `date`
     """
-    from datetime import date as date_cls, timedelta
-
     is_public = not request.user.is_authenticated
     timeline_ids = request.GET.getlist('timeline')
     expanded_ids = _filter_visible_timeline_ids(_get_expanded_timelines(timeline_ids), request.user)
+    cal_cfg = _get_active_calendar_config_for_timelines(timeline_ids)
 
     try:
         window_days = int(request.GET.get('window_days', 90))
@@ -5472,24 +5548,22 @@ def timeslice_json(request):
     # Determine date bounds across the selected timelines (prefer real non-auto events)
     real_events = events_in_scope.filter(is_auto_generated=False)
     bounds_qs = real_events if real_events.exists() else events_in_scope
-    bounds = bounds_qs.aggregate(min_d=models.Min('start_date'), max_d=models.Max('start_date'))
-    min_d = bounds['min_d']
-    max_d = bounds['max_d']
+    bounds = bounds_qs.aggregate(min_jdn=models.Min('start_date_jdn'), max_jdn=models.Max('start_date_jdn'))
+    min_jdn = bounds['min_jdn']
+    max_jdn = bounds['max_jdn']
 
     raw_date = (request.GET.get('date') or '').strip()
     if raw_date:
-        try:
-            target_date = date_cls.fromisoformat(raw_date[:10])
-        except ValueError:
-            return JsonResponse({'error': 'Invalid date format. Expected YYYY-MM-DD.'}, status=400)
+        target_jdn, _ = parse_historical_date(raw_date, calendar_config=cal_cfg)
+        if target_jdn is None:
+            return JsonResponse({'error': 'Invalid date format. Expected YYYY-MM-DD or BCE date (e.g. 44 BCE).'}, status=400)
     else:
-        # Default to the midpoint or first event date in the selected timelines
-        if min_d and max_d:
-            target_date = min_d + (max_d - min_d) // 2
-        elif min_d:
-            target_date = min_d
+        if min_jdn is not None and max_jdn is not None:
+            target_jdn = min_jdn + (max_jdn - min_jdn) // 2
+        elif min_jdn is not None:
+            target_jdn = min_jdn
         else:
-            target_date = date_cls.today()
+            target_jdn = date_to_jdn(date_cls.today())
 
     # 1. Active Locations in selected timelines + period-accurate LocationAlias
     locations_qs = Location.objects.filter(
@@ -5501,11 +5575,13 @@ def timeslice_json(request):
     active_locations = []
     period_name_by_loc_id = {}
     for loc in locations_qs.order_by('name'):
-        period_name, is_alias = _resolve_period_location_name(loc, target_date)
+        period_name, is_alias = _resolve_period_location_name(loc, target_jdn)
         period_name_by_loc_id[loc.id] = period_name
-        if loc.established_date and loc.established_date > target_date:
+        est_jdn = loc.get_historical_jdn('established_date')
+        ceased_jdn = loc.get_historical_jdn('ceased_date')
+        if est_jdn is not None and est_jdn > target_jdn:
             continue
-        if loc.ceased_date and loc.ceased_date < target_date:
+        if ceased_jdn is not None and ceased_jdn < target_jdn:
             continue
         active_locations.append({
             'id': loc.id,
@@ -5514,23 +5590,23 @@ def timeslice_json(request):
             'is_alias': is_alias,
             'parent_name': loc.parent.name if loc.parent else None,
             'coordinates': loc.coordinates,
-            'established_date': loc.established_date.isoformat() if loc.established_date else None,
-            'ceased_date': loc.ceased_date.isoformat() if loc.ceased_date else None,
+            'established_date': loc.get_historical_iso('established_date'),
+            'ceased_date': loc.get_historical_iso('ceased_date'),
             'image': loc.image.url if loc.image else None,
             'status': loc.status,
         })
 
-    # 2. Last known location per person on or before target_date (within selected timelines)
+    # 2. Last known location per person on or before target_jdn (within selected timelines)
     prior_events = events_in_scope.filter(
-        start_date__lte=target_date
+        start_date_jdn__lte=target_jdn
     ).select_related('location', 'end_location').prefetch_related(
         'people', 'location__aliases', 'end_location__aliases'
-    ).order_by('-start_date', '-id')
+    ).order_by('-start_date_jdn', '-id')
 
     last_known_by_pid = {}
     for ev in prior_events:
-        # If event has an end_location and finished by target_date, prefer end_location
-        if ev.end_location and ev.end_date and ev.end_date <= target_date:
+        ev_end_jdn = ev.get_historical_jdn('end_date')
+        if ev.end_location and ev_end_jdn is not None and ev_end_jdn <= target_jdn:
             chosen_loc = ev.end_location
         else:
             chosen_loc = ev.location or ev.end_location
@@ -5539,7 +5615,7 @@ def timeslice_json(request):
         if is_public and chosen_loc.is_private:
             continue
         if chosen_loc.id not in period_name_by_loc_id:
-            p_name, _ = _resolve_period_location_name(chosen_loc, target_date)
+            p_name, _ = _resolve_period_location_name(chosen_loc, target_jdn)
             period_name_by_loc_id[chosen_loc.id] = p_name
         loc_display = period_name_by_loc_id[chosen_loc.id]
         for p in ev.people.all():
@@ -5549,10 +5625,10 @@ def timeslice_json(request):
                     'location_name': loc_display,
                     'event_id': ev.id,
                     'event_title': ev.title,
-                    'event_date': ev.start_date.isoformat() if ev.start_date else None,
+                    'event_date': ev.get_historical_iso('start_date'),
                 }
 
-    # 3. People Alive on target_date (scoped to selected timelines)
+    # 3. People Alive on target_jdn (scoped to selected timelines)
     people_qs = Person.objects.filter(
         events__in=events_in_scope
     ).distinct().select_related('birth_location').prefetch_related('birth_location__aliases')
@@ -5561,27 +5637,25 @@ def timeslice_json(request):
 
     alive_people = []
     for p in people_qs.order_by('name'):
-        if p.birth_date and p.birth_date > target_date:
+        b_jdn = p.get_historical_jdn('birth_date')
+        d_jdn = p.get_historical_jdn('death_date')
+        if b_jdn is not None and b_jdn > target_jdn:
             continue
-        if p.death_date and p.death_date < target_date:
+        if d_jdn is not None and d_jdn < target_jdn:
             continue
-        age = None
-        if p.birth_date:
-            age = target_date.year - p.birth_date.year - (
-                (target_date.month, target_date.day) < (p.birth_date.month, p.birth_date.day)
-            )
-            if age < 0:
-                continue
+        age = compute_age_jdn(b_jdn, target_jdn) if b_jdn is not None else None
+        if b_jdn is not None and age is None:
+            continue
 
         last_known = last_known_by_pid.get(p.id)
         if not last_known and p.birth_location and not (is_public and p.birth_location.is_private):
-            b_name, _ = _resolve_period_location_name(p.birth_location, target_date)
+            b_name, _ = _resolve_period_location_name(p.birth_location, target_jdn)
             last_known = {
                 'location_id': p.birth_location.id,
                 'location_name': b_name,
                 'event_id': None,
                 'event_title': 'Birthplace',
-                'event_date': p.birth_date.isoformat() if p.birth_date else None,
+                'event_date': p.get_historical_iso('birth_date'),
             }
 
         alive_people.append({
@@ -5589,32 +5663,34 @@ def timeslice_json(request):
             'name': p.name,
             'disambiguation': p.disambiguation,
             'age': age,
-            'birth_date': p.birth_date.isoformat() if p.birth_date else None,
-            'death_date': p.death_date.isoformat() if p.death_date else None,
+            'birth_date': p.get_historical_iso('birth_date'),
+            'death_date': p.get_historical_iso('death_date'),
             'image': p.image.url if p.image else None,
             'status': p.status,
             'last_known': last_known,
         })
 
-    # 4. Events within ±window_days OR ongoing across target_date
-    win_start = target_date - timedelta(days=window_days)
-    win_end = target_date + timedelta(days=window_days)
+    # 4. Events within ±window_days OR ongoing across target_jdn
+    win_start = target_jdn - window_days
+    win_end = target_jdn + window_days
     nearby_qs = events_in_scope.filter(
-        Q(start_date__gte=win_start, start_date__lte=win_end) |
-        Q(start_date__lte=target_date, end_date__gte=target_date)
-    ).select_related('location').prefetch_related('people', 'location__aliases').order_by('start_date', 'id')
+        Q(start_date_jdn__gte=win_start, start_date_jdn__lte=win_end) |
+        Q(start_date_jdn__lte=target_jdn, end_date_jdn__gte=target_jdn)
+    ).select_related('location').prefetch_related('people', 'location__aliases').order_by('start_date_jdn', 'id')
 
     nearby_events = []
     for ev in nearby_qs:
-        diff_days = (ev.start_date - target_date).days if ev.start_date else 0
-        is_ongoing = bool(ev.start_date and ev.end_date and ev.start_date <= target_date <= ev.end_date)
+        ev_s_jdn = ev.get_historical_jdn('start_date')
+        ev_e_jdn = ev.get_historical_jdn('end_date')
+        diff_days = (ev_s_jdn - target_jdn) if ev_s_jdn is not None else 0
+        is_ongoing = bool(ev_s_jdn is not None and ev_e_jdn is not None and ev_s_jdn <= target_jdn <= ev_e_jdn)
         loc_display = None
         loc_id = None
         if ev.location and not (is_public and ev.location.is_private):
             loc_id = ev.location.id
             loc_display = period_name_by_loc_id.get(ev.location.id)
             if loc_display is None:
-                loc_display, _ = _resolve_period_location_name(ev.location, target_date)
+                loc_display, _ = _resolve_period_location_name(ev.location, target_jdn)
                 period_name_by_loc_id[ev.location.id] = loc_display
 
         ev_people = [
@@ -5624,8 +5700,8 @@ def timeslice_json(request):
         nearby_events.append({
             'id': ev.id,
             'title': ev.title,
-            'start_date': ev.start_date.isoformat() if ev.start_date else None,
-            'end_date': ev.end_date.isoformat() if ev.end_date else None,
+            'start_date': ev.get_historical_iso('start_date'),
+            'end_date': ev.get_historical_iso('end_date'),
             'start_date_precision': ev.start_date_precision,
             'start_date_granularity': ev.start_date_granularity,
             'status': ev.status,
@@ -5637,10 +5713,10 @@ def timeslice_json(request):
         })
 
     return JsonResponse({
-        'date': target_date.isoformat(),
+        'date': jdn_to_iso(target_jdn),
         'window_days': window_days,
-        'min_date': min_d.isoformat() if min_d else None,
-        'max_date': max_d.isoformat() if max_d else None,
+        'min_date': jdn_to_iso(min_jdn) if min_jdn is not None else None,
+        'max_date': jdn_to_iso(max_jdn) if max_jdn is not None else None,
         'people': alive_people,
         'locations': active_locations,
         'events': nearby_events,

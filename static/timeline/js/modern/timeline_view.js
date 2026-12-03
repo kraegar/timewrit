@@ -98,17 +98,22 @@
   }
 
   function _layoutOptions(style) {
+    const { formatAxisLabel } = window.TW.utils;
     const base = {
       height: '100%',
       stack: true,
       showCurrentTime: false,
       zoomMin: 1000 * 60 * 60 * 24 * 7,
-      zoomMax: 1000 * 60 * 60 * 24 * 365 * 400,
+      zoomMax: 1000 * 60 * 60 * 24 * 365 * 20000,
       margin: { item: { horizontal: 8, vertical: 6 } },
       orientation: 'top',
       align: 'center',
       tooltip: { followMouse: true, overflowMethod: 'cap' },
       template: _renderItemTemplate,
+      format: {
+        minorLabels: (date, scale) => formatAxisLabel(date, scale, false),
+        majorLabels: (date, scale) => formatAxisLabel(date, scale, true),
+      },
     };
     if (style === 'axis-bottom') {
       base.orientation = 'bottom';
@@ -208,10 +213,13 @@
     }
 
     const items = [];
-    const { formatDate } = window.TW.utils;
+    const { formatDate, isoToJsDate } = window.TW.utils;
     events.forEach(ev => {
       const m1 = matches(ev, t1, v1);
       const m2 = matches(ev, t2, v2);
+      const startDt = isoToJsDate(ev.start);
+      if (!startDt) return;
+      const endDt = ev.end ? isoToJsDate(ev.end) : null;
       const thumbUrl = (ev.images && ev.images.length) ? ev.images[0].url : null;
       const thumbCount = (ev.images && ev.images.length) || 0;
       const dateLabel = formatDate(ev.start_date || ev.start, ev.start_date_precision, ev.start_date_granularity);
@@ -225,8 +233,8 @@
         thumbCount,
         dateLabel,
         locationName: ev.location_name || '',
-        start: ev.start,
-        end: ev.end || undefined,
+        start: startDt,
+        end: endDt || undefined,
         title: thumbUrl ? undefined : ev.title,
         className: _eventClassName(ev),
       };
@@ -268,7 +276,11 @@
         const children = childrenByParent.get(ev.id) || [];
         const thumbUrl = (ev.images && ev.images.length) ? ev.images[0].url : null;
         const thumbCount = (ev.images && ev.images.length) || 0;
-        const dateLabel = window.TW.utils.formatDate(ev.start_date || ev.start, ev.start_date_precision, ev.start_date_granularity);
+        const { formatDate, isoToJsDate } = window.TW.utils;
+        const startDt = isoToJsDate(ev.start);
+        if (!startDt) return;
+        const endDt = ev.end ? isoToJsDate(ev.end) : null;
+        const dateLabel = formatDate(ev.start_date || ev.start, ev.start_date_precision, ev.start_date_granularity);
         items.push({
           id: groupBy === 'none' ? ev.id : `${ev.id}_${idx}`,
           eventId: ev.id,
@@ -284,8 +296,8 @@
           isSubEvent: isSub,
           childCount: children.length,
           isExpanded: window.TW.state.expandedParents.has(ev.id),
-          start: ev.start,
-          end: ev.end || undefined,
+          start: startDt,
+          end: endDt || undefined,
           title: thumbUrl ? undefined : ev.title,
           className: _eventClassName(ev, isSub),
         });
@@ -297,15 +309,19 @@
     if (selectedPeople.length === 1 && groupBy === 'none') {
       const person = window.TW.state.peopleById[Number(selectedPeople[0])];
       if (person && person.birth_date) {
-        const end = person.death_date || new Date().toISOString().split('T')[0];
-        items.push({
-          id: `lifespan_${person.id}`,
-          content: `${window.TW.utils.escapeHtml(person.name)} Lifespan`,
-          start: person.birth_date,
-          end: end,
-          type: 'background',
-          className: 'lifespan-bar',
-        });
+        const { isoToJsDate } = window.TW.utils;
+        const bStart = isoToJsDate(person.birth_date);
+        const end = person.death_date ? isoToJsDate(person.death_date) : new Date();
+        if (bStart && end) {
+          items.push({
+            id: `lifespan_${person.id}`,
+            content: `${window.TW.utils.escapeHtml(person.name)} Lifespan`,
+            start: bStart,
+            end: end,
+            type: 'background',
+            className: 'lifespan-bar',
+          });
+        }
       }
     }
 
@@ -436,8 +452,9 @@
 
   // --- Playback Mode ---
   function initPlaybackBounds() {
+    const { isoToTimeMs } = window.TW.utils;
     const dates = (window.TW.state.events || [])
-      .map(e => new Date(e.start).getTime())
+      .map(e => isoToTimeMs(e.start))
       .filter(t => !Number.isNaN(t));
     if (!dates.length) return;
     playbackMinMs = Math.min(...dates);
@@ -447,20 +464,21 @@
   }
 
   function applyPlaybackAt(scrubberVal) {
+    const { jsDateToIso, formatDate } = window.TW.utils;
     const ratio = Number(scrubberVal) / 1000;
     const currentMs = playbackMinMs + ratio * (playbackMaxMs - playbackMinMs);
     const currentDate = new Date(currentMs);
     const label = document.getElementById('m-pb-date');
-    const isoDay = !Number.isNaN(currentMs) ? currentDate.toISOString().split('T')[0] : null;
+    const isoDay = !Number.isNaN(currentMs) ? jsDateToIso(currentDate) : null;
     if (label && isoDay) {
-      label.textContent = isoDay;
+      label.textContent = formatDate(isoDay) || isoDay;
     }
 
     if (!itemsDataSet) return;
     const updates = [];
     itemsDataSet.forEach(item => {
       if (item.type === 'background') return;
-      const itemMs = new Date(item.start).getTime();
+      const itemMs = item.start instanceof Date ? item.start.getTime() : window.TW.utils.isoToTimeMs(item.start);
       const baseCls = (item.className || '').replace(/\bfuture-event\b/g, '').trim();
       const nextCls = itemMs > currentMs ? `${baseCls} future-event` : baseCls;
       if (nextCls !== item.className) {

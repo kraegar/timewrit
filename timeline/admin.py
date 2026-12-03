@@ -266,7 +266,7 @@ class TimelineAdmin(OwnedAdmin):
     actions = ['clone_to_my_collection', 'full_deep_copy']
     fieldsets = (
         ('Timeline Configuration', {
-            'fields': ('name', 'parent', 'description', 'map_basemap', 'is_default', 'is_private')
+            'fields': ('name', 'parent', 'description', 'map_basemap', 'calendar_config', 'is_default', 'is_private')
         }),
         ('Research & Internal Notes', {
             'fields': ('needs_research', 'researcher_notes')

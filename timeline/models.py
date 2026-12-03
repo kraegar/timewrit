@@ -59,58 +59,94 @@ DATE_GRANULARITY_CHOICES = [
 
 def _fmt_date(date, granularity, bce_year=None):
     """
-    Formats a ``datetime.date`` to a string at the requested granularity.
-
-    Args:
-        date:        A ``datetime.date`` instance.
-        granularity: One of ``DATE_GRANULARITY_CHOICES`` values.
-        bce_year:    If provided, use this integer as the year label (BCE display).
-
-    Returns:
-        e.g. ``"June 1, 1847"`` (day), ``"June 1847"`` (month), ``"1847"`` (year).
+    Formats a ``datetime.date`` (or JDN / ISO string) at the requested granularity.
     """
-    year_label = str(bce_year) if bce_year is not None else str(date.year)
-    if granularity == 'year':
-        return year_label
-    if granularity == 'month':
-        month_name = date.strftime('%B')
-        return f'{month_name} {year_label}'
-    # Default: day-level — avoid %-d (POSIX-only) by interpolating day directly
-    day = str(date.day)
-    month_name = date.strftime('%B')
-    return f'{month_name} {day}, {year_label}'
+    from .dates import format_historical_date
+    if bce_year is not None and date is not None:
+        from .dates import astro_to_jdn
+        astro_yr = 1 - abs(int(bce_year))
+        m = getattr(date, 'month', 1)
+        d = getattr(date, 'day', 1)
+        return format_historical_date(astro_to_jdn(astro_yr, m, d), 'exact', granularity)
+    return format_historical_date(date, 'exact', granularity)
 
 
-def format_date_with_precision(date, precision, granularity='day'):
+def format_date_with_precision(date, precision='exact', granularity='day', calendar_config=None):
     """
-    Returns a human-readable date string combining precision (certainty) and
-    granularity (resolution).
-
-    Args:
-        date:        A ``datetime.date`` instance, or ``None``.
-        precision:   One of ``DATE_PRECISION_CHOICES`` values.
-        granularity: One of ``DATE_GRANULARITY_CHOICES`` values (default ``'day'``).
-
-    Returns:
-        Examples: ``"c. 1847"`` (circa+year), ``"1840s"`` (decade),
-        ``"June 1, 1847"`` (exact+day).  Returns an empty string when
-        ``date`` is ``None``.
+    Returns a human-readable date string combining precision (certainty),
+    granularity (resolution), BCE/CE support, and optional custom calendar skin.
     """
-    if not date:
-        return ''
+    from .dates import format_historical_date
+    return format_historical_date(date, precision or 'exact', granularity or 'day', calendar_config=calendar_config)
 
-    if precision == 'decade':
-        decade = (date.year // 10) * 10
-        return f'{decade}s'
-    base = _fmt_date(date, granularity)
-    if precision == 'circa':
-        return f'c. {base}'
-    if precision == 'before':
-        return f'bef. {base}'
-    if precision == 'after':
-        return f'aft. {base}'
-    # exact
-    return base
+
+class HistoricalDateSyncMixin(models.Model):
+    """
+    Keeps ``DateField`` columns (for CE 1..9999 Django admin & legacy compatibility)
+    in two-way sync with lossless astronomical ``*_jdn`` BigIntegerField sort keys
+    that also support BCE and distant-future dates.
+    """
+    HISTORICAL_DATE_FIELDS = ()
+
+    class Meta:
+        abstract = True
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._snapshot_date_state()
+
+    def _snapshot_date_state(self):
+        self._orig_date_state = {}
+        for field_name in self.HISTORICAL_DATE_FIELDS:
+            jdn_attr = f'{field_name}_jdn'
+            self._orig_date_state[field_name] = (
+                self.__dict__.get(field_name),
+                self.__dict__.get(jdn_attr),
+            )
+
+    def _sync_historical_dates(self):
+        from .dates import date_to_jdn, jdn_to_date_or_none
+        orig_map = getattr(self, '_orig_date_state', {})
+        for field_name in self.HISTORICAL_DATE_FIELDS:
+            jdn_attr = f'{field_name}_jdn'
+            if field_name not in self.__dict__ and jdn_attr not in self.__dict__:
+                continue
+            cur_d = self.__dict__.get(field_name)
+            cur_jdn = self.__dict__.get(jdn_attr)
+            orig_d, orig_jdn = orig_map.get(field_name, (None, None))
+            if cur_jdn != orig_jdn:
+                setattr(self, field_name, jdn_to_date_or_none(cur_jdn))
+            elif cur_d != orig_d:
+                setattr(self, jdn_attr, date_to_jdn(cur_d))
+            elif cur_jdn is not None and cur_d is None:
+                ce_d = jdn_to_date_or_none(cur_jdn)
+                if ce_d is not None:
+                    setattr(self, field_name, ce_d)
+            elif cur_d is not None and cur_jdn is None:
+                setattr(self, jdn_attr, date_to_jdn(cur_d))
+        self._snapshot_date_state()
+
+    def set_historical_date(self, field_name, jdn):
+        from .dates import jdn_to_date_or_none
+        setattr(self, f'{field_name}_jdn', jdn)
+        setattr(self, field_name, jdn_to_date_or_none(jdn))
+        self._snapshot_date_state()
+
+    def get_historical_jdn(self, field_name):
+        from .dates import date_to_jdn
+        jdn = getattr(self, f'{field_name}_jdn', None)
+        if jdn is not None:
+            return jdn
+        return date_to_jdn(getattr(self, field_name, None))
+
+    def get_historical_iso(self, field_name):
+        from .dates import jdn_to_iso
+        jdn = self.get_historical_jdn(field_name)
+        return jdn_to_iso(jdn) if jdn is not None else None
+
+    def save(self, *args, **kwargs):
+        self._sync_historical_dates()
+        super().save(*args, **kwargs)
 
 
 def _validate_no_parent_cycle(instance):
@@ -206,7 +242,8 @@ STATUS_CHOICES = [
     ('disputed', 'Disputed'),
 ]
 
-class Location(models.Model):
+class Location(HistoricalDateSyncMixin, models.Model):
+    HISTORICAL_DATE_FIELDS = ('established_date', 'ceased_date')
     name = models.CharField(max_length=255)
     parent = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='children')
     # Storing coordinates as a simple string "lat,long" for now, or JSON if we want more structure.
@@ -218,10 +255,12 @@ class Location(models.Model):
     link = models.URLField(blank=True, null=True, help_text="Optional external link")
     wikipedia_url = models.URLField(blank=True, null=True, help_text="Optional Wikipedia article URL for background reading")
     established_date = models.DateField(blank=True, null=True, help_text="When this location was founded or built")
+    established_date_jdn = models.BigIntegerField(blank=True, null=True, db_index=True, help_text="Astronomical JDN sort key (supports BCE)")
     established_date_precision = models.CharField(max_length=10, choices=DATE_PRECISION_CHOICES, default='exact', blank=True, null=True)
     established_date_granularity = models.CharField(max_length=10, choices=DATE_GRANULARITY_CHOICES, default='day', blank=True, null=True)
     established_date_source = models.ForeignKey('Source', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     ceased_date = models.DateField(blank=True, null=True, help_text="When this location ceased to exist or was destroyed")
+    ceased_date_jdn = models.BigIntegerField(blank=True, null=True, db_index=True, help_text="Astronomical JDN sort key (supports BCE)")
     ceased_date_precision = models.CharField(max_length=10, choices=DATE_PRECISION_CHOICES, default='exact', blank=True, null=True)
     ceased_date_granularity = models.CharField(max_length=10, choices=DATE_GRANULARITY_CHOICES, default='day', blank=True, null=True)
     ceased_date_source = models.ForeignKey('Source', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
@@ -252,20 +291,24 @@ class Location(models.Model):
     class Meta:
         ordering = ['name']
 
-class LocationAlias(models.Model):
+class LocationAlias(HistoricalDateSyncMixin, models.Model):
+    HISTORICAL_DATE_FIELDS = ('valid_from', 'valid_to')
     location = models.ForeignKey(Location, on_delete=models.CASCADE, related_name='aliases')
     name = models.CharField(max_length=255)
     valid_from = models.DateField(blank=True, null=True, help_text="Start date for this alias (inclusive)")
+    valid_from_jdn = models.BigIntegerField(blank=True, null=True, db_index=True)
     valid_to = models.DateField(blank=True, null=True, help_text="End date for this alias (inclusive)")
+    valid_to_jdn = models.BigIntegerField(blank=True, null=True, db_index=True)
     
     def __str__(self):
         return f"{self.name} (Alias for {self.location.name})"
     
     class Meta:
-        ordering = ['valid_from', 'name']
+        ordering = ['valid_from_jdn', 'name']
         verbose_name_plural = 'Location Aliases'
 
-class Person(models.Model):
+class Person(HistoricalDateSyncMixin, models.Model):
+    HISTORICAL_DATE_FIELDS = ('birth_date', 'death_date')
     name = models.CharField(max_length=255)
     disambiguation = models.CharField(max_length=255, blank=True, null=True, help_text="e.g. 'The Younger' or 'Farmer' to distinguish from others with the same name")
     description = models.TextField(blank=True, null=True, help_text=MARKDOWN_HELP_TEXT)
@@ -274,12 +317,14 @@ class Person(models.Model):
     link = models.URLField(blank=True, null=True, help_text="Optional external link")
     wikipedia_url = models.URLField(blank=True, null=True, help_text="Optional Wikipedia article URL for background reading")
     birth_date = models.DateField(blank=True, null=True)
+    birth_date_jdn = models.BigIntegerField(blank=True, null=True, db_index=True)
     birth_date_precision = models.CharField(max_length=10, choices=DATE_PRECISION_CHOICES, default='exact', blank=True, null=True)
     birth_date_granularity = models.CharField(max_length=10, choices=DATE_GRANULARITY_CHOICES, default='day', blank=True, null=True)
     birth_date_source = models.ForeignKey('Source', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     birth_location = models.ForeignKey(Location, on_delete=models.SET_NULL, null=True, blank=True, related_name='births')
     birth_location_source = models.ForeignKey('Source', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     death_date = models.DateField(blank=True, null=True)
+    death_date_jdn = models.BigIntegerField(blank=True, null=True, db_index=True)
     death_date_precision = models.CharField(max_length=10, choices=DATE_PRECISION_CHOICES, default='exact', blank=True, null=True)
     death_date_granularity = models.CharField(max_length=10, choices=DATE_GRANULARITY_CHOICES, default='day', blank=True, null=True)
     death_date_source = models.ForeignKey('Source', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
@@ -315,8 +360,9 @@ class Person(models.Model):
     def save(self, *args, **kwargs):
         super().save(*args, **kwargs)
         
-        # Handle Birth Event (only when birth_date is known; avoids bogus 1900-01-01 events)
-        if self.birth_date:
+        # Handle Birth Event (only when birth_date or birth_date_jdn is known)
+        birth_jdn = self.get_historical_jdn('birth_date')
+        if birth_jdn is not None:
             birth_title = f"Birth of {self.name}"
             # Find by people link + auto-flag + title keywords to be robust to renames
             event = TimelineEvent.objects.filter(
@@ -325,21 +371,22 @@ class Person(models.Model):
             ).filter(models.Q(title__icontains='birth')).first()
 
             if not event:
-                event = TimelineEvent.objects.create(
+                event = TimelineEvent(
                     title=birth_title,
                     is_auto_generated=True,
                     owner=self.owner,
                     is_private=self.is_private,
-                    start_date=self.birth_date,
                     description=f"Automatic event for the birth of {self.name}."
                 )
+                event.set_historical_date('start_date', birth_jdn)
+                event.save()
                 event.people.add(self)
             
             # Update fields
             event.title = birth_title
             event.owner = self.owner
             event.is_private = self.is_private
-            event.start_date = self.birth_date
+            event.set_historical_date('start_date', birth_jdn)
             event.start_date_precision = self.birth_date_precision or 'exact'
             event.start_date_granularity = self.birth_date_granularity or 'day'
             event.start_date_source = self.birth_date_source
@@ -347,8 +394,9 @@ class Person(models.Model):
             event.location_source = self.birth_location_source
             event.save()
 
-        # Handle Death Event (only when death_date is known)
-        if self.death_date:
+        # Handle Death Event (only when death_date or death_date_jdn is known)
+        death_jdn = self.get_historical_jdn('death_date')
+        if death_jdn is not None:
             death_title = f"Death of {self.name}"
             # Find by people link + auto-flag + title keywords
             event = TimelineEvent.objects.filter(
@@ -357,21 +405,22 @@ class Person(models.Model):
             ).filter(models.Q(title__icontains='death')).first()
 
             if not event:
-                event = TimelineEvent.objects.create(
+                event = TimelineEvent(
                     title=death_title,
                     is_auto_generated=True,
                     owner=self.owner,
                     is_private=self.is_private,
-                    start_date=self.death_date,
                     description=f"Automatic event for the death of {self.name}."
                 )
+                event.set_historical_date('start_date', death_jdn)
+                event.save()
                 event.people.add(self)
             
             # Update fields
             event.title = death_title
             event.owner = self.owner
             event.is_private = self.is_private
-            event.start_date = self.death_date
+            event.set_historical_date('start_date', death_jdn)
             event.start_date_precision = self.death_date_precision or 'exact'
             event.start_date_granularity = self.death_date_granularity or 'day'
             event.start_date_source = self.death_date_source
@@ -410,7 +459,9 @@ class Person(models.Model):
 
         for rel in from_rels:
             target_role = inverses.get(rel.relationship_type, 'other')
-            dedup_key = (rel.to_person_id, target_role, rel.start_date, rel.end_date)
+            s_jdn = rel.get_historical_jdn('start_date')
+            e_jdn = rel.get_historical_jdn('end_date')
+            dedup_key = (rel.to_person_id, target_role, s_jdn, e_jdn)
             if dedup_key not in seen:
                 relationships.append({
                     'id': rel.id,
@@ -419,9 +470,13 @@ class Person(models.Model):
                     'relationship_label': labels.get(target_role, target_role.replace('_', ' ').title()),
                     'is_familial': target_role in familial_types,
                     'start_date': rel.start_date,
+                    'start_date_jdn': s_jdn,
+                    'start_date_iso': rel.get_historical_iso('start_date'),
                     'start_date_precision': getattr(rel, 'start_date_precision', 'exact'),
                     'start_date_granularity': getattr(rel, 'start_date_granularity', 'day'),
                     'end_date': rel.end_date,
+                    'end_date_jdn': e_jdn,
+                    'end_date_iso': rel.get_historical_iso('end_date'),
                     'end_date_precision': getattr(rel, 'end_date_precision', 'exact'),
                     'end_date_granularity': getattr(rel, 'end_date_granularity', 'day'),
                     'notes': rel.notes,
@@ -435,7 +490,9 @@ class Person(models.Model):
 
         for rel in to_rels:
             source_role = rel.relationship_type
-            dedup_key = (rel.from_person_id, source_role, rel.start_date, rel.end_date)
+            s_jdn = rel.get_historical_jdn('start_date')
+            e_jdn = rel.get_historical_jdn('end_date')
+            dedup_key = (rel.from_person_id, source_role, s_jdn, e_jdn)
             if dedup_key not in seen:
                 relationships.append({
                     'id': rel.id,
@@ -444,9 +501,13 @@ class Person(models.Model):
                     'relationship_label': labels.get(source_role, source_role.replace('_', ' ').title()),
                     'is_familial': source_role in familial_types,
                     'start_date': rel.start_date,
+                    'start_date_jdn': s_jdn,
+                    'start_date_iso': rel.get_historical_iso('start_date'),
                     'start_date_precision': getattr(rel, 'start_date_precision', 'exact'),
                     'start_date_granularity': getattr(rel, 'start_date_granularity', 'day'),
                     'end_date': rel.end_date,
+                    'end_date_jdn': e_jdn,
+                    'end_date_iso': rel.get_historical_iso('end_date'),
                     'end_date_precision': getattr(rel, 'end_date_precision', 'exact'),
                     'end_date_granularity': getattr(rel, 'end_date_granularity', 'day'),
                     'notes': rel.notes,
@@ -689,7 +750,8 @@ class Person(models.Model):
             'current_person_id': self.id
         }
 
-class PersonRelationship(models.Model):
+class PersonRelationship(HistoricalDateSyncMixin, models.Model):
+    HISTORICAL_DATE_FIELDS = ('start_date', 'end_date')
     FAMILIAL_TYPES = {'parent', 'child', 'spouse', 'sibling', 'relative', 'guardian', 'ward'}
 
     RELATIONSHIP_CHOICES = [
@@ -752,9 +814,11 @@ class PersonRelationship(models.Model):
     to_person = models.ForeignKey(Person, on_delete=models.CASCADE, related_name='relationships_to')
     relationship_type = models.CharField(max_length=32, choices=RELATIONSHIP_CHOICES)
     start_date = models.DateField(blank=True, null=True, help_text="e.g. Marriage date or partnership start")
+    start_date_jdn = models.BigIntegerField(blank=True, null=True, db_index=True)
     start_date_precision = models.CharField(max_length=10, choices=DATE_PRECISION_CHOICES, default='exact', blank=True, null=True)
     start_date_granularity = models.CharField(max_length=10, choices=DATE_GRANULARITY_CHOICES, default='day', blank=True, null=True)
     end_date = models.DateField(blank=True, null=True, help_text="e.g. Divorce date or partnership end")
+    end_date_jdn = models.BigIntegerField(blank=True, null=True, db_index=True)
     end_date_precision = models.CharField(max_length=10, choices=DATE_PRECISION_CHOICES, default='exact', blank=True, null=True)
     end_date_granularity = models.CharField(max_length=10, choices=DATE_GRANULARITY_CHOICES, default='day', blank=True, null=True)
     notes = models.TextField(blank=True, null=True)
@@ -793,6 +857,11 @@ class Timeline(models.Model):
         choices=MAP_BASEMAP_CHOICES,
         default='default',
         help_text="Default map basemap or non-Earth canvas (Parchment, Ocean, Dark Slate, Blank)",
+    )
+    calendar_config = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text="Optional custom calendar/era display skin (eras, custom months, year offset)",
     )
     is_default = models.BooleanField(default=False, help_text="If true, this timeline will automatically load for new visitors.")
     researcher_notes = models.TextField(blank=True, null=True, help_text="Private notes for research follow-up")
@@ -851,7 +920,8 @@ class TimelineCollaborator(models.Model):
         return f"{self.user.username} ({self.get_role_display()}) on {self.timeline.name}"
 
 
-class TimelineEvent(models.Model):
+class TimelineEvent(HistoricalDateSyncMixin, models.Model):
+    HISTORICAL_DATE_FIELDS = ('start_date', 'end_date')
     title = models.CharField(max_length=255)
     parent = models.ForeignKey(
         'self',
@@ -863,11 +933,13 @@ class TimelineEvent(models.Model):
     )
     description = models.TextField(blank=True, default='', help_text=MARKDOWN_HELP_TEXT)
     description_sources = models.ManyToManyField('Source', blank=True, related_name='+')
-    start_date = models.DateField(help_text="Requires at least a start date", db_index=True)
+    start_date = models.DateField(blank=True, null=True, help_text="Requires at least a start date (leave blank for BCE when start_date_jdn is set)", db_index=True)
+    start_date_jdn = models.BigIntegerField(blank=True, null=True, db_index=True, help_text="Astronomical JDN sort key (supports BCE)")
     start_date_precision = models.CharField(max_length=10, choices=DATE_PRECISION_CHOICES, default='exact', blank=True, null=True)
     start_date_granularity = models.CharField(max_length=10, choices=DATE_GRANULARITY_CHOICES, default='day', blank=True, null=True)
     start_date_source = models.ForeignKey('Source', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     end_date = models.DateField(blank=True, null=True, help_text="Leave empty for a point event")
+    end_date_jdn = models.BigIntegerField(blank=True, null=True, db_index=True)
     end_date_precision = models.CharField(max_length=10, choices=DATE_PRECISION_CHOICES, default='exact', blank=True, null=True)
     end_date_granularity = models.CharField(max_length=10, choices=DATE_GRANULARITY_CHOICES, default='day', blank=True, null=True)
     end_date_source = models.ForeignKey('Source', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
@@ -905,7 +977,7 @@ class TimelineEvent(models.Model):
         return self.title
 
     class Meta:
-        ordering = ['-start_date', 'title']
+        ordering = ['-start_date_jdn', 'title']
 
 class Story(models.Model):
     title = models.CharField(max_length=255)
@@ -1330,7 +1402,8 @@ def map_overlay_upload_to(instance, filename):
     return f"map_overlays/{slug}_{uuid.uuid4().hex[:12]}{ext}"
 
 
-class MapOverlay(models.Model):
+class MapOverlay(HistoricalDateSyncMixin, models.Model):
+    HISTORICAL_DATE_FIELDS = ('map_date',)
     """
     A georeferenced historical map or sketch image overlaid onto the Leaflet map
     via a 3-point affine transform (top-left, top-right, bottom-left lat/lng corners).
@@ -1353,6 +1426,7 @@ class MapOverlay(models.Model):
         related_name='map_overlays',
     )
     map_date = models.DateField(blank=True, null=True, help_text="Date or year depicted by this map")
+    map_date_jdn = models.BigIntegerField(blank=True, null=True, db_index=True)
     map_date_granularity = models.CharField(
         max_length=10,
         choices=DATE_GRANULARITY_CHOICES,
@@ -1373,17 +1447,18 @@ class MapOverlay(models.Model):
     created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
 
-    def format_map_date(self):
-        if not self.map_date:
+    def format_map_date(self, calendar_config=None):
+        jdn = self.get_historical_jdn('map_date')
+        if jdn is None:
             return ''
-        return _fmt_date(self.map_date, self.map_date_granularity or 'year')
+        return _fmt_date(jdn, self.map_date_granularity or 'year') if not calendar_config else format_date_with_precision(jdn, 'exact', self.map_date_granularity or 'year', calendar_config=calendar_config)
 
     def __str__(self):
         label = self.format_map_date()
         return f"{self.title} ({label})" if label else self.title
 
     class Meta:
-        ordering = ['z_order', 'map_date', 'title']
+        ordering = ['z_order', 'map_date_jdn', 'title']
 
 
 ANNOTATION_KIND_CHOICES = [
