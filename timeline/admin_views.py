@@ -10,7 +10,9 @@ def is_researcher(user):
 
 @user_passes_test(is_researcher)
 def gedcom_import_view(request):
-    timelines = Timeline.objects.filter(owner=request.user)
+    from .permissions import can_edit_timeline, get_editable_timeline_ids
+
+    timelines = Timeline.objects.filter(id__in=get_editable_timeline_ids(request.user))
     if request.user.is_superuser:
         timelines = Timeline.objects.all()
     
@@ -19,10 +21,10 @@ def gedcom_import_view(request):
         timeline_id = request.POST.get('timeline_id')
         target_timeline = None
         if timeline_id:
-            if request.user.is_superuser:
-                target_timeline = get_object_or_404(Timeline, pk=timeline_id)
-            else:
-                target_timeline = get_object_or_404(Timeline, pk=timeline_id, owner=request.user)
+            target_timeline = get_object_or_404(Timeline, pk=timeline_id)
+            if not can_edit_timeline(request.user, target_timeline):
+                from django.core.exceptions import PermissionDenied
+                raise PermissionDenied("You do not have permission to import into this timeline.")
 
         # Save to a temporary file for GedcomReader
         import tempfile

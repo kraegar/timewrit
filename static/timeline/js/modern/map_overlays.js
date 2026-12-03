@@ -504,8 +504,8 @@
     const listEl = document.getElementById('m-overlays-list');
     if (!wrap || !listEl) return;
 
-    const isStaff = Boolean(window.TIMEWRIT_CONFIG?.isStaff);
-    if (!overlays.length && !isStaff) {
+    const canEditTools = Boolean(window.TIMEWRIT_CONFIG?.canEditWorkspace || window.TIMEWRIT_CONFIG?.isStaff);
+    if (!overlays.length && !canEditTools) {
       wrap.classList.add('hidden');
       return;
     }
@@ -519,7 +519,7 @@
 
     if (!overlays.length) {
       listEl.innerHTML = `<div style="padding:14px;font-size:12px;color:var(--text-muted);line-height:1.45;">
-        No historical map overlays for the selected timeline yet.${isStaff ? ' Click <strong>Add Map</strong> to upload &amp; crop a Sanborn sheet or sketch.' : ''}
+        No historical map overlays for the selected timeline yet.${canEditTools ? ' Click <strong>Add Map</strong> to upload &amp; crop a Sanborn sheet or sketch.' : ''}
       </div>`;
       return;
     }

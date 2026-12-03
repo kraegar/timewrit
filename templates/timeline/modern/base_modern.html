@@ -64,7 +64,7 @@
         <i class="fa-solid fa-circle-question"></i><span>Help</span>
       </a>
 
-      {% if user.is_authenticated and user.is_staff %}
+      {% if user.is_authenticated and user.is_staff or can_edit_workspace %}
       <div class="tw-divider"></div>
       <div class="tw-dropdown" data-dropdown>
         <button type="button" class="tw-btn tw-btn-primary" data-dropdown-trigger title="Quick Add Record">

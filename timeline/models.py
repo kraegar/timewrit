@@ -785,6 +785,42 @@ class Timeline(models.Model):
     class Meta:
         ordering = ['name']
 
+
+COLLABORATOR_ROLE_CHOICES = [
+    ('editor', 'Editor (Can View & Edit)'),
+    ('viewer', 'Viewer (Read-Only)'),
+]
+
+
+class TimelineCollaborator(models.Model):
+    """
+    Grants a specific user per-timeline collaboration rights (`editor` or `viewer`).
+    Permissions cascade downward to child sub-timelines (`Timeline.parent`) and to
+    events, overlays, map markup, stories, and team-owned linked entities belonging
+    to the timeline.
+    """
+    timeline = models.ForeignKey(Timeline, on_delete=models.CASCADE, related_name='collaborators')
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='timeline_collaborations')
+    role = models.CharField(max_length=16, choices=COLLABORATOR_ROLE_CHOICES, default='editor')
+    added_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='added_timeline_collaborators',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['user__username']
+        constraints = [
+            models.UniqueConstraint(fields=['timeline', 'user'], name='unique_timeline_collaborator'),
+        ]
+
+    def __str__(self):
+        return f"{self.user.username} ({self.get_role_display()}) on {self.timeline.name}"
+
+
 class TimelineEvent(models.Model):
     title = models.CharField(max_length=255)
     parent = models.ForeignKey(
@@ -842,6 +878,14 @@ class TimelineEvent(models.Model):
 
 class Story(models.Model):
     title = models.CharField(max_length=255)
+    timeline = models.ForeignKey(
+        Timeline,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='stories',
+        help_text="Optional primary timeline this story belongs to (enables timeline collaborator editing even for narrative-only stories)",
+    )
     description = models.TextField(blank=True, null=True, help_text=MARKDOWN_HELP_TEXT)
     cover_image = models.ImageField(
         upload_to='story_images/',

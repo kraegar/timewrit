@@ -426,8 +426,8 @@
     const listEl = document.getElementById('m-markup-list');
     if (!wrap || !listEl) return;
 
-    const isStaff = Boolean(window.TIMEWRIT_CONFIG?.isStaff);
-    if (!annotations.length && !isStaff) {
+    const canEditTools = Boolean(window.TIMEWRIT_CONFIG?.canEditWorkspace || window.TIMEWRIT_CONFIG?.isStaff);
+    if (!annotations.length && !canEditTools) {
       wrap.classList.add('hidden');
       return;
     }
@@ -443,7 +443,7 @@
 
     if (!annotations.length) {
       listEl.innerHTML = `<div style="padding:14px;font-size:12px;color:var(--text-muted);line-height:1.45;">
-        No map markup yet.${isStaff ? ' Use <strong>+ Pin</strong>, <strong>+ Photo</strong>, <strong>+ Path</strong>, or <strong>+ Zone</strong> above to annotate positions, archival photos, routes, or lots.' : ''}
+        No map markup yet.${canEditTools ? ' Use <strong>+ Pin</strong>, <strong>+ Photo</strong>, <strong>+ Path</strong>, or <strong>+ Zone</strong> above to annotate positions, archival photos, routes, or lots.' : ''}
       </div>`;
       return;
     }
