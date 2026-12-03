@@ -423,13 +423,16 @@
             </div>
             {% if user.is_authenticated and user.is_staff %}
             <div class="tw-markup-quickbar">
-              <button type="button" id="m-draw-pin-btn" class="tw-btn tw-btn-soft" style="padding:4px 8px;font-size:11px;flex:1;">
+              <button type="button" id="m-draw-pin-btn" class="tw-btn tw-btn-soft" style="padding:4px 8px;font-size:11px;">
                 <i class="fa-solid fa-map-pin"></i> + Pin
               </button>
-              <button type="button" id="m-draw-path-btn" class="tw-btn tw-btn-soft" style="padding:4px 8px;font-size:11px;flex:1;">
+              <button type="button" id="m-draw-photo-btn" class="tw-btn" style="padding:4px 8px;font-size:11px;border-color:rgba(217,119,6,.35);color:var(--amber);background:var(--amber-soft);">
+                <i class="fa-solid fa-camera"></i> + Photo
+              </button>
+              <button type="button" id="m-draw-path-btn" class="tw-btn tw-btn-soft" style="padding:4px 8px;font-size:11px;">
                 <i class="fa-solid fa-route"></i> + Path
               </button>
-              <button type="button" id="m-draw-zone-btn" class="tw-btn tw-btn-soft" style="padding:4px 8px;font-size:11px;flex:1;">
+              <button type="button" id="m-draw-zone-btn" class="tw-btn tw-btn-soft" style="padding:4px 8px;font-size:11px;">
                 <i class="fa-solid fa-draw-polygon"></i> + Zone
               </button>
             </div>
@@ -881,6 +884,35 @@
           <div class="tw-form-field">
             <label>Label *</label>
             <input type="text" id="m-ann-label" class="tw-input" placeholder="e.g. Doc Holliday (shotgun), 15-ft vacant lot, Earps advance..." required>
+          </div>
+
+          <div id="m-ann-photo-wrap" class="hidden" style="padding:10px 12px;border-radius:8px;border:1px solid rgba(217,119,6,.35);background:var(--bg-subtle);display:flex;flex-direction:column;gap:10px;">
+            <div class="tw-form-field">
+              <label id="m-ann-photo-label" for="m-ann-photo-file">Photo Image *</label>
+              <input type="file" id="m-ann-photo-file" accept="image/*" style="font-size:12px;">
+              <div id="m-ann-photo-preview" style="margin-top:6px;"></div>
+            </div>
+            <div class="tw-form-row">
+              <div class="tw-form-field">
+                <label for="m-ann-bearing-preset">View Direction (optional)</label>
+                <select id="m-ann-bearing-preset" class="tw-select" style="width:100%;">
+                  <option value="">None — photo of this spot</option>
+                  <option value="0">Looking North (0°)</option>
+                  <option value="45">Looking Northeast (45°)</option>
+                  <option value="90">Looking East (90°)</option>
+                  <option value="135">Looking Southeast (135°)</option>
+                  <option value="180">Looking South (180°)</option>
+                  <option value="225">Looking Southwest (225°)</option>
+                  <option value="270">Looking West (270°)</option>
+                  <option value="315">Looking Northwest (315°)</option>
+                  <option value="custom">Custom angle…</option>
+                </select>
+              </div>
+              <div class="tw-form-field">
+                <label for="m-ann-bearing">Compass Bearing (0–359°)</label>
+                <input type="number" id="m-ann-bearing" min="0" max="359" class="tw-input" placeholder="Optional">
+              </div>
+            </div>
           </div>
 
           <div class="tw-form-row" style="align-items:end;">

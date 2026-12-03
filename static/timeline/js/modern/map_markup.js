@@ -6,6 +6,7 @@
   const REF_ZOOM = 18;
   const ICON_MAP = {
     pin: 'fa-map-pin',
+    camera: 'fa-camera',
     person: 'fa-user',
     crosshair: 'fa-crosshairs',
     star: 'fa-star',
@@ -34,7 +35,20 @@
     geometry: null,
     selectedPeople: [], // [{ id, name }]
     pendingCancelCleanup: false,
+    existingImageUrl: null,
+    previewObjectUrl: null,
   };
+
+  function _isPointKind(kind) {
+    return kind === 'pin' || kind === 'photo';
+  }
+
+  function _bearingCompassLabel(deg) {
+    if (deg === null || deg === undefined || Number.isNaN(Number(deg))) return '';
+    const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+    const norm = ((Math.round(Number(deg)) % 360) + 360) % 360;
+    return dirs[Math.round(norm / 45) % 8];
+  }
 
   // -------------------------------------------------------------------------
   // Helpers & Visibility
@@ -52,7 +66,7 @@
 
   function _annBounds(ann) {
     if (typeof L === 'undefined' || !ann || !ann.geometry) return null;
-    if (ann.kind === 'pin' && Array.isArray(ann.geometry.point)) {
+    if (_isPointKind(ann.kind) && Array.isArray(ann.geometry.point)) {
       return L.latLngBounds([ann.geometry.point, ann.geometry.point]);
     }
     if (Array.isArray(ann.geometry.points) && ann.geometry.points.length) {
@@ -74,10 +88,24 @@
   // -------------------------------------------------------------------------
   function _buildPopupHtml(ann, interactive) {
     const { escapeHtml } = window.TW.utils;
-    const kindLabels = { pin: 'Pin / Label', path: 'Path / Arrow', zone: 'Zone' };
+    const kindLabels = { pin: 'Pin / Label', photo: 'Photo / View', path: 'Path / Arrow', zone: 'Zone' };
     const scopeLabel = ann.overlay_title
       ? `<span class="tw-chip" style="font-size:10.5px;"><i class="fa-solid fa-layer-group" style="color:var(--accent);"></i> ${escapeHtml(ann.overlay_title)}</span>`
       : `<span class="tw-chip" style="font-size:10.5px;"><i class="fa-solid fa-globe" style="color:var(--emerald);"></i> Shared on Timeline</span>`;
+
+    const bearing = ann.style && ann.style.bearing !== null && ann.style.bearing !== undefined
+      ? Number(ann.style.bearing)
+      : null;
+    const bearingBadge = bearing !== null && !Number.isNaN(bearing)
+      ? `<span class="tw-chip" style="font-size:10.5px;"><i class="fa-regular fa-compass" style="color:${escapeHtml(ann.color)};"></i> Looking ${escapeHtml(_bearingCompassLabel(bearing))} (${bearing}°)</span>`
+      : '';
+
+    const photoHtml = ann.kind === 'photo' && ann.image
+      ? `<div style="margin-bottom:4px;">
+           <img src="${escapeHtml(ann.image)}" alt="${escapeHtml(ann.label)}" class="tw-ann-popup-photo" data-ann-lightbox="${escapeHtml(ann.image)}" title="Click to enlarge">
+           <div style="font-size:10.5px;color:var(--text-muted);text-align:right;">Click photo to enlarge</div>
+         </div>`
+      : '';
 
     const notesHtml = ann.notes
       ? `<div style="margin:6px 0;font-size:12px;color:var(--text-secondary);white-space:pre-line;line-height:1.45;">${escapeHtml(ann.notes)}</div>`
@@ -116,8 +144,10 @@
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:5px;">
           <span class="tw-ov-year" style="color:#fff;background:${escapeHtml(ann.color)};border-color:transparent;">${escapeHtml(kindLabels[ann.kind] || ann.kind)}</span>
           ${scopeLabel}
+          ${bearingBadge}
         </div>
         <div style="font-weight:700;font-size:13.5px;color:#0f172a;margin-bottom:2px;">${escapeHtml(ann.label)}</div>
+        ${photoHtml}
         ${notesHtml}
         ${linksHtml}
         ${editBtns}
@@ -130,6 +160,57 @@
     const style = ann.style || {};
     const geom = ann.geometry || {};
     const popupHtml = _buildPopupHtml(ann, interactive);
+
+    if (ann.kind === 'photo' && Array.isArray(geom.point) && geom.point.length === 2) {
+      const bearing = style.bearing !== null && style.bearing !== undefined ? Number(style.bearing) : null;
+      if (bearing !== null && !Number.isNaN(bearing)) {
+        L.marker(geom.point, {
+          pane: 'twMapAnnotations',
+          interactive: false,
+          icon: L.divIcon({
+            className: 'tw-ann-photo-fov-wrap',
+            iconSize: [72, 72],
+            iconAnchor: [36, 36],
+            html: `<svg width="72" height="72" viewBox="0 0 72 72" style="display:block;transform:rotate(${bearing}deg);transform-origin:center;">
+              <path d="M36,36 L21.1,5.4 A34,34 0 0,1 50.9,5.4 Z" fill="${escapeHtml(color)}" fill-opacity="0.26" stroke="${escapeHtml(color)}" stroke-opacity="0.72" stroke-width="1.4" stroke-dasharray="3 2"/>
+            </svg>`,
+          }),
+        }).addTo(group);
+      }
+
+      const labelHtml = style.show_label
+        ? `<span class="tw-ann-label">${escapeHtml(ann.label)}</span>`
+        : '';
+      const markerIcon = ann.image
+        ? L.divIcon({
+            className: 'tw-ann-photo-wrap',
+            iconSize: [40, 48],
+            iconAnchor: [20, 46],
+            popupAnchor: [0, -44],
+            html: `<div class="tw-ann-photo-pin" style="border-color:${escapeHtml(color)};"><img src="${escapeHtml(ann.image)}" alt=""><span class="tw-ann-photo-badge" style="background:${escapeHtml(color)};"><i class="fa-solid fa-camera"></i></span></div><div class="tw-ann-photo-tail" style="border-top-color:${escapeHtml(color)};"></div>${labelHtml}`,
+          })
+        : L.divIcon({
+            className: 'tw-ann-pin-wrap',
+            iconSize: [24, 24],
+            iconAnchor: [12, 12],
+            html: `<div class="tw-ann-pin-dot" style="background:${escapeHtml(color)};"><i class="fa-solid fa-camera"></i></div>${labelHtml}`,
+          });
+
+      const marker = L.marker(geom.point, {
+        pane: 'twMapAnnotations',
+        icon: markerIcon,
+      }).bindPopup(popupHtml);
+      if (!style.show_label) {
+        marker.bindTooltip(escapeHtml(ann.label), {
+          direction: 'top',
+          offset: ann.image ? [0, -44] : [0, -12],
+          className: 'tw-ann-tooltip',
+        });
+      }
+      marker.addTo(group);
+      layerByAnnId[elementId]?.set(Number(ann.id), marker);
+      return;
+    }
 
     if (ann.kind === 'pin' && Array.isArray(geom.point) && geom.point.length === 2) {
       const faIcon = ICON_MAP[style.icon] || 'fa-map-pin';
@@ -264,6 +345,17 @@
         window.TW.inspector.openLocation(Number(locBtn.dataset.annLocation));
         return;
       }
+      const photoBtn = e.target.closest('[data-ann-lightbox]');
+      if (photoBtn) {
+        e.preventDefault();
+        const lb = document.getElementById('m-lightbox');
+        const img = document.getElementById('m-lightbox-img');
+        if (lb && img) {
+          img.src = photoBtn.dataset.annLightbox;
+          lb.classList.remove('hidden');
+        }
+        return;
+      }
       const editBtn = e.target.closest('[data-ann-edit]');
       if (editBtn) {
         e.preventDefault();
@@ -351,13 +443,13 @@
 
     if (!annotations.length) {
       listEl.innerHTML = `<div style="padding:14px;font-size:12px;color:var(--text-muted);line-height:1.45;">
-        No map markup yet.${isStaff ? ' Use <strong>+ Pin</strong>, <strong>+ Path</strong>, or <strong>+ Zone</strong> above to annotate positions, routes, or lots.' : ''}
+        No map markup yet.${isStaff ? ' Use <strong>+ Pin</strong>, <strong>+ Photo</strong>, <strong>+ Path</strong>, or <strong>+ Zone</strong> above to annotate positions, archival photos, routes, or lots.' : ''}
       </div>`;
       return;
     }
 
     const { escapeHtml } = window.TW.utils;
-    const kindIcon = { pin: 'fa-map-pin', path: 'fa-route', zone: 'fa-draw-polygon' };
+    const kindIcon = { pin: 'fa-map-pin', photo: 'fa-camera', path: 'fa-route', zone: 'fa-draw-polygon' };
 
     listEl.innerHTML = annotations.map(ann => {
       const overlayOn = _isOverlayActive(ann.overlay_id);
@@ -368,16 +460,26 @@
 
       const linkCount = (ann.people?.length || 0) + (ann.event_id ? 1 : 0) + (ann.location_id ? 1 : 0) + (ann.source_id ? 1 : 0);
       const linkHint = linkCount ? ` · ${linkCount} link${linkCount === 1 ? '' : 's'}` : '';
+      const bearing = ann.style && ann.style.bearing !== null && ann.style.bearing !== undefined
+        ? Number(ann.style.bearing)
+        : null;
+      const bearingHint = (ann.kind === 'photo' && bearing !== null && !Number.isNaN(bearing))
+        ? ` · Looking ${_bearingCompassLabel(bearing)}`
+        : '';
+
+      const thumbOrIcon = (ann.kind === 'photo' && ann.image)
+        ? `<img class="tw-ann-panel-thumb" src="${escapeHtml(ann.image)}" alt="">`
+        : `<span style="width:10px;height:10px;border-radius:999px;background:${escapeHtml(ann.color)};flex-shrink:0;"></span>
+           <i class="fa-solid ${kindIcon[ann.kind] || 'fa-map-pin'}" style="font-size:11px;color:var(--text-muted);flex-shrink:0;"></i>`;
 
       return `
         <div class="tw-ov-item" style="${dimmed ? 'opacity:.65;' : ''}">
           <div class="tw-ov-row">
             <div style="display:flex;align-items:center;gap:7px;min-width:0;flex:1;">
-              <span style="width:10px;height:10px;border-radius:999px;background:${escapeHtml(ann.color)};flex-shrink:0;"></span>
-              <i class="fa-solid ${kindIcon[ann.kind] || 'fa-map-pin'}" style="font-size:11px;color:var(--text-muted);flex-shrink:0;"></i>
+              ${thumbOrIcon}
               <div style="min-width:0;flex:1;">
                 <div style="font-size:12px;font-weight:600;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(ann.label)}</div>
-                <div style="font-size:10.5px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(scopeHint + linkHint)}</div>
+                <div style="font-size:10.5px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(scopeHint + bearingHint + linkHint)}</div>
               </div>
             </div>
             <div class="tw-ov-actions">
@@ -405,7 +507,7 @@
     const map = registeredMaps['m-map-canvas'];
     const bounds = _annBounds(ann);
     if (map && bounds) {
-      if (ann.kind === 'pin') {
+      if (_isPointKind(ann.kind)) {
         map.setView(bounds.getCenter(), Math.max(map.getZoom(), 17));
       } else {
         map.fitBounds(bounds, { padding: [48, 48], maxZoom: 19 });
@@ -437,6 +539,7 @@
     });
 
     document.getElementById('m-draw-pin-btn')?.addEventListener('click', () => startDraw('pin'));
+    document.getElementById('m-draw-photo-btn')?.addEventListener('click', () => startDraw('photo'));
     document.getElementById('m-draw-path-btn')?.addEventListener('click', () => startDraw('path'));
     document.getElementById('m-draw-zone-btn')?.addEventListener('click', () => startDraw('zone'));
 
@@ -497,8 +600,12 @@
       return;
     }
 
-    if (drawState.kind === 'pin') {
-      if (promptEl) promptEl.textContent = 'Click anywhere on the map to drop a Pin.';
+    if (_isPointKind(drawState.kind)) {
+      if (promptEl) {
+        promptEl.textContent = drawState.kind === 'photo'
+          ? 'Click anywhere on the map to drop a Photo Pin.'
+          : 'Click anywhere on the map to drop a Pin.';
+      }
       undoBtn?.classList.add('hidden');
       finishBtn?.classList.add('hidden');
       return;
@@ -525,7 +632,8 @@
     const pts = drawState.points;
     if (!pts.length) return;
 
-    if (drawState.kind === 'pin') {
+    if (_isPointKind(drawState.kind)) {
+      const isPhoto = drawState.kind === 'photo';
       L.marker(pts[0], {
         pane: 'twMapAnnotations',
         interactive: false,
@@ -533,7 +641,7 @@
           className: 'tw-ann-pin-wrap',
           iconSize: [24, 24],
           iconAnchor: [12, 12],
-          html: '<div class="tw-ann-pin-dot" style="background:#059669;"><i class="fa-solid fa-map-pin"></i></div>',
+          html: `<div class="tw-ann-pin-dot" style="background:${isPhoto ? '#d97706' : '#059669'};"><i class="fa-solid ${isPhoto ? 'fa-camera' : 'fa-map-pin'}"></i></div>`,
         }),
       }).addTo(drawState.layerGroup);
       return;
@@ -565,13 +673,13 @@
     if (!map) return;
     const ll = [ev.latlng.lat, ev.latlng.lng];
 
-    if (drawState.kind === 'pin') {
+    if (_isPointKind(drawState.kind)) {
       drawState.points = [ll];
       _renderDrawPreview();
       // Pause map clicks while modal is open so clicks don't re-place the pin behind it
       map.off('click', _onDrawMapClick);
       map.getContainer().style.cursor = '';
-      _openModalForCreate('pin', { point: ll });
+      _openModalForCreate(drawState.kind, { point: ll });
       return;
     }
 
@@ -583,7 +691,7 @@
   }
 
   function _onDrawDblClick(ev) {
-    if (!drawState || drawState.mode !== 'draw' || drawState.kind === 'pin') return;
+    if (!drawState || drawState.mode !== 'draw' || _isPointKind(drawState.kind)) return;
     if (ev?.originalEvent) {
       L.DomEvent.stop(ev.originalEvent);
     }
@@ -616,7 +724,7 @@
     const kind = drawState.kind;
     const geom = drawState.draftGeom;
 
-    if (kind === 'pin' && Array.isArray(geom.point)) {
+    if (_isPointKind(kind) && Array.isArray(geom.point)) {
       const m = L.marker(geom.point, {
         draggable: true,
         pane: 'twMapAnnotations',
@@ -751,7 +859,7 @@
   }
 
   function startDraw(kind) {
-    if (!['pin', 'path', 'zone'].includes(kind)) return;
+    if (!['pin', 'photo', 'path', 'zone'].includes(kind)) return;
     window.TW.mapOverlays?.cancelCalibration?.();
     if (drawState) cancelDrawMode();
     document.getElementById('m-markup-panel')?.classList.add('hidden');
@@ -764,7 +872,7 @@
     if (!map) return;
 
     let hadDblClick = false;
-    if (kind !== 'pin' && map.doubleClickZoom?.enabled()) {
+    if (!_isPointKind(kind) && map.doubleClickZoom?.enabled()) {
       map.doubleClickZoom.disable();
       hadDblClick = true;
     }
@@ -779,7 +887,7 @@
 
     map.getContainer().style.cursor = 'crosshair';
     map.on('click', _onDrawMapClick);
-    if (kind !== 'pin') map.on('dblclick', _onDrawDblClick);
+    if (!_isPointKind(kind)) map.on('dblclick', _onDrawDblClick);
 
     document.getElementById('m-draw-bar')?.classList.remove('hidden');
     _updateDrawDockUI();
@@ -803,7 +911,7 @@
     const map = registeredMaps['m-map-canvas'];
     if (!map) return;
 
-    const draftGeom = ann.kind === 'pin'
+    const draftGeom = _isPointKind(ann.kind)
       ? { point: ann.geometry.point.slice() }
       : { points: (ann.geometry.points || []).map(p => p.slice()) };
 
@@ -867,9 +975,50 @@
     });
   }
 
+  function _revokePreviewUrl() {
+    if (modalState.previewObjectUrl) {
+      URL.revokeObjectURL(modalState.previewObjectUrl);
+      modalState.previewObjectUrl = null;
+    }
+  }
+
+  function _renderPhotoPreview() {
+    const box = document.getElementById('m-ann-photo-preview');
+    const fileInp = document.getElementById('m-ann-photo-file');
+    if (!box) return;
+    const { escapeHtml } = window.TW.utils;
+    _revokePreviewUrl();
+    const chosenFile = fileInp && fileInp.files && fileInp.files[0];
+    if (chosenFile) {
+      const objUrl = URL.createObjectURL(chosenFile);
+      modalState.previewObjectUrl = objUrl;
+      box.innerHTML = `<img class="tw-ann-photo-preview-img" src="${escapeHtml(objUrl)}" alt="Selected photo preview">`;
+      return;
+    }
+    if (modalState.existingImageUrl) {
+      box.innerHTML = `<img class="tw-ann-photo-preview-img" src="${escapeHtml(modalState.existingImageUrl)}" alt="Current photo">`;
+      return;
+    }
+    box.innerHTML = '';
+  }
+
+  function _syncBearingPresetFromInput() {
+    const presetSel = document.getElementById('m-ann-bearing-preset');
+    const bearingInp = document.getElementById('m-ann-bearing');
+    if (!presetSel || !bearingInp) return;
+    const raw = (bearingInp.value || '').trim();
+    if (!raw) {
+      presetSel.value = '';
+      return;
+    }
+    const matchingOpt = Array.from(presetSel.options).find(opt => opt.value === raw && opt.value !== 'custom');
+    presetSel.value = matchingOpt ? raw : 'custom';
+  }
+
   function closeModal(keepDraw = false) {
     const modal = document.getElementById('m-ann-modal');
     if (modal) modal.classList.add('hidden');
+    _revokePreviewUrl();
     if (!keepDraw && modalState.pendingCancelCleanup) {
       modalState.pendingCancelCleanup = false;
       _cleanupDraw();
@@ -890,6 +1039,7 @@
       return;
     }
 
+    _revokePreviewUrl();
     const isNew = !annotationObj;
     const effKind = annotationObj ? annotationObj.kind : kind;
     modalState = {
@@ -898,13 +1048,16 @@
       geometry: annotationObj ? annotationObj.geometry : geometry,
       selectedPeople: annotationObj ? (annotationObj.people || []).map(p => ({ id: Number(p.id), name: p.name })) : [],
       pendingCancelCleanup: isNewFromDraw,
+      existingImageUrl: annotationObj?.image || null,
+      previewObjectUrl: null,
     };
 
     const titleHead = document.getElementById('m-ann-modal-title');
-    const kindWord = { pin: 'Pin / Label', path: 'Path / Arrow', zone: 'Zone' }[effKind] || 'Markup';
+    const kindWord = { pin: 'Pin / Label', photo: 'Photo / View', path: 'Path / Arrow', zone: 'Zone' }[effKind] || 'Markup';
+    const headIcon = effKind === 'photo' ? 'fa-camera' : 'fa-map-pin';
     if (titleHead) {
       titleHead.innerHTML = isNew
-        ? `<i class="fa-solid fa-map-pin" style="color:var(--emerald);margin-right:8px;"></i>New ${kindWord}`
+        ? `<i class="fa-solid ${headIcon}" style="color:var(--emerald);margin-right:8px;"></i>New ${kindWord}`
         : `<i class="fa-solid fa-pen" style="color:var(--emerald);margin-right:8px;"></i>Edit ${kindWord}`;
     }
 
@@ -962,25 +1115,45 @@
       wireQuickCreateSelect(srcSel, 'source');
     }
 
-    document.getElementById('m-ann-label').value = annotationObj ? (annotationObj.label || '') : '';
+    const labelInp = document.getElementById('m-ann-label');
+    if (labelInp) {
+      labelInp.value = annotationObj ? (annotationObj.label || '') : '';
+      labelInp.placeholder = effKind === 'photo'
+        ? 'e.g. Looking east down Allen Street (c. 1882)'
+        : 'e.g. Doc Holliday (shotgun), 15-ft vacant lot, Earps advance...';
+    }
     document.getElementById('m-ann-notes').value = annotationObj ? (annotationObj.notes || '') : '';
     document.getElementById('m-ann-private').checked = Boolean(annotationObj?.is_private);
 
     const style = annotationObj?.style || {};
+    document.getElementById('m-ann-photo-wrap')?.classList.toggle('hidden', effKind !== 'photo');
     document.getElementById('m-ann-pin-icon-wrap')?.classList.toggle('hidden', effKind !== 'pin');
-    document.getElementById('m-ann-dashed-wrap')?.classList.toggle('hidden', effKind === 'pin');
+    document.getElementById('m-ann-dashed-wrap')?.classList.toggle('hidden', _isPointKind(effKind));
     document.getElementById('m-ann-arrow-wrap')?.classList.toggle('hidden', effKind !== 'path');
 
-    document.getElementById('m-ann-icon').value = style.icon || 'pin';
+    const photoLabel = document.getElementById('m-ann-photo-label');
+    const photoFileInp = document.getElementById('m-ann-photo-file');
+    if (photoLabel) {
+      photoLabel.textContent = isNew ? 'Photo Image *' : 'Replace Photo (optional)';
+    }
+    if (photoFileInp) photoFileInp.value = '';
+    const bearingInp = document.getElementById('m-ann-bearing');
+    if (bearingInp) {
+      bearingInp.value = (style.bearing !== null && style.bearing !== undefined) ? String(style.bearing) : '';
+    }
+    _syncBearingPresetFromInput();
+    _renderPhotoPreview();
+
+    document.getElementById('m-ann-icon').value = style.icon || (effKind === 'photo' ? 'camera' : 'pin');
     document.getElementById('m-ann-show-label').checked = 'show_label' in style ? Boolean(style.show_label) : (effKind === 'pin');
     document.getElementById('m-ann-dashed').checked = Boolean(style.dashed);
     document.getElementById('m-ann-arrow').checked = 'arrow' in style ? Boolean(style.arrow) : (effKind === 'path');
 
-    _syncColorSwatches(annotationObj?.color || '#2563eb');
+    _syncColorSwatches(annotationObj?.color || (effKind === 'photo' ? '#d97706' : '#2563eb'));
     _renderPeopleChips();
 
     modal.classList.remove('hidden');
-    document.getElementById('m-ann-label')?.focus();
+    labelInp?.focus();
   }
 
   function _openModalForCreate(kind, geometry) {
@@ -1018,6 +1191,19 @@
       if (btn) _syncColorSwatches(btn.dataset.annSwatch);
     });
     colorInp?.addEventListener('input', () => _syncColorSwatches(colorInp.value));
+
+    document.getElementById('m-ann-photo-file')?.addEventListener('change', _renderPhotoPreview);
+    document.getElementById('m-ann-bearing-preset')?.addEventListener('change', (e) => {
+      const val = e.target.value;
+      const bearingInp = document.getElementById('m-ann-bearing');
+      if (!bearingInp) return;
+      if (val === 'custom') {
+        bearingInp.focus();
+      } else {
+        bearingInp.value = val;
+      }
+    });
+    document.getElementById('m-ann-bearing')?.addEventListener('input', _syncBearingPresetFromInput);
 
     personSel?.addEventListener('change', () => {
       const val = personSel.value;
@@ -1103,6 +1289,32 @@
         return;
       }
 
+      const photoFileInp = document.getElementById('m-ann-photo-file');
+      const photoFile = photoFileInp && photoFileInp.files && photoFileInp.files[0];
+      if (modalState.kind === 'photo' && !photoFile && !modalState.existingImageUrl) {
+        if (errEl) {
+          errEl.textContent = 'Please select a photo image for this Photo pin.';
+          errEl.classList.remove('hidden');
+        }
+        return;
+      }
+
+      let bearingVal = null;
+      if (modalState.kind === 'photo') {
+        const rawBearing = (document.getElementById('m-ann-bearing')?.value || '').trim();
+        if (rawBearing !== '') {
+          const n = Number(rawBearing);
+          if (Number.isNaN(n) || !Number.isFinite(n)) {
+            if (errEl) {
+              errEl.textContent = 'Compass bearing must be a valid angle (0–359).';
+              errEl.classList.remove('hidden');
+            }
+            return;
+          }
+          bearingVal = ((Math.round(n) % 360) + 360) % 360;
+        }
+      }
+
       const payload = {
         kind: modalState.kind,
         label,
@@ -1112,7 +1324,8 @@
           show_label: Boolean(document.getElementById('m-ann-show-label').checked),
           dashed: Boolean(document.getElementById('m-ann-dashed').checked),
           arrow: Boolean(document.getElementById('m-ann-arrow').checked),
-          icon: document.getElementById('m-ann-icon').value || 'pin',
+          icon: modalState.kind === 'photo' ? 'camera' : (document.getElementById('m-ann-icon').value || 'pin'),
+          bearing: bearingVal,
         },
         timeline_id: document.getElementById('m-ann-timeline').value
           ? Number(document.getElementById('m-ann-timeline').value)
@@ -1133,11 +1346,24 @@
 
       if (subBtn) subBtn.disabled = true;
       try {
-        const resp = await fetch(saveUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
-          body: JSON.stringify(payload),
-        });
+        let fetchOpts;
+        if (photoFile) {
+          const fd = new FormData();
+          fd.append('payload', JSON.stringify(payload));
+          fd.append('image', photoFile);
+          fetchOpts = {
+            method: 'POST',
+            headers: { 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+            body: fd,
+          };
+        } else {
+          fetchOpts = {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+            body: JSON.stringify(payload),
+          };
+        }
+        const resp = await fetch(saveUrl, fetchOpts);
         const data = await resp.json();
         if (!resp.ok) throw new Error(data.error || 'Could not save markup');
         const saved = data.annotation;

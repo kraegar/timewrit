@@ -1122,7 +1122,7 @@ def _validate_lat_lng_pair(pt, label='point'):
 def _validate_annotation_geometry(kind, raw_geom):
     if not isinstance(raw_geom, dict):
         raise ValueError('Annotation geometry must be a JSON object.')
-    if kind == 'pin':
+    if kind in ('pin', 'photo'):
         pt = _validate_lat_lng_pair(raw_geom.get('point'), label='Pin point')
         return {'point': pt}
     if kind in ('path', 'zone'):
@@ -1144,13 +1144,24 @@ def _sanitize_annotation_color(raw_color):
 
 def _sanitize_annotation_style(kind, raw_style):
     raw = raw_style if isinstance(raw_style, dict) else {}
-    allowed_icons = {'pin', 'person', 'crosshair', 'star', 'flag', 'building'}
-    icon = raw.get('icon') if raw.get('icon') in allowed_icons else 'pin'
+    allowed_icons = {'pin', 'camera', 'person', 'crosshair', 'star', 'flag', 'building'}
+    default_icon = 'camera' if kind == 'photo' else 'pin'
+    icon = raw.get('icon') if raw.get('icon') in allowed_icons else default_icon
+    raw_bearing = raw.get('bearing')
+    bearing = None
+    if raw_bearing not in (None, '') and not isinstance(raw_bearing, bool):
+        try:
+            b_float = float(raw_bearing)
+            if math.isfinite(b_float):
+                bearing = int(round(b_float)) % 360
+        except (TypeError, ValueError):
+            bearing = None
     return {
         'show_label': bool(raw.get('show_label', kind == 'pin')),
         'dashed': bool(raw.get('dashed', False)),
         'arrow': bool(raw.get('arrow', kind == 'path')),
         'icon': icon,
+        'bearing': bearing,
     }
 
 
@@ -1168,6 +1179,7 @@ def _serialize_map_annotation(ann, user):
         'kind': ann.kind,
         'label': ann.label,
         'notes': ann.notes or '',
+        'image': _safe_media_url(ann.image),
         'color': ann.color or '#2563eb',
         'style': _sanitize_annotation_style(ann.kind, ann.style),
         'geometry': ann.geometry or {},
@@ -1219,9 +1231,9 @@ def save_map_annotation_json(request):
         return JsonResponse({'error': 'Staff access required'}, status=403)
 
     try:
-        payload = json.loads(request.body.decode('utf-8'))
+        payload = _parse_save_payload(request)
     except Exception:
-        return JsonResponse({'error': 'Invalid JSON payload'}, status=400)
+        return JsonResponse({'error': 'Invalid request payload'}, status=400)
 
     if not isinstance(payload, dict):
         return JsonResponse({'error': 'Invalid JSON object'}, status=400)
@@ -1236,12 +1248,29 @@ def save_map_annotation_json(request):
         ann = MapAnnotation(owner=request.user)
         creating = True
 
+    image_file = request.FILES.get('image')
+    try:
+        _validate_uploaded_image(image_file, 'Photo')
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=400)
+
     valid_kinds = {c[0] for c in ANNOTATION_KIND_CHOICES}
     if creating or 'kind' in payload:
         kind = (payload.get('kind') or 'pin').strip()
         if kind not in valid_kinds:
             return JsonResponse({'error': 'Invalid annotation kind.'}, status=400)
         ann.kind = kind
+
+    if ann.kind == 'photo':
+        if creating and not image_file:
+            return JsonResponse({'error': 'A photo image is required for a Photo pin.'}, status=400)
+        if not creating and payload.get('clear_image') and not image_file:
+            return JsonResponse(
+                {'error': 'A Photo pin must keep a photo image (upload a replacement or delete the pin).'},
+                status=400,
+            )
+        if not creating and not ann.image and not image_file:
+            return JsonResponse({'error': 'A photo image is required for a Photo pin.'}, status=400)
 
     if creating or 'label' in payload:
         label = (payload.get('label') or '').strip()
@@ -1281,6 +1310,11 @@ def save_map_annotation_json(request):
         ann.location = _fk_lookup(Location, 'location_id')
     if creating or 'source_id' in payload:
         ann.source = _fk_lookup(Source, 'source_id')
+
+    if image_file:
+        ann.image = image_file
+    elif payload.get('clear_image') and ann.kind != 'photo':
+        ann.image = None
 
     ann.save()
 
@@ -2807,7 +2841,7 @@ def sources_library(request):
         href = f"/?view=map&timeline={ann.timeline_id}" if ann.timeline_id else "/?view=map"
         source_stats[sid].map_count += 1
         source_stats[sid].usages.append({
-            'type': 'Map Markup',
+            'type': 'Map Photo' if ann.kind == 'photo' else 'Map Markup',
             'open_kind': 'map',
             'href': href,
             'title': ann.label,
