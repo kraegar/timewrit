@@ -2383,3 +2383,271 @@ class SecurityPrivacyAndRegressionTests(TestCase):
                 self.assertNotEqual(ov1.image.name, ov2.image.name)
                 self.assertTrue(ov1.image.storage.exists(ov1.image.name))
                 self.assertEqual(_dominant_channel(ov1.image), 0)
+
+    def test_inline_story_builder_crud_permissions_reorder_and_images(self):
+        import json
+        import tempfile
+        from PIL import Image
+        from django.contrib.auth import get_user_model
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.test import override_settings
+        from .models import MapOverlay, Story, StoryEvent, Tag
+
+        User = get_user_model()
+        other_staff = User.objects.create_user(username='other_sb_staff', password='pw', is_staff=True)
+
+        def _make_png(rgb, name):
+            buf = io.BytesIO()
+            Image.new('RGB', (48, 48), color=rgb).save(buf, format='PNG')
+            buf.seek(0)
+            return SimpleUploadedFile(name, buf.read(), content_type='image/png')
+
+        with tempfile.TemporaryDirectory() as tmp_media:
+            with override_settings(MEDIA_ROOT=tmp_media):
+                tl = Timeline.objects.create(name='Tombstone Storyline', owner=self.staff_user)
+                loc = Location.objects.create(name='Fremont Street', coordinates='31.7128,-110.0677', owner=self.staff_user)
+                ev = TimelineEvent.objects.create(
+                    title='Gunfight at the O.K. Corral',
+                    description='Thirty seconds in a narrow lot.',
+                    start_date=date(1881, 10, 26),
+                    location=loc,
+                    owner=self.staff_user,
+                )
+                ev.timelines.add(tl)
+                tag = Tag.objects.create(name='Cochise', color='#D97706')
+
+                pub_ov = MapOverlay.objects.create(
+                    title='Sanborn 1882',
+                    timeline=tl,
+                    image=_make_png((200, 180, 140), 'sanborn.png'),
+                    corners={'tl': [31.714, -110.069], 'tr': [31.714, -110.065], 'bl': [31.711, -110.069]},
+                    owner=self.staff_user,
+                    is_private=False,
+                )
+                priv_ov = MapOverlay.objects.create(
+                    title='Other Secret Overlay',
+                    timeline=tl,
+                    image=_make_png((40, 40, 40), 'secret_ov.png'),
+                    corners={'tl': [31.714, -110.069], 'tr': [31.714, -110.065], 'bl': [31.711, -110.069]},
+                    owner=other_staff,
+                    is_private=True,
+                )
+
+                # 1. Anonymous blocked from options and create
+                self.client.logout()
+                self.assertEqual(self.client.get(reverse('editor_options_json')).status_code, 403)
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_story_json'),
+                        data=json.dumps({'title': 'Unauth Story', 'steps': []}),
+                        content_type='application/json',
+                    ).status_code,
+                    403,
+                )
+
+                # 2. editor_options_json includes visible map_overlays and excludes other user's private overlay
+                self.client.force_login(self.staff_user)
+                opts_resp = self.client.get(reverse('editor_options_json'))
+                self.assertEqual(opts_resp.status_code, 200)
+                ov_ids = {o['id'] for o in opts_resp.json()['map_overlays']}
+                self.assertIn(pub_ov.id, ov_ids)
+                self.assertNotIn(priv_ov.id, ov_ids)
+
+                # 3. Create Story with cover image + 2 stops (interlude + linked event)
+                create_payload = {
+                    'title': 'Prelude & Confrontation',
+                    'description': 'Opening framing essay.',
+                    'conclusion': 'Aftermath & Spicer Hearing.',
+                    'color': '#DC2626',
+                    'is_private': False,
+                    'tag_ids': [tag.id],
+                    'steps': [
+                        {
+                            'event_id': None,
+                            'heading': 'Part I — Rising Tensions',
+                            'narrative': 'Tension escalated throughout October 1881.',
+                            'image_caption': '1882 Sanborn detail',
+                            'map_overlay_id': pub_ov.id,
+                            'map_zoom': 17,
+                        },
+                        {
+                            'event_id': ev.id,
+                            'heading': 'Part II — The Vacant Lot',
+                            'narrative': 'Custom stop commentary.',
+                            'replace_event_description': True,
+                        },
+                    ],
+                }
+                create_resp = self.client.post(
+                    reverse('save_story_json'),
+                    data={
+                        'payload': json.dumps(create_payload),
+                        'cover_image': _make_png((20, 90, 180), 'cover.png'),
+                        'step_image_0': _make_png((180, 40, 40), 'interlude.png'),
+                    },
+                )
+                self.assertEqual(create_resp.status_code, 200)
+                story_id = create_resp.json()['story']['id']
+                story = Story.objects.get(pk=story_id)
+                self.assertTrue(bool(story.cover_image))
+                self.assertEqual(story.conclusion, 'Aftermath & Spicer Hearing.')
+                self.assertEqual(list(story.tags.values_list('id', flat=True)), [tag.id])
+
+                steps = list(StoryEvent.objects.filter(story=story).order_by('sequence', 'id'))
+                self.assertEqual(len(steps), 2)
+                self.assertIsNone(steps[0].event_id)
+                self.assertEqual(steps[0].sequence, 1)
+                self.assertTrue(bool(steps[0].image))
+                self.assertEqual(steps[0].image_caption, '1882 Sanborn detail')
+                self.assertEqual(steps[0].map_overlay_id, pub_ov.id)
+                self.assertEqual(steps[0].map_zoom, 17)
+                self.assertEqual(steps[1].event_id, ev.id)
+                self.assertEqual(steps[1].sequence, 2)
+                self.assertTrue(steps[1].replace_event_description)
+
+                tour_resp = self.client.get(reverse('story_tour_json', args=[story_id]))
+                self.assertEqual(tour_resp.status_code, 200)
+                self.assertTrue(tour_resp.json()['story']['can_edit'])
+
+                # 4. Non-owner staff blocked from edit detail, save update, and delete
+                self.client.force_login(other_staff)
+                self.assertEqual(self.client.get(reverse('story_edit_detail_json', args=[story_id])).status_code, 403)
+                self.assertEqual(
+                    self.client.post(
+                        reverse('save_story_json'),
+                        data=json.dumps({'id': story_id, 'title': 'Hijacked'}),
+                        content_type='application/json',
+                    ).status_code,
+                    403,
+                )
+                self.assertEqual(self.client.post(reverse('delete_story_json', args=[story_id])).status_code, 403)
+
+                # 5. Owner fetches story_edit_detail_json
+                self.client.force_login(self.staff_user)
+                edit_resp = self.client.get(reverse('story_edit_detail_json', args=[story_id]))
+                self.assertEqual(edit_resp.status_code, 200)
+                edit_data = edit_resp.json()
+                self.assertEqual(edit_data['story']['title'], 'Prelude & Confrontation')
+                self.assertTrue(edit_data['story']['cover_image'])
+                self.assertEqual(len(edit_data['steps']), 2)
+                self.assertTrue(edit_data['steps'][0]['image'])
+                self.assertEqual(edit_data['steps'][0]['map_zoom'], 17)
+                self.assertEqual(edit_data['steps'][1]['event_id'], ev.id)
+
+                # 6. Validation errors return 400
+                for bad_steps in (
+                    [{'event_id': ev.id}, {'event_id': ev.id}],
+                    [{'event_id': None, 'heading': '', 'narrative': ''}],
+                    [{'event_id': None, 'heading': 'Bad Zoom', 'map_zoom': 25}],
+                ):
+                    r_bad = self.client.post(
+                        reverse('save_story_json'),
+                        data=json.dumps({'id': story_id, 'title': 'Prelude & Confrontation', 'steps': bad_steps}),
+                        content_type='application/json',
+                    )
+                    self.assertEqual(r_bad.status_code, 400)
+
+                # 7. Reorder Stop 2 -> #1, Stop 1 -> #2, add 3rd narrative stop, preserve existing step image
+                interlude_id = steps[0].id
+                linked_id = steps[1].id
+                orig_interlude_img_name = steps[0].image.name
+                reorder_payload = {
+                    'id': story_id,
+                    'title': 'Prelude & Confrontation (Revised)',
+                    'description': 'Opening framing essay.',
+                    'conclusion': 'Updated synthesis.',
+                    'color': '#2563EB',
+                    'steps': [
+                        {
+                            'id': linked_id,
+                            'event_id': ev.id,
+                            'heading': 'Part I — Shootout First',
+                            'narrative': 'Reordered first.',
+                            'replace_event_description': False,
+                        },
+                        {
+                            'id': interlude_id,
+                            'event_id': None,
+                            'heading': 'Part II — Context',
+                            'narrative': 'Reordered second without re-uploading image.',
+                            'map_overlay_id': pub_ov.id,
+                            'map_zoom': 17,
+                        },
+                        {
+                            'event_id': None,
+                            'heading': 'Part III — Epilogue',
+                            'narrative': 'Added third stop.',
+                        },
+                    ],
+                }
+                reorder_resp = self.client.post(
+                    reverse('save_story_json'),
+                    data={'payload': json.dumps(reorder_payload)},
+                )
+                self.assertEqual(reorder_resp.status_code, 200)
+                steps_reordered = list(StoryEvent.objects.filter(story=story).order_by('sequence', 'id'))
+                self.assertEqual(len(steps_reordered), 3)
+                self.assertEqual(steps_reordered[0].id, linked_id)
+                self.assertEqual(steps_reordered[0].sequence, 1)
+                self.assertEqual(steps_reordered[1].id, interlude_id)
+                self.assertEqual(steps_reordered[1].sequence, 2)
+                self.assertEqual(steps_reordered[1].image.name, orig_interlude_img_name)
+                self.assertEqual(steps_reordered[2].sequence, 3)
+                self.assertEqual(steps_reordered[2].heading, 'Part III — Epilogue')
+
+                # 8. Clear cover_image & interlude image, and remove 3rd stop
+                clear_payload = {
+                    'id': story_id,
+                    'title': 'Prelude & Confrontation (Revised)',
+                    'clear_cover_image': True,
+                    'steps': [
+                        {
+                            'id': linked_id,
+                            'event_id': ev.id,
+                            'heading': 'Part I — Shootout First',
+                            'narrative': 'Reordered first.',
+                        },
+                        {
+                            'id': interlude_id,
+                            'event_id': None,
+                            'heading': 'Part II — Context',
+                            'narrative': 'Image cleared.',
+                            'clear_image': True,
+                        },
+                    ],
+                }
+                clear_resp = self.client.post(
+                    reverse('save_story_json'),
+                    data=json.dumps(clear_payload),
+                    content_type='application/json',
+                )
+                self.assertEqual(clear_resp.status_code, 200)
+                story.refresh_from_db()
+                self.assertFalse(bool(story.cover_image))
+                steps_after_clear = list(StoryEvent.objects.filter(story=story).order_by('sequence', 'id'))
+                self.assertEqual(len(steps_after_clear), 2)
+                self.assertFalse(bool(steps_after_clear[1].image))
+
+                # 9. Workspace renders Story Builder controls for staff owner and hides them for anonymous
+                home_staff = self.client.get(reverse('index'))
+                self.assertEqual(home_staff.status_code, 200)
+                html_staff = home_staff.content.decode('utf-8')
+                self.assertIn('id="m-story-builder-modal"', html_staff)
+                self.assertIn('id="m-story-new-btn"', html_staff)
+                self.assertIn('id="m-tour-edit"', html_staff)
+                self.assertIn('data-quick-add="story"', html_staff)
+                self.assertIn(f'data-edit-story="{story_id}"', html_staff)
+
+                self.client.logout()
+                home_anon = self.client.get(reverse('index'))
+                html_anon = home_anon.content.decode('utf-8')
+                self.assertNotIn(f'data-edit-story="{story_id}"', html_anon)
+                self.assertNotIn('id="m-story-new-btn"', html_anon)
+
+                # 10. Delete Story cascades StoryEvent stops without deleting TimelineEvent
+                self.client.force_login(self.staff_user)
+                del_resp = self.client.post(reverse('delete_story_json', args=[story_id]))
+                self.assertEqual(del_resp.status_code, 200)
+                self.assertFalse(Story.objects.filter(pk=story_id).exists())
+                self.assertFalse(StoryEvent.objects.filter(story_id=story_id).exists())
+                self.assertTrue(TimelineEvent.objects.filter(pk=ev.id).exists())
