@@ -1826,6 +1826,25 @@
                   <label>Multi-Era Cutoffs (optional, one per line: <code>Name | Abbr | Start Year | reset/keep</code>)</label>
                   <textarea name="cc_eras" rows="2" class="tw-textarea" placeholder="First Age | FA | 1 | reset">${escapeHtml(ccErasStr)}</textarea>
                 </div>
+                <details class="tw-cal-guide-box" style="border:1px solid var(--border-subtle);border-radius:6px;padding:6px 8px;background:var(--bg-surface);font-size:11.5px;">
+                  <summary style="cursor:pointer;font-weight:600;color:var(--accent-text);">Calendar &amp; Era Skin guide &amp; examples</summary>
+                  <div style="margin-top:8px;color:var(--text-secondary);line-height:1.5;display:flex;flex-direction:column;gap:6px;">
+                    <div>Underlying dates stay astronomically ordered (working seamlessly across BCE, Timeline axis, Snapshot, and Exports) while visually displaying your chosen era names, labels, and months.</div>
+                    <ul style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:3px;">
+                      <li><strong>Preset:</strong> Quick-fills common skins (<em>BC/AD</em>, <em>Roman AUC</em>, <em>Chronicle Ages</em>, <em>Harptos/DR</em>) that you can tweak or customize.</li>
+                      <li><strong>Before / After-Epoch Labels:</strong> Suffixes for negative vs. positive years (e.g. <code>BCE</code> / <code>CE</code>, <code>BC</code> / <code>AD</code>, or <code>BDR</code> / <code>DR</code>). Check <em>Always show after-epoch label</em> for skins like <code>DR</code> or <code>AUC</code>.</li>
+                      <li><strong>Year Offset:</strong> Shifts every displayed year by an integer (e.g. <code>753</code> turns 1 CE into <code>754 AUC</code> and 753 BCE into <code>1 AUC</code>).</li>
+                      <li><strong>No Year 0:</strong> Skips Year 0 so <code>1 BCE</code> transitions directly to <code>1 CE</code> (standard historical convention).</li>
+                      <li><strong>Custom 12 Month Names:</strong> Enter 12 comma-separated names (e.g. <code>Hammer, Alturiak, Ches, Tarsakh, Mirtul, Kythorn, Flamerule, Eleasis, Eleint, Marpenoth, Uktar, Nightal</code>).</li>
+                      <li><strong>Multi-Era Cutoffs:</strong> One age per line as <code>Name | Abbr | Start Year | reset</code> (or <code>keep</code> to continue global numbering):<br>
+                        <code style="display:inline-block;margin-top:3px;">First Age | FA | 1 | reset<br>Second Age | SA | 1001 | reset<br>Third Age | TA | 2001 | reset</code>
+                      </li>
+                    </ul>
+                    <div style="font-size:11px;color:var(--text-muted);border-top:1px solid var(--border-subtle);padding-top:5px;">
+                      <strong>Typing dates anywhere:</strong> Enter <code>44 BCE</code>, <code>March 15, 44 BC</code>, <code>-0043-03-15</code>, or skin dates like <code>15 Ches 1492 DR</code> / <code>15 May 3019 TA</code> — the live preview confirms how it is stored.
+                    </div>
+                  </div>
+                </details>
                 <div class="m-cc-preview" style="font-size:11.5px;padding:6px 8px;border-radius:6px;background:var(--bg-surface);border:1px solid var(--border-subtle);color:var(--text-secondary);"></div>
               </div>
             </details>

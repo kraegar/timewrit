@@ -4487,6 +4487,15 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         pdf_bytes = b''.join(pdf_resp.streaming_content)
         self.assertTrue(pdf_bytes.startswith(b'%PDF'))
 
+        # 6. Admin Timeline change view exposes collapsible calendar_config guide & examples
+        self.client.force_login(self.super_user)
+        admin_tl_resp = self.client.get(reverse('admin:timeline_timeline_change', args=[tl_id]))
+        self.assertEqual(admin_tl_resp.status_code, 200)
+        admin_html = admin_tl_resp.content.decode('utf-8')
+        self.assertIn('<details', admin_html)
+        self.assertIn('Calendar &amp; Era Skin JSON reference', admin_html)
+        self.assertIn('Dalereckoning', admin_html)
+
 
 
 

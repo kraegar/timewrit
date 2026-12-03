@@ -1,5 +1,6 @@
 from django.contrib import admin
 from django.db.models import Q
+from django.utils.safestring import mark_safe
 from django.utils.translation import gettext_lazy as _
 from simple_history.admin import SimpleHistoryAdmin
 from django.contrib.contenttypes.admin import GenericTabularInline
@@ -246,6 +247,35 @@ class TimelineCollaboratorInline(admin.TabularInline):
         return obj is None or can_manage_timeline(request.user, obj)
 
 
+CALENDAR_CONFIG_HELP_TEXT = mark_safe("""
+<details style="margin-top: 0.5rem; border: 1px solid #e5e7eb; padding: 0.75rem; border-radius: 0.375rem; background-color: #f9fafb; font-size: 0.85rem;">
+    <summary style="cursor: pointer; font-weight: 600; color: #2563eb;">Calendar &amp; Era Skin JSON reference. Click here for guide &amp; copy-paste examples.</summary>
+    <div style="margin-top: 0.75rem; color: #374151; line-height: 1.5;">
+        <p style="margin: 0 0 0.5rem 0;">Leave as <code>{}</code> for standard Gregorian (<strong>BCE / CE</strong>). Or set <code>"enabled": true</code> to reskin dates visually while keeping chronological sorting intact:</p>
+        <ul style="margin: 0 0 0.75rem 1.2rem; padding: 0;">
+            <li><code>enabled</code> (bool): Turn custom skin on/off.</li>
+            <li><code>name</code> / <code>preset</code>: Display name + preset (<code>gregorian</code>, <code>bc_ad</code>, <code>roman_auc</code>, <code>fantasy_ages</code>, <code>dalereckoning</code>, <code>custom</code>).</li>
+            <li><code>bce_label</code> / <code>ce_label</code> / <code>show_ce_label</code>: Epoch suffixes (e.g. <code>"BC"</code>/<code>"AD"</code> or <code>"BDR"</code>/<code>"DR"</code>).</li>
+            <li><code>year_offset</code> (int) &amp; <code>hide_zero_year</code> (bool): Shift displayed years (e.g. <code>753</code> for Roman AUC) and skip Year 0 (<code>1 BCE → 1 CE</code>).</li>
+            <li><code>months</code> (list of 12 strings, or <code>[]</code>): Rename Jan–Dec cleanly in timeline, cards, and exports.</li>
+            <li><code>eras</code> (list): Multi-era cutoffs sorted by <code>start_year</code> with optional year reset per age.</li>
+        </ul>
+        <div style="font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; white-space: pre-wrap; background: #ffffff; border: 1px solid #e5e7eb; padding: 0.6rem; border-radius: 0.25rem; font-size: 0.78rem;">// 1. Ancient History (BC / AD)
+{"enabled": true, "preset": "bc_ad", "name": "Ancient History", "bce_label": "BC", "ce_label": "AD", "show_ce_label": false, "hide_zero_year": true, "year_offset": 0, "months": [], "eras": []}
+
+// 2. Roman Ab Urbe Condita (753 BCE = Year 1 AUC)
+{"enabled": true, "preset": "roman_auc", "name": "Roman AUC", "bce_label": "Before Founding", "ce_label": "AUC", "show_ce_label": true, "hide_zero_year": true, "year_offset": 753, "months": [], "eras": []}
+
+// 3. Multi-Era Chronicle Ages (resets numbering at each age)
+{"enabled": true, "preset": "fantasy_ages", "name": "Chronicle Ages", "bce_label": "Before Ages", "ce_label": "", "show_ce_label": true, "hide_zero_year": true, "year_offset": 0, "months": [], "eras": [{"name": "First Age", "abbr": "FA", "start_year": 1, "reset_numbering": true}, {"name": "Second Age", "abbr": "SA", "start_year": 1001, "reset_numbering": true}, {"name": "Third Age", "abbr": "TA", "start_year": 2001, "reset_numbering": true}]}
+
+// 4. Custom 12 Month Names (Dalereckoning / Harptos)
+{"enabled": true, "preset": "dalereckoning", "name": "Dalereckoning", "bce_label": "BDR", "ce_label": "DR", "show_ce_label": true, "hide_zero_year": true, "year_offset": 0, "months": ["Hammer", "Alturiak", "Ches", "Tarsakh", "Mirtul", "Kythorn", "Flamerule", "Eleasis", "Eleint", "Marpenoth", "Uktar", "Nightal"], "eras": []}</div>
+    </div>
+</details>
+""")
+
+
 @admin.register(Timeline)
 class TimelineAdmin(OwnedAdmin):
     list_select_related = ('owner', 'parent')
@@ -272,6 +302,12 @@ class TimelineAdmin(OwnedAdmin):
             'fields': ('needs_research', 'researcher_notes')
         }),
     )
+
+    def formfield_for_dbfield(self, db_field, request, **kwargs):
+        formfield = super().formfield_for_dbfield(db_field, request, **kwargs)
+        if db_field.name == 'calendar_config' and formfield is not None:
+            formfield.help_text = CALENDAR_CONFIG_HELP_TEXT
+        return formfield
 
     def get_readonly_fields(self, request, obj=None):
         readonly = super().get_readonly_fields(request, obj)
