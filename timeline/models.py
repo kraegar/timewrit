@@ -848,6 +848,46 @@ MAP_BASEMAP_CHOICES = [
 ]
 
 
+def normalize_default_window_bounds(start_raw, end_raw, calendar_config=None):
+    """Validates and normalizes a Timeline's optional default opening viewport range."""
+    from .dates import (
+        astro_to_jdn,
+        days_in_astro_month,
+        jdn_to_astro,
+        jdn_to_iso,
+        parse_historical_date,
+    )
+
+    s_txt = (str(start_raw) if start_raw is not None else '').strip()
+    e_txt = (str(end_raw) if end_raw is not None else '').strip()
+
+    if not s_txt and not e_txt:
+        return '', ''
+    if bool(s_txt) != bool(e_txt):
+        raise ValidationError(
+            "Please provide both a default view start date and end date, or leave both blank for auto-fit."
+        )
+
+    start_jdn, _ = parse_historical_date(s_txt, calendar_config=calendar_config)
+    if start_jdn is None:
+        raise ValidationError("Invalid default view start date. Try YYYY-MM-DD, a year, or '44 BCE'.")
+
+    end_jdn, end_gran = parse_historical_date(e_txt, calendar_config=calendar_config)
+    if end_jdn is None:
+        raise ValidationError("Invalid default view end date. Try YYYY-MM-DD, a year, or '44 BCE'.")
+
+    ey, em, _ = jdn_to_astro(end_jdn)
+    if end_gran == 'year':
+        end_jdn = astro_to_jdn(ey, 12, 31)
+    elif end_gran == 'month':
+        end_jdn = astro_to_jdn(ey, em, days_in_astro_month(ey, em))
+
+    if end_jdn < start_jdn:
+        raise ValidationError("Default view end date must be on or after the start date.")
+
+    return jdn_to_iso(start_jdn) or '', jdn_to_iso(end_jdn) or ''
+
+
 class Timeline(models.Model):
     name = models.CharField(max_length=255)
     parent = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='children')
@@ -863,6 +903,18 @@ class Timeline(models.Model):
         blank=True,
         help_text="Optional custom calendar/era display skin (eras, custom months, year offset)",
     )
+    default_window_start = models.CharField(
+        max_length=32,
+        blank=True,
+        default='',
+        help_text="Optional default opening timeline start date (e.g. 1880-01-01 or 44 BCE). Leave blank to auto-fit all events.",
+    )
+    default_window_end = models.CharField(
+        max_length=32,
+        blank=True,
+        default='',
+        help_text="Optional default opening timeline end date (e.g. 1881-12-31). Leave blank to auto-fit all events.",
+    )
     is_default = models.BooleanField(default=False, help_text="If true, this timeline will automatically load for new visitors.")
     researcher_notes = models.TextField(blank=True, null=True, help_text="Private notes for research follow-up")
     needs_research = models.BooleanField(default=False, help_text="Flag for researcher follow-up")
@@ -875,6 +927,13 @@ class Timeline(models.Model):
     def clean(self):
         super().clean()
         _validate_no_parent_cycle(self)
+        norm_start, norm_end = normalize_default_window_bounds(
+            self.default_window_start,
+            self.default_window_end,
+            calendar_config=self.calendar_config or None,
+        )
+        self.default_window_start = norm_start
+        self.default_window_end = norm_end
 
     def __str__(self):
         if self.parent:

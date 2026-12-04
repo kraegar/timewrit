@@ -393,6 +393,8 @@ def serialize_timeline(timeline, include_private=False):
         'description': timeline.description,
         'map_basemap': getattr(timeline, 'map_basemap', 'default') or 'default',
         'calendar_config': getattr(timeline, 'calendar_config', None) or {},
+        'default_window_start': getattr(timeline, 'default_window_start', '') or '',
+        'default_window_end': getattr(timeline, 'default_window_end', '') or '',
         'is_default': timeline.is_default,
         'is_private': timeline.is_private,
         'owner': timeline.owner.username if timeline.owner else None,

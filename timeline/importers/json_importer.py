@@ -198,6 +198,10 @@ class JsonEventImporter:
                 defaults={
                     'parent': parent_obj,
                     'description': tl_data.get('description', ''),
+                    'map_basemap': tl_data.get('map_basemap', 'default') or 'default',
+                    'calendar_config': tl_data.get('calendar_config', {}) or {},
+                    'default_window_start': tl_data.get('default_window_start', '') or '',
+                    'default_window_end': tl_data.get('default_window_end', '') or '',
                     'is_default': tl_data.get('is_default', False),
                     'researcher_notes': tl_data.get('researcher_notes', ''),
                     'needs_research': tl_data.get('needs_research', False),

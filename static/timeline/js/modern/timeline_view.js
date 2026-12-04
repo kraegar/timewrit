@@ -407,8 +407,8 @@
       timelineInstance.setItems(itemsDataSet);
     }
 
-    if (items.length && !opts.preserveWindow) {
-      setTimeout(() => timelineInstance && timelineInstance.fit({ animation: false }), 30);
+    if (!opts.preserveWindow) {
+      setTimeout(() => fitOrDefault({ animation: false }), 30);
     }
 
     const countEl = document.getElementById('m-status-count');
@@ -421,6 +421,63 @@
     if (window.TW.state.playbackMode) {
       initPlaybackBounds();
     }
+  }
+
+  function _getDefaultWindowForSelection() {
+    const selectedTls = (window.TW.api?.getSelectedTimelines?.() || []).map(Number);
+    if (selectedTls.length !== 1) return null;
+    if ((window.TW.api?.getSelectedStories?.() || []).length > 0) return null;
+    if (window.TW.state.compareMode) return null;
+
+    const urlOpen = new URLSearchParams(window.location.search).get('open') || '';
+    if (urlOpen.startsWith('event:')) return null;
+
+    const sel = window.TW.state.selectedFilters || {};
+    if ((sel.locations && sel.locations.size > 0)
+      || (sel.people && sel.people.size > 0)
+      || (sel.tags && sel.tags.size > 0)) {
+      return null;
+    }
+    if ((document.getElementById('m-search-input')?.value || '').trim()) return null;
+    if ((document.getElementById('m-start-date')?.value || '').trim()) return null;
+    if ((document.getElementById('m-end-date')?.value || '').trim()) return null;
+    const certVal = document.getElementById('m-certainty-select')?.value || 'all';
+    if (certVal !== 'all') return null;
+    const evVal = document.getElementById('m-evidence-select')?.value || 'all';
+    if (evVal !== 'all') return null;
+
+    const metaList = (window.TIMEWRIT_CONFIG && window.TIMEWRIT_CONFIG.timelinesMeta) || [];
+    const tl = metaList.find(t => Number(t.id) === selectedTls[0]);
+    if (!tl || !tl.default_window_start || !tl.default_window_end) return null;
+
+    const startDt = window.TW.utils.isoToJsDate(tl.default_window_start);
+    const endDt = window.TW.utils.isoToJsDate(tl.default_window_end);
+    if (!startDt || !endDt) return null;
+    startDt.setUTCHours(0, 0, 0, 0);
+    endDt.setUTCHours(23, 59, 59, 999);
+    if (endDt.getTime() <= startDt.getTime()) return null;
+    return { start: startDt, end: endDt };
+  }
+
+  function fitOrDefault(opts = {}) {
+    if (!timelineInstance) return;
+    const anim = Boolean(opts.animation);
+    const defWin = _getDefaultWindowForSelection();
+    if (defWin) {
+      timelineInstance.setWindow(defWin.start, defWin.end, { animation: anim });
+    } else if (itemsDataSet && itemsDataSet.length) {
+      timelineInstance.fit({ animation: anim });
+    }
+  }
+
+  function getWindowIso() {
+    if (!timelineInstance) return null;
+    const win = timelineInstance.getWindow();
+    if (!win || !win.start || !win.end) return null;
+    const start = window.TW.utils.jsDateToIso(win.start);
+    const end = window.TW.utils.jsDateToIso(win.end);
+    if (!start || !end) return null;
+    return { start, end };
   }
 
   function zoomIn() { if (timelineInstance) timelineInstance.zoomIn(0.4); }
@@ -542,6 +599,8 @@
     zoomIn,
     zoomOut,
     fit,
+    fitOrDefault,
+    getWindowIso,
     populateCompareTargets,
     initPlaybackBounds,
     applyPlaybackAt,
