@@ -528,7 +528,7 @@
           if (sc) window.TW.timeline.applyPlaybackAt(sc.value);
         }
       }
-      setTimeout(() => window.TW.timeline.fit(), 60);
+      setTimeout(() => window.TW.timeline.fitOrDefault({ animation: false }), 60);
       syncUrlState();
     }
     splitMapBtn?.addEventListener('click', () => setSplitMap(!window.TW.state.splitMap));
