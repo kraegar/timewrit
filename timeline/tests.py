@@ -4487,6 +4487,103 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         pdf_bytes = b''.join(pdf_resp.streaming_content)
         self.assertTrue(pdf_bytes.startswith(b'%PDF'))
 
+    def test_timeline_default_window_validation_and_serialization(self):
+        import json
+        from .serializers import serialize_timeline
+
+        self.client.force_login(self.staff_user)
+
+        # 1. Create a timeline with an explicit default viewport window
+        resp = self.client.post(
+            reverse('create_timeline_json'),
+            data=json.dumps({
+                'name': 'Tombstone 1880-81',
+                'default_window_start': '1880-01-01',
+                'default_window_end': '1881-12-31',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        tl_data = resp.json()['timeline']
+        self.assertEqual(tl_data['default_window_start'], '1880-01-01')
+        self.assertEqual(tl_data['default_window_end'], '1881-12-31')
+        tl_id = tl_data['id']
+
+        tl = Timeline.objects.get(pk=tl_id)
+        self.assertEqual(tl.default_window_start, '1880-01-01')
+        self.assertEqual(tl.default_window_end, '1881-12-31')
+        serialized = serialize_timeline(tl)
+        self.assertEqual(serialized['default_window_start'], '1880-01-01')
+        self.assertEqual(serialized['default_window_end'], '1881-12-31')
+
+        # 2. Exposed inside index() timelines_meta_json
+        idx = self.client.get(reverse('index'))
+        self.assertEqual(idx.status_code, 200)
+        meta_by_id = {m['id']: m for m in json.loads(idx.context['timelines_meta_json'])}
+        self.assertEqual(meta_by_id[tl_id]['default_window_start'], '1880-01-01')
+        self.assertEqual(meta_by_id[tl_id]['default_window_end'], '1881-12-31')
+
+        # 3. Year-only shorthand expands start to Jan 1 and end to Dec 31
+        yr_resp = self.client.post(
+            reverse('save_timeline_json', args=[tl_id]),
+            data=json.dumps({
+                'name': tl.name,
+                'default_window_start': '1880',
+                'default_window_end': '1881',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(yr_resp.status_code, 200)
+        self.assertEqual(yr_resp.json()['timeline']['default_window_start'], '1880-01-01')
+        self.assertEqual(yr_resp.json()['timeline']['default_window_end'], '1881-12-31')
+
+        # 4. BCE date ranges normalize properly to astronomical ISO dates
+        bce_resp = self.client.post(
+            reverse('save_timeline_json', args=[tl_id]),
+            data=json.dumps({
+                'name': tl.name,
+                'default_window_start': '50 BCE',
+                'default_window_end': '44 BCE',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(bce_resp.status_code, 200)
+        self.assertEqual(bce_resp.json()['timeline']['default_window_start'], '-0049-01-01')
+        self.assertEqual(bce_resp.json()['timeline']['default_window_end'], '-0043-12-31')
+
+        # 5. Half-filled, reversed, and invalid ranges return HTTP 400
+        for bad_start, bad_end in [
+            ('1880-01-01', ''),
+            ('', '1881-12-31'),
+            ('1882-01-01', '1880-01-01'),
+            ('not-a-date', '1881-12-31'),
+        ]:
+            bad_resp = self.client.post(
+                reverse('save_timeline_json', args=[tl_id]),
+                data=json.dumps({
+                    'name': tl.name,
+                    'default_window_start': bad_start,
+                    'default_window_end': bad_end,
+                }),
+                content_type='application/json',
+            )
+            self.assertEqual(bad_resp.status_code, 400)
+
+        # 6. Clearing both fields reverts to blank (auto-fit)
+        clr_resp = self.client.post(
+            reverse('save_timeline_json', args=[tl_id]),
+            data=json.dumps({
+                'name': tl.name,
+                'default_window_start': '',
+                'default_window_end': '',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(clr_resp.status_code, 200)
+        self.assertEqual(clr_resp.json()['timeline']['default_window_start'], '')
+        self.assertEqual(clr_resp.json()['timeline']['default_window_end'], '')
+
+
 
 
 

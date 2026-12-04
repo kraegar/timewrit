@@ -1702,6 +1702,9 @@
         const calPill = cc.enabled
           ? `<span class="tw-chip" style="font-size:10px;color:var(--purple);"><i class="fa-solid fa-calendar-days"></i> Calendar: ${escapeHtml(cc.name || cc.preset || 'Custom')}</span>`
           : '';
+        const winPill = (tl.default_window_start && tl.default_window_end)
+          ? `<span class="tw-chip" style="font-size:10px;color:var(--accent-text);"><i class="fa-solid fa-arrows-left-right"></i> Default View: ${escapeHtml(formatDate(tl.default_window_start, 'exact', 'day', cc))} &ndash; ${escapeHtml(formatDate(tl.default_window_end, 'exact', 'day', cc))}</span>`
+          : '';
         const ccMonthsStr = Array.isArray(cc.months) && cc.months.length === 12 ? cc.months.join(', ') : '';
         const ccErasStr = Array.isArray(cc.eras) && cc.eras.length
           ? cc.eras.map(er => `${er.name || ''} | ${er.abbr || ''} | ${er.start_year}${er.reset_numbering === false ? ' | keep' : ' | reset'}`).join('\n')
@@ -1737,6 +1740,7 @@
                 ${researchPill}
                 ${basemapPill}
                 ${calPill}
+                ${winPill}
                 ${sharedPill}
               </div>
             </div>
@@ -1759,6 +1763,25 @@
             <div class="tw-form-field">
               <label>Map Basemap / Canvas</label>
               <select name="map_basemap" class="tw-select" style="width:100%;">${basemapOptsHtml}</select>
+            </div>
+            <div style="border:1px solid var(--border-subtle);border-radius:8px;padding:8px 10px;background:var(--bg-subtle);display:flex;flex-direction:column;gap:6px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span style="font-size:11.5px;font-weight:700;color:var(--text-primary);"><i class="fa-solid fa-arrows-left-right" style="color:var(--accent);margin-right:5px;"></i>Default View Timeframe <span style="font-weight:400;color:var(--text-muted);">(Optional — blank = Auto-Fit)</span></span>
+                <div style="display:flex;gap:4px;">
+                  <button type="button" class="tw-btn tw-btn-soft m-tl-use-window" style="padding:2px 7px;font-size:10.5px;"><i class="fa-solid fa-crosshairs"></i> Use Current View</button>
+                  <button type="button" class="tw-btn m-tl-clear-window" style="padding:2px 7px;font-size:10.5px;">Clear</button>
+                </div>
+              </div>
+              <div class="tw-form-row">
+                <div class="tw-form-field">
+                  <label>Default Start Date</label>
+                  <input type="text" data-hist-date="1" name="default_window_start" class="tw-input" value="${escapeHtml(tl.default_window_start || '')}" placeholder="e.g. 1880-01-01">
+                </div>
+                <div class="tw-form-field">
+                  <label>Default End Date</label>
+                  <input type="text" data-hist-date="1" name="default_window_end" class="tw-input" value="${escapeHtml(tl.default_window_end || '')}" placeholder="e.g. 1881-12-31">
+                </div>
+              </div>
             </div>
             <div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap;">
               ${tl.can_manage ? `<label class="tw-check-row" style="padding:0;"><input type="checkbox" name="is_private" ${tl.is_private ? 'checked' : ''}> Private (Visible only to you &amp; collaborators)</label>` : ''}
@@ -1972,6 +1995,32 @@
     };
 
     body.querySelectorAll('.m-tl-edit-form').forEach(form => {
+      window.TW.utils.wireHistoricalDateInputs(form);
+      form.querySelector('.m-tl-use-window')?.addEventListener('click', () => {
+        const winIso = window.TW.timeline?.getWindowIso?.();
+        if (!winIso) {
+          window.TW.editor?.showToast('Open the Timeline view first to capture its current date range.', true);
+          return;
+        }
+        if (form.default_window_start) {
+          form.default_window_start.value = winIso.start;
+          form.default_window_start.dispatchEvent(new Event('input'));
+        }
+        if (form.default_window_end) {
+          form.default_window_end.value = winIso.end;
+          form.default_window_end.dispatchEvent(new Event('input'));
+        }
+      });
+      form.querySelector('.m-tl-clear-window')?.addEventListener('click', () => {
+        if (form.default_window_start) {
+          form.default_window_start.value = '';
+          form.default_window_start.dispatchEvent(new Event('input'));
+        }
+        if (form.default_window_end) {
+          form.default_window_end.value = '';
+          form.default_window_end.dispatchEvent(new Event('input'));
+        }
+      });
       _updateCalPreview(form);
       form.querySelector('select[name="cc_preset"]')?.addEventListener('change', (e) => {
         const presetKey = e.target.value;
@@ -2005,6 +2054,8 @@
             parent_id: form.parent_id && form.parent_id.value ? Number(form.parent_id.value) : null,
             map_basemap: form.map_basemap ? form.map_basemap.value : 'default',
             calendar_config: _readCalCfgFromForm(form),
+            default_window_start: (form.default_window_start?.value || '').trim(),
+            default_window_end: (form.default_window_end?.value || '').trim(),
             description: form.description.value,
             needs_research: Boolean(form.needs_research && form.needs_research.checked),
             researcher_notes: form.researcher_notes ? form.researcher_notes.value : '',
@@ -2022,6 +2073,8 @@
 
           // Update local metadata + checkbox label + context pill live
           const meta = (window.TIMEWRIT_CONFIG.timelinesMeta || []).find(t => Number(t.id) === tlId);
+          const prevStart = meta ? (meta.default_window_start || '') : '';
+          const prevEnd = meta ? (meta.default_window_end || '') : '';
           if (meta) {
             meta.name = data.timeline.name;
             meta.parent_id = data.timeline.parent_id;
@@ -2029,10 +2082,15 @@
             meta.description = data.timeline.description;
             meta.map_basemap = data.timeline.map_basemap || 'default';
             meta.calendar_config = data.timeline.calendar_config || {};
+            meta.default_window_start = data.timeline.default_window_start || '';
+            meta.default_window_end = data.timeline.default_window_end || '';
             meta.is_private = Boolean(data.timeline.is_private);
             meta.needs_research = Boolean(data.timeline.needs_research);
             meta.researcher_notes = data.timeline.researcher_notes || '';
           }
+          const windowChanged = meta
+            ? (prevStart !== meta.default_window_start || prevEnd !== meta.default_window_end)
+            : false;
           const row = document.querySelector(`[data-tl-row="${tlId}"]`);
           if (row) {
             const cb = row.querySelector('.m-timeline-cb');
@@ -2042,7 +2100,7 @@
           }
           if (window.TW.editor) window.TW.editor.showToast('Timeline updated!');
           window.TW.views?.syncBasemapFromTimelines?.(true);
-          if (window.TW.app) await window.TW.app.refresh({ preserveWindow: true });
+          if (window.TW.app) await window.TW.app.refresh({ preserveWindow: !windowChanged });
           openTimelineOverview();
         } catch (err) {
           if (window.TW.editor) window.TW.editor.showToast(err.message, true);

@@ -1551,6 +1551,8 @@
           description: rawTl.description || '',
           map_basemap: rawTl.map_basemap || 'default',
           calendar_config: rawTl.calendar_config || {},
+          default_window_start: rawTl.default_window_start || '',
+          default_window_end: rawTl.default_window_end || '',
           is_private: Boolean(rawTl.is_private),
           needs_research: Boolean(rawTl.needs_research),
           researcher_notes: rawTl.researcher_notes || '',
@@ -1717,6 +1719,16 @@
             <option value="blank">Canvas — Clean Blank (No Earth Tiles)</option>
           </select>
         </div>
+        <div class="tw-form-row">
+          <div class="tw-form-field">
+            <label>Default View Start (Optional)</label>
+            <input type="text" data-hist-date="1" name="default_window_start" class="tw-input" placeholder="e.g. 1880-01-01 (blank = Auto-Fit)">
+          </div>
+          <div class="tw-form-field">
+            <label>Default View End (Optional)</label>
+            <input type="text" data-hist-date="1" name="default_window_end" class="tw-input" placeholder="e.g. 1881-12-31">
+          </div>
+        </div>
         <div style="display:flex;gap:16px;align-items:center;">
           <label class="tw-check-row" style="padding:0;"><input type="checkbox" name="is_private"> Private</label>
           <label class="tw-check-row" style="padding:0;"><input type="checkbox" name="needs_research"> Needs Research</label>
@@ -1818,6 +1830,8 @@
               name: form.name.value.trim(),
               parent_id: form.parent_id && form.parent_id.value ? Number(form.parent_id.value) : null,
               map_basemap: form.map_basemap ? form.map_basemap.value : 'default',
+              default_window_start: (form.default_window_start?.value || '').trim(),
+              default_window_end: (form.default_window_end?.value || '').trim(),
               is_private: Boolean(form.is_private && form.is_private.checked),
               needs_research: Boolean(form.needs_research && form.needs_research.checked),
               description: form.description.value,

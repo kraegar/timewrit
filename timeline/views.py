@@ -1547,6 +1547,10 @@ def save_timeline_json(request, timeline_id):
         if raw_cc is not None and not isinstance(raw_cc, dict):
             return JsonResponse({'error': 'Invalid calendar_config payload.'}, status=400)
         timeline.calendar_config = normalize_calendar_config(raw_cc) if raw_cc else {}
+    if 'default_window_start' in payload:
+        timeline.default_window_start = (payload.get('default_window_start') or '').strip()
+    if 'default_window_end' in payload:
+        timeline.default_window_end = (payload.get('default_window_end') or '').strip()
     if 'needs_research' in payload:
         timeline.needs_research = bool(payload.get('needs_research'))
     if 'researcher_notes' in payload:
@@ -1572,6 +1576,8 @@ def save_timeline_json(request, timeline_id):
             'description': timeline.description or '',
             'map_basemap': timeline.map_basemap or 'default',
             'calendar_config': timeline.calendar_config or {},
+            'default_window_start': timeline.default_window_start or '',
+            'default_window_end': timeline.default_window_end or '',
             'is_private': bool(timeline.is_private),
             'needs_research': bool(timeline.needs_research),
             'researcher_notes': timeline.researcher_notes or '',
@@ -1722,6 +1728,8 @@ def create_timeline_json(request):
         description=(payload.get('description') or ''),
         map_basemap=bm,
         calendar_config=cal_cfg,
+        default_window_start=(payload.get('default_window_start') or '').strip(),
+        default_window_end=(payload.get('default_window_end') or '').strip(),
         is_private=bool(payload.get('is_private', False)),
         needs_research=bool(payload.get('needs_research', False)),
         researcher_notes=(payload.get('researcher_notes') or ''),
@@ -1747,6 +1755,8 @@ def create_timeline_json(request):
             'description': tl.description or '',
             'map_basemap': tl.map_basemap or 'default',
             'calendar_config': tl.calendar_config or {},
+            'default_window_start': tl.default_window_start or '',
+            'default_window_end': tl.default_window_end or '',
             'is_private': bool(tl.is_private),
             'needs_research': bool(tl.needs_research),
             'researcher_notes': tl.researcher_notes or '',
@@ -2895,6 +2905,8 @@ def index(request):
             'description': tl.description or '',
             'map_basemap': tl.map_basemap or 'default',
             'calendar_config': tl.calendar_config or {},
+            'default_window_start': tl.default_window_start or '',
+            'default_window_end': tl.default_window_end or '',
             'owner': tl.owner.username if tl.owner else 'Public',
             'is_default': tl.is_default,
             'is_private': bool(tl.is_private),
