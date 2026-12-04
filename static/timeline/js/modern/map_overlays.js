@@ -166,6 +166,7 @@
   // State & Storage
   // -------------------------------------------------------------------------
   let overlays = [];
+  let overlayFilterText = '';
   const activeIds = new Set();
   const opacities = {}; // overlayId -> 0.05..1.0
   const zOrders = {};   // overlayId -> int
@@ -397,8 +398,35 @@
   }
 
   // -------------------------------------------------------------------------
-  // Data Fetching
+  // Data Fetching & Deterministic Year -> Title Sorting
   // -------------------------------------------------------------------------
+  function _sortOverlays() {
+    const parseIso = window.TW.utils?.parseHistoricalIso;
+    overlays.sort((a, b) => {
+      const aDate = a.map_date ? String(a.map_date) : '';
+      const bDate = b.map_date ? String(b.map_date) : '';
+      const aParsed = aDate && parseIso ? parseIso(aDate) : null;
+      const bParsed = bDate && parseIso ? parseIso(bDate) : null;
+      const aMissing = !aParsed;
+      const bMissing = !bParsed;
+      if (aMissing !== bMissing) return aMissing ? 1 : -1;
+      if (aParsed && bParsed && aParsed.year !== bParsed.year) {
+        return aParsed.year - bParsed.year;
+      }
+      const titleCmp = String(a.title || '').localeCompare(String(b.title || ''), undefined, {
+        numeric: true,
+        sensitivity: 'base',
+      });
+      if (titleCmp !== 0) return titleCmp;
+      if (aParsed && bParsed) {
+        const mdA = aParsed.month * 100 + aParsed.day;
+        const mdB = bParsed.month * 100 + bParsed.day;
+        if (mdA !== mdB) return mdA - mdB;
+      }
+      return Number(a.id || 0) - Number(b.id || 0);
+    });
+  }
+
   async function loadForActiveTimelines() {
     const url = window.TIMEWRIT_CONFIG?.urls?.mapOverlays;
     if (!url) return;
@@ -411,6 +439,7 @@
       if (!resp.ok) return;
       const data = await resp.json();
       overlays = data.overlays || [];
+      _sortOverlays();
 
       const validIds = new Set(overlays.map(o => Number(o.id)));
       Array.from(activeIds).forEach(id => {
@@ -503,6 +532,8 @@
     const wrap = document.getElementById('m-overlays-wrap');
     const countEl = document.getElementById('m-overlays-count');
     const listEl = document.getElementById('m-overlays-list');
+    const searchWrap = document.getElementById('m-overlays-search-wrap');
+    const searchInp = document.getElementById('m-overlays-search');
     if (!wrap || !listEl) return;
 
     const canEditTools = Boolean(window.TIMEWRIT_CONFIG?.canEditWorkspace || window.TIMEWRIT_CONFIG?.isStaff);
@@ -518,6 +549,15 @@
         : String(overlays.length);
     }
 
+    if (searchWrap) {
+      const showSearch = overlays.length >= 6;
+      searchWrap.classList.toggle('hidden', !showSearch);
+      if (!showSearch && overlayFilterText) {
+        overlayFilterText = '';
+        if (searchInp) searchInp.value = '';
+      }
+    }
+
     if (!overlays.length) {
       listEl.innerHTML = `<div style="padding:14px;font-size:12px;color:var(--text-muted);line-height:1.45;">
         No historical map overlays for the selected timeline yet.${canEditTools ? ' Click <strong>Add Map</strong> to upload &amp; crop a Sanborn sheet or sketch.' : ''}
@@ -526,7 +566,21 @@
     }
 
     const { escapeHtml, formatDate } = window.TW.utils;
-    listEl.innerHTML = overlays.map(ov => {
+    const q = overlayFilterText.trim().toLowerCase();
+    const visibleOverlays = q
+      ? overlays.filter(ov => {
+          const dateStr = ov.map_date ? formatDate(ov.map_date, 'exact', ov.map_date_granularity || 'year') : (ov.map_date_label || '');
+          const hay = `${ov.title || ''} ${dateStr} ${ov.map_date || ''}`.toLowerCase();
+          return hay.includes(q);
+        })
+      : overlays;
+
+    if (!visibleOverlays.length) {
+      listEl.innerHTML = `<div style="padding:14px;font-size:12px;color:var(--text-muted);font-style:italic;">No maps matching "${escapeHtml(overlayFilterText.trim())}".</div>`;
+      return;
+    }
+
+    listEl.innerHTML = visibleOverlays.map(ov => {
       const oid = Number(ov.id);
       const checked = activeIds.has(oid);
       const opPct = Math.round((opacities[oid] ?? ov.default_opacity ?? 0.75) * 100);
@@ -586,6 +640,7 @@
     const toggleBtn = document.getElementById('m-overlays-toggle');
     const panel = document.getElementById('m-overlays-panel');
     const addBtn = document.getElementById('m-overlays-add-btn');
+    const searchInp = document.getElementById('m-overlays-search');
     const listEl = document.getElementById('m-overlays-list');
     const stripEl = document.getElementById('m-overlays-strip');
 
@@ -598,6 +653,11 @@
     addBtn?.addEventListener('click', () => {
       panel?.classList.add('hidden');
       openCreateModal();
+    });
+
+    searchInp?.addEventListener('input', () => {
+      overlayFilterText = searchInp.value || '';
+      _renderPanel();
     });
 
     listEl?.addEventListener('change', (e) => {
@@ -1131,6 +1191,7 @@
         const idx = overlays.findIndex(o => Number(o.id) === oid);
         if (idx >= 0) overlays[idx] = saved;
         else overlays.push(saved);
+        _sortOverlays();
 
         opacities[oid] = saved.default_opacity ?? 0.75;
         closeModal();
