@@ -490,6 +490,9 @@
     const disputedBadge = (n.disputes && n.disputes.length)
       ? `<button type="button" class="tw-chip tw-chip-btn" data-jump-dispute="${n.disputes[0].id}" title="Jump to competing account" style="font-size:10px;padding:1px 6px;color:var(--rose);background:var(--rose-soft);border-color:rgba(225,29,72,.3);"><i class="fa-solid fa-scale-unbalanced" style="font-size:9px;"></i> Disputed${n.disputes.length > 1 ? ` (${n.disputes.length})` : ''}</button>`
       : '';
+    const privateBadge = n.is_private
+      ? '<span class="tw-badge" style="background:rgba(244,63,94,.12);color:var(--rose);font-size:10px;padding:1px 6px;"><i class="fa-solid fa-lock" style="font-size:8.5px;margin-right:3px;"></i>Private</span>'
+      : '';
     const srcObj = n.source && typeof n.source === 'object' ? n.source : null;
     const pinpoint = n.citation_detail ? `<span>, ${escapeHtml(n.citation_detail)}</span>` : '';
     let footerHtml = '';
@@ -511,13 +514,14 @@
 
     return `
       <div class="tw-sn-card ${typeCls}">
-        ${(n.label || n.date_context || typeBadge || disputedBadge || canEdit) ? `
+        ${(n.label || n.date_context || typeBadge || disputedBadge || privateBadge || canEdit) ? `
           <div class="tw-sn-header">
             <div class="tw-sn-meta">
               ${n.label ? `<span class="tw-sn-label">${escapeHtml(n.label)}</span>` : ''}
               ${n.date_context ? `<span class="tw-sn-period"><i class="fa-regular fa-calendar" style="margin-right:3px;opacity:.7;"></i>${escapeHtml(n.date_context)}</span>` : ''}
               ${typeBadge}
               ${disputedBadge}
+              ${privateBadge}
             </div>
             ${canEdit && n.id ? `<button type="button" data-delete-sourced-note="${n.id}" title="Remove entry" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:0 4px;font-size:13px;line-height:1;flex-shrink:0;">&times;</button>` : ''}
           </div>` : ''}
@@ -566,54 +570,6 @@
       cardsInner = `<div style="font-size:12px;color:var(--text-muted);font-style:italic;">No sourced entries yet. Add individual claims or quotes below.</div>`;
     }
     const cardsHtml = cardsInner;
-=======
-    const cardsHtml = items.length ? `
-      <div class="tw-sn-list">
-        ${items.map(n => {
-          const typeCls = n.note_type === 'quote' ? 'is-quote' : (n.note_type === 'note' ? 'is-note' : '');
-          const typeBadge = n.note_type === 'quote'
-            ? '<span class="tw-sn-type-badge"><i class="fa-solid fa-quote-left" style="font-size:9px;margin-right:3px;"></i>Quote</span>'
-            : (n.note_type === 'note' ? '<span class="tw-sn-type-badge">Analysis</span>' : '');
-          const privateBadge = n.is_private
-            ? '<span class="tw-badge" style="background:rgba(244,63,94,.12);color:var(--rose);font-size:10px;padding:1px 6px;"><i class="fa-solid fa-lock" style="font-size:8.5px;margin-right:3px;"></i>Private</span>'
-            : '';
-          const srcObj = n.source && typeof n.source === 'object' ? n.source : null;
-          const pinpoint = n.citation_detail ? `<span>, ${escapeHtml(n.citation_detail)}</span>` : '';
-          let footerHtml = '';
-          if (srcObj && srcObj.id) {
-            const tierBadge = renderSourceTierBadge(srcObj.source_tier, srcObj.source_tier_label);
-            footerHtml = `
-              <div class="tw-sn-footer">
-                <a href="/sources/${srcObj.id}/" class="tw-sn-src-link" title="Open source cross-examination">
-                  <i class="fa-solid fa-book" style="font-size:9.5px;"></i>
-                  <span>${escapeHtml(srcObj.title)}</span>
-                </a>${pinpoint}
-                ${tierBadge}
-              </div>`;
-          } else if (n.citation_detail) {
-            footerHtml = `<div class="tw-sn-footer"><span>${escapeHtml(n.citation_detail)}</span></div>`;
-          } else {
-            footerHtml = `<div class="tw-sn-footer"><span class="tw-sn-unsourced">Unsourced entry</span></div>`;
-          }
-
-          return `
-            <div class="tw-sn-card ${typeCls}">
-              ${(n.label || n.date_context || typeBadge || privateBadge || canEdit) ? `
-                <div class="tw-sn-header">
-                  <div class="tw-sn-meta">
-                    ${n.label ? `<span class="tw-sn-label">${escapeHtml(n.label)}</span>` : ''}
-                    ${n.date_context ? `<span class="tw-sn-period"><i class="fa-regular fa-calendar" style="margin-right:3px;opacity:.7;"></i>${escapeHtml(n.date_context)}</span>` : ''}
-                    ${typeBadge}
-                    ${privateBadge}
-                  </div>
-                  ${canEdit && n.id ? `<button type="button" data-delete-sourced-note="${n.id}" title="Remove entry" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:0 4px;font-size:13px;line-height:1;flex-shrink:0;">&times;</button>` : ''}
-                </div>` : ''}
-              <div class="tw-sn-body tw-prose">${renderMarkdown(n.text || '')}</div>
-              ${footerHtml}
-            </div>`;
-        }).join('')}
-      </div>` : `<div style="font-size:12px;color:var(--text-muted);font-style:italic;">No sourced entries yet. Add individual claims or quotes below.</div>`;
->>>>>>> 43bbe31 (feat: implement Batch 1 schema completeness and inline UI)
 
     const addWidget = canEdit ? `
       <form id="m-add-sn-form" class="hidden" style="margin-top:8px;padding:10px;background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:8px;display:flex;flex-direction:column;gap:7px;">
