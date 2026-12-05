@@ -16,12 +16,12 @@
           <input type="text" id="m-src-title" class="tw-input" placeholder="e.g. Tombstone Epitaph, Oct 27, 1881" required>
         </div>
         <div class="tw-form-field">
-          <label>Parent Source (Optional — Book, Archive, or Newspaper Run)</label>
+          <label>Parent Source (Optional — Newspaper, Archive, or Anthology)</label>
           <select id="m-src-parent" class="tw-select" style="width:100%;"></select>
         </div>
         <div class="tw-form-field">
-          <label>Historiographical Reliability Tier</label>
-          <select id="m-src-tier" class="tw-select" style="width:100%;">
+          <label>Historiographical Reliability Tier <span style="font-weight:400;color:var(--text-muted);">(Indicates proximity to the event, not guaranteed truth.)</span></label>
+          <select id="m-src-tier" class="tw-select" style="width:100%;" title="Indicates proximity to the event, not guaranteed truth.">
             {% for val, label in source_tiers %}
             <option value="{{ val }}">{{ label }}</option>
             {% endfor %}
@@ -35,6 +35,34 @@
           <div class="tw-form-field">
             <label>Publication Date</label>
             <input type="text" id="m-src-pubdate" class="tw-input" placeholder="e.g. 1881 or Oct 27, 1881">
+          </div>
+        </div>
+        <div class="tw-form-field">
+          <label>Archive Reference (Collection / Box / Folder)</label>
+          <input type="text" id="m-src-archive-ref" class="tw-input" placeholder="e.g. Cochise County Court, Box 4, Folder 12 (optional)">
+        </div>
+        <div class="tw-form-row-3">
+          <div class="tw-form-field">
+            <label>Original Document Date</label>
+            <input type="text" id="m-src-orig-date" class="tw-input" placeholder="YYYY-MM-DD or 44 BCE">
+          </div>
+          <div class="tw-form-field">
+            <label>Precision</label>
+            <select id="m-src-orig-prec" class="tw-select" style="width:100%;">
+              <option value="exact">Exact</option>
+              <option value="circa">Circa (c.)</option>
+              <option value="before">Before (bef.)</option>
+              <option value="after">After (aft.)</option>
+              <option value="decade">Decade</option>
+            </select>
+          </div>
+          <div class="tw-form-field">
+            <label>Granularity</label>
+            <select id="m-src-orig-gran" class="tw-select" style="width:100%;">
+              <option value="day">Day</option>
+              <option value="month">Month</option>
+              <option value="year">Year</option>
+            </select>
           </div>
         </div>
         <div class="tw-form-field">
@@ -142,6 +170,10 @@
       document.getElementById('m-src-tier').value = 'unspecified';
       document.getElementById('m-src-author').value = '';
       document.getElementById('m-src-pubdate').value = '';
+      document.getElementById('m-src-archive-ref').value = '';
+      document.getElementById('m-src-orig-date').value = '';
+      document.getElementById('m-src-orig-prec').value = 'exact';
+      document.getElementById('m-src-orig-gran').value = 'day';
       document.getElementById('m-src-url').value = '';
       document.getElementById('m-src-private').checked = false;
       document.getElementById('m-src-research').checked = false;
@@ -167,6 +199,10 @@
       document.getElementById('m-src-tier').value = s.source_tier || 'unspecified';
       document.getElementById('m-src-author').value = s.author || '';
       document.getElementById('m-src-pubdate').value = s.publication_date || '';
+      document.getElementById('m-src-archive-ref').value = s.archive_reference || '';
+      document.getElementById('m-src-orig-date').value = s.original_date || '';
+      document.getElementById('m-src-orig-prec').value = s.original_date_precision || 'exact';
+      document.getElementById('m-src-orig-gran').value = s.original_date_granularity || 'day';
       document.getElementById('m-src-url').value = s.url || '';
       document.getElementById('m-src-private').checked = Boolean(s.is_private);
       document.getElementById('m-src-research').checked = Boolean(s.needs_research);
@@ -227,6 +263,10 @@
         source_tier: document.getElementById('m-src-tier').value,
         author: document.getElementById('m-src-author').value.trim(),
         publication_date: document.getElementById('m-src-pubdate').value.trim(),
+        archive_reference: document.getElementById('m-src-archive-ref').value.trim(),
+        original_date: document.getElementById('m-src-orig-date').value.trim(),
+        original_date_precision: document.getElementById('m-src-orig-prec').value,
+        original_date_granularity: document.getElementById('m-src-orig-gran').value,
         url: document.getElementById('m-src-url').value.trim(),
         is_private: document.getElementById('m-src-private').checked,
         needs_research: document.getElementById('m-src-research').checked,

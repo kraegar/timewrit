@@ -456,16 +456,52 @@
 
   function renderSourceTierBadge(tier, label) {
     if (!tier || tier === 'unspecified') return '';
+    const tip = 'Indicates proximity to the event, not guaranteed truth.';
     const styles = {
-      primary:      ['Primary',      '#047857', 'rgba(16,185,129,.14)', 'rgba(16,185,129,.35)', 'Primary / Eyewitness — created close to the event. Indicates proximity, not automatic truth; eyewitnesses can still err or conflict.'],
-      contemporary: ['Contemporary', '#1d4ed8', 'rgba(37,99,235,.12)',  'rgba(37,99,235,.32)',  'Contemporary Press — published around the time of the event. Indicates proximity, not automatic truth; period reporting may reflect bias or rumor.'],
-      memoir:       ['Memoir',       '#b45309', 'rgba(217,119,6,.13)',  'rgba(217,119,6,.34)',  'Late Memoir / Retrospective — recorded years later. Indicates source type, not automatic truth; memory can fade or be colored by hindsight.'],
-      secondary:    ['Secondary',    '#475569', 'rgba(100,116,139,.13)','rgba(100,116,139,.32)','Secondary Book / Study — later historical analysis. Indicates source type, not automatic truth; well-researched secondary studies can be highly reliable.'],
-      folklore:     ['Folklore',     '#be123c', 'rgba(225,29,72,.12)',  'rgba(225,29,72,.32)',  'Folklore / Legend — oral tradition or popular myth. Useful cultural evidence, though rarely verifiable as literal fact.'],
+      primary:      ['Primary',      '#047857', 'rgba(16,185,129,.14)', 'rgba(16,185,129,.35)'],
+      contemporary: ['Contemporary', '#1d4ed8', 'rgba(37,99,235,.12)',  'rgba(37,99,235,.32)'],
+      memoir:       ['Memoir',       '#b45309', 'rgba(217,119,6,.13)',  'rgba(217,119,6,.34)'],
+      secondary:    ['Secondary',    '#475569', 'rgba(100,116,139,.13)','rgba(100,116,139,.32)'],
+      folklore:     ['Folklore',     '#be123c', 'rgba(225,29,72,.12)',  'rgba(225,29,72,.32)'],
     };
-    const [fallbackLabel, fg, bg, border, tip] = styles[tier] || styles.secondary;
+    const [fallbackLabel, fg, bg, border] = styles[tier] || styles.secondary;
     const text = label || fallbackLabel;
     return `<span title="${escapeHtml(tip)}" style="cursor:help;display:inline-flex;align-items:center;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:700;letter-spacing:.02em;color:${fg};background:${bg};border:1px solid ${border};vertical-align:middle;">${escapeHtml(text)}</span>`;
+  }
+
+  function _renderDisputeCardHtml(d, fieldName, hasEdit) {
+    const srcObj = d.source && typeof d.source === 'object' ? d.source : null;
+    const srcTitle = srcObj && srcObj.title ? escapeHtml(srcObj.title) : 'Attributed Account';
+    const pinpoint = d.citation_detail ? ` <span style="color:var(--text-secondary);font-weight:600;">— ${escapeHtml(d.citation_detail)}</span>` : '';
+    const tierBadge = srcObj ? renderSourceTierBadge(srcObj.source_tier, srcObj.source_tier_label) : '';
+    const srcLink = srcObj && srcObj.url
+      ? ` <a href="${escapeHtml(srcObj.url)}" target="_blank" rel="noopener" style="color:var(--accent-text);" title="Open source"><i class="fa-solid fa-arrow-up-right-from-square" style="font-size:10px;"></i></a>`
+      : '';
+    const actionsHtml = (hasEdit && d.id)
+      ? `<div style="display:inline-flex;align-items:center;gap:2px;flex-shrink:0;">
+           <button type="button" data-edit-disputed-fact="${d.id}" data-df-field="${escapeHtml(d.field_name || fieldName)}" data-df-source="${d.source_id || (srcObj && srcObj.id) || ''}" data-df-val="${escapeHtml(d.alternative_value || '')}" data-df-notes="${escapeHtml(d.notes || '')}" data-df-claim-label="${escapeHtml(d.claim_label || '')}" data-df-citation-detail="${escapeHtml(d.citation_detail || '')}" data-df-note-id="${d.disputed_note_id || ''}" title="Edit competing account" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:2px 4px;font-size:11px;"><i class="fa-solid fa-pen"></i></button>
+           <button type="button" data-toggle-resolve-dispute="${d.id}" title="Mark dispute resolved" style="border:none;background:transparent;color:var(--emerald);cursor:pointer;padding:2px 4px;font-size:11.5px;"><i class="fa-solid fa-check"></i></button>
+           <button type="button" data-delete-disputed-fact="${d.id}" title="Remove competing account" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:0 4px;font-size:13px;line-height:1;">&times;</button>
+         </div>`
+      : '';
+    const notes = d.notes ? `<div style="margin-top:4px;font-size:11.5px;color:var(--text-secondary);font-style:italic;">${escapeHtml(d.notes)}</div>` : '';
+    const noteLink = d.disputed_note_text
+      ? `<div style="margin-top:4px;font-size:11px;color:var(--text-muted);border-left:2px solid var(--rose);padding-left:6px;">Contests: &ldquo;${escapeHtml(d.disputed_note_text.slice(0, 90))}${d.disputed_note_text.length > 90 ? '…' : ''}&rdquo;</div>`
+      : '';
+    return `
+      <div id="m-dispute-${d.id || ''}" class="tw-dispute-box" style="margin-top:8px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11.5px;">
+            <i class="fa-solid fa-scale-unbalanced" style="color:var(--rose);"></i>
+            <strong>${srcTitle}</strong>${pinpoint}${srcLink}
+            ${tierBadge}
+          </div>
+          ${actionsHtml}
+        </div>
+        <div style="font-size:12.5px;line-height:1.5;">${escapeHtml(d.alternative_value)}</div>
+        ${noteLink}
+        ${notes}
+      </div>`;
   }
 
   function renderDisputedFacts(disputedMap, fieldName, canEdit = null) {
@@ -473,38 +509,42 @@
     const hasEdit = canEdit !== null
       ? Boolean(canEdit)
       : Boolean(window.TIMEWRIT_CONFIG && (window.TIMEWRIT_CONFIG.canEditWorkspace || window.TIMEWRIT_CONFIG.isStaff));
-    return disputedMap[fieldName].map(d => {
-      const srcObj = d.source && typeof d.source === 'object' ? d.source : null;
-      const srcTitle = srcObj && srcObj.title ? escapeHtml(srcObj.title) : 'Attributed Account';
-      const tierBadge = srcObj ? renderSourceTierBadge(srcObj.source_tier, srcObj.source_tier_label) : '';
-      const srcLink = srcObj && srcObj.url
-        ? ` <a href="${escapeHtml(srcObj.url)}" target="_blank" rel="noopener" style="color:var(--accent-text);" title="Open source"><i class="fa-solid fa-arrow-up-right-from-square" style="font-size:10px;"></i></a>`
-        : '';
-      const actionsHtml = (hasEdit && d.id)
-        ? `<div style="display:inline-flex;align-items:center;gap:2px;flex-shrink:0;">
-             <button type="button" data-edit-disputed-fact="${d.id}" data-df-field="${escapeHtml(d.field_name || fieldName)}" data-df-source="${d.source_id || (srcObj && srcObj.id) || ''}" data-df-val="${escapeHtml(d.alternative_value || '')}" data-df-notes="${escapeHtml(d.notes || '')}" title="Edit competing account" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:2px 4px;font-size:11px;"><i class="fa-solid fa-pen"></i></button>
-             <button type="button" data-toggle-resolve-dispute="${d.id}" title="Mark dispute resolved" style="border:none;background:transparent;color:var(--emerald);cursor:pointer;padding:2px 4px;font-size:11.5px;"><i class="fa-solid fa-check"></i></button>
-             <button type="button" data-delete-disputed-fact="${d.id}" title="Remove competing account" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:0 4px;font-size:13px;line-height:1;">&times;</button>
-           </div>`
-        : '';
-      const notes = d.notes ? `<div style="margin-top:4px;font-size:11.5px;color:var(--text-secondary);font-style:italic;">${escapeHtml(d.notes)}</div>` : '';
-      return `
-        <div class="tw-dispute-box" style="margin-top:8px;">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11.5px;">
-              <i class="fa-solid fa-scale-unbalanced" style="color:var(--rose);"></i>
-              <strong>${srcTitle}</strong>${srcLink}
-              ${tierBadge}
-            </div>
-            ${actionsHtml}
+    const items = disputedMap[fieldName];
+    const grouped = new Map();
+    const ungrouped = [];
+    items.forEach(d => {
+      const lbl = (d.claim_label || '').trim();
+      if (lbl) {
+        if (!grouped.has(lbl)) grouped.set(lbl, []);
+        grouped.get(lbl).push(d);
+      } else {
+        ungrouped.push(d);
+      }
+    });
+
+    let html = ungrouped.map(d => _renderDisputeCardHtml(d, fieldName, hasEdit)).join('');
+    grouped.forEach((groupItems, lbl) => {
+      html += `
+        <div class="tw-dispute-group" style="margin-top:10px;padding:8px 10px;border:1px solid rgba(225,29,72,.22);border-radius:8px;background:rgba(225,29,72,.03);">
+          <div style="font-size:11px;font-weight:700;color:var(--rose);text-transform:uppercase;letter-spacing:.04em;margin-bottom:2px;">
+            <i class="fa-solid fa-comments" style="margin-right:5px;"></i>${escapeHtml(lbl)}
           </div>
-          <div style="font-size:12.5px;line-height:1.5;">${escapeHtml(d.alternative_value)}</div>
-          ${notes}
+          ${groupItems.map(d => _renderDisputeCardHtml(d, fieldName, hasEdit)).join('')}
         </div>`;
-    }).join('');
+    });
+    return html;
   }
 
-  function renderSourcesList(sourceRefs) {
+  function renderSourcesList(sourceRefs, citations = []) {
+    const pinpointsBySource = new Map();
+    (citations || []).forEach(c => {
+      if (!c || !c.source_id || !c.citation_detail) return;
+      const sid = Number(c.source_id);
+      if (!pinpointsBySource.has(sid)) pinpointsBySource.set(sid, []);
+      const arr = pinpointsBySource.get(sid);
+      if (!arr.includes(c.citation_detail)) arr.push(c.citation_detail);
+    });
+
     const seen = new Set();
     const items = [];
     (sourceRefs || []).forEach(ref => {
@@ -514,6 +554,8 @@
       const src = window.TW.state.sourcesById[id] || (typeof ref === 'object' ? ref : null);
       if (!src) return;
       const meta = [src.author, src.publication_date].filter(Boolean).join(', ');
+      const pinpoints = pinpointsBySource.get(Number(id)) || [];
+      const pinpointHtml = pinpoints.length ? ` — <span style="font-weight:600;color:var(--text-primary);">${escapeHtml(pinpoints.join('; '))}</span>` : '';
       const tierBadge = renderSourceTierBadge(src.source_tier, src.source_tier_label);
       const link = src.url
         ? ` <a href="${escapeHtml(src.url)}" target="_blank" rel="noopener" style="color:var(--accent-text);" title="External link"><i class="fa-solid fa-arrow-up-right-from-square" style="font-size:10px;"></i></a>`
@@ -521,7 +563,7 @@
       const titleHtml = src.id
         ? `<a href="/sources/${src.id}/" style="color:var(--text-primary);font-weight:700;" title="Cross-examine this source">${escapeHtml(src.title)}</a>`
         : `<strong>${escapeHtml(src.title)}</strong>`;
-      items.push(`<li style="margin-bottom:5px;">${titleHtml}${meta ? ` (${escapeHtml(meta)})` : ''} ${tierBadge}${link}</li>`);
+      items.push(`<li style="margin-bottom:5px;">${titleHtml}${meta ? ` (${escapeHtml(meta)})` : ''}${pinpointHtml} ${tierBadge}${link}</li>`);
     });
     if (!items.length) return '';
     return `

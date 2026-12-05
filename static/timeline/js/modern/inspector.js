@@ -309,9 +309,15 @@
       </div>`;
   }
 
-  function _renderAddDisputeWidget(fieldOptions, canEdit = false) {
+  function _renderAddDisputeWidget(fieldOptions, canEdit = false, notes = []) {
     if (!canEdit) return '';
     const { escapeHtml } = window.TW.utils;
+    const noteOpts = ['<option value="">— Optional: Link to a specific Sourced Note/Quote —</option>']
+      .concat((notes || []).filter(n => n && n.id).map(n => {
+        const snippet = (n.text || '').trim().slice(0, 65);
+        const prefix = n.label ? `[${n.label}] ` : '';
+        return `<option value="${n.id}">${escapeHtml(prefix + snippet)}${(n.text || '').length > 65 ? '…' : ''}</option>`;
+      })).join('');
     return `
       <div style="margin-top:8px;">
         <button type="button" class="tw-btn tw-btn-ghost" id="m-toggle-add-dispute" style="padding:3px 8px;font-size:11.5px;color:var(--rose);">
@@ -324,10 +330,15 @@
             <select name="field_name" class="tw-select" style="width:100%;font-size:12px;">
               ${fieldOptions.map(([val, label]) => `<option value="${escapeHtml(val)}">${escapeHtml(label)}</option>`).join('')}
             </select>
+            <input type="text" name="claim_label" class="tw-input" placeholder="Sub-topic / question (e.g. Who fired first?)" style="padding:5px 8px;font-size:12px;">
+          </div>
+          <div class="tw-form-row">
             <select name="source_id" id="m-dispute-source-select" class="tw-select" style="width:100%;font-size:12px;">
               <option value="">Loading sources...</option>
             </select>
+            <input type="text" name="citation_detail" class="tw-input" placeholder="Page / pinpoint (e.g. p. 214)" style="padding:5px 8px;font-size:12px;">
           </div>
+          <select name="disputed_note_id" class="tw-select" style="width:100%;font-size:12px;">${noteOpts}</select>
           <textarea name="alternative_value" rows="3" class="tw-textarea" placeholder="What does this source claim? *" required style="font-size:12.5px;"></textarea>
           <input type="text" name="notes" class="tw-input" placeholder="Historiography note (optional — e.g. partisan paper, written 20 years later)" style="padding:5px 8px;font-size:12px;">
           <div style="display:flex;justify-content:flex-end;gap:6px;">
@@ -362,6 +373,9 @@
         return;
       }
       addDisputeForm.fact_id.value = '';
+      if (addDisputeForm.claim_label) addDisputeForm.claim_label.value = '';
+      if (addDisputeForm.citation_detail) addDisputeForm.citation_detail.value = '';
+      if (addDisputeForm.disputed_note_id) addDisputeForm.disputed_note_id.value = '';
       addDisputeForm.alternative_value.value = '';
       addDisputeForm.notes.value = '';
       if (heading) heading.textContent = 'Record Conflicting Source Account';
@@ -375,6 +389,9 @@
         e.stopPropagation();
         addDisputeForm.fact_id.value = editBtn.dataset.editDisputedFact;
         if (editBtn.dataset.dfField) addDisputeForm.field_name.value = editBtn.dataset.dfField;
+        if (addDisputeForm.claim_label) addDisputeForm.claim_label.value = editBtn.dataset.dfClaimLabel || '';
+        if (addDisputeForm.citation_detail) addDisputeForm.citation_detail.value = editBtn.dataset.dfCitationDetail || '';
+        if (addDisputeForm.disputed_note_id) addDisputeForm.disputed_note_id.value = editBtn.dataset.dfNoteId || '';
         addDisputeForm.alternative_value.value = editBtn.dataset.dfVal || '';
         addDisputeForm.notes.value = editBtn.dataset.dfNotes || '';
         if (heading) heading.textContent = 'Edit Competing Account';
@@ -398,7 +415,10 @@
             entity_type: entityType,
             entity_id: entityId,
             field_name: addDisputeForm.field_name.value,
+            claim_label: addDisputeForm.claim_label ? addDisputeForm.claim_label.value : '',
+            disputed_note_id: addDisputeForm.disputed_note_id && addDisputeForm.disputed_note_id.value ? Number(addDisputeForm.disputed_note_id.value) : null,
             source_id: addDisputeForm.source_id.value ? Number(addDisputeForm.source_id.value) : null,
+            citation_detail: addDisputeForm.citation_detail ? addDisputeForm.citation_detail.value : '',
             alternative_value: addDisputeForm.alternative_value.value,
             notes: addDisputeForm.notes.value,
           }),
@@ -461,55 +481,91 @@
     timelineevent: ['Eyewitness Account', 'Casualties', 'Weather', 'Weaponry', 'Aftermath', 'Discrepancy', 'Timeline Detail', 'Quote'],
   };
 
+  function _renderSingleSourcedNoteCard(n, canEdit) {
+    const { escapeHtml, renderMarkdown, renderSourceTierBadge } = window.TW.utils;
+    const typeCls = n.note_type === 'quote' ? 'is-quote' : (n.note_type === 'note' ? 'is-note' : '');
+    const typeBadge = n.note_type === 'quote'
+      ? '<span class="tw-sn-type-badge"><i class="fa-solid fa-quote-left" style="font-size:9px;margin-right:3px;"></i>Quote</span>'
+      : (n.note_type === 'note' ? '<span class="tw-sn-type-badge">Analysis</span>' : '');
+    const disputedBadge = (n.disputes && n.disputes.length)
+      ? `<button type="button" class="tw-chip tw-chip-btn" data-jump-dispute="${n.disputes[0].id}" title="Jump to competing account" style="font-size:10px;padding:1px 6px;color:var(--rose);background:var(--rose-soft);border-color:rgba(225,29,72,.3);"><i class="fa-solid fa-scale-unbalanced" style="font-size:9px;"></i> Disputed${n.disputes.length > 1 ? ` (${n.disputes.length})` : ''}</button>`
+      : '';
+    const srcObj = n.source && typeof n.source === 'object' ? n.source : null;
+    const pinpoint = n.citation_detail ? `<span>, ${escapeHtml(n.citation_detail)}</span>` : '';
+    let footerHtml = '';
+    if (srcObj && srcObj.id) {
+      const tierBadge = renderSourceTierBadge(srcObj.source_tier, srcObj.source_tier_label);
+      footerHtml = `
+        <div class="tw-sn-footer">
+          <a href="/sources/${srcObj.id}/" class="tw-sn-src-link" title="Open source cross-examination">
+            <i class="fa-solid fa-book" style="font-size:9.5px;"></i>
+            <span>${escapeHtml(srcObj.title)}</span>
+          </a>${pinpoint}
+          ${tierBadge}
+        </div>`;
+    } else if (n.citation_detail) {
+      footerHtml = `<div class="tw-sn-footer"><span>${escapeHtml(n.citation_detail)}</span></div>`;
+    } else {
+      footerHtml = `<div class="tw-sn-footer"><span class="tw-sn-unsourced">Unsourced entry</span></div>`;
+    }
+
+    return `
+      <div class="tw-sn-card ${typeCls}">
+        ${(n.label || n.date_context || typeBadge || disputedBadge || canEdit) ? `
+          <div class="tw-sn-header">
+            <div class="tw-sn-meta">
+              ${n.label ? `<span class="tw-sn-label">${escapeHtml(n.label)}</span>` : ''}
+              ${n.date_context ? `<span class="tw-sn-period"><i class="fa-regular fa-calendar" style="margin-right:3px;opacity:.7;"></i>${escapeHtml(n.date_context)}</span>` : ''}
+              ${typeBadge}
+              ${disputedBadge}
+            </div>
+            ${canEdit && n.id ? `<button type="button" data-delete-sourced-note="${n.id}" title="Remove entry" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:0 4px;font-size:13px;line-height:1;flex-shrink:0;">&times;</button>` : ''}
+          </div>` : ''}
+        <div class="tw-sn-body tw-prose">${renderMarkdown(n.text || '')}</div>
+        ${footerHtml}
+      </div>`;
+  }
+
   function _renderSourcedNotesSection(entityType, entityId, notes, canEdit = false) {
     const items = notes || [];
     if (!items.length && !canEdit) return '';
-    const { escapeHtml, renderMarkdown, renderSourceTierBadge } = window.TW.utils;
+    const { escapeHtml } = window.TW.utils;
     const suggestions = _SN_SUGGESTIONS[entityType] || _SN_SUGGESTIONS.timelineevent;
     const listId = `m-sn-datalist-${entityType}`;
 
-    const cardsHtml = items.length ? `
-      <div class="tw-sn-list">
-        ${items.map(n => {
-          const typeCls = n.note_type === 'quote' ? 'is-quote' : (n.note_type === 'note' ? 'is-note' : '');
-          const typeBadge = n.note_type === 'quote'
-            ? '<span class="tw-sn-type-badge"><i class="fa-solid fa-quote-left" style="font-size:9px;margin-right:3px;"></i>Quote</span>'
-            : (n.note_type === 'note' ? '<span class="tw-sn-type-badge">Analysis</span>' : '');
-          const srcObj = n.source && typeof n.source === 'object' ? n.source : null;
-          const pinpoint = n.citation_detail ? `<span>, ${escapeHtml(n.citation_detail)}</span>` : '';
-          let footerHtml = '';
-          if (srcObj && srcObj.id) {
-            const tierBadge = renderSourceTierBadge(srcObj.source_tier, srcObj.source_tier_label);
-            footerHtml = `
-              <div class="tw-sn-footer">
-                <a href="/sources/${srcObj.id}/" class="tw-sn-src-link" title="Open source cross-examination">
-                  <i class="fa-solid fa-book" style="font-size:9.5px;"></i>
-                  <span>${escapeHtml(srcObj.title)}</span>
-                </a>${pinpoint}
-                ${tierBadge}
-              </div>`;
-          } else if (n.citation_detail) {
-            footerHtml = `<div class="tw-sn-footer"><span>${escapeHtml(n.citation_detail)}</span></div>`;
-          } else {
-            footerHtml = `<div class="tw-sn-footer"><span class="tw-sn-unsourced">Unsourced entry</span></div>`;
-          }
-
-          return `
-            <div class="tw-sn-card ${typeCls}">
-              ${(n.label || n.date_context || typeBadge || canEdit) ? `
-                <div class="tw-sn-header">
-                  <div class="tw-sn-meta">
-                    ${n.label ? `<span class="tw-sn-label">${escapeHtml(n.label)}</span>` : ''}
-                    ${n.date_context ? `<span class="tw-sn-period"><i class="fa-regular fa-calendar" style="margin-right:3px;opacity:.7;"></i>${escapeHtml(n.date_context)}</span>` : ''}
-                    ${typeBadge}
-                  </div>
-                  ${canEdit && n.id ? `<button type="button" data-delete-sourced-note="${n.id}" title="Remove entry" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:0 4px;font-size:13px;line-height:1;flex-shrink:0;">&times;</button>` : ''}
-                </div>` : ''}
-              <div class="tw-sn-body tw-prose">${renderMarkdown(n.text || '')}</div>
-              ${footerHtml}
-            </div>`;
-        }).join('')}
-      </div>` : `<div style="font-size:12px;color:var(--text-muted);font-style:italic;">No sourced entries yet. Add individual claims or quotes below.</div>`;
+    const groupCounts = new Map();
+    items.forEach(n => {
+      const dg = (n.dispute_group || '').trim();
+      if (dg) groupCounts.set(dg, (groupCounts.get(dg) || 0) + 1);
+    });
+    const renderedGroups = new Set();
+    let cardsInner = '';
+    if (items.length) {
+      const blocks = [];
+      items.forEach(n => {
+        const dg = (n.dispute_group || '').trim();
+        if (dg && (groupCounts.get(dg) || 0) >= 2) {
+          if (renderedGroups.has(dg)) return;
+          renderedGroups.add(dg);
+          const groupNotes = items.filter(x => (x.dispute_group || '').trim() === dg);
+          blocks.push(`
+            <div style="border:1px solid rgba(225,29,72,.25);border-radius:8px;padding:10px;background:rgba(225,29,72,.04);">
+              <div style="font-size:11px;font-weight:700;color:var(--rose);text-transform:uppercase;letter-spacing:.04em;margin-bottom:8px;">
+                <i class="fa-solid fa-code-compare" style="margin-right:5px;"></i>Contested Point: ${escapeHtml(dg)}
+              </div>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px;">
+                ${groupNotes.map(gn => _renderSingleSourcedNoteCard(gn, canEdit)).join('')}
+              </div>
+            </div>`);
+        } else {
+          blocks.push(_renderSingleSourcedNoteCard(n, canEdit));
+        }
+      });
+      cardsInner = `<div class="tw-sn-list">${blocks.join('')}</div>`;
+    } else {
+      cardsInner = `<div style="font-size:12px;color:var(--text-muted);font-style:italic;">No sourced entries yet. Add individual claims or quotes below.</div>`;
+    }
+    const cardsHtml = cardsInner;
 
     const addWidget = canEdit ? `
       <form id="m-add-sn-form" class="hidden" style="margin-top:8px;padding:10px;background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:8px;display:flex;flex-direction:column;gap:7px;">
@@ -533,6 +589,7 @@
           </select>
           <input type="text" name="citation_detail" class="tw-input" placeholder="Page / pinpoint (e.g. p. 42, col. 3)" style="padding:5px 8px;font-size:12px;">
         </div>
+        <input type="text" name="dispute_group" class="tw-input" placeholder="Dispute group (optional — e.g. who-fired-first to compare quotes side-by-side)" style="padding:5px 8px;font-size:11.5px;">
         <div style="display:flex;justify-content:flex-end;gap:6px;">
           <button type="button" id="m-add-sn-cancel" class="tw-btn" style="padding:4px 9px;font-size:11.5px;">Cancel</button>
           <button type="submit" class="tw-btn tw-btn-primary" style="padding:4px 10px;font-size:11.5px;">Save Entry</button>
@@ -586,6 +643,7 @@
               text: form.text.value,
               source_id: form.source_id.value ? Number(form.source_id.value) : null,
               citation_detail: form.citation_detail.value,
+              dispute_group: form.dispute_group ? form.dispute_group.value : '',
             }),
           });
           const data = await resp.json();
@@ -598,6 +656,18 @@
         }
       };
     }
+
+    document.querySelectorAll('[data-jump-dispute]').forEach(btn => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const target = document.getElementById(`m-dispute-${btn.dataset.jumpDispute}`);
+        if (target) {
+          target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          target.style.boxShadow = '0 0 0 2px var(--rose)';
+          setTimeout(() => { target.style.boxShadow = ''; }, 1400);
+        }
+      };
+    });
 
     document.querySelectorAll('[data-delete-sourced-note]').forEach(delBtn => {
       delBtn.onclick = async (e) => {
@@ -657,6 +727,10 @@
         </div>
       </div>` : '';
 
+    const roleByPersonName = new Map();
+    (ev.participants || []).forEach(pt => {
+      if (pt && pt.person_name && pt.role) roleByPersonName.set(pt.person_name, pt.role);
+    });
     const peopleHtml = (ev.people && ev.people.length) ? `
       <div>
         <div class="tw-section-label">People Involved</div>
@@ -664,10 +738,12 @@
           ${ev.people.map(name => {
             const p = window.TW.state.peopleByName[name];
             const age = p ? computeAgeAtDate(p.birth_date, evIsoDate) : null;
+            const roleStr = roleByPersonName.get(name);
+            const roleTag = roleStr ? ` <span style="color:var(--accent-text);font-weight:600;">&middot; ${escapeHtml(roleStr)}</span>` : '';
             const ageTag = age !== null ? ` <span style="opacity:.7;font-weight:500;">(${age})</span>` : '';
             return p
-              ? `<button type="button" class="tw-chip tw-chip-btn" data-open-person="${p.id}" title="${age !== null ? `${escapeHtml(name)} was ${age} years old` : escapeHtml(name)}"><i class="fa-solid fa-user" style="color:var(--emerald);font-size:10px;"></i>${escapeHtml(name)}${ageTag}</button>`
-              : `<span class="tw-chip">${escapeHtml(name)}</span>`;
+              ? `<button type="button" class="tw-chip tw-chip-btn" data-open-person="${p.id}" title="${age !== null ? `${escapeHtml(name)} was ${age} years old` : escapeHtml(name)}"><i class="fa-solid fa-user" style="color:var(--emerald);font-size:10px;"></i>${escapeHtml(name)}${roleTag}${ageTag}</button>`
+              : `<span class="tw-chip">${escapeHtml(name)}${roleTag}</span>`;
           }).join('')}
         </div>
       </div>` : '';
@@ -723,10 +799,11 @@
 
     const addDisputeHtml = _renderAddDisputeWidget([
       ['description', 'Historical Account'],
+      ['claim', 'Specific Claim / Detail'],
       ['start_date', 'Start Date'],
       ['end_date', 'End Date'],
       ['location', 'Location'],
-    ], canEditEv);
+    ], canEditEv, ev.sourced_notes);
 
     const locChips = [];
     if (ev.location) {
@@ -780,7 +857,8 @@
       <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
         <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
           ${renderStatusBadge(ev.status)}
-          <span style="font-size:13px;font-weight:700;color:var(--text-primary);"><i class="fa-regular fa-calendar" style="margin-right:5px;color:var(--accent);"></i>${escapeHtml(startStr + endStr)}</span>
+          ${ev.is_era_band ? '<span class="tw-chip" style="font-size:10.5px;color:var(--purple);"><i class="fa-solid fa-layer-group"></i> Era Band</span>' : ''}
+          <span style="font-size:13px;font-weight:700;color:var(--text-primary);"><i class="fa-regular fa-calendar" style="margin-right:5px;color:var(--accent);"></i>${escapeHtml(startStr + endStr)}${ev.start_time ? ` · ${escapeHtml(String(ev.start_time).slice(0, 5))}` : ''}</span>
         </div>
         ${evIsoDate ? `<button type="button" class="tw-btn tw-btn-ghost" data-snapshot-date="${escapeHtml(String(evIsoDate).split('T')[0])}" title="Open Time-Slice Snapshot for this date" style="padding:3px 8px;font-size:11px;color:var(--purple);"><i class="fa-solid fa-hourglass-half"></i> Snapshot</button>` : ''}
       </div>
@@ -794,6 +872,7 @@
         ${(ev.description || !(ev.sourced_notes && ev.sourced_notes.length)) ? `<div class="tw-prose">${renderMarkdown(ev.description || '<em>No overview provided.</em>')}</div>` : ''}
         ${_renderSourcedNotesSection('timelineevent', ev.id, ev.sourced_notes, canEditEv)}
         ${renderDisputedFacts(ev.disputed_facts, 'description', canEditEv)}
+        ${renderDisputedFacts(ev.disputed_facts, 'claim', canEditEv)}
         ${addDisputeHtml}
         ${_renderResolvedDisputesSection(ev.resolved_disputed_facts, canEditEv)}
         ${(ev.link || ev.wikipedia_url) ? `
@@ -807,7 +886,7 @@
       ${nearbyHtml}
       ${storiesHtml}
       ${_renderTagsAndAttachments(ev.tags, ev.attachments)}
-      ${renderSourcesList(sourceRefs)}
+      ${renderSourcesList(sourceRefs, ev.citations)}
       ${_renderResearchQuestions('timelineevent', ev.id, ev.research_questions, canEditEv)}
       ${_renderCommentsSection('timelineevent', ev.id, ev.public_comments)}
       <div style="display:flex;justify-content:flex-end;">
@@ -1084,12 +1163,14 @@
           ${(p.description || !(p.sourced_notes && p.sourced_notes.length)) ? `<div class="tw-prose">${renderMarkdown(p.description || '<em>No biography recorded.</em>')}</div>` : ''}
           ${_renderSourcedNotesSection('person', p.id, p.sourced_notes, canEditPerson)}
           ${renderDisputedFacts(p.disputed_facts, 'description', canEditPerson)}
+          ${renderDisputedFacts(p.disputed_facts, 'claim', canEditPerson)}
           ${_renderAddDisputeWidget([
             ['description', 'Biography'],
+            ['claim', 'Specific Claim / Detail'],
             ['birth_date', 'Birth Date'],
             ['death_date', 'Death Date'],
             ['name', 'Name'],
-          ], canEditPerson)}
+          ], canEditPerson, p.sourced_notes)}
           ${_renderResolvedDisputesSection(p.resolved_disputed_facts, canEditPerson)}
           ${(p.link || p.wikipedia_url) ? `
             <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
@@ -1100,7 +1181,7 @@
         ${relsHtml}
         ${miniEventsHtml}
         ${_renderTagsAndAttachments(p.tags, p.attachments)}
-        ${renderSourcesList(sourceRefs)}
+        ${renderSourcesList(sourceRefs, p.citations)}
         ${_renderResearchQuestions('person', p.id, p.research_questions, canEditPerson)}
         ${_renderCommentsSection('person', p.id, p.public_comments)}
         <div style="display:flex;justify-content:flex-end;">
@@ -1328,12 +1409,14 @@
           ${(loc.description || !(loc.sourced_notes && loc.sourced_notes.length)) ? `<div class="tw-prose">${renderMarkdown(loc.description || '<em>No description recorded.</em>')}</div>` : ''}
           ${_renderSourcedNotesSection('location', loc.id, loc.sourced_notes, canEditLoc)}
           ${renderDisputedFacts(loc.disputed_facts, 'description', canEditLoc)}
+          ${renderDisputedFacts(loc.disputed_facts, 'claim', canEditLoc)}
           ${_renderAddDisputeWidget([
             ['description', 'Description'],
+            ['claim', 'Specific Claim / Detail'],
             ['established_date', 'Established Date'],
             ['ceased_date', 'Ceased Date'],
             ['name', 'Name'],
-          ], canEditLoc)}
+          ], canEditLoc, loc.sourced_notes)}
           ${_renderResolvedDisputesSection(loc.resolved_disputed_facts, canEditLoc)}
           ${(loc.link || loc.wikipedia_url) ? `
             <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
@@ -1343,7 +1426,7 @@
         </div>
         ${miniEventsHtml}
         ${_renderTagsAndAttachments(loc.tags, loc.attachments)}
-        ${renderSourcesList(sourceRefs)}
+        ${renderSourcesList(sourceRefs, loc.citations)}
         ${_renderResearchQuestions('location', loc.id, loc.research_questions, canEditLoc)}
         ${_renderCommentsSection('location', loc.id, loc.public_comments)}
         <div style="display:flex;justify-content:flex-end;">

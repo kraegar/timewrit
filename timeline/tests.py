@@ -4990,6 +4990,80 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         self.assertEqual(restored_df.disputed_note.text, 'The Earp party fired first.')
         self.assertEqual(restored_df.disputed_note.dispute_group, 'who-fired-first')
 
+    def test_phase2_ui_apis_citations_participants_times_and_source_detail(self):
+        import json
+        from .models import EntityCitation, EventParticipant, Source
+
+        self.client.force_login(self.staff_user)
+
+        # 1. Source modal API: archive_reference & original_date (CE & BCE)
+        src_resp = self.client.post(
+            reverse('save_source_json'),
+            data=json.dumps({
+                'title': 'The Last Gunfight',
+                'author': 'Jeff Guinn',
+                'publication_date': '2011',
+                'archive_reference': 'Cochise County Archives, Box 2',
+                'original_date': '1881-11-02',
+                'original_date_precision': 'exact',
+                'original_date_granularity': 'day',
+                'source_tier': 'secondary',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(src_resp.status_code, 200)
+        src_id = src_resp.json()['source']['id']
+
+        det_src = self.client.get(reverse('source_detail_json', args=[src_id])).json()['source']
+        self.assertEqual(det_src['archive_reference'], 'Cochise County Archives, Box 2')
+        self.assertEqual(det_src['original_date'], '1881-11-02')
+
+        # 2. Event Editor API: citations (EntityCitation), participants (EventParticipant), sub-day & era band
+        wyatt = Person.objects.create(name='Wyatt Earp', owner=self.staff_user)
+        ev_resp = self.client.post(
+            reverse('save_event_json'),
+            data=json.dumps({
+                'title': 'O.K. Corral Street Confrontation',
+                'start_date': '1881-10-26',
+                'start_time': '15:00',
+                'end_time': '15:05',
+                'day_order': 3,
+                'is_era_band': True,
+                'description': 'Thirty-second gunfight on Fremont Street.',
+                'description_source_ids': [src_id],
+                'citations': [
+                    {'field_name': 'description', 'source_id': src_id, 'citation_detail': 'p. 214'},
+                ],
+                'participants': [
+                    {'person_id': wyatt.id, 'role': 'Deputy Marshal', 'source_id': src_id},
+                ],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(ev_resp.status_code, 200)
+        ev_id = ev_resp.json()['id']
+
+        ev = TimelineEvent.objects.get(pk=ev_id)
+        self.assertEqual(str(ev.start_time)[:5], '15:00')
+        self.assertEqual(str(ev.end_time)[:5], '15:05')
+        self.assertEqual(ev.day_order, 3)
+        self.assertTrue(ev.is_era_band)
+
+        ep = EventParticipant.objects.get(event=ev, person=wyatt)
+        self.assertEqual(ep.role, 'Deputy Marshal')
+        self.assertEqual(ep.source_id, src_id)
+
+        cit = EntityCitation.objects.get(object_id=ev.id, source_id=src_id)
+        self.assertEqual(cit.citation_detail, 'p. 214')
+
+        # 3. Source detail page shows pinpoint citation in Cross-Examination Chronology & concise tier tooltip
+        page_resp = self.client.get(reverse('source_detail', args=[src_id]))
+        self.assertEqual(page_resp.status_code, 200)
+        html = page_resp.content.decode('utf-8')
+        self.assertIn('p. 214', html)
+        self.assertIn('Indicates proximity to the event, not guaranteed truth.', html)
+        self.assertIn('Cochise County Archives, Box 2', html)
+
 
 
 

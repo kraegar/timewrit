@@ -98,6 +98,14 @@
         });
       });
     });
+    container.querySelectorAll('.m-src-pinpoint').forEach(inp => {
+      inp.addEventListener('input', () => {
+        if (inp.value.trim()) {
+          const cb = inp.closest('.m-cl-row')?.querySelector('input[type="checkbox"]');
+          if (cb) cb.checked = true;
+        }
+      });
+    });
   }
 
   function _imageFieldHtml(currentUrl) {
@@ -165,7 +173,26 @@
     });
   }
 
-  function _sourcesFieldHtml(sourcesList, selectedIds) {
+  function _sourcesFieldHtml(sourcesList, selectedIds, citationsList = []) {
+    const { escapeHtml } = window.TW.utils;
+    const selSet = new Set((selectedIds || []).map(Number));
+    const detailBySrc = new Map();
+    (citationsList || []).forEach(c => {
+      if (c && c.source_id && (c.field_name === 'description' || !c.field_name) && c.citation_detail) {
+        detailBySrc.set(Number(c.source_id), c.citation_detail);
+      }
+    });
+    const rows = (sourcesList || []).map(item => {
+      const pinVal = detailBySrc.get(Number(item.id)) || '';
+      return `
+        <div class="tw-check-row m-cl-row" data-cl-group="description_source_ids" data-cl-label="${escapeHtml(item.name.toLowerCase())}" style="padding:3px 6px;font-size:12px;justify-content:space-between;gap:6px;">
+          <label style="display:flex;align-items:center;gap:6px;flex:1;min-width:0;cursor:pointer;">
+            <input type="checkbox" name="description_source_ids" value="${item.id}" ${selSet.has(Number(item.id)) ? 'checked' : ''}>
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(item.name)}</span>
+          </label>
+          <input type="text" class="tw-input m-src-pinpoint" data-source-id="${item.id}" value="${escapeHtml(pinVal)}" placeholder="p. ___" title="Optional page / pinpoint locator" style="width:76px;flex-shrink:0;padding:2px 6px;font-size:11px;">
+        </div>`;
+    }).join('');
     return `
       <div class="tw-form-field">
         <div style="display:flex;justify-content:space-between;align-items:center;">
@@ -193,8 +220,26 @@
             <button type="button" class="tw-btn tw-btn-primary m-qs-save" style="padding:5px 10px;font-size:11.5px;">Add Source</button>
           </div>
         </div>
-        ${_multiChecklist('description_source_ids', sourcesList, selectedIds, true, 'source')}
+        <input type="text" class="tw-input m-checklist-search" data-target="description_source_ids" placeholder="Filter..." style="padding:4px 8px;font-size:11.5px;margin-bottom:6px;">
+        <div class="tw-filter-scroll" data-qc-checklist="source" data-qc-input-name="description_source_ids" style="max-height:145px;background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:6px;padding:4px;">${rows || '<span class="m-cl-empty" style="font-size:11.5px;color:var(--text-muted);padding:4px;">None available</span>'}</div>
       </div>`;
+  }
+
+  function _collectCitationsPayload(form) {
+    const out = [];
+    form.querySelectorAll('.m-src-pinpoint').forEach(inp => {
+      const detail = inp.value.trim();
+      if (!detail) return;
+      const cb = inp.closest('.m-cl-row')?.querySelector('input[name="description_source_ids"]');
+      if (cb && cb.checked && inp.dataset.sourceId) {
+        out.push({
+          field_name: 'description',
+          source_id: Number(inp.dataset.sourceId),
+          citation_detail: detail,
+        });
+      }
+    });
+    return out;
   }
 
   function _wireQuickSourceAdd(container) {
@@ -279,6 +324,7 @@
           </select>
           <input type="text" class="tw-input m-sn-detail" value="${escapeHtml(n.citation_detail || '')}" placeholder="Page / pinpoint (e.g. p. 42, col. 3)" style="padding:4px 8px;font-size:12px;">
         </div>
+        <input type="text" class="tw-input m-sn-dispute-group" value="${escapeHtml(n.dispute_group || '')}" placeholder="Dispute group (optional, e.g. who-fired-first)" style="padding:4px 8px;font-size:11.5px;">
       </div>`;
   }
 
@@ -358,6 +404,7 @@
         text,
         source_id: srcVal ? Number(srcVal) : null,
         citation_detail: row.querySelector('.m-sn-detail')?.value || '',
+        dispute_group: row.querySelector('.m-sn-dispute-group')?.value || '',
       });
     });
     return items;
@@ -788,6 +835,24 @@
             </div>
           </div>
 
+          <div style="display:grid;grid-template-columns:1fr 1fr 90px auto;gap:8px;align-items:end;padding:6px 8px;background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:6px;">
+            <div class="tw-form-field">
+              <label style="font-size:10.5px;">Start Time (Optional)</label>
+              <input type="time" name="start_time" class="tw-input" value="${escapeHtml(ev.start_time ? String(ev.start_time).slice(0, 5) : '')}" style="padding:4px 6px;font-size:12px;">
+            </div>
+            <div class="tw-form-field">
+              <label style="font-size:10.5px;">End Time (Optional)</label>
+              <input type="time" name="end_time" class="tw-input" value="${escapeHtml(ev.end_time ? String(ev.end_time).slice(0, 5) : '')}" style="padding:4px 6px;font-size:12px;">
+            </div>
+            <div class="tw-form-field">
+              <label style="font-size:10.5px;">Day Order</label>
+              <input type="number" name="day_order" class="tw-input" value="${ev.day_order !== null && ev.day_order !== undefined ? escapeHtml(ev.day_order) : ''}" placeholder="#" style="padding:4px 6px;font-size:12px;">
+            </div>
+            <label class="tw-check-row" style="padding:0 0 6px 4px;font-size:12px;white-space:nowrap;" title="Render duration event as a shaded background era band">
+              <input type="checkbox" name="is_era_band" ${ev.is_era_band ? 'checked' : ''}> Era Band
+            </label>
+          </div>
+
           <div class="tw-form-row">
             <div class="tw-form-field">
               <label>Location</label>
@@ -849,12 +914,13 @@
                 <button type="button" class="tw-btn tw-btn-ghost" data-qc-add-checklist="person" data-qc-target="person_ids" style="padding:2px 6px;font-size:11px;color:var(--accent-text);">+ New Person</button>
               </div>
               ${_multiChecklist('person_ids', opts.people, ev.person_ids, true, 'person')}
+              <div id="m-ev-participants-roles" style="display:flex;flex-direction:column;gap:4px;margin-top:6px;"></div>
             </div>
           </div>
 
           ${_tagsFieldHtml(opts.tags, ev.tag_ids)}
 
-          ${_sourcesFieldHtml(opts.sources, ev.description_source_ids)}
+          ${_sourcesFieldHtml(opts.sources, ev.description_source_ids, ev.citations)}
 
           <div class="tw-form-row">
             <div class="tw-form-field">
@@ -892,6 +958,45 @@
       window.TW.utils.wireHistoricalDateInputs(body);
       _wireSourcedNotesEditor(body, opts.sources, 'event');
       if (!isNew) _wireAttachmentsEditor(body, 'timelineevent', eventId);
+
+      // Dynamic EventParticipant roles + optional source per checked person
+      const rolesBox = body.querySelector('#m-ev-participants-roles');
+      const roleState = new Map();
+      (ev.participants || []).forEach(pt => {
+        if (pt && pt.person_id) {
+          roleState.set(Number(pt.person_id), { role: pt.role || '', source_id: pt.source_id || '' });
+        }
+      });
+      const _syncParticipantRolesUi = () => {
+        if (!rolesBox) return;
+        rolesBox.querySelectorAll('.m-ep-row').forEach(r => {
+          const pid = Number(r.dataset.personId);
+          roleState.set(pid, {
+            role: r.querySelector('.m-ep-role')?.value || '',
+            source_id: r.querySelector('.m-ep-source')?.value || '',
+          });
+        });
+        const checked = Array.from(body.querySelectorAll('input[name="person_ids"]:checked'));
+        if (!checked.length) {
+          rolesBox.innerHTML = '';
+          return;
+        }
+        rolesBox.innerHTML = checked.map(cb => {
+          const pid = Number(cb.value);
+          const pName = cb.closest('.m-cl-row')?.querySelector('span')?.textContent || `Person #${pid}`;
+          const st = roleState.get(pid) || { role: '', source_id: '' };
+          return `
+            <div class="m-ep-row" data-person-id="${pid}" style="display:grid;grid-template-columns:110px 1fr 125px;gap:4px;align-items:center;">
+              <span style="font-size:11px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(pName)}">${escapeHtml(pName)}</span>
+              <input type="text" class="tw-input m-ep-role" value="${escapeHtml(st.role)}" placeholder="Role (e.g. Sheriff, Witness)" style="padding:3px 6px;font-size:11px;">
+              <select class="tw-select m-ep-source" style="width:100%;padding:3px 4px;font-size:11px;">${_entitySelect(opts.sources, st.source_id, '— Source —', null)}</select>
+            </div>`;
+        }).join('');
+      };
+      _syncParticipantRolesUi();
+      body.querySelector('[data-qc-checklist="person"]')?.addEventListener('change', (e) => {
+        if (e.target && e.target.name === 'person_ids') _syncParticipantRolesUi();
+      });
       body.querySelector('#m-edit-cancel').onclick = () => isNew ? window.TW.inspector.closeDrawer() : window.TW.inspector.openEvent(eventId);
       if (!isNew && ev.can_delete) _wireDeleteEntity(body, `events/${eventId}`, 'Event');
 
@@ -983,6 +1088,10 @@
           end_date: _normDateVal(form.end_date.value),
           end_date_precision: form.end_date_precision.value,
           end_date_granularity: form.end_date_granularity.value,
+          start_time: form.start_time ? form.start_time.value : '',
+          end_time: form.end_time ? form.end_time.value : '',
+          day_order: form.day_order && form.day_order.value !== '' ? Number(form.day_order.value) : null,
+          is_era_band: Boolean(form.is_era_band && form.is_era_band.checked),
           location_id: form.location_id.value ? Number(form.location_id.value) : null,
           end_location_id: form.end_location_id.value ? Number(form.end_location_id.value) : null,
           start_date_source_id: form.start_date_source_id?.value ? Number(form.start_date_source_id.value) : null,
@@ -996,8 +1105,14 @@
           researcher_notes: form.researcher_notes.value,
           timeline_ids: Array.from(form.querySelectorAll('input[name="timeline_ids"]:checked')).map(c => Number(c.value)),
           person_ids: Array.from(form.querySelectorAll('input[name="person_ids"]:checked')).map(c => Number(c.value)),
+          participants: Array.from(form.querySelectorAll('#m-ev-participants-roles .m-ep-row')).map(r => ({
+            person_id: Number(r.dataset.personId),
+            role: r.querySelector('.m-ep-role')?.value.trim() || '',
+            source_id: r.querySelector('.m-ep-source')?.value ? Number(r.querySelector('.m-ep-source').value) : null,
+          })),
           tag_ids: Array.from(form.querySelectorAll('input[name="tag_ids"]:checked')).map(c => Number(c.value)),
           description_source_ids: Array.from(form.querySelectorAll('input[name="description_source_ids"]:checked')).map(c => Number(c.value)),
+          citations: _collectCitationsPayload(form),
         };
 
         try {
@@ -1138,7 +1253,7 @@
 
           ${_tagsFieldHtml(opts.tags, p.tag_ids)}
 
-          ${_sourcesFieldHtml(opts.sources, p.description_source_ids)}
+          ${_sourcesFieldHtml(opts.sources, p.description_source_ids, p.citations)}
 
           <div class="tw-form-row">
             <div class="tw-form-field">
@@ -1223,6 +1338,7 @@
           researcher_notes: form.researcher_notes.value,
           tag_ids: Array.from(form.querySelectorAll('input[name="tag_ids"]:checked')).map(c => Number(c.value)),
           description_source_ids: Array.from(form.querySelectorAll('input[name="description_source_ids"]:checked')).map(c => Number(c.value)),
+          citations: _collectCitationsPayload(form),
         };
 
         try {
@@ -1349,7 +1465,7 @@
 
           ${_tagsFieldHtml(opts.tags, loc.tag_ids)}
 
-          ${_sourcesFieldHtml(opts.sources, loc.description_source_ids)}
+          ${_sourcesFieldHtml(opts.sources, loc.description_source_ids, loc.citations)}
 
           <div class="tw-form-row">
             <div class="tw-form-field">
@@ -1436,6 +1552,7 @@
           researcher_notes: form.researcher_notes.value,
           tag_ids: Array.from(form.querySelectorAll('input[name="tag_ids"]:checked')).map(c => Number(c.value)),
           description_source_ids: Array.from(form.querySelectorAll('input[name="description_source_ids"]:checked')).map(c => Number(c.value)),
+          citations: _collectCitationsPayload(form),
         };
 
         try {

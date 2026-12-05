@@ -9,10 +9,11 @@ from django.db import models, transaction
 from django.db.models import Count, Q
 from fpdf import FPDF
 from fpdf.enums import XPos, YPos
+from django.utils.dateparse import parse_time
 from .models import (
-    TimelineEvent, Location, LocationAlias, Person, Timeline, TimelineCollaborator, COLLABORATOR_ROLE_CHOICES,
+    TimelineEvent, EventParticipant, Location, LocationAlias, Person, Timeline, TimelineCollaborator, COLLABORATOR_ROLE_CHOICES,
     PersonRelationship, Source, Tag, Story, StoryEvent, format_date_with_precision, PublicComment,
-    Attachment, HelpCategory, HelpTopic, UserPreference, DisputedFact, ResearchQuestion, SourcedNote, MapOverlay, MapAnnotation,
+    Attachment, HelpCategory, HelpTopic, UserPreference, DisputedFact, ResearchQuestion, SourcedNote, EntityCitation, MapOverlay, MapAnnotation,
     ANNOTATION_KIND_CHOICES, MAP_BASEMAP_CHOICES, MAP_TYPE_CHOICES, SOURCE_TIER_CHOICES,
     DATE_PRECISION_CHOICES, DATE_GRANULARITY_CHOICES,
 )
@@ -368,6 +369,51 @@ def editor_options_json(request):
     })
 
 
+def _sync_entity_citations(obj, raw_citations):
+    """
+    Syncs pinpoint EntityCitation rows for a Person, Location, or TimelineEvent.
+    Expects a list of dicts: {field_name, source_id, citation_detail}.
+    """
+    ct = ContentType.objects.get_for_model(obj.__class__)
+    existing = {
+        (c.field_name, c.source_id): c
+        for c in EntityCitation.objects.filter(content_type=ct, object_id=obj.pk)
+    }
+    kept_keys = set()
+    for row in (raw_citations or []):
+        if not isinstance(row, dict):
+            continue
+        raw_sid = row.get('source_id')
+        if not raw_sid or not str(raw_sid).isdigit():
+            continue
+        sid = int(raw_sid)
+        detail = (row.get('citation_detail') or '').strip()[:255]
+        if not detail:
+            continue
+        field_name = (row.get('field_name') or 'description').strip()[:50] or 'description'
+        src_obj = Source.objects.filter(pk=sid).first()
+        if not src_obj:
+            continue
+        key = (field_name, sid)
+        kept_keys.add(key)
+        if key in existing:
+            cit = existing[key]
+            if cit.citation_detail != detail:
+                cit.citation_detail = detail
+                cit.save(update_fields=['citation_detail'])
+        else:
+            EntityCitation.objects.create(
+                content_type=ct,
+                object_id=obj.pk,
+                field_name=field_name,
+                source=src_obj,
+                citation_detail=detail,
+            )
+    for key, cit in existing.items():
+        if key not in kept_keys:
+            cit.delete()
+
+
 def save_event_json(request):
     """Inline create/update endpoint for TimelineEvent."""
     if request.method != 'POST':
@@ -429,6 +475,35 @@ def save_event_json(request):
         event.location_source_id = _resolve_source_id(payload.get('location_source_id'))
     if 'end_location_source_id' in payload:
         event.end_location_source_id = _resolve_source_id(payload.get('end_location_source_id'))
+    if 'start_time' in payload:
+        raw_st = (payload.get('start_time') or '').strip()
+        if raw_st:
+            parsed_st = parse_time(raw_st)
+            if parsed_st is None:
+                return JsonResponse({'error': 'Invalid start_time format (use HH:MM).'}, status=400)
+            event.start_time = parsed_st
+        else:
+            event.start_time = None
+    if 'end_time' in payload:
+        raw_et = (payload.get('end_time') or '').strip()
+        if raw_et:
+            parsed_et = parse_time(raw_et)
+            if parsed_et is None:
+                return JsonResponse({'error': 'Invalid end_time format (use HH:MM).'}, status=400)
+            event.end_time = parsed_et
+        else:
+            event.end_time = None
+    if 'day_order' in payload:
+        raw_do = payload.get('day_order')
+        if raw_do in (None, ''):
+            event.day_order = None
+        else:
+            try:
+                event.day_order = int(raw_do)
+            except (TypeError, ValueError):
+                return JsonResponse({'error': 'day_order must be an integer.'}, status=400)
+    if 'is_era_band' in payload:
+        event.is_era_band = bool(payload.get('is_era_band', False))
     event.status = payload.get('status') or 'unverified'
     event.is_private = bool(payload.get('is_private', False))
     event.link = (payload.get('link') or '').strip() or None
@@ -447,12 +522,46 @@ def save_event_json(request):
 
     if new_timeline_ids is not None:
         event.timelines.set(Timeline.objects.filter(id__in=new_timeline_ids))
-    if 'person_ids' in payload:
+    if 'participants' in payload and isinstance(payload.get('participants'), list):
+        existing_eps = {ep.person_id: ep for ep in EventParticipant.objects.filter(event=event)}
+        kept_pids = set()
+        for p_row in payload['participants']:
+            if not isinstance(p_row, dict):
+                continue
+            raw_pid = p_row.get('person_id')
+            if not raw_pid or not str(raw_pid).isdigit():
+                continue
+            pid = int(raw_pid)
+            if not Person.objects.filter(pk=pid).exists():
+                continue
+            role = (p_row.get('role') or '').strip()[:100]
+            raw_src = p_row.get('source_id')
+            ep_src_id = _resolve_source_id(raw_src) if raw_src else None
+            kept_pids.add(pid)
+            if pid in existing_eps:
+                ep = existing_eps[pid]
+                if ep.role != role or ep.source_id != ep_src_id:
+                    ep.role = role
+                    ep.source_id = ep_src_id
+                    ep.save(update_fields=['role', 'source'])
+            else:
+                EventParticipant.objects.create(
+                    event=event,
+                    person_id=pid,
+                    role=role,
+                    source_id=ep_src_id,
+                )
+        for pid, ep in existing_eps.items():
+            if pid not in kept_pids:
+                ep.delete()
+    elif 'person_ids' in payload:
         event.people.set(Person.objects.filter(id__in=payload['person_ids']))
     if 'tag_ids' in payload:
         event.tags.set(Tag.objects.filter(id__in=payload['tag_ids']))
     if 'description_source_ids' in payload:
         event.description_sources.set(Source.objects.filter(id__in=payload['description_source_ids']))
+    if 'citations' in payload:
+        _sync_entity_citations(event, payload.get('citations'))
     if 'sourced_notes' in payload:
         _sync_entity_sourced_notes(event, payload.get('sourced_notes'), request.user)
 
@@ -528,6 +637,8 @@ def save_person_json(request):
         person.tags.set(Tag.objects.filter(id__in=payload['tag_ids']))
     if 'description_source_ids' in payload:
         person.description_sources.set(Source.objects.filter(id__in=payload['description_source_ids']))
+    if 'citations' in payload:
+        _sync_entity_citations(person, payload.get('citations'))
     if 'sourced_notes' in payload:
         _sync_entity_sourced_notes(person, payload.get('sourced_notes'), request.user)
 
@@ -596,6 +707,8 @@ def save_location_json(request):
         loc.tags.set(Tag.objects.filter(id__in=payload['tag_ids']))
     if 'description_source_ids' in payload:
         loc.description_sources.set(Source.objects.filter(id__in=payload['description_source_ids']))
+    if 'citations' in payload:
+        _sync_entity_citations(loc, payload.get('citations'))
     if 'sourced_notes' in payload:
         _sync_entity_sourced_notes(loc, payload.get('sourced_notes'), request.user)
     if 'aliases' in payload:
@@ -622,6 +735,10 @@ def source_detail_json(request, source_id):
         'source_tier_label': src.get_source_tier_display(),
         'author': src.author or '',
         'publication_date': src.publication_date or '',
+        'archive_reference': src.archive_reference or '',
+        'original_date': src.get_historical_iso('original_date') or '',
+        'original_date_precision': src.original_date_precision or 'exact',
+        'original_date_granularity': src.original_date_granularity or 'day',
         'url': src.url or '',
         'is_private': bool(src.is_private),
         'tag_ids': list(src.tags.values_list('id', flat=True)),
@@ -688,6 +805,21 @@ def save_source_json(request):
         src.author = (payload.get('author') or '').strip() or None
     if 'publication_date' in payload or not src.pk:
         src.publication_date = (payload.get('publication_date') or '').strip() or None
+    if 'archive_reference' in payload or not src.pk:
+        src.archive_reference = (payload.get('archive_reference') or '').strip()[:255] or None
+    if 'original_date' in payload:
+        raw_od = (payload.get('original_date') or '').strip()
+        if raw_od:
+            orig_jdn = _parse_historical_jdn_or_none(raw_od)
+            if orig_jdn is None:
+                return JsonResponse({'error': 'Invalid Original Date format. Try YYYY-MM-DD or e.g. "44 BCE".'}, status=400)
+            src.set_historical_date('original_date', orig_jdn)
+        else:
+            src.set_historical_date('original_date', None)
+    if 'original_date_precision' in payload:
+        src.original_date_precision = payload.get('original_date_precision') or 'exact'
+    if 'original_date_granularity' in payload:
+        src.original_date_granularity = payload.get('original_date_granularity') or 'day'
     if 'url' in payload or not src.pk:
         src.url = (payload.get('url') or '').strip() or None
     if 'needs_research' in payload:
@@ -3454,11 +3586,11 @@ def events_json(request):
 
 
 SOURCE_TIER_TOOLTIPS = {
-    'primary': 'Primary / Eyewitness — created close to the event. Indicates proximity, not automatic truth; eyewitnesses can still err or conflict.',
-    'contemporary': 'Contemporary Press — published around the time of the event. Indicates proximity, not automatic truth; period reporting may reflect bias or rumor.',
-    'memoir': 'Late Memoir / Retrospective — recorded years later. Indicates source type, not automatic truth; memory can fade or be colored by hindsight.',
-    'secondary': 'Secondary Book / Study — later historical analysis. Indicates source type, not automatic truth; well-researched secondary studies can be highly reliable.',
-    'folklore': 'Folklore / Legend — oral tradition or popular myth. Useful cultural evidence, though rarely verifiable as literal fact.',
+    'primary': 'Indicates proximity to the event, not guaranteed truth.',
+    'contemporary': 'Indicates proximity to the event, not guaranteed truth.',
+    'memoir': 'Indicates proximity to the event, not guaranteed truth.',
+    'secondary': 'Indicates proximity to the event, not guaranteed truth.',
+    'folklore': 'Indicates proximity to the event, not guaranteed truth.',
     'unspecified': '',
 }
 
@@ -4271,7 +4403,25 @@ def source_detail_view(request, source_id):
         .order_by('sequence', 'id')
     )
     notes_event_ids = {sn.object_id for sn in notes_by_this_source if sn.content_type_id == event_ct.id}
-    direct_event_ids = set(events_qs.values_list('id', flat=True))
+    entity_cits_by_this_source = list(
+        EntityCitation.objects.filter(source_id__in=scope_source_ids)
+        .select_related('content_type', 'source')
+        .order_by('field_name', 'id')
+    )
+    cit_event_ids = {c.object_id for c in entity_cits_by_this_source if c.content_type_id == event_ct.id}
+    cit_event_pinpoints = {}
+    cit_person_pinpoints = {}
+    cit_location_pinpoints = {}
+    for c in entity_cits_by_this_source:
+        if not c.citation_detail:
+            continue
+        if c.content_type_id == event_ct.id:
+            cit_event_pinpoints.setdefault(c.object_id, []).append(c.citation_detail)
+        elif c.content_type_id == person_ct.id:
+            cit_person_pinpoints.setdefault(c.object_id, []).append(c.citation_detail)
+        elif c.content_type_id == loc_ct.id:
+            cit_location_pinpoints.setdefault(c.object_id, []).append(c.citation_detail)
+    direct_event_ids = set(events_qs.values_list('id', flat=True)) | cit_event_ids
     extra_event_ids = (disputed_event_ids | notes_event_ids) - direct_event_ids
 
     all_events_qs = TimelineEvent.objects.filter(
@@ -4334,10 +4484,17 @@ def source_detail_view(request, source_id):
                     via_children.append(child_title)
         via_children.sort(key=str.lower)
 
+        ev_pinpoints = list(dict.fromkeys(
+            cit_event_pinpoints.get(ev.id, [])
+            + [sn.citation_detail for sn in this_source_notes if sn.citation_detail]
+            + [df.citation_detail for df in this_source_claims if df.citation_detail]
+        ))
+
         chronology.append({
             'event': ev,
             'is_direct': is_direct,
             'via_children': via_children,
+            'pinpoints': ev_pinpoints,
             'this_source_notes': this_source_notes,
             'this_source_claims': this_source_claims,
             'corroborating_sources': sorted(other_sources.values(), key=lambda s: s.title.lower()),
@@ -4359,6 +4516,7 @@ def source_detail_view(request, source_id):
         Q(burial_location_source_id__in=scope_source_ids) | Q(description_sources__id__in=scope_source_ids) |
         Q(pk__in=[df.object_id for df in disputed_by_this_source if df.content_type_id == person_ct.id]) |
         Q(pk__in=[sn.object_id for sn in notes_by_this_source if sn.content_type_id == person_ct.id]) |
+        Q(pk__in=[c.object_id for c in entity_cits_by_this_source if c.content_type_id == person_ct.id]) |
         Q(pk__in=rel_person_ids)
     ).distinct().order_by('name')
     if is_public:
@@ -4368,7 +4526,8 @@ def source_detail_view(request, source_id):
         Q(coordinates_source_id__in=scope_source_ids) | Q(established_date_source_id__in=scope_source_ids) |
         Q(ceased_date_source_id__in=scope_source_ids) | Q(description_sources__id__in=scope_source_ids) |
         Q(pk__in=[df.object_id for df in disputed_by_this_source if df.content_type_id == loc_ct.id]) |
-        Q(pk__in=[sn.object_id for sn in notes_by_this_source if sn.content_type_id == loc_ct.id])
+        Q(pk__in=[sn.object_id for sn in notes_by_this_source if sn.content_type_id == loc_ct.id]) |
+        Q(pk__in=[c.object_id for c in entity_cits_by_this_source if c.content_type_id == loc_ct.id])
     ).distinct().order_by('name')
     if is_public:
         cited_locations_qs = cited_locations_qs.exclude(is_private=True)
@@ -4423,7 +4582,17 @@ def source_detail_view(request, source_id):
     cited_annotations = list(cited_annotations_qs.order_by('label', 'id'))
 
     cited_people = list(cited_people_qs)
+    for cp in cited_people:
+        cp.citation_pinpoints = list(dict.fromkeys(cit_person_pinpoints.get(cp.id, [])))
     cited_locations = list(cited_locations_qs)
+    for cl in cited_locations:
+        cl.citation_pinpoints = list(dict.fromkeys(cit_location_pinpoints.get(cl.id, [])))
+    orig_jdn = source.get_historical_jdn('original_date')
+    original_date_display = format_date_with_precision(
+        orig_jdn,
+        source.original_date_precision or 'exact',
+        source.original_date_granularity or 'day',
+    ) if orig_jdn is not None else ''
 
     can_edit_source = _can_edit_entity(request.user, source)
     all_src_qs = Source.objects.select_related('parent').order_by('title')
@@ -4437,6 +4606,7 @@ def source_detail_view(request, source_id):
 
     return render(request, 'timeline/modern/source_detail.html', {
         'source': source,
+        'original_date_display': original_date_display,
         'visible_parent': visible_parent,
         'tier_tooltip': SOURCE_TIER_TOOLTIPS.get(source.source_tier, ''),
         'child_sources': direct_children,
