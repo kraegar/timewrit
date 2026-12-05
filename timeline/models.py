@@ -552,6 +552,7 @@ class Person(HistoricalDateSyncMixin, models.Model):
                     'end_date_granularity': getattr(rel, 'end_date_granularity', 'day'),
                     'notes': rel.notes,
                     'source': rel.source if getattr(rel, 'source_id', None) else None,
+                    'citation_detail': rel.citation_detail,
                     'raw_relationship_type': rel.relationship_type,
                     'is_from_self': True,
                     'is_auto': False
@@ -583,6 +584,7 @@ class Person(HistoricalDateSyncMixin, models.Model):
                     'end_date_granularity': getattr(rel, 'end_date_granularity', 'day'),
                     'notes': rel.notes,
                     'source': rel.source if getattr(rel, 'source_id', None) else None,
+                    'citation_detail': rel.citation_detail,
                     'raw_relationship_type': inverses.get(rel.relationship_type, 'other'),
                     'is_from_self': False,
                     'is_auto': True
@@ -821,6 +823,84 @@ class Person(HistoricalDateSyncMixin, models.Model):
             'current_person_id': self.id
         }
 
+    def name_at_jdn(self, jdn, aliases=None):
+        """
+        Returns the historical PersonAlias.name active at ``jdn`` (or ``self.name``).
+        Accepts an optional ``aliases`` iterable or uses prefetched ``aliases`` cache
+        to avoid N+1 queries.
+        """
+        if jdn is None:
+            return self.name
+        from .dates import _coerce_jdn
+        target_jdn = _coerce_jdn(jdn)
+        if target_jdn is None:
+            return self.name
+
+        if aliases is not None:
+            alias_iter = aliases
+        elif 'aliases' in getattr(self, '_prefetched_objects_cache', {}):
+            alias_iter = self._prefetched_objects_cache['aliases']
+        else:
+            alias_iter = self.aliases.all()
+
+        best_bounded = None
+        best_bounded_key = None
+        first_unbounded = None
+
+        for alias in alias_iter:
+            vf = alias.get_historical_jdn('valid_from')
+            vt = alias.get_historical_jdn('valid_to')
+            if vf is None and vt is None:
+                if first_unbounded is None:
+                    first_unbounded = alias.name
+                continue
+            if (vf is None or target_jdn >= vf) and (vt is None or target_jdn <= vt):
+                # Prefer aliases bounded on both ends and with narrower date spans
+                bounded_both = 0 if (vf is not None and vt is not None) else 1
+                span = (vt - vf) if (vf is not None and vt is not None) else float('inf')
+                key = (bounded_both, span)
+                if best_bounded is None or key < best_bounded_key:
+                    best_bounded = alias.name
+                    best_bounded_key = key
+
+        if best_bounded is not None:
+            return best_bounded
+        if first_unbounded is not None:
+            return first_unbounded
+        return self.name
+
+
+PERSON_ALIAS_TYPE_CHOICES = [
+    ('birth_name', 'Birth / Maiden Name'),
+    ('nickname', 'Nickname / Epithet'),
+    ('title', 'Title / Honorific'),
+    ('variant', 'Spelling Variant'),
+    ('other', 'Other'),
+]
+
+
+class PersonAlias(HistoricalDateSyncMixin, models.Model):
+    HISTORICAL_DATE_FIELDS = ('valid_from', 'valid_to')
+    person = models.ForeignKey(Person, on_delete=models.CASCADE, related_name='aliases')
+    name = models.CharField(max_length=255)
+    alias_type = models.CharField(max_length=20, choices=PERSON_ALIAS_TYPE_CHOICES, default='other')
+    valid_from = models.DateField(blank=True, null=True, help_text="Start date for this alias (inclusive)")
+    valid_from_jdn = models.BigIntegerField(blank=True, null=True, db_index=True)
+    valid_from_precision = models.CharField(max_length=10, choices=DATE_PRECISION_CHOICES, default='exact', blank=True, null=True)
+    valid_from_granularity = models.CharField(max_length=10, choices=DATE_GRANULARITY_CHOICES, default='day', blank=True, null=True)
+    valid_to = models.DateField(blank=True, null=True, help_text="End date for this alias (inclusive)")
+    valid_to_jdn = models.BigIntegerField(blank=True, null=True, db_index=True)
+    valid_to_precision = models.CharField(max_length=10, choices=DATE_PRECISION_CHOICES, default='exact', blank=True, null=True)
+    valid_to_granularity = models.CharField(max_length=10, choices=DATE_GRANULARITY_CHOICES, default='day', blank=True, null=True)
+
+    def __str__(self):
+        return f"{self.name} ({self.get_alias_type_display()} for {self.person.name})"
+
+    class Meta:
+        ordering = ['valid_from_jdn', 'name']
+        verbose_name_plural = 'Person Aliases'
+
+
 class PersonRelationship(HistoricalDateSyncMixin, models.Model):
     HISTORICAL_DATE_FIELDS = ('start_date', 'end_date')
     FAMILIAL_TYPES = {'parent', 'child', 'spouse', 'sibling', 'relative', 'guardian', 'ward'}
@@ -900,6 +980,12 @@ class PersonRelationship(HistoricalDateSyncMixin, models.Model):
         blank=True,
         related_name='person_relationships',
         help_text="Optional source documenting this relationship",
+    )
+    citation_detail = models.CharField(
+        max_length=255,
+        blank=True,
+        null=True,
+        help_text="Optional pinpoint citation, e.g. 'p. 214', 'col. 3'",
     )
     created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
@@ -1511,6 +1597,10 @@ class SourcedNote(models.Model):
         help_text="Shared topic slug/label grouping directly conflicting primary quotes side-by-side",
     )
     sequence = models.IntegerField(default=0, help_text="Display order within this entity")
+    is_private = models.BooleanField(
+        default=False,
+        help_text="Hide this note from public/unauthenticated views and exports",
+    )
 
     owner = models.ForeignKey(User, on_delete=models.CASCADE, related_name='sourced_notes', null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True)

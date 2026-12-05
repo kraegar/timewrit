@@ -3,7 +3,7 @@ from django.db.models import Q
 from django.utils.translation import gettext_lazy as _
 from simple_history.admin import SimpleHistoryAdmin
 from django.contrib.contenttypes.admin import GenericTabularInline
-from .models import Location, LocationAlias, MapAnnotation, MapOverlay, Person, TimelineEvent, EventParticipant, Timeline, TimelineCollaborator, EventImage, PersonRelationship, Source, Tag, Attachment, Story, StoryEvent, DisputedFact, SourcedNote, EntityCitation, PublicComment, ResearchQuestion, HelpCategory, HelpTopic, HelpImage
+from .models import Location, LocationAlias, MapAnnotation, MapOverlay, Person, PersonAlias, TimelineEvent, EventParticipant, Timeline, TimelineCollaborator, EventImage, PersonRelationship, Source, Tag, Attachment, Story, StoryEvent, DisputedFact, SourcedNote, EntityCitation, PublicComment, ResearchQuestion, HelpCategory, HelpTopic, HelpImage
 from .permissions import can_delete_entity, can_edit_entity, can_manage_timeline, get_editable_timeline_ids
 
 
@@ -201,6 +201,7 @@ class OwnedAdmin(admin.ModelAdmin):
                         citation_detail=sn.citation_detail,
                         dispute_group=sn.dispute_group,
                         sequence=sn.sequence,
+                        is_private=sn.is_private,
                         owner=request.user,
                     )
 
@@ -298,6 +299,11 @@ class LocationAliasInline(admin.TabularInline):
     model = LocationAlias
     extra = 1
 
+class PersonAliasInline(admin.TabularInline):
+    model = PersonAlias
+    extra = 1
+    fields = ('name', 'alias_type', 'valid_from', 'valid_to')
+
 class DisputedFactInline(GenericTabularInline):
     model = DisputedFact
     extra = 1
@@ -307,7 +313,7 @@ class DisputedFactInline(GenericTabularInline):
 class SourcedNoteInline(GenericTabularInline):
     model = SourcedNote
     extra = 1
-    fields = ('sequence', 'note_type', 'label', 'date_context', 'text', 'source', 'citation_detail', 'dispute_group')
+    fields = ('sequence', 'note_type', 'label', 'date_context', 'text', 'source', 'citation_detail', 'dispute_group', 'is_private')
     autocomplete_fields = ('source',)
 
 class EntityCitationInline(GenericTabularInline):
@@ -392,9 +398,9 @@ class PersonAttachmentInline(admin.TabularInline):
 class PersonAdmin(SimpleHistoryAdmin, OwnedAdmin):
     list_select_related = ('owner',)
     list_display = ('name', 'owner_display', 'disambiguation', 'status', 'is_private', 'needs_research', 'birth_date', 'death_date', 'clone_link')
-    search_fields = ('name', 'disambiguation', 'owner__username', 'birth_location__aliases__name', 'death_location__aliases__name')
+    search_fields = ('name', 'disambiguation', 'owner__username', 'aliases__name', 'birth_location__aliases__name', 'death_location__aliases__name')
     list_filter = (DiscoveryFilter, 'owner', 'needs_research', 'is_private', 'status', 'tags')
-    inlines = [SourcedNoteInline, EntityCitationInline, ResearchQuestionInline, PersonRelationshipInline, PersonAttachmentInline, DisputedFactInline, PublicCommentInline]
+    inlines = [SourcedNoteInline, EntityCitationInline, ResearchQuestionInline, PersonAliasInline, PersonRelationshipInline, PersonAttachmentInline, DisputedFactInline, PublicCommentInline]
     autocomplete_fields = ('birth_location', 'death_location', 'birth_date_source', 'birth_location_source', 'death_date_source', 'death_location_source', 'burial_location_source')
     filter_horizontal = ('description_sources', 'tags')
     actions = ['clone_to_my_collection']
@@ -569,8 +575,8 @@ class DisputedFactAdmin(OwnedAdmin):
 
 @admin.register(SourcedNote)
 class SourcedNoteAdmin(OwnedAdmin):
-    list_display = ('label', 'note_type', 'dispute_group', 'date_context', 'content_type', 'content_object', 'source', 'citation_detail', 'owner_display')
-    list_filter = ('note_type', 'content_type', 'owner')
+    list_display = ('label', 'note_type', 'dispute_group', 'is_private', 'date_context', 'content_type', 'content_object', 'source', 'citation_detail', 'owner_display')
+    list_filter = ('note_type', 'is_private', 'content_type', 'owner')
     search_fields = ('label', 'dispute_group', 'text', 'citation_detail', 'date_context', 'source__title', 'owner__username')
     autocomplete_fields = ('source',)
     actions = ['clone_to_my_collection']

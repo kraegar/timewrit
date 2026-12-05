@@ -11,7 +11,11 @@ from fpdf import FPDF
 from fpdf.enums import XPos, YPos
 from django.utils.dateparse import parse_time
 from .models import (
+<<<<<<< HEAD
     TimelineEvent, EventParticipant, Location, LocationAlias, Person, Timeline, TimelineCollaborator, COLLABORATOR_ROLE_CHOICES,
+=======
+    TimelineEvent, Location, LocationAlias, Person, PersonAlias, PERSON_ALIAS_TYPE_CHOICES, Timeline, TimelineCollaborator, COLLABORATOR_ROLE_CHOICES,
+>>>>>>> 43bbe31 (feat: implement Batch 1 schema completeness and inline UI)
     PersonRelationship, Source, Tag, Story, StoryEvent, format_date_with_precision, PublicComment,
     Attachment, HelpCategory, HelpTopic, UserPreference, DisputedFact, ResearchQuestion, SourcedNote, EntityCitation, MapOverlay, MapAnnotation,
     ANNOTATION_KIND_CHOICES, MAP_BASEMAP_CHOICES, MAP_TYPE_CHOICES, SOURCE_TIER_CHOICES,
@@ -147,6 +151,43 @@ def _sync_location_aliases(location, raw_aliases):
             alias.save()
         else:
             alias = LocationAlias(location=location, name=name)
+            alias.set_historical_date('valid_from', valid_from_jdn)
+            alias.set_historical_date('valid_to', valid_to_jdn)
+            alias.save()
+        kept_ids.add(alias.id)
+
+    for old_id, old_alias in existing.items():
+        if old_id not in kept_ids:
+            old_alias.delete()
+
+
+def _sync_person_aliases(person, raw_aliases):
+    """Syncs PersonAlias rows for a Person when `aliases` is supplied in save payload."""
+    existing = {a.id: a for a in PersonAlias.objects.filter(person=person)}
+    valid_types = {c[0] for c in PERSON_ALIAS_TYPE_CHOICES}
+    kept_ids = set()
+
+    for row in (raw_aliases or []):
+        if not isinstance(row, dict):
+            continue
+        name = (row.get('name') or '').strip()[:255]
+        if not name:
+            continue
+        alias_type = (row.get('alias_type') or 'other').strip()
+        if alias_type not in valid_types:
+            alias_type = 'other'
+        valid_from_jdn = _parse_historical_jdn_or_none(row.get('valid_from'))
+        valid_to_jdn = _parse_historical_jdn_or_none(row.get('valid_to'))
+        raw_id = row.get('id')
+        alias = existing.get(int(raw_id)) if (raw_id is not None and str(raw_id).isdigit()) else None
+        if alias is not None:
+            alias.name = name
+            alias.alias_type = alias_type
+            alias.set_historical_date('valid_from', valid_from_jdn)
+            alias.set_historical_date('valid_to', valid_to_jdn)
+            alias.save()
+        else:
+            alias = PersonAlias(person=person, name=name, alias_type=alias_type)
             alias.set_historical_date('valid_from', valid_from_jdn)
             alias.set_historical_date('valid_to', valid_to_jdn)
             alias.save()
@@ -300,7 +341,7 @@ def event_detail_json(request, event_id):
     """Returns fresh serialized Event details (including editable FK/M2M IDs for staff)."""
     event = get_object_or_404(
         TimelineEvent.objects.select_related('location', 'end_location', 'owner')
-        .prefetch_related('timelines', 'people', 'participants__person', 'participants__source', 'tags', 'additional_images', 'attachments', 'description_sources', 'disputed_facts__source', 'disputed_facts__disputed_note', 'research_questions', 'sourced_notes__source', 'sourced_notes__disputes__source', 'citations__source'),
+        .prefetch_related('timelines', 'people', 'participants__person__aliases', 'participants__source', 'location__aliases', 'end_location__aliases', 'tags', 'additional_images', 'attachments', 'description_sources', 'disputed_facts__source', 'disputed_facts__disputed_note', 'research_questions', 'sourced_notes__source', 'sourced_notes__disputes__source', 'citations__source'),
         pk=event_id,
     )
     if not _can_view_private_record(event, request.user):
@@ -637,8 +678,13 @@ def save_person_json(request):
         person.tags.set(Tag.objects.filter(id__in=payload['tag_ids']))
     if 'description_source_ids' in payload:
         person.description_sources.set(Source.objects.filter(id__in=payload['description_source_ids']))
+<<<<<<< HEAD
     if 'citations' in payload:
         _sync_entity_citations(person, payload.get('citations'))
+=======
+    if 'aliases' in payload:
+        _sync_person_aliases(person, payload.get('aliases'))
+>>>>>>> 43bbe31 (feat: implement Batch 1 schema completeness and inline UI)
     if 'sourced_notes' in payload:
         _sync_entity_sourced_notes(person, payload.get('sourced_notes'), request.user)
 
@@ -1268,6 +1314,7 @@ def _sync_entity_sourced_notes(obj, raw_notes, user):
         date_context = (row.get('date_context') or '').strip()[:100] or None
         citation_detail = (row.get('citation_detail') or '').strip()[:255] or None
         dispute_group = (row.get('dispute_group') or '').strip()[:100] or None
+        is_private = bool(row.get('is_private', False))
         raw_src = row.get('source_id')
         src_obj = Source.objects.filter(pk=raw_src).first() if raw_src else None
 
@@ -1285,6 +1332,7 @@ def _sync_entity_sourced_notes(obj, raw_notes, user):
             note_obj.citation_detail = citation_detail
             note_obj.dispute_group = dispute_group
             note_obj.sequence = idx
+            note_obj.is_private = is_private
             note_obj.save()
         else:
             note_obj = SourcedNote.objects.create(
@@ -1298,6 +1346,7 @@ def _sync_entity_sourced_notes(obj, raw_notes, user):
                 citation_detail=citation_detail,
                 dispute_group=dispute_group,
                 sequence=idx,
+                is_private=is_private,
                 owner=user,
             )
         kept_ids.add(note_obj.id)
@@ -1344,6 +1393,7 @@ def save_sourced_note_json(request):
     date_context = (payload.get('date_context') or '').strip()[:100] or None
     citation_detail = (payload.get('citation_detail') or '').strip()[:255] or None
     dispute_group = (payload.get('dispute_group') or '').strip()[:100] or None
+    is_private = bool(payload.get('is_private', False))
     source_id = payload.get('source_id') or None
     source_obj = Source.objects.filter(pk=source_id).first() if source_id else None
 
@@ -1358,6 +1408,7 @@ def save_sourced_note_json(request):
         note.source = source_obj
         note.citation_detail = citation_detail
         note.dispute_group = dispute_group
+        note.is_private = is_private
         note.save()
     else:
         max_seq = SourcedNote.objects.filter(content_type=ct, object_id=obj.pk).aggregate(
@@ -1375,6 +1426,7 @@ def save_sourced_note_json(request):
             citation_detail=citation_detail,
             dispute_group=dispute_group,
             sequence=next_seq,
+            is_private=is_private,
             owner=request.user,
         )
 
@@ -1611,6 +1663,7 @@ def save_relationship_json(request):
 
     source_id = payload.get('source_id') or None
     source_obj = Source.objects.filter(pk=source_id).first() if source_id else None
+    citation_detail = (payload.get('citation_detail') or '').strip()[:255] or None
     notes = (payload.get('notes') or '').strip() or None
 
     rel_id = payload.get('id')
@@ -1635,6 +1688,7 @@ def save_relationship_json(request):
         rel.end_date_precision = end_prec
         rel.end_date_granularity = end_gran
         rel.source = source_obj
+        rel.citation_detail = citation_detail
         rel.notes = notes
         rel.save()
     else:
@@ -1656,6 +1710,7 @@ def save_relationship_json(request):
                 end_date_granularity=end_gran,
                 notes=notes,
                 source=source_obj,
+                citation_detail=citation_detail,
             )
             rel.set_historical_date('start_date', start_jdn)
             rel.set_historical_date('end_date', end_jdn)
@@ -1669,6 +1724,8 @@ def save_relationship_json(request):
                 rel.notes = notes
             if source_obj is not None:
                 rel.source = source_obj
+            if citation_detail is not None:
+                rel.citation_detail = citation_detail
             rel.save()
 
     from django.core.cache import cache
@@ -2469,7 +2526,7 @@ def person_detail_json(request, person_id):
     Used by the frontend to fetch current person data on demand when clicking
     a person card, bypassing the stale JS dict built at page load.
     """
-    person = get_object_or_404(Person.objects.prefetch_related('attachments', 'disputed_facts__source', 'disputed_facts__disputed_note', 'research_questions', 'sourced_notes__source', 'sourced_notes__disputes__source', 'citations__source'), pk=person_id)
+    person = get_object_or_404(Person.objects.prefetch_related('aliases', 'attachments', 'disputed_facts__source', 'disputed_facts__disputed_note', 'research_questions', 'sourced_notes__source', 'sourced_notes__disputes__source', 'citations__source'), pk=person_id)
     if not _can_view_private_record(person, request.user):
         return JsonResponse({'error': 'Private person'}, status=403)
     sources_cache = {}
@@ -3236,7 +3293,7 @@ def _get_filtered_events(request):
         'sourced_notes__source',
         'sourced_notes__disputes__source',
         'citations__source',
-        'participants__person',
+        'participants__person__aliases',
         'participants__source',
         'location__tags',
         'location__attachments',
@@ -3687,6 +3744,8 @@ def _sourced_notes_by_entity(model_cls, object_ids, is_public=False):
         .select_related('source', 'source__parent')
         .order_by('sequence', 'id')
     )
+    if is_public:
+        qs = qs.exclude(is_private=True)
     grouped = defaultdict(list)
     for note in qs:
         if is_public and note.source and note.source.is_private:
@@ -4256,6 +4315,8 @@ def sources_library(request):
 
     # Sourced Notes & Claims across Events, People, and Locations
     sn_qs = SourcedNote.objects.select_related('content_type', 'source').filter(source__isnull=False)
+    if is_public:
+        sn_qs = sn_qs.exclude(is_private=True)
     for sn in sn_qs:
         sid = sn.source_id
         if sid not in source_stats:
@@ -4397,11 +4458,14 @@ def source_detail_view(request, source_id):
         DisputedFact.objects.filter(source_id__in=scope_source_ids).select_related('content_type')
     )
     disputed_event_ids = {df.object_id for df in disputed_by_this_source if df.content_type_id == event_ct.id}
-    notes_by_this_source = list(
+    notes_qs = (
         SourcedNote.objects.filter(source_id__in=scope_source_ids)
         .select_related('content_type', 'source')
         .order_by('sequence', 'id')
     )
+    if is_public:
+        notes_qs = notes_qs.exclude(is_private=True)
+    notes_by_this_source = list(notes_qs)
     notes_event_ids = {sn.object_id for sn in notes_by_this_source if sn.content_type_id == event_ct.id}
     entity_cits_by_this_source = list(
         EntityCitation.objects.filter(source_id__in=scope_source_ids)
@@ -4448,6 +4512,8 @@ def source_detail_view(request, source_id):
 
         this_source_notes = []
         for sn in ev.sourced_notes.all():
+            if is_public and sn.is_private:
+                continue
             if sn.source_id in scope_source_ids:
                 this_source_notes.append(sn)
             elif sn.source and not (is_public and sn.source.is_private):
@@ -4906,7 +4972,7 @@ def backup_all_json(request):
     timelines = [serialize_timeline(tl, include_private=True) for tl in Timeline.objects.all()]
     
     # 2. People & Relationships
-    people = [serialize_person(p, sources_cache, include_private=True) for p in Person.objects.prefetch_related('sourced_notes__source', 'sourced_notes__disputes__source', 'disputed_facts__disputed_note', 'citations__source').all()]
+    people = [serialize_person(p, sources_cache, include_private=True) for p in Person.objects.prefetch_related('aliases', 'sourced_notes__source', 'sourced_notes__disputes__source', 'disputed_facts__disputed_note', 'citations__source').all()]
     relationships = [
         serialize_person_relationship(r)
         for r in PersonRelationship.objects.select_related('from_person', 'to_person', 'source').all()
@@ -4927,7 +4993,7 @@ def backup_all_json(request):
         if se.event_id:
             story_events_by_event[se.event_id].append(se)
 
-    for e in TimelineEvent.objects.all().prefetch_related('timelines', 'people', 'participants__person', 'participants__source', 'tags', 'attachments', 'additional_images', 'sourced_notes__source', 'sourced_notes__disputes__source', 'disputed_facts__disputed_note', 'citations__source'):
+    for e in TimelineEvent.objects.all().prefetch_related('timelines', 'people', 'participants__person__aliases', 'participants__source', 'location__aliases', 'end_location__aliases', 'tags', 'attachments', 'additional_images', 'sourced_notes__source', 'sourced_notes__disputes__source', 'disputed_facts__disputed_note', 'citations__source'):
         item = serialize_event(e, sources_cache=sources_cache, request_user=request.user, include_private=True)
         for se in story_events_by_event[e.id]:
             item['stories'].append({

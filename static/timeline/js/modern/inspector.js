@@ -566,6 +566,54 @@
       cardsInner = `<div style="font-size:12px;color:var(--text-muted);font-style:italic;">No sourced entries yet. Add individual claims or quotes below.</div>`;
     }
     const cardsHtml = cardsInner;
+=======
+    const cardsHtml = items.length ? `
+      <div class="tw-sn-list">
+        ${items.map(n => {
+          const typeCls = n.note_type === 'quote' ? 'is-quote' : (n.note_type === 'note' ? 'is-note' : '');
+          const typeBadge = n.note_type === 'quote'
+            ? '<span class="tw-sn-type-badge"><i class="fa-solid fa-quote-left" style="font-size:9px;margin-right:3px;"></i>Quote</span>'
+            : (n.note_type === 'note' ? '<span class="tw-sn-type-badge">Analysis</span>' : '');
+          const privateBadge = n.is_private
+            ? '<span class="tw-badge" style="background:rgba(244,63,94,.12);color:var(--rose);font-size:10px;padding:1px 6px;"><i class="fa-solid fa-lock" style="font-size:8.5px;margin-right:3px;"></i>Private</span>'
+            : '';
+          const srcObj = n.source && typeof n.source === 'object' ? n.source : null;
+          const pinpoint = n.citation_detail ? `<span>, ${escapeHtml(n.citation_detail)}</span>` : '';
+          let footerHtml = '';
+          if (srcObj && srcObj.id) {
+            const tierBadge = renderSourceTierBadge(srcObj.source_tier, srcObj.source_tier_label);
+            footerHtml = `
+              <div class="tw-sn-footer">
+                <a href="/sources/${srcObj.id}/" class="tw-sn-src-link" title="Open source cross-examination">
+                  <i class="fa-solid fa-book" style="font-size:9.5px;"></i>
+                  <span>${escapeHtml(srcObj.title)}</span>
+                </a>${pinpoint}
+                ${tierBadge}
+              </div>`;
+          } else if (n.citation_detail) {
+            footerHtml = `<div class="tw-sn-footer"><span>${escapeHtml(n.citation_detail)}</span></div>`;
+          } else {
+            footerHtml = `<div class="tw-sn-footer"><span class="tw-sn-unsourced">Unsourced entry</span></div>`;
+          }
+
+          return `
+            <div class="tw-sn-card ${typeCls}">
+              ${(n.label || n.date_context || typeBadge || privateBadge || canEdit) ? `
+                <div class="tw-sn-header">
+                  <div class="tw-sn-meta">
+                    ${n.label ? `<span class="tw-sn-label">${escapeHtml(n.label)}</span>` : ''}
+                    ${n.date_context ? `<span class="tw-sn-period"><i class="fa-regular fa-calendar" style="margin-right:3px;opacity:.7;"></i>${escapeHtml(n.date_context)}</span>` : ''}
+                    ${typeBadge}
+                    ${privateBadge}
+                  </div>
+                  ${canEdit && n.id ? `<button type="button" data-delete-sourced-note="${n.id}" title="Remove entry" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:0 4px;font-size:13px;line-height:1;flex-shrink:0;">&times;</button>` : ''}
+                </div>` : ''}
+              <div class="tw-sn-body tw-prose">${renderMarkdown(n.text || '')}</div>
+              ${footerHtml}
+            </div>`;
+        }).join('')}
+      </div>` : `<div style="font-size:12px;color:var(--text-muted);font-style:italic;">No sourced entries yet. Add individual claims or quotes below.</div>`;
+>>>>>>> 43bbe31 (feat: implement Batch 1 schema completeness and inline UI)
 
     const addWidget = canEdit ? `
       <form id="m-add-sn-form" class="hidden" style="margin-top:8px;padding:10px;background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:8px;display:flex;flex-direction:column;gap:7px;">
@@ -590,9 +638,14 @@
           <input type="text" name="citation_detail" class="tw-input" placeholder="Page / pinpoint (e.g. p. 42, col. 3)" style="padding:5px 8px;font-size:12px;">
         </div>
         <input type="text" name="dispute_group" class="tw-input" placeholder="Dispute group (optional — e.g. who-fired-first to compare quotes side-by-side)" style="padding:5px 8px;font-size:11.5px;">
-        <div style="display:flex;justify-content:flex-end;gap:6px;">
-          <button type="button" id="m-add-sn-cancel" class="tw-btn" style="padding:4px 9px;font-size:11.5px;">Cancel</button>
-          <button type="submit" class="tw-btn tw-btn-primary" style="padding:4px 10px;font-size:11.5px;">Save Entry</button>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <label class="tw-check-row" style="padding:0;font-size:11.5px;" title="Hide this note from public/unauthenticated views and exports">
+            <input type="checkbox" name="is_private"> Private note
+          </label>
+          <div style="display:flex;gap:6px;">
+            <button type="button" id="m-add-sn-cancel" class="tw-btn" style="padding:4px 9px;font-size:11.5px;">Cancel</button>
+            <button type="submit" class="tw-btn tw-btn-primary" style="padding:4px 10px;font-size:11.5px;">Save Entry</button>
+          </div>
         </div>
       </form>` : '';
 
@@ -644,6 +697,7 @@
               source_id: form.source_id.value ? Number(form.source_id.value) : null,
               citation_detail: form.citation_detail.value,
               dispute_group: form.dispute_group ? form.dispute_group.value : '',
+              is_private: Boolean(form.is_private?.checked),
             }),
           });
           const data = await resp.json();
@@ -727,9 +781,9 @@
         </div>
       </div>` : '';
 
-    const roleByPersonName = new Map();
-    (ev.participants || []).forEach(pt => {
-      if (pt && pt.person_name && pt.role) roleByPersonName.set(pt.person_name, pt.role);
+    const participantsByName = {};
+    (ev.participants || []).forEach(part => {
+      if (part && part.person_name) participantsByName[part.person_name] = part;
     });
     const peopleHtml = (ev.people && ev.people.length) ? `
       <div>
@@ -737,13 +791,18 @@
         <div style="display:flex;flex-wrap:wrap;gap:6px;">
           ${ev.people.map(name => {
             const p = window.TW.state.peopleByName[name];
+            const part = participantsByName[name];
+            const displayName = (part && part.display_name) || name;
+            const roleTag = (part && part.role) ? ` <span style="opacity:.75;font-weight:500;">· ${escapeHtml(part.role)}</span>` : '';
             const age = p ? computeAgeAtDate(p.birth_date, evIsoDate) : null;
-            const roleStr = roleByPersonName.get(name);
-            const roleTag = roleStr ? ` <span style="color:var(--accent-text);font-weight:600;">&middot; ${escapeHtml(roleStr)}</span>` : '';
             const ageTag = age !== null ? ` <span style="opacity:.7;font-weight:500;">(${age})</span>` : '';
+            const titleText = [
+              displayName !== name ? `Canonical: ${name}` : '',
+              age !== null ? `${displayName} was ${age} years old` : displayName,
+            ].filter(Boolean).join(' · ');
             return p
-              ? `<button type="button" class="tw-chip tw-chip-btn" data-open-person="${p.id}" title="${age !== null ? `${escapeHtml(name)} was ${age} years old` : escapeHtml(name)}"><i class="fa-solid fa-user" style="color:var(--emerald);font-size:10px;"></i>${escapeHtml(name)}${roleTag}${ageTag}</button>`
-              : `<span class="tw-chip">${escapeHtml(name)}${roleTag}</span>`;
+              ? `<button type="button" class="tw-chip tw-chip-btn" data-open-person="${p.id}" title="${escapeHtml(titleText)}"><i class="fa-solid fa-user" style="color:var(--emerald);font-size:10px;"></i>${escapeHtml(displayName)}${roleTag}${ageTag}</button>`
+              : `<span class="tw-chip">${escapeHtml(displayName)}${roleTag}</span>`;
           }).join('')}
         </div>
       </div>` : '';
@@ -807,11 +866,13 @@
 
     const locChips = [];
     if (ev.location) {
-      locChips.push(`<button type="button" class="tw-chip tw-chip-btn" data-open-location="${ev.location.id}"><i class="fa-solid fa-location-dot" style="color:var(--amber);font-size:10px;"></i>${escapeHtml(ev.location.name)}</button>`);
+      const locLabel = ev.location.display_name || ev.location.name;
+      locChips.push(`<button type="button" class="tw-chip tw-chip-btn" data-open-location="${ev.location.id}"><i class="fa-solid fa-location-dot" style="color:var(--amber);font-size:10px;"></i>${escapeHtml(locLabel)}</button>`);
     }
     if (ev.end_location) {
+      const endLocLabel = ev.end_location.display_name || ev.end_location.name;
       locChips.push(`<span style="color:var(--text-muted);font-size:12px;">&rarr;</span>`);
-      locChips.push(`<button type="button" class="tw-chip tw-chip-btn" data-open-location="${ev.end_location.id}"><i class="fa-solid fa-flag-checkered" style="color:var(--accent);font-size:10px;"></i>${escapeHtml(ev.end_location.name)}</button>`);
+      locChips.push(`<button type="button" class="tw-chip tw-chip-btn" data-open-location="${ev.end_location.id}"><i class="fa-solid fa-flag-checkered" style="color:var(--accent);font-size:10px;"></i>${escapeHtml(endLocLabel)}</button>`);
     }
 
     const storiesHtml = (ev.stories && ev.stories.length) ? `
@@ -985,7 +1046,7 @@
           <div style="display:flex;flex-wrap:wrap;gap:6px;">
             ${familyRels.map(r => {
               const span = _relDateSpan(r);
-              const tipParts = [span, r.notes, r.source ? `Source: ${r.source.title}` : ''].filter(Boolean);
+              const tipParts = [span, r.notes, r.source ? `Source: ${r.source.title}${r.citation_detail ? ` (${r.citation_detail})` : ''}` : (r.citation_detail || '')].filter(Boolean);
               const label = r.type_label || r.type;
               return `
                 <span class="tw-chip" ${tipParts.length ? `title="${escapeHtml(tipParts.join(' · '))}"` : ''} style="padding-right:${canAddRel && r.id ? '4px' : '9px'};">
@@ -1008,8 +1069,8 @@
               const span = _relDateSpan(r);
               const label = r.type_label || r.type.replace(/_/g, ' ');
               const srcHtml = r.source && r.source.id
-                ? `<a href="/sources/${r.source.id}/" style="color:var(--accent-text);font-size:11px;display:inline-flex;align-items:center;gap:4px;" title="Open source cross-examination"><i class="fa-solid fa-book" style="font-size:9.5px;"></i><span>${escapeHtml(r.source.title)}</span>${renderSourceTierBadge(r.source.source_tier, r.source.source_tier_label)}</a>`
-                : '';
+                ? `<span style="display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap;"><a href="/sources/${r.source.id}/" style="color:var(--accent-text);font-size:11px;display:inline-flex;align-items:center;gap:4px;" title="Open source cross-examination"><i class="fa-solid fa-book" style="font-size:9.5px;"></i><span>${escapeHtml(r.source.title)}</span></a>${r.citation_detail ? `<span style="font-size:11px;color:var(--text-muted);">— ${escapeHtml(r.citation_detail)}</span>` : ''}${renderSourceTierBadge(r.source.source_tier, r.source.source_tier_label)}</span>`
+                : (r.citation_detail ? `<span style="font-size:11px;color:var(--text-muted);">${escapeHtml(r.citation_detail)}</span>` : '');
               return `
                 <div class="tw-rel-row">
                   <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;">
@@ -1115,8 +1176,9 @@
               <select name="source_id" id="m-rel-source-select" class="tw-select" style="width:100%;" title="Optional source citation">
                 <option value="">Optional source citation...</option>
               </select>
-              <input type="text" name="notes" class="tw-input" style="padding:5px 8px;font-size:12px;" placeholder="Notes / context (optional)">
+              <input type="text" name="citation_detail" class="tw-input" style="padding:5px 8px;font-size:12px;" placeholder="p. ___ (optional)" title="Optional pinpoint citation">
             </div>
+            <input type="text" name="notes" class="tw-input" style="padding:5px 8px;font-size:12px;" placeholder="Notes / context (optional)">
             <div style="display:flex;justify-content:flex-end;gap:6px;">
               <button type="button" id="m-add-rel-cancel" class="tw-btn" style="padding:4px 9px;font-size:11.5px;">Cancel</button>
               <button type="submit" id="m-add-rel-submit" class="tw-btn tw-btn-primary" style="padding:4px 10px;font-size:11.5px;">Save Link</button>
@@ -1155,6 +1217,16 @@
             ${p.burial_location ? `<div><strong>Burial:</strong> ${escapeHtml(p.burial_location)}</div>` : ''}
           </div>
         </div>
+        ${(p.aliases && p.aliases.length) ? `
+          <div>
+            <div class="tw-section-label">Also Known As</div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;">
+              ${p.aliases.map(a => {
+                const span = (a.valid_from || a.valid_to) ? ` (${a.valid_from || '?'} – ${a.valid_to || '?'})` : '';
+                return `<span class="tw-chip" title="${escapeHtml((a.alias_type_label || a.alias_type || 'Alias') + span)}"><strong>${escapeHtml(a.name)}</strong>${a.alias_type_label ? ` <span style="color:var(--text-muted);font-size:10.5px;">· ${escapeHtml(a.alias_type_label)}</span>` : ''}${span ? `<span style="color:var(--text-muted);font-size:10.5px;">${escapeHtml(span)}</span>` : ''}</span>`;
+              }).join('')}
+            </div>
+          </div>` : ''}
         ${renderDisputedFacts(p.disputed_facts, 'name', canEditPerson)}
         ${renderDisputedFacts(p.disputed_facts, 'birth_date', canEditPerson)}
         ${renderDisputedFacts(p.disputed_facts, 'death_date', canEditPerson)}
@@ -1240,6 +1312,7 @@
           addRelForm.end_date.value = '';
           addRelForm.end_date_precision.value = 'exact';
           addRelForm.end_date_granularity.value = 'day';
+          if (addRelForm.citation_detail) addRelForm.citation_detail.value = '';
           addRelForm.notes.value = '';
           if (relHeading) relHeading.textContent = `Link Relationship for ${p.name}`;
           if (relSubmitBtn) relSubmitBtn.textContent = 'Save Link';
@@ -1263,6 +1336,7 @@
             addRelForm.end_date.value = r.end_date || '';
             addRelForm.end_date_precision.value = r.end_date_precision || 'exact';
             addRelForm.end_date_granularity.value = r.end_date_granularity || 'day';
+            if (addRelForm.citation_detail) addRelForm.citation_detail.value = r.citation_detail || '';
             addRelForm.notes.value = r.notes || '';
             if (relHeading) relHeading.textContent = `Edit Relationship (${r.to_person})`;
             if (relSubmitBtn) relSubmitBtn.textContent = 'Update Link';
@@ -1303,6 +1377,7 @@
                 end_date_precision: addRelForm.end_date_precision.value,
                 end_date_granularity: addRelForm.end_date_granularity.value,
                 source_id: srcVal ? Number(srcVal) : null,
+                citation_detail: addRelForm.citation_detail ? addRelForm.citation_detail.value : '',
                 notes: addRelForm.notes.value,
               }),
             });
