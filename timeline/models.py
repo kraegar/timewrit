@@ -1330,6 +1330,7 @@ class DisputedFact(models.Model):
         ('description', 'Description'),
         ('location', 'Location'),
         ('name', 'Name'),
+        ('claim', 'Specific Claim / Detail'),
     ]
 
     content_type = models.ForeignKey(ContentType, on_delete=models.CASCADE)
@@ -1337,6 +1338,20 @@ class DisputedFact(models.Model):
     content_object = GenericForeignKey('content_type', 'object_id')
     
     field_name = models.CharField(max_length=50, choices=DISPUTED_FIELD_CHOICES, help_text="Select the field that is disputed")
+    claim_label = models.CharField(
+        max_length=120,
+        blank=True,
+        null=True,
+        help_text="Sub-topic or contested question, e.g. 'Who fired first?'",
+    )
+    disputed_note = models.ForeignKey(
+        'SourcedNote',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='disputes',
+        help_text="Optional specific sourced fact/quote being contested",
+    )
     alternative_value = models.TextField(help_text="The contested value or interpretation")
     source = models.ForeignKey('Source', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     citation_detail = models.CharField(
@@ -1488,6 +1503,12 @@ class SourcedNote(models.Model):
         blank=True,
         null=True,
         help_text="Optional pinpoint reference (e.g. 'p. 42', 'col. 3', '1880 Census, sheet 14')",
+    )
+    dispute_group = models.CharField(
+        max_length=100,
+        blank=True,
+        null=True,
+        help_text="Shared topic slug/label grouping directly conflicting primary quotes side-by-side",
     )
     sequence = models.IntegerField(default=0, help_text="Display order within this entity")
 

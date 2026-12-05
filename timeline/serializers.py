@@ -46,6 +46,9 @@ def serialize_disputed_facts(disputed_facts_manager, sources_cache=None):
             disputes[df.field_name].append({
                 'id': df.id,
                 'field_name': df.field_name,
+                'claim_label': df.claim_label or '',
+                'disputed_note_id': df.disputed_note_id,
+                'disputed_note_text': (df.disputed_note.text or '') if df.disputed_note_id and df.disputed_note else '',
                 'alternative_value': df.alternative_value,
                 'source_id': df.source_id,
                 'source': serialize_source(df.source, sources_cache),
@@ -64,6 +67,9 @@ def serialize_resolved_disputed_facts(disputed_facts_manager, sources_cache=None
                 'id': df.id,
                 'field_name': df.field_name,
                 'field_label': df.get_field_name_display(),
+                'claim_label': df.claim_label or '',
+                'disputed_note_id': df.disputed_note_id,
+                'disputed_note_text': (df.disputed_note.text or '') if df.disputed_note_id and df.disputed_note else '',
                 'alternative_value': df.alternative_value,
                 'source_id': df.source_id,
                 'source': serialize_source(df.source, sources_cache, include_private=True),
@@ -119,6 +125,23 @@ def serialize_sourced_notes(notes_manager, sources_cache=None, include_private=F
         src = note.source
         if src and is_public and getattr(src, 'is_private', False):
             src = None
+        linked_disputes = []
+        for df in note.disputes.all():
+            if not include_private and df.is_resolved:
+                continue
+            d_src = df.source
+            if d_src and is_public and getattr(d_src, 'is_private', False):
+                d_src = None
+            linked_disputes.append({
+                'id': df.id,
+                'field_name': df.field_name,
+                'claim_label': df.claim_label or '',
+                'alternative_value': df.alternative_value,
+                'citation_detail': df.citation_detail or '',
+                'source_id': d_src.id if d_src else None,
+                'source_title': d_src.title if d_src else '',
+                'is_resolved': bool(df.is_resolved),
+            })
         items.append({
             'id': note.id,
             'note_type': note.note_type or 'fact',
@@ -129,6 +152,8 @@ def serialize_sourced_notes(notes_manager, sources_cache=None, include_private=F
             'source_id': src.id if src else None,
             'source': serialize_source(src, sources_cache, include_private) if src else None,
             'citation_detail': note.citation_detail or '',
+            'dispute_group': note.dispute_group or '',
+            'disputes': linked_disputes,
             'sequence': note.sequence,
         })
     return items
