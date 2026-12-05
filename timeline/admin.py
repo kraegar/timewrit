@@ -3,7 +3,7 @@ from django.db.models import Q
 from django.utils.translation import gettext_lazy as _
 from simple_history.admin import SimpleHistoryAdmin
 from django.contrib.contenttypes.admin import GenericTabularInline
-from .models import Location, LocationAlias, MapAnnotation, MapOverlay, Person, TimelineEvent, Timeline, TimelineCollaborator, EventImage, PersonRelationship, Source, Tag, Attachment, Story, StoryEvent, DisputedFact, SourcedNote, PublicComment, ResearchQuestion, HelpCategory, HelpTopic, HelpImage
+from .models import Location, LocationAlias, MapAnnotation, MapOverlay, Person, TimelineEvent, EventParticipant, Timeline, TimelineCollaborator, EventImage, PersonRelationship, Source, Tag, Attachment, Story, StoryEvent, DisputedFact, SourcedNote, EntityCitation, PublicComment, ResearchQuestion, HelpCategory, HelpTopic, HelpImage
 from .permissions import can_delete_entity, can_edit_entity, can_manage_timeline, get_editable_timeline_ids
 
 
@@ -169,7 +169,14 @@ class OwnedAdmin(admin.ModelAdmin):
             obj.save()
             new_obj = obj
 
-            if hasattr(orig_obj, 'people'):
+            if isinstance(orig_obj, TimelineEvent):
+                for ep in orig_obj.participants.all():
+                    EventParticipant.objects.get_or_create(
+                        event=new_obj,
+                        person_id=ep.person_id,
+                        defaults={'role': ep.role, 'source_id': ep.source_id},
+                    )
+            elif hasattr(orig_obj, 'people'):
                 new_obj.people.set(orig_obj.people.all())
             if hasattr(orig_obj, 'timelines'):
                 # ONLY keep links to timelines owned by the current user
@@ -223,7 +230,7 @@ class SuperuserOnlyMixin:
 class SourceAdmin(OwnedAdmin):
     list_select_related = ('owner', 'parent')
     list_display = ('title', 'source_tier', 'parent', 'author', 'publication_date', 'needs_research', 'is_private', 'owner_display')
-    search_fields = ('title', 'author', 'url', 'owner__username')
+    search_fields = ('title', 'author', 'archive_reference', 'url', 'owner__username')
     list_filter = (DiscoveryFilter, 'source_tier', 'owner', 'needs_research', 'is_private', 'tags')
     autocomplete_fields = ('parent',)
     filter_horizontal = ('tags',)
@@ -300,6 +307,18 @@ class SourcedNoteInline(GenericTabularInline):
     fields = ('sequence', 'note_type', 'label', 'date_context', 'text', 'source', 'citation_detail')
     autocomplete_fields = ('source',)
 
+class EntityCitationInline(GenericTabularInline):
+    model = EntityCitation
+    extra = 1
+    fields = ('field_name', 'source', 'citation_detail')
+    autocomplete_fields = ('source',)
+
+class EventParticipantInline(admin.TabularInline):
+    model = EventParticipant
+    extra = 1
+    fields = ('person', 'role', 'source')
+    autocomplete_fields = ('person', 'source')
+
 class PublicCommentInline(GenericTabularInline):
     model = PublicComment
     extra = 0
@@ -314,7 +333,7 @@ class ResearchQuestionInline(GenericTabularInline):
 @admin.register(Location)
 class LocationAdmin(SimpleHistoryAdmin, OwnedAdmin):
     list_select_related = ('owner', 'parent')
-    inlines = [SourcedNoteInline, ResearchQuestionInline, LocationAliasInline, LocationAttachmentInline, DisputedFactInline, PublicCommentInline]
+    inlines = [SourcedNoteInline, EntityCitationInline, ResearchQuestionInline, LocationAliasInline, LocationAttachmentInline, DisputedFactInline, PublicCommentInline]
     list_display = ('name', 'owner_display', 'parent', 'status', 'is_private', 'needs_research', 'coordinates', 'has_image', 'clone_link')
 
     @admin.display(description='Image', boolean=True)
@@ -372,7 +391,7 @@ class PersonAdmin(SimpleHistoryAdmin, OwnedAdmin):
     list_display = ('name', 'owner_display', 'disambiguation', 'status', 'is_private', 'needs_research', 'birth_date', 'death_date', 'clone_link')
     search_fields = ('name', 'disambiguation', 'owner__username', 'birth_location__aliases__name', 'death_location__aliases__name')
     list_filter = (DiscoveryFilter, 'owner', 'needs_research', 'is_private', 'status', 'tags')
-    inlines = [SourcedNoteInline, ResearchQuestionInline, PersonRelationshipInline, PersonAttachmentInline, DisputedFactInline, PublicCommentInline]
+    inlines = [SourcedNoteInline, EntityCitationInline, ResearchQuestionInline, PersonRelationshipInline, PersonAttachmentInline, DisputedFactInline, PublicCommentInline]
     autocomplete_fields = ('birth_location', 'death_location', 'birth_date_source', 'birth_location_source', 'death_date_source', 'death_location_source', 'burial_location_source')
     filter_horizontal = ('description_sources', 'tags')
     actions = ['clone_to_my_collection']
@@ -439,7 +458,7 @@ class StoryStepInline(admin.StackedInline):
 class TimelineEventAdmin(SimpleHistoryAdmin, OwnedAdmin):
     list_select_related = ('owner', 'location', 'parent')
     list_prefetch_related = ('people', 'timelines')
-    inlines = [SourcedNoteInline, ResearchQuestionInline, EventImageInline, EventAttachmentInline, StoryEventInline, DisputedFactInline, PublicCommentInline]
+    inlines = [EventParticipantInline, SourcedNoteInline, EntityCitationInline, ResearchQuestionInline, EventImageInline, EventAttachmentInline, StoryEventInline, DisputedFactInline, PublicCommentInline]
     
     def get_list_display(self, request):
         view = request.GET.get('view')
@@ -466,7 +485,7 @@ class TimelineEventAdmin(SimpleHistoryAdmin, OwnedAdmin):
 
     list_filter = (ViewModeFilter, DiscoveryFilter, 'owner', 'is_private', 'needs_research', 'status', 'timelines', 'people', 'location', 'start_date', 'tags')
     search_fields = ('title', 'description', 'people__name', 'people__birth_location__aliases__name', 'people__death_location__aliases__name', 'timelines__name', 'owner__username', 'location__aliases__name', 'end_location__aliases__name')
-    autocomplete_fields = ('parent', 'location', 'end_location', 'people', 'timelines', 'start_date_source', 'end_date_source', 'location_source', 'end_location_source')
+    autocomplete_fields = ('parent', 'location', 'end_location', 'timelines', 'start_date_source', 'end_date_source', 'location_source', 'end_location_source')
     filter_horizontal = ('description_sources', 'tags')
     actions = ['clone_to_my_collection']
 
@@ -477,11 +496,13 @@ class TimelineEventAdmin(SimpleHistoryAdmin, OwnedAdmin):
         ('Start Date', {
             'fields': (
                 ('start_date', 'start_date_precision', 'start_date_granularity', 'start_date_source'),
+                ('start_time', 'day_order'),
             )
         }),
         ('End Date', {
             'fields': (
                 ('end_date', 'end_date_precision', 'end_date_granularity', 'end_date_source'),
+                'end_time',
             )
         }),
         ('Location', {
@@ -491,11 +512,11 @@ class TimelineEventAdmin(SimpleHistoryAdmin, OwnedAdmin):
             )
         }),
         ('Relationships', {
-            'fields': ('parent', 'people', 'timelines')
+            'fields': ('parent', 'timelines')
         }),
         ('Advanced Options', {
             'classes': ('collapse',),
-            'fields': ('is_auto_generated',)
+            'fields': ('is_era_band', 'is_auto_generated')
         }),
         ('Research & Internal Notes', {
             'fields': ('needs_research', 'researcher_notes')
@@ -524,10 +545,10 @@ class StoryAdmin(OwnedAdmin):
     list_filter = (DiscoveryFilter, 'timeline', 'owner', 'needs_research', 'is_private', 'tags')
     filter_horizontal = ('tags',)
     actions = ['clone_to_my_collection']
-    inlines = [ResearchQuestionInline, StoryStepInline, PublicCommentInline]
+    inlines = [SourcedNoteInline, ResearchQuestionInline, StoryStepInline, PublicCommentInline]
     fieldsets = (
         ('Story Details', {
-            'fields': ('title', 'timeline', 'description', 'cover_image', 'conclusion', 'color', 'is_private', 'tags')
+            'fields': ('title', 'subtitle', 'timeline', 'description', 'cover_image', 'conclusion', 'color', 'is_private', 'tags')
         }),
         ('Research & Internal Notes', {
             'fields': ('needs_research', 'researcher_notes')
@@ -538,7 +559,7 @@ class StoryAdmin(OwnedAdmin):
 class DisputedFactAdmin(OwnedAdmin):
     list_display = ('field_name', 'alternative_value', 'content_type', 'object_id', 'content_object', 'owner_display', 'is_resolved')
     list_filter = ('is_resolved', 'field_name', 'owner', 'content_type')
-    search_fields = ('field_name', 'alternative_value', 'notes', 'owner__username')
+    search_fields = ('field_name', 'alternative_value', 'citation_detail', 'notes', 'owner__username')
     autocomplete_fields = ('source',)
     actions = ['clone_to_my_collection']
 

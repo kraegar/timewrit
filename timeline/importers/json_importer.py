@@ -2,12 +2,14 @@ import json
 import io
 from typing import List, Dict, Any, Tuple
 from ..models import (
-    TimelineEvent, Location, Person, Tag, Story, StoryEvent, 
+    TimelineEvent, EventParticipant, Location, Person, Tag, Story, StoryEvent, 
     Timeline, Source, PersonRelationship, LocationAlias, 
-    Attachment, EventImage, DisputedFact, PublicComment, ResearchQuestion
+    Attachment, EventImage, DisputedFact, SourcedNote, EntityCitation,
+    PublicComment, ResearchQuestion
 )
+from ..dates import parse_historical_date
 from django.db import transaction
-from django.utils.dateparse import parse_date
+from django.utils.dateparse import parse_date, parse_time
 from django.contrib.contenttypes.models import ContentType
 
 class JsonEventImporter:
@@ -109,12 +111,21 @@ class JsonEventImporter:
                     'source_tier': s_data.get('source_tier', 'unspecified'),
                     'author': s_data.get('author', ''),
                     'publication_date': s_data.get('publication_date'),
+                    'archive_reference': s_data.get('archive_reference'),
+                    'original_date_precision': s_data.get('original_date_precision') or 'exact',
+                    'original_date_granularity': s_data.get('original_date_granularity') or 'day',
                     'url': s_data.get('url'),
                     'researcher_notes': s_data.get('researcher_notes', ''),
                     'needs_research': s_data.get('needs_research', False),
                     'is_private': s_data.get('is_private', False),
                 }
             )
+            orig_raw = s_data.get('original_date')
+            if orig_raw:
+                orig_jdn, _ = parse_historical_date(orig_raw)
+                if orig_jdn is not None:
+                    source.set_historical_date('original_date', orig_jdn)
+                    source.save(update_fields=['original_date', 'original_date_jdn'])
             created[s_data['title']] = source
             self.stats['sources'] += 1
         
@@ -247,7 +258,9 @@ class JsonEventImporter:
                 title=s.get('title') or s.get('story_title'),
                 owner=self.user,
                 defaults={
+                    'subtitle': s.get('subtitle'),
                     'description': s.get('description', ''),
+                    'conclusion': s.get('conclusion'),
                     'color': s.get('color', '#8B5CF6'),
                     'researcher_notes': s.get('researcher_notes', ''),
                     'needs_research': s.get('needs_research', False),
@@ -298,6 +311,10 @@ class JsonEventImporter:
                         'start_date_granularity': e.get('start_date_granularity') or 'day',
                         'end_date_precision': e.get('end_date_precision') or 'exact',
                         'end_date_granularity': e.get('end_date_granularity') or 'day',
+                        'start_time': parse_time(e['start_time']) if e.get('start_time') else None,
+                        'end_time': parse_time(e['end_time']) if e.get('end_time') else None,
+                        'day_order': e.get('day_order'),
+                        'is_era_band': bool(e.get('is_era_band', False)),
                         'location': location,
                         'end_location': end_loc,
                         'status': e.get('status', 'unverified'),
@@ -311,9 +328,30 @@ class JsonEventImporter:
                     }
                 )
                 
-                # Resolve M2Ms
-                if e.get('people'):
-                    event.people.set(Person.objects.filter(name__in=e['people'], owner=self.user))
+                # Resolve M2Ms & EventParticipants
+                if e.get('participants'):
+                    for part in e['participants']:
+                        p_name = part.get('person_name')
+                        if not p_name:
+                            continue
+                        p_obj = Person.objects.filter(name=p_name, owner=self.user).first()
+                        if not p_obj:
+                            continue
+                        ep_src = None
+                        src_title = (part.get('source') or {}).get('title') if isinstance(part.get('source'), dict) else None
+                        if src_title:
+                            ep_src = Source.objects.filter(title=src_title, owner=self.user).first()
+                        EventParticipant.objects.update_or_create(
+                            event=event,
+                            person=p_obj,
+                            defaults={
+                                'role': part.get('role') or '',
+                                'source': ep_src,
+                            },
+                        )
+                elif e.get('people'):
+                    for p_obj in Person.objects.filter(name__in=e['people'], owner=self.user):
+                        EventParticipant.objects.get_or_create(event=event, person=p_obj)
                 if e.get('timelines'):
                     event.timelines.set(Timeline.objects.filter(name__in=e['timelines'], owner=self.user))
                 if e.get('tags'):
@@ -418,11 +456,48 @@ class JsonEventImporter:
                                 owner=self.user,
                                 defaults={
                                     'source': source_obj,
+                                    'citation_detail': choice.get('citation_detail') or None,
                                     'notes': choice.get('notes', ''),
                                     'is_resolved': choice.get('is_resolved', False),
                                 }
                             )
                             self.stats['disputed_facts'] += 1
+
+                # Sourced Notes
+                for sn in e_data.get('sourced_notes', []):
+                    sn_src = None
+                    if isinstance(sn.get('source'), dict) and sn['source'].get('title'):
+                        sn_src = Source.objects.filter(title=sn['source']['title'], owner=self.user).first()
+                    SourcedNote.objects.update_or_create(
+                        content_type=ct,
+                        object_id=obj.id,
+                        text=sn.get('text', ''),
+                        owner=self.user,
+                        defaults={
+                            'note_type': sn.get('note_type') or 'fact',
+                            'label': sn.get('label') or '',
+                            'date_context': sn.get('date_context') or '',
+                            'source': sn_src,
+                            'citation_detail': sn.get('citation_detail') or '',
+                            'sequence': sn.get('sequence', 0),
+                        },
+                    )
+                    self.stats['sourced_notes'] += 1
+
+                # Per-citation pinpoint details (EntityCitation)
+                for cit in e_data.get('citations', []):
+                    cit_src_title = cit.get('source_title')
+                    if not cit_src_title:
+                        continue
+                    cit_src = Source.objects.filter(title=cit_src_title, owner=self.user).first()
+                    if cit_src:
+                        EntityCitation.objects.update_or_create(
+                            content_type=ct,
+                            object_id=obj.id,
+                            field_name=cit.get('field_name') or 'description',
+                            source=cit_src,
+                            defaults={'citation_detail': cit.get('citation_detail') or ''},
+                        )
 
                 # Public Comments
                 for pc in e_data.get('public_comments', []):
