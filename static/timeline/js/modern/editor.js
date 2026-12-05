@@ -323,6 +323,9 @@
             ${_entitySelect(sourcesList, n.source_id || (n.source && n.source.id), '— Optional Source —', '+ Add New Source…')}
           </select>
           <input type="text" class="tw-input m-sn-detail" value="${escapeHtml(n.citation_detail || '')}" placeholder="Page / pinpoint (e.g. p. 42, col. 3)" style="padding:4px 8px;font-size:12px;">
+          <label class="tw-check-row" style="padding:0;font-size:11.5px;white-space:nowrap;flex-shrink:0;" title="Hide this note from public/unauthenticated views and exports">
+            <input type="checkbox" class="m-sn-private" ${n.is_private ? 'checked' : ''}> Private
+          </label>
         </div>
         <input type="text" class="tw-input m-sn-dispute-group" value="${escapeHtml(n.dispute_group || '')}" placeholder="Dispute group (optional, e.g. who-fired-first)" style="padding:4px 8px;font-size:11.5px;">
       </div>`;
@@ -404,7 +407,11 @@
         text,
         source_id: srcVal ? Number(srcVal) : null,
         citation_detail: row.querySelector('.m-sn-detail')?.value || '',
+<<<<<<< HEAD
         dispute_group: row.querySelector('.m-sn-dispute-group')?.value || '',
+=======
+        is_private: Boolean(row.querySelector('.m-sn-private')?.checked),
+>>>>>>> 43bbe31 (feat: implement Batch 1 schema completeness and inline UI)
       });
     });
     return items;
@@ -507,6 +514,85 @@
         name,
         valid_from: _normDateVal(row.querySelector('.m-alias-from')?.value),
         valid_to: _normDateVal(row.querySelector('.m-alias-to')?.value),
+      });
+    });
+    return items;
+  }
+
+  const PERSON_ALIAS_TYPES = [
+    ['birth_name', 'Birth / Maiden Name'],
+    ['nickname', 'Nickname / Epithet'],
+    ['title', 'Title / Honorific'],
+    ['variant', 'Spelling Variant'],
+    ['other', 'Other'],
+  ];
+
+  function _buildPersonAliasRowHtml(alias) {
+    const { escapeHtml } = window.TW.utils;
+    const a = alias || {};
+    const typeVal = a.alias_type || 'other';
+    return `
+      <div class="tw-alias-editor-row m-palias-editor-row" data-alias-id="${a.id ? Number(a.id) : ''}" style="grid-template-columns:1.3fr 1fr .9fr .9fr auto;">
+        <input type="text" class="tw-input m-palias-name" value="${escapeHtml(a.name || '')}" placeholder="Alias / maiden name / title *" style="padding:4px 8px;font-size:12px;">
+        <select class="tw-select m-palias-type" style="width:100%;padding:4px 6px;font-size:11.5px;">
+          ${_selectOpts(PERSON_ALIAS_TYPES, typeVal)}
+        </select>
+        <input type="text" data-hist-date="1" class="tw-input m-palias-from" value="${escapeHtml(a.valid_from || '')}" placeholder="From (YYYY-MM-DD / BCE)" title="Valid from (inclusive)" aria-label="Valid from" style="padding:4px 6px;font-size:11.5px;">
+        <input type="text" data-hist-date="1" class="tw-input m-palias-to" value="${escapeHtml(a.valid_to || '')}" placeholder="To (YYYY-MM-DD / BCE)" title="Valid to (inclusive)" aria-label="Valid to" style="padding:4px 6px;font-size:11.5px;">
+        <button type="button" class="tw-btn tw-btn-ghost m-palias-remove" title="Remove alias" style="padding:3px 7px;font-size:12px;color:var(--rose);">&times;</button>
+      </div>`;
+  }
+
+  function _personAliasesEditorHtml(aliases) {
+    const rowsHtml = (aliases || []).map(a => _buildPersonAliasRowHtml(a)).join('');
+    return `
+      <div class="tw-form-field">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <label>Historical Names &amp; Aliases</label>
+          <button type="button" class="tw-btn tw-btn-ghost m-palias-add-row" style="padding:2px 8px;font-size:11px;color:var(--accent-text);">
+            <i class="fa-solid fa-plus"></i> Add Alias
+          </button>
+        </div>
+        <div class="tw-sn-editor-list m-palias-editor-list">
+          ${rowsHtml}
+        </div>
+      </div>`;
+  }
+
+  function _wirePersonAliasesEditor(container) {
+    const listEl = container.querySelector('.m-palias-editor-list');
+    const addBtn = container.querySelector('.m-palias-add-row');
+    if (!listEl || !addBtn) return;
+    const bindRow = (row) => {
+      row.querySelector('.m-palias-remove')?.addEventListener('click', () => row.remove());
+    };
+    listEl.querySelectorAll('.m-palias-editor-row').forEach(bindRow);
+    addBtn.addEventListener('click', () => {
+      const wrap = document.createElement('div');
+      wrap.innerHTML = _buildPersonAliasRowHtml({});
+      const row = wrap.firstElementChild;
+      if (!row) return;
+      listEl.appendChild(row);
+      bindRow(row);
+      window.TW.utils.wireHistoricalDateInputs(row);
+      row.querySelector('.m-palias-name')?.focus();
+    });
+  }
+
+  function _collectPersonAliasesPayload(form) {
+    const listEl = form.querySelector('.m-palias-editor-list');
+    if (!listEl) return [];
+    const items = [];
+    listEl.querySelectorAll('.m-palias-editor-row').forEach(row => {
+      const name = (row.querySelector('.m-palias-name')?.value || '').trim();
+      if (!name) return;
+      const rawId = row.dataset.aliasId;
+      items.push({
+        id: rawId && /^\d+$/.test(rawId) ? Number(rawId) : null,
+        name,
+        alias_type: row.querySelector('.m-palias-type')?.value || 'other',
+        valid_from: _normDateVal(row.querySelector('.m-palias-from')?.value),
+        valid_to: _normDateVal(row.querySelector('.m-palias-to')?.value),
       });
     });
     return items;
@@ -1234,6 +1320,8 @@
 
           ${_imageFieldHtml(p.image)}
 
+          ${_personAliasesEditorHtml(p.aliases)}
+
           ${!isNew ? _attachmentsEditorHtml(p.attachments, opts.attachments) : ''}
 
           <div class="tw-form-field">
@@ -1289,6 +1377,7 @@
 
       const body = _openEditorShell(isNew ? 'Create Person' : 'Editing Person', isNew ? 'New Historical Person' : p.name, adminUrl, html);
       window.TW.utils.wireHistoricalDateInputs(body);
+      _wirePersonAliasesEditor(body);
       _wireSourcedNotesEditor(body, opts.sources, 'person');
       if (!isNew) _wireAttachmentsEditor(body, 'person', personId);
       if (!isNew && p.can_delete) _wireDeleteEntity(body, `people/${personId}`, 'Person');
@@ -1332,6 +1421,7 @@
           burial_location: form.burial_location.value,
           burial_location_source_id: form.burial_location_source_id?.value ? Number(form.burial_location_source_id.value) : null,
           description: form.description.value,
+          aliases: _collectPersonAliasesPayload(form),
           sourced_notes: _collectSourcedNotesPayload(form),
           link: form.link.value,
           wikipedia_url: form.wikipedia_url.value,

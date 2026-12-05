@@ -2,7 +2,7 @@ import json
 import io
 from typing import List, Dict, Any, Tuple
 from ..models import (
-    TimelineEvent, EventParticipant, Location, Person, Tag, Story, StoryEvent, 
+    TimelineEvent, EventParticipant, Location, Person, PersonAlias, Tag, Story, StoryEvent, 
     Timeline, Source, PersonRelationship, LocationAlias, 
     Attachment, EventImage, DisputedFact, SourcedNote, EntityCitation,
     PublicComment, ResearchQuestion
@@ -250,6 +250,22 @@ class JsonEventImporter:
                     'is_private': p.get('is_private', False),
                 }
             )
+            for alias_data in p.get('aliases', []):
+                if not isinstance(alias_data, dict) or not alias_data.get('name'):
+                    continue
+                alias_obj, _ = PersonAlias.objects.get_or_create(
+                    person=person,
+                    name=alias_data['name'],
+                    defaults={
+                        'alias_type': alias_data.get('alias_type') or 'other',
+                    }
+                )
+                alias_obj.alias_type = alias_data.get('alias_type') or alias_obj.alias_type or 'other'
+                vf_jdn = parse_historical_date(alias_data.get('valid_from'))[0] if alias_data.get('valid_from') else None
+                vt_jdn = parse_historical_date(alias_data.get('valid_to'))[0] if alias_data.get('valid_to') else None
+                alias_obj.set_historical_date('valid_from', vf_jdn)
+                alias_obj.set_historical_date('valid_to', vt_jdn)
+                alias_obj.save()
             self.stats['people'] += 1
 
     def _import_stories(self, stories: List[Dict]):
@@ -274,14 +290,23 @@ class JsonEventImporter:
             from_p = Person.objects.filter(name=r['from_person_name'], owner=self.user).first()
             to_p = Person.objects.filter(name=r['to_person_name'], owner=self.user).first()
             if from_p and to_p:
+                rel_src = None
+                if r.get('source_title'):
+                    rel_src = Source.objects.filter(title=r['source_title'], owner=self.user).first()
                 PersonRelationship.objects.update_or_create(
                     from_person=from_p,
                     to_person=to_p,
                     relationship_type=r.get('type') or r.get('relationship_type'),
                     defaults={
                         'start_date': parse_date(r['start_date']) if r.get('start_date') else None,
+                        'start_date_precision': r.get('start_date_precision', 'exact'),
+                        'start_date_granularity': r.get('start_date_granularity', 'day'),
                         'end_date': parse_date(r['end_date']) if r.get('end_date') else None,
+                        'end_date_precision': r.get('end_date_precision', 'exact'),
+                        'end_date_granularity': r.get('end_date_granularity', 'day'),
                         'notes': r.get('notes', ''),
+                        'source': rel_src,
+                        'citation_detail': r.get('citation_detail') or None,
                     }
                 )
                 self.stats['relationships'] += 1
@@ -452,6 +477,7 @@ class JsonEventImporter:
                             'citation_detail': sn.get('citation_detail') or '',
                             'dispute_group': sn.get('dispute_group') or None,
                             'sequence': sn.get('sequence', 0),
+                            'is_private': bool(sn.get('is_private', False)),
                         },
                     )
                     if sn.get('id') is not None:
