@@ -407,11 +407,8 @@
         text,
         source_id: srcVal ? Number(srcVal) : null,
         citation_detail: row.querySelector('.m-sn-detail')?.value || '',
-<<<<<<< HEAD
         dispute_group: row.querySelector('.m-sn-dispute-group')?.value || '',
-=======
         is_private: Boolean(row.querySelector('.m-sn-private')?.checked),
->>>>>>> 43bbe31 (feat: implement Batch 1 schema completeness and inline UI)
       });
     });
     return items;

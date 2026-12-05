@@ -11,11 +11,7 @@ from fpdf import FPDF
 from fpdf.enums import XPos, YPos
 from django.utils.dateparse import parse_time
 from .models import (
-<<<<<<< HEAD
-    TimelineEvent, EventParticipant, Location, LocationAlias, Person, Timeline, TimelineCollaborator, COLLABORATOR_ROLE_CHOICES,
-=======
-    TimelineEvent, Location, LocationAlias, Person, PersonAlias, PERSON_ALIAS_TYPE_CHOICES, Timeline, TimelineCollaborator, COLLABORATOR_ROLE_CHOICES,
->>>>>>> 43bbe31 (feat: implement Batch 1 schema completeness and inline UI)
+    TimelineEvent, EventParticipant, Location, LocationAlias, Person, PersonAlias, PERSON_ALIAS_TYPE_CHOICES, Timeline, TimelineCollaborator, COLLABORATOR_ROLE_CHOICES,
     PersonRelationship, Source, Tag, Story, StoryEvent, format_date_with_precision, PublicComment,
     Attachment, HelpCategory, HelpTopic, UserPreference, DisputedFact, ResearchQuestion, SourcedNote, EntityCitation, MapOverlay, MapAnnotation,
     ANNOTATION_KIND_CHOICES, MAP_BASEMAP_CHOICES, MAP_TYPE_CHOICES, SOURCE_TIER_CHOICES,
@@ -678,13 +674,10 @@ def save_person_json(request):
         person.tags.set(Tag.objects.filter(id__in=payload['tag_ids']))
     if 'description_source_ids' in payload:
         person.description_sources.set(Source.objects.filter(id__in=payload['description_source_ids']))
-<<<<<<< HEAD
     if 'citations' in payload:
         _sync_entity_citations(person, payload.get('citations'))
-=======
     if 'aliases' in payload:
         _sync_person_aliases(person, payload.get('aliases'))
->>>>>>> 43bbe31 (feat: implement Batch 1 schema completeness and inline UI)
     if 'sourced_notes' in payload:
         _sync_entity_sourced_notes(person, payload.get('sourced_notes'), request.user)
 
