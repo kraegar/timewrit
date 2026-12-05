@@ -5065,6 +5065,221 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         self.assertIn('Cochise County Archives, Box 2', html)
 
 
+class Batch1SchemaCompletenessTests(TestCase):
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        from .models import Timeline
+        User = get_user_model()
+        self.super_user = User.objects.create_superuser(
+            username='batch1_admin', password='pw', email='batch1@example.com'
+        )
+        self.tl = Timeline.objects.create(name='Batch 1 TL', owner=self.super_user, is_default=True)
+        self.client.login(username='batch1_admin', password='pw')
+
+    def test_person_alias_jdn_sync_and_name_at_jdn_zero_queries(self):
+        import json
+        from datetime import date
+        from .dates import astro_to_jdn
+        from .models import PersonAlias
+
+        p = Person.objects.create(name='Samuel Langhorne Clemens', owner=self.super_user)
+        PersonAlias.objects.create(
+            person=p,
+            name='Mark Twain',
+            alias_type='nickname',
+            valid_from=date(1863, 2, 3),
+            valid_to=date(1910, 4, 21),
+        )
+        PersonAlias.objects.create(
+            person=p,
+            name='Sam Clemens',
+            alias_type='birth_name',
+            valid_from=date(1835, 11, 30),
+            valid_to=date(1863, 2, 2),
+        )
+
+        prefetched = Person.objects.prefetch_related('aliases').get(pk=p.pk)
+        jdn_1850 = astro_to_jdn(1850, 1, 1)
+        jdn_1880 = astro_to_jdn(1880, 1, 1)
+        jdn_1920 = astro_to_jdn(1920, 1, 1)
+
+        with self.assertNumQueries(0):
+            self.assertEqual(prefetched.name_at_jdn(jdn_1850), 'Sam Clemens')
+            self.assertEqual(prefetched.name_at_jdn(jdn_1880), 'Mark Twain')
+            self.assertEqual(prefetched.name_at_jdn(jdn_1920), 'Samuel Langhorne Clemens')
+
+        # Inline save_person_json syncs aliases
+        resp = self.client.post(
+            reverse('save_person_json'),
+            data=json.dumps({
+                'id': p.id,
+                'name': p.name,
+                'aliases': [
+                    {'name': 'Mark Twain', 'alias_type': 'nickname', 'valid_from': '1863-02-03', 'valid_to': '1910-04-21'},
+                    {'name': 'Thomas Jefferson Snodgrass', 'alias_type': 'variant', 'valid_from': '1856-01-01', 'valid_to': '1857-12-31'},
+                ],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(p.aliases.count(), 2)
+        det = self.client.get(reverse('person_detail_json', args=[p.id])).json()['person']
+        self.assertEqual(len(det['aliases']), 2)
+        self.assertEqual({a['name'] for a in det['aliases']}, {'Mark Twain', 'Thomas Jefferson Snodgrass'})
+
+    def test_relationship_citation_detail_and_event_route_display_names(self):
+        import json
+        from datetime import date
+        from .models import LocationAlias, Source
+
+        p1 = Person.objects.create(name='Wyatt Earp', owner=self.super_user)
+        p2 = Person.objects.create(name='Virgil Earp', owner=self.super_user)
+        src = Source.objects.create(title='Tombstone Epitaph', source_tier='primary', owner=self.super_user)
+
+        rel_resp = self.client.post(
+            reverse('save_relationship_json'),
+            data=json.dumps({
+                'from_person_id': p1.id,
+                'to_person_id': p2.id,
+                'relationship_type': 'sibling',
+                'source_id': src.id,
+                'citation_detail': 'col. 3, p. 2',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(rel_resp.status_code, 200)
+        p1_json = self.client.get(reverse('person_detail_json', args=[p1.id])).json()['person']
+        self.assertEqual(p1_json['relationships'][0]['citation_detail'], 'col. 3, p. 2')
+
+        # Era-aware Origin -> Destination display_name on TimelineEvent
+        orig = Location.objects.create(name='Constantinople', owner=self.super_user)
+        LocationAlias.objects.create(location=orig, name='Byzantium', valid_from=date(100, 1, 1), valid_to=date(330, 5, 10))
+        dest = Location.objects.create(name='Alexandria', owner=self.super_user)
+        LocationAlias.objects.create(location=dest, name='Rhakotis', valid_from=date(100, 1, 1), valid_to=date(330, 5, 10))
+
+        ev = TimelineEvent.objects.create(
+            title='Voyage South',
+            start_date=date(250, 6, 1),
+            location=orig,
+            end_location=dest,
+            owner=self.super_user,
+        )
+        ev.timelines.add(self.tl)
+        ev_json = self.client.get(reverse('event_detail_json', args=[ev.id])).json()['event']
+        self.assertEqual(ev_json['location']['name'], 'Constantinople')
+        self.assertEqual(ev_json['location']['display_name'], 'Byzantium')
+        self.assertEqual(ev_json['end_location']['name'], 'Alexandria')
+        self.assertEqual(ev_json['end_location']['display_name'], 'Rhakotis')
+
+    def test_sourced_note_is_private_filtering_and_round_trip(self):
+        import json
+        from datetime import date
+        from .models import PersonAlias, PersonRelationship, SourcedNote, Source
+        from .importers.json_importer import JsonEventImporter
+        from .views import _sourced_notes_by_entity
+
+        src = Source.objects.create(title='Private Diary', source_tier='primary', owner=self.super_user)
+        p1 = Person.objects.create(name='Alice Vance', owner=self.super_user)
+        p2 = Person.objects.create(name='Bob Vance', owner=self.super_user)
+        PersonAlias.objects.create(person=p1, name='Alice Smith', alias_type='birth_name', valid_to=date(1880, 1, 1))
+        PersonRelationship.objects.create(
+            from_person=p1,
+            to_person=p2,
+            relationship_type='spouse',
+            source=src,
+            citation_detail='p. 19',
+        )
+        ev = TimelineEvent.objects.create(
+            title='Town Meeting',
+            start_date=date(1881, 4, 10),
+            owner=self.super_user,
+        )
+        ev.timelines.add(self.tl)
+
+        # Save one public note and one private note via save_sourced_note_json
+        r_pub = self.client.post(
+            reverse('save_sourced_note_json'),
+            data=json.dumps({
+                'entity_type': 'timelineevent',
+                'entity_id': ev.id,
+                'note_type': 'fact',
+                'label': 'Attendance',
+                'text': 'Publicly visible attendance record.',
+                'source_id': src.id,
+                'citation_detail': 'p. 10',
+                'is_private': False,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(r_pub.status_code, 200)
+
+        r_priv = self.client.post(
+            reverse('save_sourced_note_json'),
+            data=json.dumps({
+                'entity_type': 'timelineevent',
+                'entity_id': ev.id,
+                'note_type': 'note',
+                'label': 'Hypothesis',
+                'text': 'Private researcher hypothesis.',
+                'source_id': src.id,
+                'citation_detail': 'p. 11',
+                'is_private': True,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(r_priv.status_code, 200)
+
+        # Authorized staff sees both notes with is_private flag
+        auth_notes = self.client.get(reverse('event_detail_json', args=[ev.id])).json()['event']['sourced_notes']
+        self.assertEqual(len(auth_notes), 2)
+        self.assertTrue(any(n['is_private'] and n['text'] == 'Private researcher hypothesis.' for n in auth_notes))
+
+        # Export helper excludes private note when is_public=True
+        pub_grouped = _sourced_notes_by_entity(TimelineEvent, [ev.id], is_public=True)
+        self.assertEqual([n.text for n in pub_grouped[ev.id]], ['Publicly visible attendance record.'])
+
+        # Backup -> wipe -> restore round-trip before logging out
+        backup_resp = self.client.get(reverse('backup_json'))
+        self.assertEqual(backup_resp.status_code, 200)
+        archive_payload = backup_resp.content.decode('utf-8')
+
+        # Anonymous/public user must NOT see private SourcedNote in event_detail_json or source_detail_view
+        self.client.logout()
+        anon_notes = self.client.get(reverse('event_detail_json', args=[ev.id])).json()['event']['sourced_notes']
+        self.assertEqual([n['text'] for n in anon_notes], ['Publicly visible attendance record.'])
+
+        src_resp = self.client.get(reverse('source_detail', args=[src.id]))
+        self.assertEqual(src_resp.status_code, 200)
+        self.assertContains(src_resp, 'Publicly visible attendance record.')
+        self.assertNotContains(src_resp, 'Private researcher hypothesis.')
+
+        # Wipe and restore via JsonEventImporter
+        SourcedNote.objects.all().delete()
+        PersonRelationship.objects.all().delete()
+        PersonAlias.objects.all().delete()
+        TimelineEvent.objects.all().delete()
+        Person.objects.all().delete()
+
+        importer = JsonEventImporter(user=self.super_user)
+        created_count, _ = importer.import_data(archive_payload)
+        self.assertGreaterEqual(created_count, 1)
+
+        restored_p1 = Person.objects.get(name='Alice Vance', owner=self.super_user)
+        self.assertEqual(restored_p1.aliases.count(), 1)
+        self.assertEqual(restored_p1.aliases.first().name, 'Alice Smith')
+        self.assertEqual(restored_p1.aliases.first().alias_type, 'birth_name')
+
+        restored_rel = PersonRelationship.objects.get(from_person=restored_p1)
+        self.assertEqual(restored_rel.citation_detail, 'p. 19')
+        self.assertEqual(restored_rel.source.title, 'Private Diary')
+
+        restored_ev = TimelineEvent.objects.get(title='Town Meeting', owner=self.super_user)
+        notes_by_text = {n.text: n for n in restored_ev.sourced_notes.all()}
+        self.assertFalse(notes_by_text['Publicly visible attendance record.'].is_private)
+        self.assertTrue(notes_by_text['Private researcher hypothesis.'].is_private)
+
+
+
 
 
 

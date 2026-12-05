@@ -98,7 +98,7 @@ def serialize_entity_citations(citations_manager, sources_cache=None, include_pr
     return items
 
 
-def serialize_event_participants(participants_manager, sources_cache=None, include_private=False, request_user=None):
+def serialize_event_participants(participants_manager, sources_cache=None, include_private=False, request_user=None, event_jdn=None):
     is_public = (not include_private) and not (request_user and getattr(request_user, 'is_authenticated', False))
     items = []
     for ep in participants_manager.all():
@@ -111,6 +111,7 @@ def serialize_event_participants(participants_manager, sources_cache=None, inclu
         items.append({
             'person_id': p.id,
             'person_name': p.name,
+            'display_name': p.name_at_jdn(event_jdn) if event_jdn is not None else p.name,
             'role': ep.role or '',
             'source_id': src.id if src else None,
             'source': serialize_source(src, sources_cache, include_private=include_private, request_user=request_user) if src else None,
@@ -120,8 +121,22 @@ def serialize_event_participants(participants_manager, sources_cache=None, inclu
 
 def serialize_sourced_notes(notes_manager, sources_cache=None, include_private=False, request_user=None):
     is_public = (not include_private) and not (request_user and getattr(request_user, 'is_authenticated', False))
+    can_view_private = bool(
+        include_private
+        or (
+            request_user
+            and getattr(request_user, 'is_authenticated', False)
+        )
+    )
     items = []
     for note in notes_manager.all():
+        if note.is_private:
+            if not can_view_private:
+                continue
+            if not include_private and not (
+                getattr(request_user, 'is_staff', False) or note.owner_id == request_user.id
+            ):
+                continue
         src = note.source
         if src and is_public and getattr(src, 'is_private', False):
             src = None
@@ -155,6 +170,7 @@ def serialize_sourced_notes(notes_manager, sources_cache=None, include_private=F
             'dispute_group': note.dispute_group or '',
             'disputes': linked_disputes,
             'sequence': note.sequence,
+            'is_private': bool(note.is_private),
         })
     return items
 
@@ -324,6 +340,19 @@ def serialize_location(location, sources_cache=None, event_date=None, request_us
 
     return data
 
+def serialize_person_alias(alias):
+    return {
+        'id': alias.id,
+        'name': alias.name,
+        'alias_type': alias.alias_type,
+        'alias_type_label': alias.get_alias_type_display(),
+        'valid_from': alias.get_historical_iso('valid_from'),
+        'valid_from_jdn': alias.get_historical_jdn('valid_from'),
+        'valid_to': alias.get_historical_iso('valid_to'),
+        'valid_to_jdn': alias.get_historical_jdn('valid_to'),
+    }
+
+
 def serialize_person(person, sources_cache=None, include_details=True, relationship_cache=None, request_user=None, include_private=False, include_family_tree=False):
     """
     Serializes a Person. Supports Full Archive parity.
@@ -373,6 +402,7 @@ def serialize_person(person, sources_cache=None, include_details=True, relations
                 'end_date_granularity': r.get('end_date_granularity', 'day'),
                 'notes': r.get('notes'),
                 'source': serialize_source(rel_src, sources_cache, include_private) if rel_src else None,
+                'citation_detail': r.get('citation_detail') or '',
                 'raw_type': r.get('raw_relationship_type'),
                 'is_from_self': r.get('is_from_self', not r.get('is_auto', False)),
                 'is_auto': r.get('is_auto', False)
@@ -403,6 +433,7 @@ def serialize_person(person, sources_cache=None, include_details=True, relations
             'burial_location': person.burial_location,
             'burial_location_source': serialize_source(person.burial_location_source, sources_cache, include_private),
             'relationships': relationships_data,
+            'aliases': [serialize_person_alias(a) for a in person.aliases.all()],
             'family_tree': person.get_family_tree_data(relationship_cache=relationship_cache) if include_family_tree else None,
             'tags': serialize_tags(person.tags),
             'attachments': serialize_attachments(person.attachments, include_private),
@@ -461,6 +492,7 @@ def serialize_person_relationship(rel):
         'notes': rel.notes,
         'source_id': rel.source_id,
         'source_title': rel.source.title if rel.source else None,
+        'citation_detail': rel.citation_detail or '',
     }
 
 def serialize_story(story, request_user=None, include_private=False, sources_cache=None):
@@ -516,6 +548,8 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
 
     start_iso = event.get_historical_iso('start_date')
     end_iso = event.get_historical_iso('end_date')
+    start_jdn = event.get_historical_jdn('start_date')
+    end_jdn = event.get_historical_jdn('end_date') or start_jdn
     data = {
         'id': event.id,
         # Legacy UI Compatibility (Vis.js requires 'content' and 'start')
@@ -546,6 +580,7 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
         'location': {
             'id': event.location.id,
             'name': event.location.name,
+            'display_name': event.location.name_at_jdn(start_jdn),
             'coordinates': event.location.coordinates
         } if event.location else None,
         'location_source': serialize_source(event.location_source, sources_cache, include_private),
@@ -553,6 +588,7 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
         'end_location': {
             'id': event.end_location.id,
             'name': event.end_location.name,
+            'display_name': event.end_location.name_at_jdn(end_jdn),
             'coordinates': event.end_location.coordinates
         } if event.end_location else None,
         'end_location_source': serialize_source(event.end_location_source, sources_cache, include_private),
@@ -563,7 +599,7 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
         'is_stale': is_stale,
         'timelines': [tl.name for tl in event.timelines.all()],
         'people': [p.name for p in event.people.all()],
-        'participants': serialize_event_participants(event.participants, sources_cache, include_private=include_private, request_user=request_user),
+        'participants': serialize_event_participants(event.participants, sources_cache, include_private=include_private, request_user=request_user, event_jdn=start_jdn),
         'tags': serialize_tags(event.tags),
         'description_sources': [serialize_source(s, sources_cache, include_private)['id'] for s in event.description_sources.all()],
         'attachments': serialize_attachments(event.attachments, include_private),
