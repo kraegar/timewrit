@@ -199,6 +199,7 @@ class OwnedAdmin(admin.ModelAdmin):
                         text=sn.text,
                         source=sn.source,
                         citation_detail=sn.citation_detail,
+                        dispute_group=sn.dispute_group,
                         sequence=sn.sequence,
                         owner=request.user,
                     )
@@ -300,11 +301,13 @@ class LocationAliasInline(admin.TabularInline):
 class DisputedFactInline(GenericTabularInline):
     model = DisputedFact
     extra = 1
+    fields = ('field_name', 'claim_label', 'alternative_value', 'source', 'citation_detail', 'disputed_note', 'notes', 'is_resolved')
+    autocomplete_fields = ('source',)
 
 class SourcedNoteInline(GenericTabularInline):
     model = SourcedNote
     extra = 1
-    fields = ('sequence', 'note_type', 'label', 'date_context', 'text', 'source', 'citation_detail')
+    fields = ('sequence', 'note_type', 'label', 'date_context', 'text', 'source', 'citation_detail', 'dispute_group')
     autocomplete_fields = ('source',)
 
 class EntityCitationInline(GenericTabularInline):
@@ -557,18 +560,18 @@ class StoryAdmin(OwnedAdmin):
 
 @admin.register(DisputedFact)
 class DisputedFactAdmin(OwnedAdmin):
-    list_display = ('field_name', 'alternative_value', 'content_type', 'object_id', 'content_object', 'owner_display', 'is_resolved')
+    list_display = ('field_name', 'claim_label', 'alternative_value', 'citation_detail', 'disputed_note', 'content_type', 'object_id', 'content_object', 'owner_display', 'is_resolved')
     list_filter = ('is_resolved', 'field_name', 'owner', 'content_type')
-    search_fields = ('field_name', 'alternative_value', 'citation_detail', 'notes', 'owner__username')
+    search_fields = ('field_name', 'claim_label', 'alternative_value', 'citation_detail', 'notes', 'owner__username')
     autocomplete_fields = ('source',)
     actions = ['clone_to_my_collection']
 
 
 @admin.register(SourcedNote)
 class SourcedNoteAdmin(OwnedAdmin):
-    list_display = ('label', 'note_type', 'date_context', 'content_type', 'content_object', 'source', 'citation_detail', 'owner_display')
+    list_display = ('label', 'note_type', 'dispute_group', 'date_context', 'content_type', 'content_object', 'source', 'citation_detail', 'owner_display')
     list_filter = ('note_type', 'content_type', 'owner')
-    search_fields = ('label', 'text', 'citation_detail', 'date_context', 'source__title', 'owner__username')
+    search_fields = ('label', 'dispute_group', 'text', 'citation_detail', 'date_context', 'source__title', 'owner__username')
     autocomplete_fields = ('source',)
     actions = ['clone_to_my_collection']
 

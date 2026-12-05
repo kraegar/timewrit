@@ -4866,6 +4866,130 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         with self.assertNumQueries(0):
             self.assertEqual(loc.name_at_jdn(date_to_jdn(date(1878, 6, 1)), aliases=cached_aliases), 'Goose Flats')
 
+    def test_subclaim_disputes_dispute_group_and_backup_roundtrip(self):
+        import json
+        from .importers.json_importer import JsonEventImporter
+        from .models import DisputedFact, Source, SourcedNote
+
+        self.client.force_login(self.super_user)
+        src1 = Source.objects.create(title='Spicer Hearing — Behan', source_tier='primary', owner=self.super_user)
+        src2 = Source.objects.create(title='Spicer Hearing — Wyatt Earp', source_tier='primary', owner=self.super_user)
+        ev = TimelineEvent.objects.create(title='Gunfight at O.K. Corral', start_date=date(1881, 10, 26), owner=self.super_user)
+        other_ev = TimelineEvent.objects.create(title='Other Event', start_date=date(1881, 10, 27), owner=self.super_user)
+
+        # 1. Create two conflicting SourcedNote quotes sharing a dispute_group via API
+        n1_resp = self.client.post(
+            reverse('save_sourced_note_json'),
+            data=json.dumps({
+                'entity_type': 'timelineevent',
+                'entity_id': ev.id,
+                'note_type': 'quote',
+                'label': 'First Shot',
+                'text': 'Frank McLaury or Billy Clanton fired first.',
+                'source_id': src2.id,
+                'citation_detail': 'p. 14',
+                'dispute_group': 'who-fired-first',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(n1_resp.status_code, 200)
+        self.assertEqual(n1_resp.json()['dispute_group'], 'who-fired-first')
+        note1_id = n1_resp.json()['id']
+
+        n2_resp = self.client.post(
+            reverse('save_sourced_note_json'),
+            data=json.dumps({
+                'entity_type': 'timelineevent',
+                'entity_id': ev.id,
+                'note_type': 'quote',
+                'label': 'First Shot',
+                'text': 'The Earp party fired first.',
+                'source_id': src1.id,
+                'citation_detail': 'p. 9',
+                'dispute_group': 'who-fired-first',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(n2_resp.status_code, 200)
+        note2_id = n2_resp.json()['id']
+
+        # 2. Create a sub-claim DisputedFact contesting note2 with claim_label & citation_detail
+        df_resp = self.client.post(
+            reverse('save_disputed_fact_json'),
+            data=json.dumps({
+                'entity_type': 'timelineevent',
+                'entity_id': ev.id,
+                'field_name': 'claim',
+                'claim_label': 'Who fired first?',
+                'disputed_note_id': note2_id,
+                'alternative_value': 'Wyatt Earp testified he fired in response to McLaury.',
+                'source_id': src2.id,
+                'citation_detail': 'p. 214',
+                'notes': 'Conflicting eyewitness testimony at the Spicer hearing.',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(df_resp.status_code, 200)
+        self.assertEqual(df_resp.json()['claim_label'], 'Who fired first?')
+        self.assertEqual(df_resp.json()['disputed_note_id'], note2_id)
+        self.assertEqual(df_resp.json()['citation_detail'], 'p. 214')
+
+        # Cross-entity disputed_note_id must be rejected with 400
+        bad_df = self.client.post(
+            reverse('save_disputed_fact_json'),
+            data=json.dumps({
+                'entity_type': 'timelineevent',
+                'entity_id': other_ev.id,
+                'field_name': 'claim',
+                'claim_label': 'Who fired first?',
+                'disputed_note_id': note2_id,
+                'alternative_value': 'Wrong entity note link',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(bad_df.status_code, 400)
+
+        # 3. Verify event_detail_json serialization includes sub-claim fields and linked disputes
+        det_resp = self.client.get(reverse('event_detail_json', args=[ev.id]))
+        self.assertEqual(det_resp.status_code, 200)
+        ev_json = det_resp.json()['event']
+        claim_disputes = ev_json['disputed_facts']['claim']
+        self.assertEqual(len(claim_disputes), 1)
+        self.assertEqual(claim_disputes[0]['claim_label'], 'Who fired first?')
+        self.assertEqual(claim_disputes[0]['disputed_note_id'], note2_id)
+        self.assertEqual(claim_disputes[0]['citation_detail'], 'p. 214')
+
+        notes_by_id = {n['id']: n for n in ev_json['sourced_notes']}
+        self.assertEqual(notes_by_id[note1_id]['dispute_group'], 'who-fired-first')
+        self.assertEqual(notes_by_id[note2_id]['dispute_group'], 'who-fired-first')
+        self.assertEqual(len(notes_by_id[note2_id]['disputes']), 1)
+        self.assertEqual(notes_by_id[note2_id]['disputes'][0]['claim_label'], 'Who fired first?')
+
+        # 4. Full backup_all_json -> wipe -> JsonEventImporter round-trip
+        backup_resp = self.client.get(reverse('backup_json'))
+        self.assertEqual(backup_resp.status_code, 200)
+        archive_payload = backup_resp.content.decode('utf-8')
+
+        DisputedFact.objects.all().delete()
+        SourcedNote.objects.all().delete()
+        TimelineEvent.objects.all().delete()
+
+        importer = JsonEventImporter(user=self.super_user)
+        created_count, errs = importer.import_data(archive_payload)
+        self.assertGreaterEqual(created_count, 1)
+
+        restored_ev = TimelineEvent.objects.get(title='Gunfight at O.K. Corral', owner=self.super_user)
+        restored_notes = list(restored_ev.sourced_notes.all())
+        self.assertEqual(len(restored_notes), 2)
+        self.assertTrue(all(n.dispute_group == 'who-fired-first' for n in restored_notes))
+
+        restored_df = restored_ev.disputed_facts.get(field_name='claim')
+        self.assertEqual(restored_df.claim_label, 'Who fired first?')
+        self.assertEqual(restored_df.citation_detail, 'p. 214')
+        self.assertIsNotNone(restored_df.disputed_note)
+        self.assertEqual(restored_df.disputed_note.text, 'The Earp party fired first.')
+        self.assertEqual(restored_df.disputed_note.dispute_group, 'who-fired-first')
+
 
 
 

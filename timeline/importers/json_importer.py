@@ -432,43 +432,14 @@ class JsonEventImporter:
 
                 ct = ContentType.objects.get_for_model(model_class)
 
-                # Disputed Facts: serialize_disputed_facts outputs {field_name: [choices]}
-                raw_df = e_data.get('disputed_facts')
-                df_dicts = []
-                if isinstance(raw_df, dict):
-                    df_dicts = [raw_df]
-                elif isinstance(raw_df, list):
-                    df_dicts = [d for d in raw_df if isinstance(d, dict)]
-
-                for df_map in df_dicts:
-                    for field, choices in df_map.items():
-                        for choice in choices:
-                            source_obj = None
-                            if isinstance(choice.get('source'), dict) and choice['source'].get('title'):
-                                source_obj = Source.objects.filter(
-                                    title=choice['source']['title'], owner=self.user
-                                ).first()
-                            DisputedFact.objects.update_or_create(
-                                content_type=ct,
-                                object_id=obj.id,
-                                field_name=field,
-                                alternative_value=choice['alternative_value'],
-                                owner=self.user,
-                                defaults={
-                                    'source': source_obj,
-                                    'citation_detail': choice.get('citation_detail') or None,
-                                    'notes': choice.get('notes', ''),
-                                    'is_resolved': choice.get('is_resolved', False),
-                                }
-                            )
-                            self.stats['disputed_facts'] += 1
-
-                # Sourced Notes
+                # Sourced Notes first so DisputedFact.disputed_note can link to restored notes
+                notes_by_orig_id = {}
+                notes_by_text = {}
                 for sn in e_data.get('sourced_notes', []):
                     sn_src = None
                     if isinstance(sn.get('source'), dict) and sn['source'].get('title'):
                         sn_src = Source.objects.filter(title=sn['source']['title'], owner=self.user).first()
-                    SourcedNote.objects.update_or_create(
+                    note_obj, _ = SourcedNote.objects.update_or_create(
                         content_type=ct,
                         object_id=obj.id,
                         text=sn.get('text', ''),
@@ -479,10 +450,60 @@ class JsonEventImporter:
                             'date_context': sn.get('date_context') or '',
                             'source': sn_src,
                             'citation_detail': sn.get('citation_detail') or '',
+                            'dispute_group': sn.get('dispute_group') or None,
                             'sequence': sn.get('sequence', 0),
                         },
                     )
+                    if sn.get('id') is not None:
+                        notes_by_orig_id[sn['id']] = note_obj
+                    if note_obj.text:
+                        notes_by_text[note_obj.text] = note_obj
                     self.stats['sourced_notes'] += 1
+
+                # Disputed Facts: serialize_disputed_facts outputs {field_name: [choices]}
+                raw_df = e_data.get('disputed_facts')
+                df_dicts = []
+                if isinstance(raw_df, dict):
+                    df_dicts = [raw_df]
+                elif isinstance(raw_df, list):
+                    df_dicts = [d for d in raw_df if isinstance(d, dict)]
+
+                resolved_list = e_data.get('resolved_disputed_facts') or []
+                all_choices = []
+                for df_map in df_dicts:
+                    for field, choices in df_map.items():
+                        for choice in choices:
+                            all_choices.append((field, choice))
+                for choice in resolved_list:
+                    if isinstance(choice, dict) and choice.get('field_name'):
+                        all_choices.append((choice['field_name'], choice))
+
+                for field, choice in all_choices:
+                    source_obj = None
+                    if isinstance(choice.get('source'), dict) and choice['source'].get('title'):
+                        source_obj = Source.objects.filter(
+                            title=choice['source']['title'], owner=self.user
+                        ).first()
+                    disputed_note_obj = (
+                        notes_by_orig_id.get(choice.get('disputed_note_id'))
+                        or notes_by_text.get(choice.get('disputed_note_text') or '')
+                    )
+                    DisputedFact.objects.update_or_create(
+                        content_type=ct,
+                        object_id=obj.id,
+                        field_name=field,
+                        alternative_value=choice['alternative_value'],
+                        owner=self.user,
+                        defaults={
+                            'claim_label': choice.get('claim_label') or None,
+                            'disputed_note': disputed_note_obj,
+                            'source': source_obj,
+                            'citation_detail': choice.get('citation_detail') or None,
+                            'notes': choice.get('notes', ''),
+                            'is_resolved': choice.get('is_resolved', False),
+                        }
+                    )
+                    self.stats['disputed_facts'] += 1
 
                 # Per-citation pinpoint details (EntityCitation)
                 for cit in e_data.get('citations', []):

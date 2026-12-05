@@ -299,7 +299,7 @@ def event_detail_json(request, event_id):
     """Returns fresh serialized Event details (including editable FK/M2M IDs for staff)."""
     event = get_object_or_404(
         TimelineEvent.objects.select_related('location', 'end_location', 'owner')
-        .prefetch_related('timelines', 'people', 'participants__person', 'participants__source', 'tags', 'additional_images', 'attachments', 'description_sources', 'disputed_facts', 'research_questions', 'sourced_notes__source', 'citations__source'),
+        .prefetch_related('timelines', 'people', 'participants__person', 'participants__source', 'tags', 'additional_images', 'attachments', 'description_sources', 'disputed_facts__source', 'disputed_facts__disputed_note', 'research_questions', 'sourced_notes__source', 'sourced_notes__disputes__source', 'citations__source'),
         pk=event_id,
     )
     if not _can_view_private_record(event, request.user):
@@ -784,6 +784,24 @@ def save_disputed_fact_json(request):
 
     source_id = payload.get('source_id') or None
     source_obj = Source.objects.filter(pk=source_id).first() if source_id else None
+    claim_label = (payload.get('claim_label') or '').strip()[:120] or None
+    citation_detail = (payload.get('citation_detail') or '').strip()[:255] or None
+    has_disputed_note_key = 'disputed_note_id' in payload
+    raw_disputed_note_id = payload.get('disputed_note_id')
+
+    def _resolve_disputed_note(target_ct, target_id):
+        if not raw_disputed_note_id:
+            return None, None
+        if not str(raw_disputed_note_id).isdigit():
+            return None, JsonResponse({'error': 'Invalid disputed_note_id for this entity.'}, status=400)
+        note_obj = SourcedNote.objects.filter(
+            pk=int(raw_disputed_note_id),
+            content_type=target_ct,
+            object_id=target_id,
+        ).first()
+        if not note_obj:
+            return None, JsonResponse({'error': 'Invalid disputed_note_id for this entity.'}, status=400)
+        return note_obj, None
 
     fact_id = payload.get('id')
     if fact_id:
@@ -793,9 +811,16 @@ def save_disputed_fact_json(request):
             return JsonResponse({'error': 'Permission denied'}, status=403)
         if not alt_value or field_name not in valid_fields:
             return JsonResponse({'error': 'Valid field and competing account text are required.'}, status=400)
+        note_obj, err_resp = _resolve_disputed_note(df.content_type, df.object_id)
+        if err_resp:
+            return err_resp
         df.field_name = field_name
+        df.claim_label = claim_label
         df.alternative_value = alt_value
         df.source = source_obj
+        df.citation_detail = citation_detail
+        if has_disputed_note_key:
+            df.disputed_note = note_obj
         df.notes = (payload.get('notes') or '').strip() or None
         if 'is_resolved' in payload:
             df.is_resolved = bool(payload.get('is_resolved'))
@@ -809,19 +834,34 @@ def save_disputed_fact_json(request):
         if not _can_edit_entity(request.user, obj):
             return JsonResponse({'error': 'Permission denied'}, status=403)
 
+        target_ct = ContentType.objects.get_for_model(ModelClass)
+        note_obj, err_resp = _resolve_disputed_note(target_ct, obj.pk)
+        if err_resp:
+            return err_resp
+
         df = DisputedFact.objects.create(
-            content_type=ContentType.objects.get_for_model(ModelClass),
+            content_type=target_ct,
             object_id=obj.pk,
             field_name=field_name,
+            claim_label=claim_label,
+            disputed_note=note_obj,
             alternative_value=alt_value,
             source=source_obj,
+            citation_detail=citation_detail,
             notes=(payload.get('notes') or '').strip() or None,
             is_resolved=bool(payload.get('is_resolved', False)),
             owner=request.user,
         )
     from django.core.cache import cache
     cache.clear()
-    return JsonResponse({'status': 'ok', 'id': df.id, 'is_resolved': bool(df.is_resolved)})
+    return JsonResponse({
+        'status': 'ok',
+        'id': df.id,
+        'is_resolved': bool(df.is_resolved),
+        'claim_label': df.claim_label or '',
+        'citation_detail': df.citation_detail or '',
+        'disputed_note_id': df.disputed_note_id,
+    })
 
 
 def toggle_disputed_fact_resolved_json(request, fact_id):
@@ -1095,6 +1135,7 @@ def _sync_entity_sourced_notes(obj, raw_notes, user):
         label = (row.get('label') or '').strip()[:100] or None
         date_context = (row.get('date_context') or '').strip()[:100] or None
         citation_detail = (row.get('citation_detail') or '').strip()[:255] or None
+        dispute_group = (row.get('dispute_group') or '').strip()[:100] or None
         raw_src = row.get('source_id')
         src_obj = Source.objects.filter(pk=raw_src).first() if raw_src else None
 
@@ -1110,6 +1151,7 @@ def _sync_entity_sourced_notes(obj, raw_notes, user):
             note_obj.text = text
             note_obj.source = src_obj
             note_obj.citation_detail = citation_detail
+            note_obj.dispute_group = dispute_group
             note_obj.sequence = idx
             note_obj.save()
         else:
@@ -1122,6 +1164,7 @@ def _sync_entity_sourced_notes(obj, raw_notes, user):
                 text=text,
                 source=src_obj,
                 citation_detail=citation_detail,
+                dispute_group=dispute_group,
                 sequence=idx,
                 owner=user,
             )
@@ -1148,6 +1191,7 @@ def save_sourced_note_json(request):
         'timelineevent': TimelineEvent,
         'person': Person,
         'location': Location,
+        'story': Story,
     }
     entity_type = (payload.get('entity_type') or '').strip().lower()
     entity_id = payload.get('entity_id')
@@ -1167,6 +1211,7 @@ def save_sourced_note_json(request):
     label = (payload.get('label') or '').strip()[:100] or None
     date_context = (payload.get('date_context') or '').strip()[:100] or None
     citation_detail = (payload.get('citation_detail') or '').strip()[:255] or None
+    dispute_group = (payload.get('dispute_group') or '').strip()[:100] or None
     source_id = payload.get('source_id') or None
     source_obj = Source.objects.filter(pk=source_id).first() if source_id else None
 
@@ -1180,6 +1225,7 @@ def save_sourced_note_json(request):
         note.text = text
         note.source = source_obj
         note.citation_detail = citation_detail
+        note.dispute_group = dispute_group
         note.save()
     else:
         max_seq = SourcedNote.objects.filter(content_type=ct, object_id=obj.pk).aggregate(
@@ -1195,13 +1241,14 @@ def save_sourced_note_json(request):
             text=text,
             source=source_obj,
             citation_detail=citation_detail,
+            dispute_group=dispute_group,
             sequence=next_seq,
             owner=request.user,
         )
 
     from django.core.cache import cache
     cache.clear()
-    return JsonResponse({'status': 'ok', 'id': note.id})
+    return JsonResponse({'status': 'ok', 'id': note.id, 'dispute_group': note.dispute_group or ''})
 
 
 def delete_sourced_note_json(request, note_id):
@@ -2290,7 +2337,7 @@ def person_detail_json(request, person_id):
     Used by the frontend to fetch current person data on demand when clicking
     a person card, bypassing the stale JS dict built at page load.
     """
-    person = get_object_or_404(Person.objects.prefetch_related('attachments', 'disputed_facts__source', 'research_questions', 'sourced_notes__source', 'citations__source'), pk=person_id)
+    person = get_object_or_404(Person.objects.prefetch_related('attachments', 'disputed_facts__source', 'disputed_facts__disputed_note', 'research_questions', 'sourced_notes__source', 'sourced_notes__disputes__source', 'citations__source'), pk=person_id)
     if not _can_view_private_record(person, request.user):
         return JsonResponse({'error': 'Private person'}, status=403)
     sources_cache = {}
@@ -2320,7 +2367,7 @@ def location_detail_json(request, location_id):
     Returns a freshly serialized Location object for the given ID.
     Used by the frontend to fetch current location data on demand.
     """
-    location = get_object_or_404(Location.objects.prefetch_related('aliases', 'attachments', 'disputed_facts__source', 'research_questions', 'sourced_notes__source', 'citations__source'), pk=location_id)
+    location = get_object_or_404(Location.objects.prefetch_related('aliases', 'attachments', 'disputed_facts__source', 'disputed_facts__disputed_note', 'research_questions', 'sourced_notes__source', 'sourced_notes__disputes__source', 'citations__source'), pk=location_id)
     if not _can_view_private_record(location, request.user):
         return JsonResponse({'error': 'Private location'}, status=403)
     sources_cache = {}
@@ -2376,7 +2423,9 @@ def story_tour_json(request, story_id):
             'event__tags',
             'event__attachments',
             'event__disputed_facts__source',
+            'event__disputed_facts__disputed_note',
             'event__sourced_notes__source',
+            'event__sourced_notes__disputes__source',
             'event__citations__source',
             'event__participants__person',
             'event__participants__source',
@@ -3049,9 +3098,11 @@ def _get_filtered_events(request):
         'description_sources',
         'tags',
         'attachments',
-        'disputed_facts',
+        'disputed_facts__source',
+        'disputed_facts__disputed_note',
         'research_questions',
         'sourced_notes__source',
+        'sourced_notes__disputes__source',
         'citations__source',
         'participants__person',
         'participants__source',
@@ -3062,15 +3113,19 @@ def _get_filtered_events(request):
         'location__ceased_date_source',
         'location__owner',
         'location__aliases',
-        'location__disputed_facts',
+        'location__disputed_facts__source',
+        'location__disputed_facts__disputed_note',
         'location__sourced_notes__source',
+        'location__sourced_notes__disputes__source',
         'location__citations__source',
         'end_location__tags',
         'end_location__attachments',
         'end_location__description_sources',
         'end_location__aliases',
-        'end_location__disputed_facts',
+        'end_location__disputed_facts__source',
+        'end_location__disputed_facts__disputed_note',
         'end_location__sourced_notes__source',
+        'end_location__sourced_notes__disputes__source',
         'end_location__citations__source',
         models.Prefetch('people', queryset=people_qs.select_related(
             'birth_location', 'death_location',
@@ -3080,8 +3135,10 @@ def _get_filtered_events(request):
             'description_sources',
             'tags',
             'attachments',
-            'disputed_facts',
+            'disputed_facts__source',
+            'disputed_facts__disputed_note',
             'sourced_notes__source',
+            'sourced_notes__disputes__source',
             'citations__source',
             models.Prefetch('relationships_from', queryset=PersonRelationship.objects.all().select_related('to_person', 'source'))
         ))
@@ -4679,17 +4736,17 @@ def backup_all_json(request):
     timelines = [serialize_timeline(tl, include_private=True) for tl in Timeline.objects.all()]
     
     # 2. People & Relationships
-    people = [serialize_person(p, sources_cache, include_private=True) for p in Person.objects.prefetch_related('sourced_notes__source', 'citations__source').all()]
+    people = [serialize_person(p, sources_cache, include_private=True) for p in Person.objects.prefetch_related('sourced_notes__source', 'sourced_notes__disputes__source', 'disputed_facts__disputed_note', 'citations__source').all()]
     relationships = [
         serialize_person_relationship(r)
         for r in PersonRelationship.objects.select_related('from_person', 'to_person', 'source').all()
     ]
     
     # 3. Locations
-    locations = [serialize_location(l, sources_cache, include_private=True) for l in Location.objects.prefetch_related('sourced_notes__source', 'citations__source').all()]
+    locations = [serialize_location(l, sources_cache, include_private=True) for l in Location.objects.prefetch_related('sourced_notes__source', 'sourced_notes__disputes__source', 'disputed_facts__disputed_note', 'citations__source').all()]
     
     # 4. Stories & StoryEvents
-    stories = [serialize_story(s, request_user=request.user, include_private=True, sources_cache=sources_cache) for s in Story.objects.prefetch_related('sourced_notes__source').all()]
+    stories = [serialize_story(s, request_user=request.user, include_private=True, sources_cache=sources_cache) for s in Story.objects.prefetch_related('sourced_notes__source', 'sourced_notes__disputes__source').all()]
     
     # 5. Events - fully populated
     events = []
@@ -4700,7 +4757,7 @@ def backup_all_json(request):
         if se.event_id:
             story_events_by_event[se.event_id].append(se)
 
-    for e in TimelineEvent.objects.all().prefetch_related('timelines', 'people', 'participants__person', 'participants__source', 'tags', 'attachments', 'additional_images', 'sourced_notes__source', 'citations__source'):
+    for e in TimelineEvent.objects.all().prefetch_related('timelines', 'people', 'participants__person', 'participants__source', 'tags', 'attachments', 'additional_images', 'sourced_notes__source', 'sourced_notes__disputes__source', 'disputed_facts__disputed_note', 'citations__source'):
         item = serialize_event(e, sources_cache=sources_cache, request_user=request.user, include_private=True)
         for se in story_events_by_event[e.id]:
             item['stories'].append({
