@@ -299,7 +299,7 @@ def event_detail_json(request, event_id):
     """Returns fresh serialized Event details (including editable FK/M2M IDs for staff)."""
     event = get_object_or_404(
         TimelineEvent.objects.select_related('location', 'end_location', 'owner')
-        .prefetch_related('timelines', 'people', 'tags', 'additional_images', 'attachments', 'description_sources', 'disputed_facts', 'research_questions', 'sourced_notes__source'),
+        .prefetch_related('timelines', 'people', 'participants__person', 'participants__source', 'tags', 'additional_images', 'attachments', 'description_sources', 'disputed_facts', 'research_questions', 'sourced_notes__source', 'citations__source'),
         pk=event_id,
     )
     if not _can_view_private_record(event, request.user):
@@ -2290,7 +2290,7 @@ def person_detail_json(request, person_id):
     Used by the frontend to fetch current person data on demand when clicking
     a person card, bypassing the stale JS dict built at page load.
     """
-    person = get_object_or_404(Person.objects.prefetch_related('attachments', 'disputed_facts__source', 'research_questions', 'sourced_notes__source'), pk=person_id)
+    person = get_object_or_404(Person.objects.prefetch_related('attachments', 'disputed_facts__source', 'research_questions', 'sourced_notes__source', 'citations__source'), pk=person_id)
     if not _can_view_private_record(person, request.user):
         return JsonResponse({'error': 'Private person'}, status=403)
     sources_cache = {}
@@ -2320,7 +2320,7 @@ def location_detail_json(request, location_id):
     Returns a freshly serialized Location object for the given ID.
     Used by the frontend to fetch current location data on demand.
     """
-    location = get_object_or_404(Location.objects.prefetch_related('aliases', 'attachments', 'disputed_facts__source', 'research_questions', 'sourced_notes__source'), pk=location_id)
+    location = get_object_or_404(Location.objects.prefetch_related('aliases', 'attachments', 'disputed_facts__source', 'research_questions', 'sourced_notes__source', 'citations__source'), pk=location_id)
     if not _can_view_private_record(location, request.user):
         return JsonResponse({'error': 'Private location'}, status=403)
     sources_cache = {}
@@ -2376,6 +2376,10 @@ def story_tour_json(request, story_id):
             'event__tags',
             'event__attachments',
             'event__disputed_facts__source',
+            'event__sourced_notes__source',
+            'event__citations__source',
+            'event__participants__person',
+            'event__participants__source',
             models.Prefetch('event__people', queryset=people_qs),
         )
         .order_by('sequence', 'id')
@@ -3048,6 +3052,9 @@ def _get_filtered_events(request):
         'disputed_facts',
         'research_questions',
         'sourced_notes__source',
+        'citations__source',
+        'participants__person',
+        'participants__source',
         'location__tags',
         'location__attachments',
         'location__description_sources',
@@ -3057,12 +3064,14 @@ def _get_filtered_events(request):
         'location__aliases',
         'location__disputed_facts',
         'location__sourced_notes__source',
+        'location__citations__source',
         'end_location__tags',
         'end_location__attachments',
         'end_location__description_sources',
         'end_location__aliases',
         'end_location__disputed_facts',
         'end_location__sourced_notes__source',
+        'end_location__citations__source',
         models.Prefetch('people', queryset=people_qs.select_related(
             'birth_location', 'death_location',
             'birth_date_source', 'birth_location_source',
@@ -3073,6 +3082,7 @@ def _get_filtered_events(request):
             'attachments',
             'disputed_facts',
             'sourced_notes__source',
+            'citations__source',
             models.Prefetch('relationships_from', queryset=PersonRelationship.objects.all().select_related('to_person', 'source'))
         ))
     )
@@ -4669,17 +4679,17 @@ def backup_all_json(request):
     timelines = [serialize_timeline(tl, include_private=True) for tl in Timeline.objects.all()]
     
     # 2. People & Relationships
-    people = [serialize_person(p, sources_cache, include_private=True) for p in Person.objects.prefetch_related('sourced_notes__source').all()]
+    people = [serialize_person(p, sources_cache, include_private=True) for p in Person.objects.prefetch_related('sourced_notes__source', 'citations__source').all()]
     relationships = [
         serialize_person_relationship(r)
         for r in PersonRelationship.objects.select_related('from_person', 'to_person', 'source').all()
     ]
     
     # 3. Locations
-    locations = [serialize_location(l, sources_cache, include_private=True) for l in Location.objects.prefetch_related('sourced_notes__source').all()]
+    locations = [serialize_location(l, sources_cache, include_private=True) for l in Location.objects.prefetch_related('sourced_notes__source', 'citations__source').all()]
     
     # 4. Stories & StoryEvents
-    stories = [serialize_story(s, request_user=request.user, include_private=True) for s in Story.objects.all()]
+    stories = [serialize_story(s, request_user=request.user, include_private=True, sources_cache=sources_cache) for s in Story.objects.prefetch_related('sourced_notes__source').all()]
     
     # 5. Events - fully populated
     events = []
@@ -4690,7 +4700,7 @@ def backup_all_json(request):
         if se.event_id:
             story_events_by_event[se.event_id].append(se)
 
-    for e in TimelineEvent.objects.all().prefetch_related('timelines', 'people', 'tags', 'attachments', 'additional_images', 'sourced_notes__source'):
+    for e in TimelineEvent.objects.all().prefetch_related('timelines', 'people', 'participants__person', 'participants__source', 'tags', 'attachments', 'additional_images', 'sourced_notes__source', 'citations__source'):
         item = serialize_event(e, sources_cache=sources_cache, request_user=request.user, include_private=True)
         for se in story_events_by_event[e.id]:
             item['stories'].append({

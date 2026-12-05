@@ -200,9 +200,17 @@ SOURCE_TIER_CHOICES = [
 ]
 
 
-class Source(models.Model):
+class Source(HistoricalDateSyncMixin, models.Model):
+    HISTORICAL_DATE_FIELDS = ('original_date',)
     title = models.CharField(max_length=255)
-    parent = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='children', help_text="Optional parent source (e.g. the book this page is in)")
+    parent = models.ForeignKey(
+        'self',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='children',
+        help_text="Optional parent source for hierarchies like Newspapers / Archives / Anthologies → Articles / Documents (do not create a sub-source per book page; use citation_detail instead).",
+    )
     source_tier = models.CharField(
         max_length=20,
         choices=SOURCE_TIER_CHOICES,
@@ -213,6 +221,37 @@ class Source(models.Model):
     url = models.URLField(blank=True, null=True, help_text="Link to the source online")
     author = models.CharField(max_length=255, blank=True, null=True)
     publication_date = models.CharField(max_length=255, blank=True, null=True)
+    archive_reference = models.CharField(
+        max_length=255,
+        blank=True,
+        null=True,
+        help_text="Archival locator (e.g. Archive / Collection / Box / Folder)",
+    )
+    original_date = models.DateField(
+        blank=True,
+        null=True,
+        help_text="Date the original document was created/written (distinct from modern reprint publication date)",
+    )
+    original_date_jdn = models.BigIntegerField(
+        blank=True,
+        null=True,
+        db_index=True,
+        help_text="Astronomical JDN sort key for original_date (supports BCE)",
+    )
+    original_date_precision = models.CharField(
+        max_length=10,
+        choices=DATE_PRECISION_CHOICES,
+        default='exact',
+        blank=True,
+        null=True,
+    )
+    original_date_granularity = models.CharField(
+        max_length=10,
+        choices=DATE_GRANULARITY_CHOICES,
+        default='day',
+        blank=True,
+        null=True,
+    )
     researcher_notes = models.TextField(blank=True, null=True, help_text="Private notes for research follow-up")
     needs_research = models.BooleanField(default=False, help_text="Flag for researcher follow-up")
     owner = models.ForeignKey(User, on_delete=models.CASCADE, related_name='sources', null=True, blank=True)
@@ -274,10 +313,41 @@ class Location(HistoricalDateSyncMixin, models.Model):
     
     disputed_facts = GenericRelation('DisputedFact')
     sourced_notes = GenericRelation('SourcedNote')
+    citations = GenericRelation('EntityCitation')
     public_comments = GenericRelation('PublicComment')
     research_questions = GenericRelation('ResearchQuestion')
     history = HistoricalRecords(excluded_fields=['updated_at'])
     is_private = models.BooleanField(default=False, help_text="Check to hide this item from public view")
+
+    def name_at_jdn(self, jdn, aliases=None):
+        """
+        Returns the historical LocationAlias.name active at ``jdn`` (or ``self.name``).
+        Accepts an optional ``aliases`` iterable or uses prefetched ``aliases`` cache
+        to avoid N+1 queries.
+        """
+        if jdn is None:
+            return self.name
+        from .dates import _coerce_jdn
+        target_jdn = _coerce_jdn(jdn)
+        if target_jdn is None:
+            return self.name
+
+        if aliases is not None:
+            alias_iter = aliases
+        elif 'aliases' in getattr(self, '_prefetched_objects_cache', {}):
+            alias_iter = self._prefetched_objects_cache['aliases']
+        else:
+            alias_iter = self.aliases.all()
+
+        for alias in alias_iter:
+            vf = alias.get_historical_jdn('valid_from')
+            vt = alias.get_historical_jdn('valid_to')
+            if vf is None and vt is None:
+                return alias.name
+            if (vf is None or target_jdn >= vf) and (vt is None or target_jdn <= vt):
+                return alias.name
+
+        return self.name
 
     def clean(self):
         super().clean()
@@ -346,6 +416,7 @@ class Person(HistoricalDateSyncMixin, models.Model):
     
     disputed_facts = GenericRelation('DisputedFact')
     sourced_notes = GenericRelation('SourcedNote')
+    citations = GenericRelation('EntityCitation')
     public_comments = GenericRelation('PublicComment')
     research_questions = GenericRelation('ResearchQuestion')
     history = HistoricalRecords(excluded_fields=['updated_at'])
@@ -997,16 +1068,20 @@ class TimelineEvent(HistoricalDateSyncMixin, models.Model):
     start_date_precision = models.CharField(max_length=10, choices=DATE_PRECISION_CHOICES, default='exact', blank=True, null=True)
     start_date_granularity = models.CharField(max_length=10, choices=DATE_GRANULARITY_CHOICES, default='day', blank=True, null=True)
     start_date_source = models.ForeignKey('Source', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    start_time = models.TimeField(blank=True, null=True, help_text="Optional time of day for sub-day reconstructions (HH:MM)")
     end_date = models.DateField(blank=True, null=True, help_text="Leave empty for a point event")
     end_date_jdn = models.BigIntegerField(blank=True, null=True, db_index=True)
     end_date_precision = models.CharField(max_length=10, choices=DATE_PRECISION_CHOICES, default='exact', blank=True, null=True)
     end_date_granularity = models.CharField(max_length=10, choices=DATE_GRANULARITY_CHOICES, default='day', blank=True, null=True)
     end_date_source = models.ForeignKey('Source', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    end_time = models.TimeField(blank=True, null=True, help_text="Optional end time of day (HH:MM)")
+    day_order = models.IntegerField(blank=True, null=True, help_text="Optional sequence order when multiple events occur on the same date without exact times")
+    is_era_band = models.BooleanField(default=False, help_text="Render duration event as a shaded background era band on the timeline")
     location = models.ForeignKey(Location, on_delete=models.SET_NULL, blank=True, null=True, related_name='events')
     location_source = models.ForeignKey('Source', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     end_location = models.ForeignKey(Location, on_delete=models.SET_NULL, blank=True, null=True, related_name='events_ending_here', help_text="Optional destination for travel/journeys")
     end_location_source = models.ForeignKey('Source', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
-    people = models.ManyToManyField(Person, blank=True, related_name='events')
+    people = models.ManyToManyField(Person, through='EventParticipant', blank=True, related_name='events')
     timelines = models.ManyToManyField(Timeline, blank=True, related_name='events')
     image = models.ImageField(upload_to='event_images/', blank=True, null=True)
     link = models.URLField(blank=True, null=True, help_text="Primary external link")
@@ -1023,6 +1098,7 @@ class TimelineEvent(HistoricalDateSyncMixin, models.Model):
     
     disputed_facts = GenericRelation('DisputedFact')
     sourced_notes = GenericRelation('SourcedNote')
+    citations = GenericRelation('EntityCitation')
     public_comments = GenericRelation('PublicComment')
     research_questions = GenericRelation('ResearchQuestion')
     history = HistoricalRecords(excluded_fields=['updated_at'])
@@ -1036,10 +1112,49 @@ class TimelineEvent(HistoricalDateSyncMixin, models.Model):
         return self.title
 
     class Meta:
-        ordering = ['-start_date_jdn', 'title']
+        ordering = [
+            '-start_date_jdn',
+            models.F('start_time').asc(nulls_last=True),
+            models.F('day_order').asc(nulls_last=True),
+            'title',
+        ]
+
+
+class EventParticipant(models.Model):
+    """
+    Through-model linking a Person to a TimelineEvent with an optional role
+    and optional source citation.
+    """
+    event = models.ForeignKey('TimelineEvent', on_delete=models.CASCADE, related_name='participants')
+    person = models.ForeignKey(Person, on_delete=models.CASCADE, related_name='event_participations')
+    role = models.CharField(
+        max_length=100,
+        blank=True,
+        default='',
+        help_text="Optional role in this event (e.g. Eyewitness, Sheriff, Defendant)",
+    )
+    source = models.ForeignKey('Source', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+
+    def __str__(self):
+        if self.role:
+            return f"{self.person.name} ({self.role}) — {self.event.title}"
+        return f"{self.person.name} — {self.event.title}"
+
+    class Meta:
+        ordering = ['id']
+        constraints = [
+            models.UniqueConstraint(fields=['event', 'person'], name='unique_event_participant')
+        ]
+
 
 class Story(models.Model):
     title = models.CharField(max_length=255)
+    subtitle = models.CharField(
+        max_length=255,
+        blank=True,
+        null=True,
+        help_text="Optional subtitle for Story Tours and published essays",
+    )
     timeline = models.ForeignKey(
         Timeline,
         on_delete=models.SET_NULL,
@@ -1070,6 +1185,7 @@ class Story(models.Model):
     tags = models.ManyToManyField(Tag, blank=True, related_name='stories')
     is_private = models.BooleanField(default=False, help_text="Check to hide this item from public view")
     
+    sourced_notes = GenericRelation('SourcedNote')
     public_comments = GenericRelation('PublicComment')
     research_questions = GenericRelation('ResearchQuestion')
     
@@ -1223,6 +1339,12 @@ class DisputedFact(models.Model):
     field_name = models.CharField(max_length=50, choices=DISPUTED_FIELD_CHOICES, help_text="Select the field that is disputed")
     alternative_value = models.TextField(help_text="The contested value or interpretation")
     source = models.ForeignKey('Source', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    citation_detail = models.CharField(
+        max_length=255,
+        blank=True,
+        null=True,
+        help_text="Optional pinpoint reference within the source (e.g. 'p. 214', 'col. 3')",
+    )
     notes = models.TextField(blank=True, null=True, help_text="Explanation of the dispute")
     
     is_resolved = models.BooleanField(default=False, help_text="Check if this dispute has been settled")
@@ -1387,6 +1509,50 @@ class SourcedNote(models.Model):
         ordering = ['sequence', 'id']
         indexes = [
             models.Index(fields=['content_type', 'object_id']),
+        ]
+
+
+class EntityCitation(models.Model):
+    """
+    Pinpoint locator (e.g. 'p. 214', 'col. 3, p. 2') for a specific
+    (entity, field_name, source) link on a TimelineEvent, Person, or Location.
+    """
+    content_type = models.ForeignKey(ContentType, on_delete=models.CASCADE)
+    object_id = models.PositiveIntegerField()
+    content_object = GenericForeignKey('content_type', 'object_id')
+
+    field_name = models.CharField(
+        max_length=50,
+        default='description',
+        help_text="Field being cited (e.g. description, start_date, birth_date, location)",
+    )
+    source = models.ForeignKey(
+        'Source',
+        on_delete=models.CASCADE,
+        related_name='entity_citations',
+    )
+    citation_detail = models.CharField(
+        max_length=255,
+        blank=True,
+        default='',
+        help_text="Pinpoint locator within the source (e.g. 'p. 214', 'col. 3, p. 2')",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True)
+
+    def __str__(self):
+        loc = f" ({self.citation_detail})" if self.citation_detail else ""
+        return f"{self.field_name}: {self.source.title}{loc}"
+
+    class Meta:
+        ordering = ['field_name', 'id']
+        indexes = [
+            models.Index(fields=['content_type', 'object_id']),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=['content_type', 'object_id', 'field_name', 'source'],
+                name='unique_entity_citation',
+            )
         ]
 # ---------------------------------------------------------------------------
 # Help & Documentation

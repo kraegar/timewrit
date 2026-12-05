@@ -10,7 +10,7 @@ def run_full_deep_copy(timeline_id, user_id):
     M2M relations (people, tags, description_sources, attachments),
     and additional images inside a single atomic transaction.
     """
-    from timeline.models import MapAnnotation, MapOverlay, Story, StoryEvent, Timeline, TimelineEvent
+    from timeline.models import EventParticipant, MapAnnotation, MapOverlay, Story, StoryEvent, Timeline, TimelineEvent
 
     User = get_user_model()
     try:
@@ -33,7 +33,7 @@ def run_full_deep_copy(timeline_id, user_id):
     # Pre-collect stories to clone them only once per timeline
     events_to_copy = list(
         TimelineEvent.objects.filter(timelines__id=timeline_id).prefetch_related(
-            'people', 'tags', 'description_sources', 'attachments', 'additional_images'
+            'participants__person', 'participants__source', 'tags', 'description_sources', 'attachments', 'additional_images'
         )
     )
     story_map = {}  # old_story_id -> new_story
@@ -70,7 +70,7 @@ def run_full_deep_copy(timeline_id, user_id):
     event_map = {}  # old_event_id -> new_event
     for original_event in events_to_copy:
         old_event_pk = original_event.pk
-        people_list = list(original_event.people.all())
+        participants_list = list(original_event.participants.all())
         tags_list = list(original_event.tags.all())
         desc_sources_list = list(original_event.description_sources.all())
         attachments_list = list(original_event.attachments.all())
@@ -89,8 +89,16 @@ def run_full_deep_copy(timeline_id, user_id):
         new_event.timelines.set([new_timeline])
 
         # Copy M2M relationships
-        if people_list:
-            new_event.people.set(people_list)
+        if participants_list:
+            EventParticipant.objects.bulk_create([
+                EventParticipant(
+                    event=new_event,
+                    person_id=ep.person_id,
+                    role=ep.role,
+                    source_id=ep.source_id,
+                )
+                for ep in participants_list
+            ])
         if tags_list:
             new_event.tags.set(tags_list)
         if desc_sources_list:

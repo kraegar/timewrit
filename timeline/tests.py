@@ -4644,6 +4644,228 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         self.assertEqual(clr_resp.json()['timeline']['default_window_start'], '')
         self.assertEqual(clr_resp.json()['timeline']['default_window_end'], '')
 
+    def test_source_original_date_jdn_sync_and_archive_reference(self):
+        from .dates import astro_to_jdn, date_to_jdn
+        from .models import Source
+        from .serializers import serialize_source
+
+        src_ce = Source.objects.create(
+            title='Spicer Hearing Transcript (Reprint)',
+            archive_reference='Cochise County Court, Box 4, Folder 12',
+            publication_date='1998',
+            original_date=date(1881, 11, 2),
+            original_date_precision='exact',
+            original_date_granularity='day',
+            owner=self.staff_user,
+        )
+        self.assertEqual(src_ce.original_date_jdn, date_to_jdn(date(1881, 11, 2)))
+        self.assertEqual(src_ce.get_historical_iso('original_date'), '1881-11-02')
+
+        cache = {}
+        serialize_source(src_ce, cache, include_private=True)
+        self.assertEqual(cache[src_ce.id]['archive_reference'], 'Cochise County Court, Box 4, Folder 12')
+        self.assertEqual(cache[src_ce.id]['original_date'], '1881-11-02')
+
+        # BCE original_date via JDN sync clears DateField cleanly while preserving JDN
+        bce_jdn = astro_to_jdn(-43, 3, 15)  # March 15, 44 BCE
+        src_bce = Source(title='Caesar Dispatch', owner=self.staff_user)
+        src_bce.set_historical_date('original_date', bce_jdn)
+        src_bce.save()
+        src_bce.refresh_from_db()
+        self.assertIsNone(src_bce.original_date)
+        self.assertEqual(src_bce.original_date_jdn, bce_jdn)
+        self.assertEqual(src_bce.get_historical_iso('original_date'), '-0043-03-15')
+
+    def test_entity_citation_disputed_fact_and_story_additions(self):
+        import datetime as dt
+        from django.contrib.contenttypes.models import ContentType
+        from django.db import IntegrityError, transaction
+        from .models import DisputedFact, EntityCitation, Source, SourcedNote, Story
+        from .serializers import serialize_event, serialize_story
+
+        book = Source.objects.create(title='The Last Gunfight', author='Jeff Guinn', owner=self.staff_user)
+        loc = Location.objects.create(name='O.K. Corral', owner=self.staff_user)
+        person = Person.objects.create(name='Virgil Earp', owner=self.staff_user)
+        ev = TimelineEvent.objects.create(
+            title='Gunfight at the O.K. Corral',
+            start_date=date(1881, 10, 26),
+            start_time=dt.time(15, 0),
+            day_order=2,
+            is_era_band=False,
+            location=loc,
+            owner=self.staff_user,
+        )
+        ev_earlier = TimelineEvent.objects.create(
+            title='Morning Confrontation',
+            start_date=date(1881, 10, 26),
+            start_time=dt.time(9, 15),
+            day_order=1,
+            owner=self.staff_user,
+        )
+        ev_untimed = TimelineEvent.objects.create(
+            title='Evening Aftermath',
+            start_date=date(1881, 10, 26),
+            day_order=5,
+            owner=self.staff_user,
+        )
+
+        # Sub-day ordering: timed events in chronological order before untimed day_order events
+        ordered_titles = list(
+            TimelineEvent.objects.filter(pk__in=[ev.pk, ev_earlier.pk, ev_untimed.pk]).values_list('title', flat=True)
+        )
+        self.assertEqual(ordered_titles, ['Morning Confrontation', 'Gunfight at the O.K. Corral', 'Evening Aftermath'])
+
+        # Per-citation pinpoint storage: one unified book Source cited at different pages
+        ev_ct = ContentType.objects.get_for_model(TimelineEvent)
+        p_ct = ContentType.objects.get_for_model(Person)
+        l_ct = ContentType.objects.get_for_model(Location)
+        EntityCitation.objects.create(content_type=ev_ct, object_id=ev.pk, field_name='description', source=book, citation_detail='p. 214')
+        EntityCitation.objects.create(content_type=p_ct, object_id=person.pk, field_name='description', source=book, citation_detail='p. 88')
+        EntityCitation.objects.create(content_type=l_ct, object_id=loc.pk, field_name='description', source=book, citation_detail='p. 112')
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                EntityCitation.objects.create(content_type=ev_ct, object_id=ev.pk, field_name='description', source=book, citation_detail='p. 999')
+
+        DisputedFact.objects.create(
+            content_type=ev_ct,
+            object_id=ev.pk,
+            field_name='start_date',
+            alternative_value='October 27, 1881',
+            source=book,
+            citation_detail='p. 219, fn. 4',
+            owner=self.staff_user,
+        )
+
+        story = Story.objects.create(
+            title='Thirty Seconds in Tombstone',
+            subtitle='Eyewitnesses vs. Later Myth',
+            owner=self.staff_user,
+        )
+        story_ct = ContentType.objects.get_for_model(Story)
+        SourcedNote.objects.create(
+            content_type=story_ct,
+            object_id=story.pk,
+            note_type='quote',
+            text='Thirty seconds of gunfire reshaped the legend.',
+            source=book,
+            citation_detail='p. 3',
+            owner=self.staff_user,
+        )
+
+        ev_data = serialize_event(ev, sources_cache={}, request_user=self.staff_user, include_private=True)
+        self.assertEqual(ev_data['start_time'], '15:00:00')
+        self.assertEqual(ev_data['day_order'], 2)
+        self.assertFalse(ev_data['is_era_band'])
+        self.assertEqual(ev_data['citations'][0]['citation_detail'], 'p. 214')
+        self.assertEqual(ev_data['disputed_facts']['start_date'][0]['citation_detail'], 'p. 219, fn. 4')
+
+        story_data = serialize_story(story, request_user=self.staff_user, include_private=True, sources_cache={})
+        self.assertEqual(story_data['subtitle'], 'Eyewitnesses vs. Later Myth')
+        self.assertEqual(len(story_data['sourced_notes']), 1)
+        self.assertEqual(story_data['sourced_notes'][0]['citation_detail'], 'p. 3')
+
+    def test_event_participant_through_model_and_migration(self):
+        import importlib
+        from types import SimpleNamespace
+        from django.db import IntegrityError, transaction
+        from .models import EventParticipant, Source
+        from .serializers import serialize_event
+
+        src = Source.objects.create(title='Court Docket', owner=self.staff_user)
+        wyatt = Person.objects.create(name='Wyatt Earp', owner=self.staff_user)
+        ike = Person.objects.create(name='Ike Clanton', owner=self.staff_user)
+        ev = TimelineEvent.objects.create(title='Spicer Hearing', start_date=date(1881, 11, 2), owner=self.staff_user)
+
+        EventParticipant.objects.create(event=ev, person=wyatt, role='Defendant', source=src)
+        ev.people.add(ike)
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                EventParticipant.objects.create(event=ev, person=wyatt, role='Duplicate')
+
+        ev_data = serialize_event(ev, sources_cache={}, request_user=self.staff_user, include_private=True)
+        self.assertEqual(ev_data['people'], ['Ike Clanton', 'Wyatt Earp'])
+        self.assertEqual(len(ev_data['participants']), 2)
+        self.assertEqual(ev_data['participants'][0]['role'], 'Defendant')
+        self.assertEqual(ev_data['participants'][0]['source_id'], src.id)
+        self.assertEqual(ev_data['participants'][1]['role'], '')
+
+        # Exercise 0062 migration helper logic against simulated legacy M2M rows
+        mig_mod = importlib.import_module('timeline.migrations.0062_migrate_event_participants')
+        created_rows = []
+        legacy_rows = [
+            SimpleNamespace(timelineevent_id=10, person_id=101),
+            SimpleNamespace(timelineevent_id=10, person_id=102),
+        ]
+
+        class FakeQS:
+            def __init__(self, rows):
+                self._rows = rows
+            def all(self):
+                return self._rows
+
+        class FakeManager:
+            def __init__(self, rows, sink=None):
+                self._rows = rows
+                self._sink = sink
+            def using(self, _alias):
+                return self
+            def all(self):
+                return self._rows
+            def bulk_create(self, objs, ignore_conflicts=False):
+                self._sink.extend(objs)
+
+        FakeThrough = SimpleNamespace(objects=FakeManager(legacy_rows))
+        FakeTimelineEvent = SimpleNamespace(people=SimpleNamespace(through=FakeThrough))
+
+        def fake_ep_ctor(**kwargs):
+            return SimpleNamespace(**kwargs)
+        FakeEP = fake_ep_ctor
+        FakeEP.objects = FakeManager([], created_rows)
+
+        fake_apps = SimpleNamespace(
+            get_model=lambda app, name: FakeTimelineEvent if name == 'TimelineEvent' else FakeEP
+        )
+        fake_schema = SimpleNamespace(connection=SimpleNamespace(alias='default'))
+
+        mig_mod.copy_people_to_event_participants(fake_apps, fake_schema)
+        self.assertEqual(len(created_rows), 2)
+        self.assertEqual((created_rows[0].event_id, created_rows[0].person_id, created_rows[0].role), (10, 101, ''))
+        self.assertEqual((created_rows[1].event_id, created_rows[1].person_id, created_rows[1].role), (10, 102, ''))
+
+    def test_location_name_at_jdn_and_query_efficiency(self):
+        from .dates import astro_to_jdn, date_to_jdn
+        from .models import LocationAlias
+
+        loc = Location.objects.create(name='Tombstone', owner=self.staff_user)
+        LocationAlias.objects.create(
+            location=loc,
+            name='Goose Flats',
+            valid_from=date(1877, 1, 1),
+            valid_to=date(1879, 3, 4),
+        )
+        bce_alias = LocationAlias(location=loc, name='Ancient Camp')
+        bce_alias.set_historical_date('valid_from', astro_to_jdn(-99, 1, 1))
+        bce_alias.set_historical_date('valid_to', astro_to_jdn(-49, 12, 31))
+        bce_alias.save()
+
+        self.assertEqual(loc.name_at_jdn(date_to_jdn(date(1878, 6, 1))), 'Goose Flats')
+        self.assertEqual(loc.name_at_jdn(date_to_jdn(date(1881, 10, 26))), 'Tombstone')
+        self.assertEqual(loc.name_at_jdn(astro_to_jdn(-75, 5, 1)), 'Ancient Camp')
+        self.assertEqual(loc.name_at_jdn(None), 'Tombstone')
+
+        # Prefetched aliases require zero extra queries
+        prefetched_loc = Location.objects.prefetch_related('aliases').get(pk=loc.pk)
+        with self.assertNumQueries(0):
+            self.assertEqual(prefetched_loc.name_at_jdn(date_to_jdn(date(1878, 6, 1))), 'Goose Flats')
+            self.assertEqual(prefetched_loc.name_at_jdn(date_to_jdn(date(1881, 10, 26))), 'Tombstone')
+
+        # Explicit aliases iterable requires zero queries
+        cached_aliases = list(loc.aliases.all())
+        with self.assertNumQueries(0):
+            self.assertEqual(loc.name_at_jdn(date_to_jdn(date(1878, 6, 1)), aliases=cached_aliases), 'Goose Flats')
+
 
 
 
