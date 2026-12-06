@@ -259,8 +259,14 @@
           <div class="tw-popover-body">
             <button type="button" id="m-export-pdf" class="tw-menu-item"><i class="fa-solid fa-file-pdf" style="color:var(--rose);"></i> PDF Report...</button>
             <button type="button" id="m-export-md" class="tw-menu-item"><i class="fa-solid fa-file-lines" style="color:var(--accent);"></i> Markdown (.md)</button>
+            <button type="button" id="m-export-csv" class="tw-menu-item"><i class="fa-solid fa-file-csv" style="color:var(--emerald);"></i> CSV (.csv)</button>
+            <button type="button" id="m-export-full-json" class="tw-menu-item"><i class="fa-solid fa-box-archive" style="color:var(--accent);"></i> Export Full JSON</button>
             <button type="button" id="m-export-json" class="tw-menu-item"><i class="fa-solid fa-file-code" style="color:var(--emerald);"></i> Portable JSON</button>
             <button type="button" id="m-export-gedcom" class="tw-menu-item"><i class="fa-solid fa-users-viewfinder" style="color:var(--purple);"></i> GEDCOM (.ged)</button>
+            {% if user.is_authenticated and user.is_staff or can_edit_workspace %}
+            <div style="height:1px;background:var(--border-subtle);margin:4px 0;"></div>
+            <button type="button" id="m-import-json-btn" class="tw-menu-item"><i class="fa-solid fa-file-arrow-up" style="color:var(--accent);"></i> Import JSON (with Preview)...</button>
+            {% endif %}
           </div>
         </div>
       </div>
@@ -1195,6 +1201,7 @@
   {% include 'timeline/modern/_merge_modal.html' %}
   {% include 'timeline/modern/_duplicates_modal.html' %}
   {% include 'timeline/modern/_staging_modal.html' %}
+  {% include 'timeline/modern/_json_import_modal.html' %}
 
   <script>
     window.TIMEWRIT_CONFIG = {
@@ -1239,6 +1246,9 @@
         exportMd: "{% url 'export_markdown' %}",
         exportPdf: "{% url 'export_pdf' %}",
         exportJson: "{% url 'export_json' %}",
+        exportFullJson: "{% url 'export_full_json' %}",
+        importFullJson: "{% url 'import_full_json' %}",
+        exportCsv: "{% url 'export_csv' %}",
         exportGedcom: "{% url 'export_gedcom' %}",
       }
     };
@@ -1256,6 +1266,7 @@
   <script src="{% static 'timeline/js/modern/editor.js' %}"></script>
   <script src="{% static 'timeline/js/modern/duplicates.js' %}"></script>
   <script src="{% static 'timeline/js/modern/staging.js' %}"></script>
+  <script src="{% static 'timeline/js/modern/json_import.js' %}"></script>
   <script src="{% static 'timeline/js/modern/story_builder.js' %}"></script>
   <script src="{% static 'timeline/js/modern/app.js' %}"></script>
 {% endblock %}
