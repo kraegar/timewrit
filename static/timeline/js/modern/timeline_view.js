@@ -147,10 +147,108 @@
 
   function _eventClassName(ev, isSubEvent = false) {
     const classes = [`status-${ev.status || 'unverified'}`];
-    if (ev.is_auto_generated) classes.push('tw-auto-event');
     if (isSubEvent) classes.push('tw-sub-event');
     if (_isDateUncertain(ev)) classes.push('tw-date-uncertain');
     return classes.join(' ');
+  }
+
+  function _resolveBirthDeathCitations(person, fieldName, fallbackSource) {
+    const entityCits = (person.citations || []).filter(c => c && c.field_name === fieldName && c.source_title);
+    if (entityCits.length) {
+      return entityCits.map(c => c.citation_detail ? `${c.source_title} (${c.citation_detail})` : c.source_title);
+    }
+    if (fallbackSource && fallbackSource.title) {
+      return [fallbackSource.title];
+    }
+    return [];
+  }
+
+  function _bdMarkerUncertaintyPrefix(precision) {
+    const map = { circa: 'c.', before: 'bef.', after: 'aft.', decade: '~' };
+    return map[precision || 'exact'] || '';
+  }
+
+  function _buildBirthDeathMarkerItems(groupBy, groupMap) {
+    if (!document.getElementById('m-show-births-deaths')?.checked) return [];
+    const people = window.TW.state.people || [];
+    const selectedPeople = window.TW.state.selectedFilters?.people;
+    const { formatDate, isoToJsDate, escapeHtml } = window.TW.utils;
+    const markerItems = [];
+
+    const specs = [
+      {
+        kind: 'birth',
+        prefix: 'Birth of ',
+        jdnField: 'birth_date_jdn',
+        dateField: 'birth_date',
+        precField: 'birth_date_precision',
+        granField: 'birth_date_granularity',
+        locField: 'birth_location_name',
+        srcField: 'birth_date_source',
+      },
+      {
+        kind: 'death',
+        prefix: 'Death of ',
+        jdnField: 'death_date_jdn',
+        dateField: 'death_date',
+        precField: 'death_date_precision',
+        granField: 'death_date_granularity',
+        locField: 'death_location_name',
+        srcField: 'death_date_source',
+      },
+    ];
+
+    people.forEach(p => {
+      if (!p || !p.id) return;
+      if (selectedPeople && selectedPeople.size > 0 && !selectedPeople.has(String(p.id))) return;
+
+      specs.forEach(spec => {
+        if (p[spec.jdnField] === null || p[spec.jdnField] === undefined) return;
+        const iso = p[spec.dateField];
+        const dt = iso ? isoToJsDate(iso) : null;
+        if (!dt) return;
+
+        const prec = p[spec.precField] || 'exact';
+        const gran = p[spec.granField] || 'day';
+        const dateLabel = formatDate(iso, prec, gran);
+        const locName = p[spec.locField] || '';
+        const cites = _resolveBirthDeathCitations(p, spec.dateField, p[spec.srcField]);
+        const titleParts = [`${spec.prefix}${p.name} (${dateLabel})`];
+        if (locName) titleParts.push(`Location: ${locName}`);
+        if (cites.length) titleParts.push(`Source${cites.length > 1 ? 's' : ''}: ${cites.join('; ')}`);
+
+        let groupKey = undefined;
+        if (groupBy === 'person') {
+          groupKey = p.name;
+        } else if (groupBy === 'location') {
+          groupKey = locName || 'Unknown Location';
+        } else if (groupBy === 'timeline' || groupBy === 'story') {
+          groupKey = 'Births & Deaths';
+        }
+        if (groupKey !== undefined && groupMap && !groupMap.has(groupKey)) {
+          groupMap.set(groupKey, { id: groupKey, content: escapeHtml(groupKey) });
+        }
+
+        const label = `${spec.prefix}${p.name}`;
+        markerItems.push({
+          id: `bd_${spec.kind}_${p.id}`,
+          personId: p.id,
+          markerKind: spec.kind,
+          group: groupKey,
+          type: 'point',
+          content: label,
+          labelText: label,
+          uncertaintyPrefix: _bdMarkerUncertaintyPrefix(prec),
+          dateLabel,
+          locationName: locName,
+          start: dt,
+          title: titleParts.join(' · '),
+          className: `tw-auto-event tw-bd-marker${prec !== 'exact' ? ' tw-date-uncertain' : ''}`,
+        });
+      });
+    });
+
+    return markerItems;
   }
 
   function _computeNesting(events) {
@@ -325,8 +423,11 @@
       }
     }
 
+    const bdMarkers = _buildBirthDeathMarkerItems(groupBy, groupMap);
+    bdMarkers.forEach(m => items.push(m));
+
     const groups = groupBy === 'none' ? null : Array.from(groupMap.values()).sort((a, b) => a.id.localeCompare(b.id));
-    return { items, groups };
+    return { items, groups, bdCount: bdMarkers.length };
   }
 
   let nestClickWired = false;
@@ -368,7 +469,7 @@
     const style = document.getElementById('m-layout-select')?.value || 'default';
     const groupBy = document.getElementById('m-group-select')?.value || 'none';
 
-    const { items, groups } = window.TW.state.compareMode
+    const { items, groups, bdCount = 0 } = window.TW.state.compareMode
       ? _buildCompareData(events, style)
       : _buildGroupedData(events, groupBy, style);
 
@@ -396,6 +497,10 @@
         }
         if (!props.items || !props.items.length) return;
         const raw = itemsDataSet.get(props.items[0]);
+        if (raw && raw.personId) {
+          window.TW.inspector.openPerson(raw.personId);
+          return;
+        }
         const evId = raw ? (raw.eventId || raw.id) : null;
         if (evId && !String(evId).startsWith('lifespan_')) {
           window.TW.inspector.openEvent(evId);
@@ -413,9 +518,8 @@
 
     const countEl = document.getElementById('m-status-count');
     if (countEl) {
-      const autoCount = events.filter(e => e.is_auto_generated).length;
-      const mainCount = events.length - autoCount;
-      countEl.textContent = `${mainCount} event${mainCount === 1 ? '' : 's'}${autoCount ? ` · ${autoCount} birth/death` : ''}`;
+      const mainCount = events.length;
+      countEl.textContent = `${mainCount} event${mainCount === 1 ? '' : 's'}${bdCount ? ` · ${bdCount} birth/death` : ''}`;
     }
 
     if (window.TW.state.playbackMode) {

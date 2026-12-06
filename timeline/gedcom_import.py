@@ -224,16 +224,6 @@ class GedcomImporter:
 
             self.indi_map[rec.xref_id] = person.id
 
-            # Link auto-generated birth/death events to the selected timeline
-            if self.timeline:
-                from .models import TimelineEvent
-                events = TimelineEvent.objects.filter(
-                    people=person,
-                    is_auto_generated=True
-                )
-                for event in events:
-                    event.timelines.add(self.timeline)
-
     def import_families(self):
         for rec in self.reader.records0("FAM"):
             husb_rec = rec.sub_tag("HUSB")

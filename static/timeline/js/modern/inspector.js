@@ -276,74 +276,34 @@
       </details>`;
   }
 
-  function _renderCommentsSection(entityType, entityId, comments) {
-    const { escapeHtml, renderMarkdown } = window.TW.utils;
-    const listHtml = (comments && comments.length)
-      ? comments.map(c => `
-          <div class="tw-card" style="padding:10px 12px;margin-bottom:8px;">
-            <div style="display:flex;justify-content:space-between;font-size:11.5px;margin-bottom:4px;">
-              <strong>${escapeHtml(c.author_name)}</strong>
-              <span style="color:var(--text-muted);">${new Date(c.created_at).toLocaleDateString()}</span>
-            </div>
-            <div class="tw-prose" style="font-size:12.5px;">${renderMarkdown(c.body)}</div>
-          </div>`).join('')
-      : `<p style="margin:0 0 8px;font-size:12px;color:var(--text-muted);font-style:italic;">No public notes or corrections yet.</p>`;
-
-    return `
-      <div style="border-top:1px solid var(--border-subtle);padding-top:14px;">
-        <div class="tw-section-label">Public Notes &amp; Corrections</div>
-        ${listHtml}
-        <details style="margin-top:8px;">
-          <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--accent-text);">+ Submit a note or correction</summary>
-          <form class="m-comment-form" data-entity-type="${escapeHtml(entityType)}" data-entity-id="${entityId}" style="margin-top:10px;display:flex;flex-direction:column;gap:8px;">
-            <input type="text" name="website" tabindex="-1" autocomplete="off" style="display:none;">
-            <input type="text" name="author_name" class="tw-input" placeholder="Your name *" required>
-            <input type="email" name="email" class="tw-input" placeholder="Email (optional, for researcher reply)">
-            <textarea name="body" rows="3" class="tw-textarea" placeholder="Share a source, correction, or historical note *" required></textarea>
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-              <span class="m-comment-status" style="font-size:12px;"></span>
-              <button type="submit" class="tw-btn tw-btn-primary">Submit for Review</button>
-            </div>
-          </form>
-        </details>
-      </div>`;
-  }
-
-  function _renderAddDisputeWidget(fieldOptions, canEdit = false, notes = []) {
+  function _renderAddDisputeWidget(fieldOptions, canEdit = false) {
     if (!canEdit) return '';
     const { escapeHtml } = window.TW.utils;
-    const noteOpts = ['<option value="">— Optional: Link to a specific Sourced Note/Quote —</option>']
-      .concat((notes || []).filter(n => n && n.id).map(n => {
-        const snippet = (n.text || '').trim().slice(0, 65);
-        const prefix = n.label ? `[${n.label}] ` : '';
-        return `<option value="${n.id}">${escapeHtml(prefix + snippet)}${(n.text || '').length > 65 ? '…' : ''}</option>`;
-      })).join('');
     return `
       <div style="margin-top:8px;">
         <button type="button" class="tw-btn tw-btn-ghost" id="m-toggle-add-dispute" style="padding:3px 8px;font-size:11.5px;color:var(--rose);">
-          <i class="fa-solid fa-scale-unbalanced"></i> + Add Competing Account
+          <i class="fa-solid fa-scale-unbalanced"></i> + Add Field Dispute
         </button>
         <form id="m-add-dispute-form" class="hidden" style="margin-top:8px;padding:10px;background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:8px;display:flex;flex-direction:column;gap:8px;">
           <input type="hidden" name="fact_id" value="">
-          <div id="m-dispute-form-heading" style="font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase;">Record Conflicting Source Account</div>
-          <div class="tw-form-row">
-            <select name="field_name" class="tw-select" style="width:100%;font-size:12px;">
-              ${fieldOptions.map(([val, label]) => `<option value="${escapeHtml(val)}">${escapeHtml(label)}</option>`).join('')}
-            </select>
-            <input type="text" name="claim_label" class="tw-input" placeholder="Sub-topic / question (e.g. Who fired first?)" style="padding:5px 8px;font-size:12px;">
+          <div id="m-dispute-form-heading" style="font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase;">Record Conflicting Field Value</div>
+          <div style="font-size:11px;color:var(--text-muted);line-height:1.4;">
+            Use this for conflicting scalar values (dates, locations, names/titles, descriptions). For side-by-side competing primary-source quotes/accounts, use a <strong>Sourced Fact &amp; Quote</strong> with a shared competing accounts group tag above.
           </div>
+          <select name="field_name" class="tw-select" style="width:100%;font-size:12px;">
+            ${fieldOptions.map(([val, label]) => `<option value="${escapeHtml(val)}">${escapeHtml(label)}</option>`).join('')}
+          </select>
           <div class="tw-form-row">
             <select name="source_id" id="m-dispute-source-select" class="tw-select" style="width:100%;font-size:12px;">
               <option value="">Loading sources...</option>
             </select>
             <input type="text" name="citation_detail" class="tw-input" placeholder="Page / pinpoint (e.g. p. 214)" style="padding:5px 8px;font-size:12px;">
           </div>
-          <select name="disputed_note_id" class="tw-select" style="width:100%;font-size:12px;">${noteOpts}</select>
-          <textarea name="alternative_value" rows="3" class="tw-textarea" placeholder="What does this source claim? *" required style="font-size:12.5px;"></textarea>
+          <textarea name="alternative_value" rows="3" class="tw-textarea" placeholder="Conflicting value claimed by this source (e.g. alternate date, place, or title) *" required style="font-size:12.5px;"></textarea>
           <input type="text" name="notes" class="tw-input" placeholder="Historiography note (optional — e.g. partisan paper, written 20 years later)" style="padding:5px 8px;font-size:12px;">
           <div style="display:flex;justify-content:flex-end;gap:6px;">
             <button type="button" id="m-add-dispute-cancel" class="tw-btn" style="padding:4px 9px;font-size:11.5px;">Cancel</button>
-            <button type="submit" id="m-add-dispute-submit" class="tw-btn tw-btn-primary" style="padding:4px 10px;font-size:11.5px;">Save Account</button>
+            <button type="submit" id="m-add-dispute-submit" class="tw-btn tw-btn-primary" style="padding:4px 10px;font-size:11.5px;">Save Field Dispute</button>
           </div>
         </form>
       </div>`;
@@ -373,13 +333,11 @@
         return;
       }
       addDisputeForm.fact_id.value = '';
-      if (addDisputeForm.claim_label) addDisputeForm.claim_label.value = '';
       if (addDisputeForm.citation_detail) addDisputeForm.citation_detail.value = '';
-      if (addDisputeForm.disputed_note_id) addDisputeForm.disputed_note_id.value = '';
       addDisputeForm.alternative_value.value = '';
       addDisputeForm.notes.value = '';
-      if (heading) heading.textContent = 'Record Conflicting Source Account';
-      if (submitBtn) submitBtn.textContent = 'Save Account';
+      if (heading) heading.textContent = 'Record Conflicting Field Value';
+      if (submitBtn) submitBtn.textContent = 'Save Field Dispute';
       addDisputeForm.classList.remove('hidden');
       await loadDisputeSources(null);
     };
@@ -389,13 +347,11 @@
         e.stopPropagation();
         addDisputeForm.fact_id.value = editBtn.dataset.editDisputedFact;
         if (editBtn.dataset.dfField) addDisputeForm.field_name.value = editBtn.dataset.dfField;
-        if (addDisputeForm.claim_label) addDisputeForm.claim_label.value = editBtn.dataset.dfClaimLabel || '';
         if (addDisputeForm.citation_detail) addDisputeForm.citation_detail.value = editBtn.dataset.dfCitationDetail || '';
-        if (addDisputeForm.disputed_note_id) addDisputeForm.disputed_note_id.value = editBtn.dataset.dfNoteId || '';
         addDisputeForm.alternative_value.value = editBtn.dataset.dfVal || '';
         addDisputeForm.notes.value = editBtn.dataset.dfNotes || '';
-        if (heading) heading.textContent = 'Edit Competing Account';
-        if (submitBtn) submitBtn.textContent = 'Update Account';
+        if (heading) heading.textContent = 'Edit Field Dispute';
+        if (submitBtn) submitBtn.textContent = 'Update Field Dispute';
         addDisputeForm.classList.remove('hidden');
         await loadDisputeSources(editBtn.dataset.dfSource || null);
         addDisputeForm.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -415,8 +371,6 @@
             entity_type: entityType,
             entity_id: entityId,
             field_name: addDisputeForm.field_name.value,
-            claim_label: addDisputeForm.claim_label ? addDisputeForm.claim_label.value : '',
-            disputed_note_id: addDisputeForm.disputed_note_id && addDisputeForm.disputed_note_id.value ? Number(addDisputeForm.disputed_note_id.value) : null,
             source_id: addDisputeForm.source_id.value ? Number(addDisputeForm.source_id.value) : null,
             citation_detail: addDisputeForm.citation_detail ? addDisputeForm.citation_detail.value : '',
             alternative_value: addDisputeForm.alternative_value.value,
@@ -593,7 +547,7 @@
           </select>
           <input type="text" name="citation_detail" class="tw-input" placeholder="Page / pinpoint (e.g. p. 42, col. 3)" style="padding:5px 8px;font-size:12px;">
         </div>
-        <input type="text" name="dispute_group" class="tw-input" placeholder="Dispute group (optional — e.g. who-fired-first to compare quotes side-by-side)" style="padding:5px 8px;font-size:11.5px;">
+        <input type="text" name="dispute_group" class="tw-input" placeholder="Competing accounts group (optional — give 2+ quotes the same tag, e.g. who-fired-first, to compare side-by-side)" style="padding:5px 8px;font-size:11.5px;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
           <label class="tw-check-row" style="padding:0;font-size:11.5px;" title="Hide this note from public/unauthenticated views and exports">
             <input type="checkbox" name="is_private"> Private note
@@ -813,12 +767,13 @@
       : Boolean(window.TIMEWRIT_CONFIG.canEditWorkspace || window.TIMEWRIT_CONFIG.isStaff);
 
     const addDisputeHtml = _renderAddDisputeWidget([
-      ['description', 'Historical Account'],
-      ['claim', 'Specific Claim / Detail'],
       ['start_date', 'Start Date'],
       ['end_date', 'End Date'],
       ['location', 'Location'],
-    ], canEditEv, ev.sourced_notes);
+      ['end_location', 'End Location'],
+      ['title', 'Title'],
+      ['description', 'Description'],
+    ], canEditEv);
 
     const locChips = [];
     if (ev.location) {
@@ -837,15 +792,6 @@
         <div style="display:flex;flex-wrap:wrap;gap:6px;">
           ${ev.stories.map(s => `<span class="tw-chip" style="border-left:3px solid ${escapeHtml(s.color || '#8b5cf6')};">${escapeHtml(s.title)}</span>`).join('')}
         </div>
-      </div>` : '';
-
-    const staleBanner = ev.is_stale ? `
-      <div style="background:var(--amber-soft);border:1px solid rgba(217,119,6,.3);border-radius:8px;padding:10px 12px;font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-        <div>
-          <i class="fa-solid fa-clock-rotate-left" style="color:var(--amber);margin-right:6px;"></i>
-          <strong>Upstream Update Available:</strong> The original event this was cloned from has changed.
-        </div>
-        ${canEditEv ? `<button type="button" class="tw-btn tw-btn-soft" data-open-clone-diff="${ev.id}" style="padding:4px 9px;font-size:11.5px;"><i class="fa-solid fa-code-compare"></i> View &amp; Sync</button>` : ''}
       </div>` : '';
 
     const parentBanner = ev.parent_id ? `
@@ -879,17 +825,16 @@
         </div>
         ${evIsoDate ? `<button type="button" class="tw-btn tw-btn-ghost" data-snapshot-date="${escapeHtml(String(evIsoDate).split('T')[0])}" title="Open Time-Slice Snapshot for this date" style="padding:3px 8px;font-size:11px;color:var(--purple);"><i class="fa-solid fa-hourglass-half"></i> Snapshot</button>` : ''}
       </div>
-      ${staleBanner}
+      ${renderDisputedFacts(ev.disputed_facts, 'title', canEditEv)}
       ${renderDisputedFacts(ev.disputed_facts, 'start_date', canEditEv)}
       ${renderDisputedFacts(ev.disputed_facts, 'end_date', canEditEv)}
-      ${locChips.length ? `<div><div class="tw-section-label">Location</div><div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">${locChips.join('')}</div>${renderDisputedFacts(ev.disputed_facts, 'location', canEditEv)}</div>` : ''}
+      ${locChips.length ? `<div><div class="tw-section-label">Location</div><div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">${locChips.join('')}</div>${renderDisputedFacts(ev.disputed_facts, 'location', canEditEv)}${renderDisputedFacts(ev.disputed_facts, 'end_location', canEditEv)}</div>` : ''}
       ${galleryHtml}
       <div>
         <div class="tw-section-label">Historical Account</div>
         ${(ev.description || !(ev.sourced_notes && ev.sourced_notes.length)) ? `<div class="tw-prose">${renderMarkdown(ev.description || '<em>No overview provided.</em>')}</div>` : ''}
         ${_renderSourcedNotesSection('timelineevent', ev.id, ev.sourced_notes, canEditEv)}
         ${renderDisputedFacts(ev.disputed_facts, 'description', canEditEv)}
-        ${renderDisputedFacts(ev.disputed_facts, 'claim', canEditEv)}
         ${addDisputeHtml}
         ${_renderResolvedDisputesSection(ev.resolved_disputed_facts, canEditEv)}
         ${(ev.link || ev.wikipedia_url) ? `
@@ -905,7 +850,6 @@
       ${_renderTagsAndAttachments(ev.tags, ev.attachments)}
       ${renderSourcesList(sourceRefs, ev.citations)}
       ${_renderResearchQuestions('timelineevent', ev.id, ev.research_questions, canEditEv)}
-      ${_renderCommentsSection('timelineevent', ev.id, ev.public_comments)}
       <div style="display:flex;justify-content:flex-end;">
         <button type="button" class="tw-btn tw-btn-ghost" data-open-history="TimelineEvent:${ev.id}"><i class="fa-solid fa-clock-rotate-left"></i> Revision History</button>
       </div>`;
@@ -1191,14 +1135,12 @@
           ${(p.description || !(p.sourced_notes && p.sourced_notes.length)) ? `<div class="tw-prose">${renderMarkdown(p.description || '<em>No biography recorded.</em>')}</div>` : ''}
           ${_renderSourcedNotesSection('person', p.id, p.sourced_notes, canEditPerson)}
           ${renderDisputedFacts(p.disputed_facts, 'description', canEditPerson)}
-          ${renderDisputedFacts(p.disputed_facts, 'claim', canEditPerson)}
           ${_renderAddDisputeWidget([
-            ['description', 'Biography'],
-            ['claim', 'Specific Claim / Detail'],
             ['birth_date', 'Birth Date'],
             ['death_date', 'Death Date'],
             ['name', 'Name'],
-          ], canEditPerson, p.sourced_notes)}
+            ['description', 'Biography'],
+          ], canEditPerson)}
           ${_renderResolvedDisputesSection(p.resolved_disputed_facts, canEditPerson)}
           ${(p.link || p.wikipedia_url) ? `
             <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
@@ -1211,7 +1153,6 @@
         ${_renderTagsAndAttachments(p.tags, p.attachments)}
         ${renderSourcesList(sourceRefs, p.citations)}
         ${_renderResearchQuestions('person', p.id, p.research_questions, canEditPerson)}
-        ${_renderCommentsSection('person', p.id, p.public_comments)}
         <div style="display:flex;justify-content:flex-end;">
           <button type="button" class="tw-btn tw-btn-ghost" data-open-history="Person:${p.id}"><i class="fa-solid fa-clock-rotate-left"></i> Revision History</button>
         </div>`;
@@ -1440,14 +1381,12 @@
           ${(loc.description || !(loc.sourced_notes && loc.sourced_notes.length)) ? `<div class="tw-prose">${renderMarkdown(loc.description || '<em>No description recorded.</em>')}</div>` : ''}
           ${_renderSourcedNotesSection('location', loc.id, loc.sourced_notes, canEditLoc)}
           ${renderDisputedFacts(loc.disputed_facts, 'description', canEditLoc)}
-          ${renderDisputedFacts(loc.disputed_facts, 'claim', canEditLoc)}
           ${_renderAddDisputeWidget([
-            ['description', 'Description'],
-            ['claim', 'Specific Claim / Detail'],
             ['established_date', 'Established Date'],
             ['ceased_date', 'Ceased Date'],
             ['name', 'Name'],
-          ], canEditLoc, loc.sourced_notes)}
+            ['description', 'Description'],
+          ], canEditLoc)}
           ${_renderResolvedDisputesSection(loc.resolved_disputed_facts, canEditLoc)}
           ${(loc.link || loc.wikipedia_url) ? `
             <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
@@ -1459,7 +1398,6 @@
         ${_renderTagsAndAttachments(loc.tags, loc.attachments)}
         ${renderSourcesList(sourceRefs, loc.citations)}
         ${_renderResearchQuestions('location', loc.id, loc.research_questions, canEditLoc)}
-        ${_renderCommentsSection('location', loc.id, loc.public_comments)}
         <div style="display:flex;justify-content:flex-end;">
           <button type="button" class="tw-btn tw-btn-ghost" data-open-history="Location:${loc.id}"><i class="fa-solid fa-clock-rotate-left"></i> Revision History</button>
         </div>`;
@@ -1621,80 +1559,6 @@
     }
   }
 
-  // -------------------------------------------------------------------------
-  // Clone Sync / Diff Modal
-  // -------------------------------------------------------------------------
-  async function openCloneDiffModal(eventId) {
-    const modal = document.getElementById('m-clone-diff-modal');
-    const body = document.getElementById('m-clone-diff-body');
-    const applyBtn = document.getElementById('m-clone-diff-apply');
-    if (!modal || !body || !applyBtn) return;
-
-    body.innerHTML = `<div style="text-align:center;padding:28px;color:var(--text-muted);"><i class="fa-solid fa-spinner fa-spin"></i> Comparing with upstream original...</div>`;
-    applyBtn.disabled = true;
-    modal.classList.remove('hidden');
-
-    try {
-      const resp = await fetch(`/api/events/${eventId}/clone-diff/`);
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Unable to load diff');
-
-      const { escapeHtml } = window.TW.utils;
-      const diffs = data.diffs || [];
-      if (!diffs.length) {
-        body.innerHTML = `<p style="text-align:center;color:var(--text-secondary);">All synced fields already match the upstream original (<strong>${escapeHtml(data.upstream_title)}</strong>). Click Sync to mark as up to date.</p>`;
-      } else {
-        body.innerHTML = `
-          <p style="margin:0 0 12px;font-size:12.5px;color:var(--text-secondary);">
-            Comparing against <strong>${escapeHtml(data.upstream_title)}</strong> (by ${escapeHtml(data.upstream_owner)}). Select the fields you want to pull into your copy:
-          </p>
-          <div style="display:flex;flex-direction:column;gap:10px;">
-            ${diffs.map(d => `
-              <label class="tw-card" style="padding:12px;display:block;cursor:pointer;">
-                <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
-                  <input type="checkbox" class="m-sync-field-cb" value="${escapeHtml(d.field)}" checked style="accent-color:var(--accent);">
-                  <strong style="font-size:13px;">${escapeHtml(d.label)}</strong>
-                </div>
-                <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;font-size:12px;">
-                  <div style="background:var(--rose-soft);padding:8px;border-radius:6px;">
-                    <div style="font-size:10px;font-weight:700;text-transform:uppercase;color:var(--rose);margin-bottom:4px;">Your Copy</div>
-                    <div style="white-space:pre-wrap;word-break:break-word;">${escapeHtml(d.local || '—')}</div>
-                  </div>
-                  <div style="background:var(--emerald-soft);padding:8px;border-radius:6px;">
-                    <div style="font-size:10px;font-weight:700;text-transform:uppercase;color:var(--emerald);margin-bottom:4px;">Upstream Original</div>
-                    <div style="white-space:pre-wrap;word-break:break-word;">${escapeHtml(d.upstream || '—')}</div>
-                  </div>
-                </div>
-              </label>`).join('')}
-          </div>`;
-      }
-
-      applyBtn.disabled = false;
-      applyBtn.onclick = async () => {
-        applyBtn.disabled = true;
-        const fields = Array.from(body.querySelectorAll('.m-sync-field-cb:checked')).map(c => c.value);
-        try {
-          const syncResp = await fetch(`/api/events/${eventId}/sync-clone/`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
-            body: JSON.stringify({ fields }),
-          });
-          const syncData = await syncResp.json();
-          if (!syncResp.ok) throw new Error(syncData.error || 'Sync failed');
-          modal.classList.add('hidden');
-          if (window.TW.editor) window.TW.editor.showToast('Synced with upstream!');
-          if (window.TW.app) await window.TW.app.refresh({ preserveWindow: true });
-          openEvent(eventId);
-        } catch (err) {
-          if (window.TW.editor) window.TW.editor.showToast(err.message, true);
-          applyBtn.disabled = false;
-        }
-      };
-    } catch (err) {
-      body.innerHTML = `<p style="color:var(--rose);text-align:center;">${window.TW.utils.escapeHtml(err.message)}</p>`;
-    }
-  }
-
   // Event delegation inside Inspector Drawer
   document.addEventListener('DOMContentLoaded', () => {
     const body = document.getElementById('m-inspector-body');
@@ -1708,47 +1572,10 @@
         if (eBtn) { openEvent(Number(eBtn.dataset.openEvent)); return; }
         const lbImg = e.target.closest('[data-lightbox-src]');
         if (lbImg) { openLightbox(lbImg.dataset.lightboxSrc); return; }
-        const diffBtn = e.target.closest('[data-open-clone-diff]');
-        if (diffBtn) { openCloneDiffModal(Number(diffBtn.dataset.openCloneDiff)); return; }
         const hBtn = e.target.closest('[data-open-history]');
         if (hBtn) {
           const [model, id] = hBtn.dataset.openHistory.split(':');
           openHistoryModal(model, Number(id));
-        }
-      });
-
-      body.addEventListener('submit', async (e) => {
-        const form = e.target.closest('.m-comment-form');
-        if (!form) return;
-        e.preventDefault();
-        const statusEl = form.querySelector('.m-comment-status');
-        const btn = form.querySelector('button[type="submit"]');
-        const fd = new FormData(form);
-        fd.append('entity_type', form.dataset.entityType);
-        fd.append('entity_id', form.dataset.entityId);
-
-        btn.disabled = true;
-        statusEl.textContent = 'Submitting...';
-        try {
-          const resp = await fetch(window.TIMEWRIT_CONFIG.urls.submitComment, {
-            method: 'POST',
-            headers: { 'X-CSRFToken': window.TW.utils.getCsrfToken() },
-            body: fd,
-          });
-          const data = await resp.json();
-          if (resp.ok) {
-            statusEl.style.color = 'var(--emerald)';
-            statusEl.textContent = 'Submitted! Pending researcher approval.';
-            form.reset();
-          } else {
-            statusEl.style.color = 'var(--rose)';
-            statusEl.textContent = data.error || 'Submission failed.';
-          }
-        } catch {
-          statusEl.style.color = 'var(--rose)';
-          statusEl.textContent = 'Network error. Please try again.';
-        } finally {
-          btn.disabled = false;
         }
       });
     }

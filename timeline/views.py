@@ -12,7 +12,7 @@ from fpdf.enums import XPos, YPos
 from django.utils.dateparse import parse_time
 from .models import (
     TimelineEvent, EventParticipant, Location, LocationAlias, Person, PersonAlias, PERSON_ALIAS_TYPE_CHOICES, Timeline, TimelineCollaborator, COLLABORATOR_ROLE_CHOICES,
-    PersonRelationship, Source, Tag, Story, StoryEvent, format_date_with_precision, PublicComment,
+    PersonRelationship, Source, Tag, Story, StoryEvent, format_date_with_precision,
     Attachment, HelpCategory, HelpTopic, UserPreference, DisputedFact, ResearchQuestion, SourcedNote, EntityCitation, MapOverlay, MapAnnotation,
     ANNOTATION_KIND_CHOICES, MAP_BASEMAP_CHOICES, MAP_TYPE_CHOICES, SOURCE_TIER_CHOICES,
     DATE_PRECISION_CHOICES, DATE_GRANULARITY_CHOICES,
@@ -232,105 +232,6 @@ def _sanitize_story_color(raw_color):
     if re.fullmatch(r'#[0-9a-fA-F]{6}', s) or re.fullmatch(r'#[0-9a-fA-F]{3}', s):
         return s
     return '#8B5CF6'
-
-
-CLONE_SYNC_FIELDS = [
-    ('title', 'Title'),
-    ('description', 'Description'),
-    ('start_date', 'Start Date'),
-    ('start_date_precision', 'Start Precision'),
-    ('start_date_granularity', 'Start Granularity'),
-    ('end_date', 'End Date'),
-    ('end_date_precision', 'End Precision'),
-    ('end_date_granularity', 'End Granularity'),
-    ('location', 'Location'),
-    ('end_location', 'Destination Location'),
-    ('status', 'Status'),
-    ('link', 'External Link'),
-    ('wikipedia_url', 'Wikipedia Link'),
-]
-
-
-def _format_sync_val(obj, field):
-    if field in ('start_date', 'end_date') and hasattr(obj, 'get_historical_iso'):
-        return obj.get_historical_iso(field) or ''
-    val = getattr(obj, field, None)
-    if val is None:
-        return ''
-    if hasattr(val, 'isoformat'):
-        return val.isoformat()
-    return str(val)
-
-
-def event_clone_diff_json(request, event_id):
-    """Returns field-by-field diff between a cloned TimelineEvent and its upstream original."""
-    event = get_object_or_404(
-        TimelineEvent.objects.select_related('cloned_from', 'location', 'end_location', 'cloned_from__location', 'cloned_from__end_location'),
-        pk=event_id,
-    )
-    if not _can_edit_entity(request.user, event):
-        return JsonResponse({'error': 'Permission denied'}, status=403)
-    if not event.cloned_from:
-        return JsonResponse({'error': 'Event is not a clone'}, status=400)
-
-    upstream = event.cloned_from
-    if upstream.is_private and not request.user.is_superuser and upstream.owner_id != request.user.id:
-        return JsonResponse({'error': 'Upstream event is private'}, status=403)
-
-    diffs = []
-    for field, label in CLONE_SYNC_FIELDS:
-        local_val = _format_sync_val(event, field)
-        upstream_val = _format_sync_val(upstream, field)
-        if local_val != upstream_val:
-            diffs.append({
-                'field': field,
-                'label': label,
-                'local': local_val,
-                'upstream': upstream_val,
-            })
-
-    return JsonResponse({
-        'event_id': event.id,
-        'upstream_id': upstream.id,
-        'upstream_title': upstream.title,
-        'upstream_owner': upstream.owner.username if upstream.owner else 'Public',
-        'diffs': diffs,
-    })
-
-
-def sync_event_clone_json(request, event_id):
-    """Pulls selected fields from `event.cloned_from` into `event` and clears staleness."""
-    if request.method != 'POST':
-        return JsonResponse({'error': 'POST required'}, status=405)
-
-    event = get_object_or_404(TimelineEvent.objects.select_related('cloned_from'), pk=event_id)
-    if not _can_edit_entity(request.user, event):
-        return JsonResponse({'error': 'Permission denied'}, status=403)
-    if not event.cloned_from:
-        return JsonResponse({'error': 'Event is not a clone'}, status=400)
-
-    upstream = event.cloned_from
-    if upstream.is_private and not request.user.is_superuser and upstream.owner_id != request.user.id:
-        return JsonResponse({'error': 'Upstream event is private'}, status=403)
-
-    try:
-        payload = json.loads(request.body.decode('utf-8')) if request.body else {}
-    except Exception:
-        return JsonResponse({'error': 'Invalid JSON'}, status=400)
-
-    allowed = {f for f, _ in CLONE_SYNC_FIELDS}
-    requested = payload.get('fields')
-    fields_to_sync = [f for f in requested if f in allowed] if isinstance(requested, list) else list(allowed)
-
-    for field in fields_to_sync:
-        setattr(event, field, getattr(upstream, field))
-
-    # Saving updates `updated_at`, clearing `is_stale`
-    event.save()
-
-    from django.core.cache import cache
-    cache.clear()
-    return JsonResponse({'status': 'ok', 'synced_fields': fields_to_sync})
 
 
 def event_detail_json(request, event_id):
@@ -3343,34 +3244,6 @@ def _get_filtered_events(request):
         return TimelineEvent.objects.none()
     events = events.filter(timelines__id__in=all_timeline_ids).distinct()
 
-    # 1.2 Auto-Events (Additive based on the people in Phase 1.1)
-    show_births_deaths = request.GET.get('show_births_deaths')
-    if show_births_deaths != 'false':
-        # Get people who appear in the events of the selected timelines
-        people_in_scope = people_qs.filter(events__timelines__id__in=all_timeline_ids).distinct()
-        
-        auto_events = events_qs.filter(
-            is_auto_generated=True,
-            people__in=people_in_scope
-        ).distinct()
-
-        # Static guard against extreme outliers (supports BCE & distant eras via JDN)
-        if events.exists():
-            date_stats = events.aggregate(min_jdn=models.Min('start_date_jdn'))
-            min_jdn = date_stats['min_jdn']
-            if min_jdn is not None:
-                auto_events = auto_events.filter(start_date_jdn__gte=min_jdn - 200 * 365)
-            else:
-                auto_events = auto_events.filter(start_date__year__gte=1000)
-        else:
-            auto_events = auto_events.filter(start_date__year__gte=1000)
-            
-        # Add auto-events to the base universe
-        events = events | auto_events
-    else:
-        # User explicitly unchecked the box; purge any auto-events that might have been statically linked to the timeline in the database
-        events = events.exclude(is_auto_generated=True)
-
     # --- PHASE 2: SUBTRACTIVE FILTERS (The Mask) ---
     
     # 2.1 Person Mask
@@ -3578,7 +3451,16 @@ def events_json(request):
 
     if additional_ids:
         # Bulk load and serialize these additional people (relatives without direct events).
-        extra_people_qs = Person.objects.filter(id__in=additional_ids)
+        extra_people_qs = Person.objects.filter(id__in=additional_ids).select_related(
+            'birth_location', 'death_location',
+            'birth_date_source', 'birth_location_source',
+            'death_date_source', 'death_location_source',
+        ).prefetch_related(
+            'description_sources', 'tags', 'attachments', 'aliases',
+            'disputed_facts__source', 'disputed_facts__disputed_note',
+            'sourced_notes__source', 'sourced_notes__disputes__source',
+            'citations__source',
+        )
         if is_public:
             extra_people_qs = extra_people_qs.exclude(is_private=True)
         for extra_p in extra_people_qs:
@@ -5193,59 +5075,6 @@ def export_gedcom(request):
     response['Content-Disposition'] = 'attachment; filename="family_tree.ged"'
     return response
 
-ALLOWED_COMMENT_MODELS = {'timelineevent', 'person', 'location', 'story'}
-
-
-@ratelimit(key='ip', rate='5/h', method='POST', block=True)
-def submit_comment(request):
-    if request.method != 'POST':
-        return JsonResponse({'error': 'POST required'}, status=405)
-
-    # Honeypot check
-    website = request.POST.get('website', '')
-    if website:  # Bots usually fill this out
-        return JsonResponse({'status': 'success'}, status=200)
-
-    entity_type = (request.POST.get('entity_type') or '').strip().lower()
-    entity_id = request.POST.get('entity_id')
-    author_name = request.POST.get('author_name')
-    if author_name:
-        author_name = strip_tags(author_name)
-    email = request.POST.get('email', '')
-    body = request.POST.get('body')
-    if body:
-        body = strip_tags(body)
-
-    if not all([entity_type, entity_id, author_name, body]):
-        return JsonResponse({'error': 'Missing required fields'}, status=400)
-
-    if entity_type not in ALLOWED_COMMENT_MODELS:
-        return JsonResponse({'error': 'Invalid entity type'}, status=400)
-
-    try:
-        content_type = ContentType.objects.get(app_label='timeline', model=entity_type)
-        obj = content_type.get_object_for_this_type(pk=entity_id)
-
-        if getattr(obj, 'is_private', False) and not request.user.is_authenticated:
-            return JsonResponse({'error': 'Cannot comment on private entity'}, status=403)
-
-        PublicComment.objects.create(
-            content_type=content_type,
-            object_id=obj.pk,
-            content_object=obj,
-            author_name=author_name,
-            email=email,
-            body=body,
-            # target_owner is auto-set in save()
-        )
-        return JsonResponse({'status': 'success'})
-
-    except (ContentType.DoesNotExist, ValueError, TypeError):
-        return JsonResponse({'error': 'Invalid entity'}, status=400)
-    except Exception:
-        return JsonResponse({'error': 'Entity not found'}, status=404)
-
-
 class PDFReport(FPDF):
     def __init__(self, orientation='P', font_family='Serif', *args, **kwargs):
         super().__init__(orientation=orientation, *args, **kwargs)
@@ -5864,10 +5693,8 @@ def timeslice_json(request):
     if is_public:
         events_in_scope = events_in_scope.exclude(is_private=True)
 
-    # Determine date bounds across the selected timelines (prefer real non-auto events)
-    real_events = events_in_scope.filter(is_auto_generated=False)
-    bounds_qs = real_events if real_events.exists() else events_in_scope
-    bounds = bounds_qs.aggregate(min_jdn=models.Min('start_date_jdn'), max_jdn=models.Max('start_date_jdn'))
+    # Determine date bounds across the selected timelines
+    bounds = events_in_scope.aggregate(min_jdn=models.Min('start_date_jdn'), max_jdn=models.Max('start_date_jdn'))
     min_jdn = bounds['min_jdn']
     max_jdn = bounds['max_jdn']
 

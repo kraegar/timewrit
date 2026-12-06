@@ -67,7 +67,6 @@
     if (document.getElementById('m-end-date')?.value) activeCount++;
     if (document.getElementById('m-certainty-select')?.value) activeCount++;
     if (document.getElementById('m-evidence-select')?.value) activeCount++;
-    if (document.getElementById('m-show-births-deaths')?.checked === false) activeCount++;
 
     const fBadge = document.getElementById('m-filters-badge');
     if (fBadge) {
@@ -309,8 +308,8 @@
     if (urlParams.get('evidence') && document.getElementById('m-evidence-select')) {
       document.getElementById('m-evidence-select').value = urlParams.get('evidence');
     }
-    if (urlParams.get('show_births_deaths') === 'false' && document.getElementById('m-show-births-deaths')) {
-      document.getElementById('m-show-births-deaths').checked = false;
+    if ((urlParams.get('show_births_deaths') === 'true' || urlParams.get('show_births_deaths') === '1') && document.getElementById('m-show-births-deaths')) {
+      document.getElementById('m-show-births-deaths').checked = true;
     }
 
     // 2. Primary View Tabs
@@ -461,7 +460,6 @@
       if (document.getElementById('m-end-date')) document.getElementById('m-end-date').value = '';
       if (document.getElementById('m-certainty-select')) document.getElementById('m-certainty-select').value = '';
       if (document.getElementById('m-evidence-select')) document.getElementById('m-evidence-select').value = '';
-      if (document.getElementById('m-show-births-deaths')) document.getElementById('m-show-births-deaths').checked = true;
       refresh();
     });
 
@@ -475,16 +473,19 @@
     const compareBar = document.getElementById('m-compare-bar');
     const compareBtnLabel = document.getElementById('m-compare-btn-label');
     const compareBtnState = document.getElementById('m-compare-btn-state');
+    const showBdToggle = document.getElementById('m-show-births-deaths');
 
     function syncDisplayIndicator() {
       const layoutVal = layoutSelect ? layoutSelect.value : 'default';
       const groupVal = groupSelect ? groupSelect.value : 'none';
       const compareOn = Boolean(window.TW.state.compareMode);
+      const bdOn = Boolean(showBdToggle?.checked);
 
       let count = 0;
       if (layoutVal !== 'default') count += 1;
       if (groupVal !== 'none') count += 1;
       if (compareOn) count += 1;
+      if (bdOn) count += 1;
 
       if (displayBadge) {
         displayBadge.textContent = String(count);
@@ -509,6 +510,10 @@
     groupSelect?.addEventListener('change', () => {
       syncDisplayIndicator();
       window.TW.timeline.render();
+    });
+    showBdToggle?.addEventListener('change', () => {
+      syncDisplayIndicator();
+      window.TW.timeline.render({ preserveWindow: true });
     });
     document.getElementById('m-zoom-in')?.addEventListener('click', () => window.TW.timeline.zoomIn());
     document.getElementById('m-zoom-out')?.addEventListener('click', () => window.TW.timeline.zoomOut());
@@ -555,6 +560,7 @@
     displayReset?.addEventListener('click', () => {
       if (layoutSelect) layoutSelect.value = 'default';
       if (groupSelect) groupSelect.value = 'none';
+      if (showBdToggle) showBdToggle.checked = false;
       setCompare(false, { renderTimeline: false });
       syncDisplayIndicator();
       window.TW.timeline.render();
@@ -697,7 +703,7 @@
           welcomeModal.classList.add('hidden');
         }
         document.querySelectorAll('[data-dropdown-menu]').forEach(m => m.classList.add('hidden'));
-        ['m-tree-modal', 'm-history-modal', 'm-pdf-modal', 'm-clone-diff-modal', 'm-bulk-modal', 'm-lightbox'].forEach(id => {
+        ['m-tree-modal', 'm-history-modal', 'm-pdf-modal', 'm-bulk-modal', 'm-lightbox'].forEach(id => {
           document.getElementById(id)?.classList.add('hidden');
         });
         gsBox?.classList.add('hidden');

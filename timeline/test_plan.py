@@ -56,25 +56,15 @@ class ComprehensiveTestPlan(TestCase):
         story1 = Story.objects.create(title="The Great Journey", color="#FF0000", owner=self.user1)
         StoryEvent.objects.create(story=story1, event=event1, sequence=1)
         
-        # Verify Auto-Events (birth/death)
-        birth_events = TimelineEvent.objects.filter(is_auto_generated=True, title__icontains="Birth of John Doe")
-        self.assertTrue(birth_events.exists(), "Auto event for birth should exist")
-        
-        # Explicitly link the birth event to the timeline (simulating the DB bug state)
-        john_birth = birth_events.first()
-        john_birth.timelines.add(parent_tl)
-        
-        # Test frontend toggle: show_births_deaths=true (default)
-        events_resp_on = self.client.get(reverse('events_json') + f'?timeline={parent_tl.id}&show_births_deaths=true')
-        titles_on = [e['content'] for e in events_resp_on.json().get('events', [])]
-        self.assertIn("Birth of John Doe", titles_on)
-        self.assertIn("Death of John Doe", titles_on)
-        
-        # Test frontend toggle: show_births_deaths=false
-        events_resp_off = self.client.get(reverse('events_json') + f'?timeline={parent_tl.id}&show_births_deaths=false')
-        titles_off = [e['content'] for e in events_resp_off.json().get('events', [])]
-        self.assertNotIn("Birth of John Doe", titles_off)
-        self.assertNotIn("Death of John Doe", titles_off)
+        # Verify Person.save() does NOT create synthetic auto-events, and JDN fields are exposed
+        self.assertFalse(TimelineEvent.objects.filter(title__icontains="Birth of John Doe").exists())
+        self.assertFalse(TimelineEvent.objects.filter(title__icontains="Death of John Doe").exists())
+
+        events_resp = self.client.get(reverse('events_json') + f'?timeline={parent_tl.id}')
+        people_by_name = {p['name']: p for p in events_resp.json().get('entities', {}).get('people', [])}
+        self.assertIn("John Doe", people_by_name)
+        self.assertIsNotNone(people_by_name["John Doe"].get('birth_date_jdn'))
+        self.assertIsNotNone(people_by_name["John Doe"].get('death_date_jdn'))
         
         # Phase 3: Relationships & Network Graph
         response = self.client.get(reverse('network_graph_api') + f'?timeline={parent_tl.id}')
@@ -172,26 +162,13 @@ class ComprehensiveTestPlan(TestCase):
         
         # The test plan asks to modify original event and verify `is_stale`.
         from datetime import timedelta
-        from django.core.cache import cache
-        from django.utils import timezone
-        cache.clear()
-        # Ensure deterministic timestamp separation on fast CPUs / coarse clocks
-        TimelineEvent.objects.filter(pk=cloned_event_v2.pk).update(
-            updated_at=timezone.now() - timedelta(seconds=5)
-        )
-        user2_event.title = "User2 Event Modified"
-        user2_event.save()
-        
-        # Fetch the cloned event dict from events_json and verify it has is_stale=True
+        # Verify cloned event is returned cleanly in events_json without legacy is_stale flag
         response = self.client.get(reverse('events_json') + f'?timeline={cloned_tl_v2.id}')
         self.assertEqual(response.status_code, 200)
         events_data = response.json().get('events', [])
-        found_stale = False
-        for e in events_data:
-            if e['id'] == cloned_event_v2.id:
-                self.assertTrue(e.get('is_stale', False), "Event should be marked as stale")
-                found_stale = True
-        self.assertTrue(found_stale, "Cloned event should be found and marked stale")
+        cloned_item = next((e for e in events_data if e['id'] == cloned_event_v2.id), None)
+        self.assertIsNotNone(cloned_item)
+        self.assertNotIn('is_stale', cloned_item)
     def test_privacy_toggle(self):
         # 1. Setup Data
         tl = Timeline.objects.create(name="Privacy Test Timeline", owner=self.user1)

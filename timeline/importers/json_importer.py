@@ -5,7 +5,7 @@ from ..models import (
     TimelineEvent, EventParticipant, Location, Person, PersonAlias, Tag, Story, StoryEvent, 
     Timeline, Source, PersonRelationship, LocationAlias, 
     Attachment, EventImage, DisputedFact, SourcedNote, EntityCitation,
-    PublicComment, ResearchQuestion
+    ResearchQuestion
 )
 from ..dates import parse_historical_date
 from django.db import transaction
@@ -344,7 +344,6 @@ class JsonEventImporter:
                         'end_location': end_loc,
                         'status': e.get('status', 'unverified'),
                         'is_private': e.get('is_private', False),
-                        'is_auto_generated': e.get('is_auto_generated', False),
                         'researcher_notes': e.get('researcher_notes', ''),
                         'needs_research': e.get('needs_research', False),
                         'link': e.get('link'),
@@ -545,20 +544,6 @@ class JsonEventImporter:
                             source=cit_src,
                             defaults={'citation_detail': cit.get('citation_detail') or ''},
                         )
-
-                # Public Comments
-                for pc in e_data.get('public_comments', []):
-                    PublicComment.objects.update_or_create(
-                        content_type=ct,
-                        object_id=obj.id,
-                        author_name=pc['author_name'],
-                        body=pc['body'],
-                        defaults={
-                            'status': 'approved',
-                            'target_owner': self.user
-                        }
-                    )
-                    self.stats['public_comments'] += 1
 
                 # Research Questions
                 for rq in e_data.get('research_questions', []):

@@ -3,7 +3,7 @@ from django.db.models import Q
 from django.utils.translation import gettext_lazy as _
 from simple_history.admin import SimpleHistoryAdmin
 from django.contrib.contenttypes.admin import GenericTabularInline
-from .models import Location, LocationAlias, MapAnnotation, MapOverlay, Person, PersonAlias, TimelineEvent, EventParticipant, Timeline, TimelineCollaborator, EventImage, PersonRelationship, Source, Tag, Attachment, Story, StoryEvent, DisputedFact, SourcedNote, EntityCitation, PublicComment, ResearchQuestion, HelpCategory, HelpTopic, HelpImage
+from .models import Location, LocationAlias, MapAnnotation, MapOverlay, Person, PersonAlias, TimelineEvent, EventParticipant, Timeline, TimelineCollaborator, EventImage, PersonRelationship, Source, Tag, Attachment, Story, StoryEvent, DisputedFact, SourcedNote, EntityCitation, ResearchQuestion, HelpCategory, HelpTopic, HelpImage
 from .permissions import can_delete_entity, can_edit_entity, can_manage_timeline, get_editable_timeline_ids
 
 
@@ -328,12 +328,6 @@ class EventParticipantInline(admin.TabularInline):
     fields = ('person', 'role', 'source')
     autocomplete_fields = ('person', 'source')
 
-class PublicCommentInline(GenericTabularInline):
-    model = PublicComment
-    extra = 0
-    readonly_fields = ('author_name', 'email', 'body', 'created_at')
-    can_delete = False
-
 class ResearchQuestionInline(GenericTabularInline):
     model = ResearchQuestion
     extra = 1
@@ -342,7 +336,7 @@ class ResearchQuestionInline(GenericTabularInline):
 @admin.register(Location)
 class LocationAdmin(SimpleHistoryAdmin, OwnedAdmin):
     list_select_related = ('owner', 'parent')
-    inlines = [SourcedNoteInline, EntityCitationInline, ResearchQuestionInline, LocationAliasInline, LocationAttachmentInline, DisputedFactInline, PublicCommentInline]
+    inlines = [SourcedNoteInline, EntityCitationInline, ResearchQuestionInline, LocationAliasInline, LocationAttachmentInline, DisputedFactInline]
     list_display = ('name', 'owner_display', 'parent', 'status', 'is_private', 'needs_research', 'coordinates', 'has_image', 'clone_link')
 
     @admin.display(description='Image', boolean=True)
@@ -400,7 +394,7 @@ class PersonAdmin(SimpleHistoryAdmin, OwnedAdmin):
     list_display = ('name', 'owner_display', 'disambiguation', 'status', 'is_private', 'needs_research', 'birth_date', 'death_date', 'clone_link')
     search_fields = ('name', 'disambiguation', 'owner__username', 'aliases__name', 'birth_location__aliases__name', 'death_location__aliases__name')
     list_filter = (DiscoveryFilter, 'owner', 'needs_research', 'is_private', 'status', 'tags')
-    inlines = [SourcedNoteInline, EntityCitationInline, ResearchQuestionInline, PersonAliasInline, PersonRelationshipInline, PersonAttachmentInline, DisputedFactInline, PublicCommentInline]
+    inlines = [SourcedNoteInline, EntityCitationInline, ResearchQuestionInline, PersonAliasInline, PersonRelationshipInline, PersonAttachmentInline, DisputedFactInline]
     autocomplete_fields = ('birth_location', 'death_location', 'birth_date_source', 'birth_location_source', 'death_date_source', 'death_location_source', 'burial_location_source')
     filter_horizontal = ('description_sources', 'tags')
     actions = ['clone_to_my_collection']
@@ -467,7 +461,7 @@ class StoryStepInline(admin.StackedInline):
 class TimelineEventAdmin(SimpleHistoryAdmin, OwnedAdmin):
     list_select_related = ('owner', 'location', 'parent')
     list_prefetch_related = ('people', 'timelines')
-    inlines = [EventParticipantInline, SourcedNoteInline, EntityCitationInline, ResearchQuestionInline, EventImageInline, EventAttachmentInline, StoryEventInline, DisputedFactInline, PublicCommentInline]
+    inlines = [EventParticipantInline, SourcedNoteInline, EntityCitationInline, ResearchQuestionInline, EventImageInline, EventAttachmentInline, StoryEventInline, DisputedFactInline]
     
     def get_list_display(self, request):
         view = request.GET.get('view')
@@ -525,7 +519,7 @@ class TimelineEventAdmin(SimpleHistoryAdmin, OwnedAdmin):
         }),
         ('Advanced Options', {
             'classes': ('collapse',),
-            'fields': ('is_era_band', 'is_auto_generated')
+            'fields': ('is_era_band',)
         }),
         ('Research & Internal Notes', {
             'fields': ('needs_research', 'researcher_notes')
@@ -554,7 +548,7 @@ class StoryAdmin(OwnedAdmin):
     list_filter = (DiscoveryFilter, 'timeline', 'owner', 'needs_research', 'is_private', 'tags')
     filter_horizontal = ('tags',)
     actions = ['clone_to_my_collection']
-    inlines = [SourcedNoteInline, ResearchQuestionInline, StoryStepInline, PublicCommentInline]
+    inlines = [SourcedNoteInline, ResearchQuestionInline, StoryStepInline]
     fieldsets = (
         ('Story Details', {
             'fields': ('title', 'subtitle', 'timeline', 'description', 'cover_image', 'conclusion', 'color', 'is_private', 'tags')
@@ -580,29 +574,6 @@ class SourcedNoteAdmin(OwnedAdmin):
     search_fields = ('label', 'dispute_group', 'text', 'citation_detail', 'date_context', 'source__title', 'owner__username')
     autocomplete_fields = ('source',)
     actions = ['clone_to_my_collection']
-
-@admin.register(PublicComment)
-class PublicCommentAdmin(admin.ModelAdmin):
-    list_display = ('author_name', 'content_type', 'content_object', 'status', 'created_at', 'target_owner')
-    list_filter = ('status', 'content_type', 'target_owner')
-    search_fields = ('author_name', 'email', 'body')
-    readonly_fields = ('author_name', 'email', 'body', 'content_type', 'object_id', 'target_owner', 'created_at')
-
-    def get_queryset(self, request):
-        qs = super().get_queryset(request)
-        if request.user.is_superuser:
-            return qs
-        return qs.filter(target_owner=request.user)
-
-    def has_change_permission(self, request, obj=None):
-        if obj is not None and not request.user.is_superuser and obj.target_owner != request.user:
-            return False
-        return super().has_change_permission(request, obj)
-
-    def has_delete_permission(self, request, obj=None):
-        if obj is not None and not request.user.is_superuser and obj.target_owner != request.user:
-            return False
-        return super().has_delete_permission(request, obj)
 
 @admin.register(ResearchQuestion)
 class ResearchQuestionAdmin(OwnedAdmin):
