@@ -466,9 +466,10 @@
       refresh();
     });
 
-    // 6. Timeline Display Popover (Layout, Group, Reset) & Zoom
+    // 6. Timeline Display Popover (Layout, Group, Color By, Reset) & Zoom
     const layoutSelect = document.getElementById('m-layout-select');
     const groupSelect = document.getElementById('m-group-select');
+    const colorBySelect = document.getElementById('m-color-by-select');
     const displayTrigger = document.getElementById('m-display-trigger');
     const displayBadge = document.getElementById('m-display-badge');
     const displayReset = document.getElementById('m-display-reset');
@@ -478,15 +479,21 @@
     const compareBtnState = document.getElementById('m-compare-btn-state');
     const showBdToggle = document.getElementById('m-show-births-deaths');
 
+    if (colorBySelect && window.TW.state.colorBy) {
+      colorBySelect.value = window.TW.state.colorBy;
+    }
+
     function syncDisplayIndicator() {
       const layoutVal = layoutSelect ? layoutSelect.value : 'default';
       const groupVal = groupSelect ? groupSelect.value : 'none';
+      const colorVal = colorBySelect ? colorBySelect.value : (window.TW.state.colorBy || 'tag');
       const compareOn = Boolean(window.TW.state.compareMode);
       const bdOn = Boolean(showBdToggle?.checked);
 
       let count = 0;
       if (layoutVal !== 'default') count += 1;
       if (groupVal !== 'none') count += 1;
+      if (colorVal !== 'tag') count += 1;
       if (compareOn) count += 1;
       if (bdOn) count += 1;
 
@@ -514,6 +521,13 @@
       syncDisplayIndicator();
       window.TW.timeline.render();
     });
+    colorBySelect?.addEventListener('change', () => {
+      const val = colorBySelect.value || 'tag';
+      window.TW.state.colorBy = val;
+      localStorage.setItem('tw_color_cards_by', val);
+      syncDisplayIndicator();
+      window.TW.timeline.render({ preserveWindow: true });
+    });
     showBdToggle?.addEventListener('change', () => {
       syncDisplayIndicator();
       window.TW.timeline.render({ preserveWindow: true });
@@ -521,6 +535,21 @@
     document.getElementById('m-zoom-in')?.addEventListener('click', () => window.TW.timeline.zoomIn());
     document.getElementById('m-zoom-out')?.addEventListener('click', () => window.TW.timeline.zoomOut());
     document.getElementById('m-zoom-fit')?.addEventListener('click', () => window.TW.timeline.fit());
+
+    // Sync Map to Timeline Window toggles (Map view + Split Map)
+    const mapSyncCb = document.getElementById('m-map-sync-window-cb');
+    const splitMapSyncCb = document.getElementById('m-split-map-sync-cb');
+    function setMapWindowSync(on) {
+      window.TW.state.syncMapToTimeline = Boolean(on);
+      localStorage.setItem('tw_sync_map_window', on ? '1' : '0');
+      if (mapSyncCb) mapSyncCb.checked = Boolean(on);
+      if (splitMapSyncCb) splitMapSyncCb.checked = Boolean(on);
+      window.TW.views?.syncMapToWindow?.();
+    }
+    if (mapSyncCb) mapSyncCb.checked = Boolean(window.TW.state.syncMapToTimeline);
+    if (splitMapSyncCb) splitMapSyncCb.checked = Boolean(window.TW.state.syncMapToTimeline);
+    mapSyncCb?.addEventListener('change', () => setMapWindowSync(mapSyncCb.checked));
+    splitMapSyncCb?.addEventListener('change', () => setMapWindowSync(splitMapSyncCb.checked));
 
     // 7. Split Map Toggle (Timeline + Map side-by-side)
     const splitMapBtn = document.getElementById('m-split-map-btn');
@@ -563,16 +592,19 @@
     displayReset?.addEventListener('click', () => {
       if (layoutSelect) layoutSelect.value = 'default';
       if (groupSelect) groupSelect.value = 'none';
+      if (colorBySelect) colorBySelect.value = 'tag';
+      window.TW.state.colorBy = 'tag';
+      localStorage.setItem('tw_color_cards_by', 'tag');
       if (showBdToggle) showBdToggle.checked = false;
       setCompare(false, { renderTimeline: false });
       syncDisplayIndicator();
       window.TW.timeline.render();
     });
     document.getElementById('m-compare-close')?.addEventListener('click', () => setCompare(false));
-    document.getElementById('m-compare-type-1')?.addEventListener('change', () => { window.TW.timeline.populateCompareTargets(1); window.TW.timeline.render(); });
-    document.getElementById('m-compare-type-2')?.addEventListener('change', () => { window.TW.timeline.populateCompareTargets(2); window.TW.timeline.render(); });
-    document.getElementById('m-compare-target-1')?.addEventListener('change', () => window.TW.timeline.render());
-    document.getElementById('m-compare-target-2')?.addEventListener('change', () => window.TW.timeline.render());
+    document.getElementById('m-compare-type-1')?.addEventListener('change', () => { window.TW.timeline.populateCompareTargets(1); renderActiveView(); });
+    document.getElementById('m-compare-type-2')?.addEventListener('change', () => { window.TW.timeline.populateCompareTargets(2); renderActiveView(); });
+    document.getElementById('m-compare-target-1')?.addEventListener('change', () => renderActiveView());
+    document.getElementById('m-compare-target-2')?.addEventListener('change', () => renderActiveView());
     syncDisplayIndicator();
 
     // 8. Playback Mode

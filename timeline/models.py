@@ -305,18 +305,18 @@ class Location(HistoricalDateSyncMixin, models.Model):
     history = HistoricalRecords(excluded_fields=['updated_at'])
     is_private = models.BooleanField(default=False, help_text="Check to hide this item from public view")
 
-    def name_at_jdn(self, jdn, aliases=None):
+    def resolve_alias_at_jdn(self, jdn, aliases=None):
         """
-        Returns the historical LocationAlias.name active at ``jdn`` (or ``self.name``).
+        Returns the historical LocationAlias active at ``jdn`` (or ``None``).
         Accepts an optional ``aliases`` iterable or uses prefetched ``aliases`` cache
         to avoid N+1 queries.
         """
         if jdn is None:
-            return self.name
+            return None
         from .dates import _coerce_jdn
         target_jdn = _coerce_jdn(jdn)
         if target_jdn is None:
-            return self.name
+            return None
 
         if aliases is not None:
             alias_iter = aliases
@@ -329,11 +329,20 @@ class Location(HistoricalDateSyncMixin, models.Model):
             vf = alias.get_historical_jdn('valid_from')
             vt = alias.get_historical_jdn('valid_to')
             if vf is None and vt is None:
-                return alias.name
+                return alias
             if (vf is None or target_jdn >= vf) and (vt is None or target_jdn <= vt):
-                return alias.name
+                return alias
 
-        return self.name
+        return None
+
+    def name_at_jdn(self, jdn, aliases=None):
+        """
+        Returns the historical LocationAlias.name active at ``jdn`` (or ``self.name``).
+        Accepts an optional ``aliases`` iterable or uses prefetched ``aliases`` cache
+        to avoid N+1 queries.
+        """
+        alias = self.resolve_alias_at_jdn(jdn, aliases=aliases)
+        return alias.name if alias is not None else self.name
 
     def clean(self):
         super().clean()
@@ -729,18 +738,18 @@ class Person(HistoricalDateSyncMixin, models.Model):
             'current_person_id': self.id
         }
 
-    def name_at_jdn(self, jdn, aliases=None):
+    def resolve_alias_at_jdn(self, jdn, aliases=None):
         """
-        Returns the historical PersonAlias.name active at ``jdn`` (or ``self.name``).
+        Returns the historical PersonAlias active at ``jdn`` (or ``None``).
         Accepts an optional ``aliases`` iterable or uses prefetched ``aliases`` cache
         to avoid N+1 queries.
         """
         if jdn is None:
-            return self.name
+            return None
         from .dates import _coerce_jdn
         target_jdn = _coerce_jdn(jdn)
         if target_jdn is None:
-            return self.name
+            return None
 
         if aliases is not None:
             alias_iter = aliases
@@ -758,7 +767,7 @@ class Person(HistoricalDateSyncMixin, models.Model):
             vt = alias.get_historical_jdn('valid_to')
             if vf is None and vt is None:
                 if first_unbounded is None:
-                    first_unbounded = alias.name
+                    first_unbounded = alias
                 continue
             if (vf is None or target_jdn >= vf) and (vt is None or target_jdn <= vt):
                 # Prefer aliases bounded on both ends and with narrower date spans
@@ -766,14 +775,23 @@ class Person(HistoricalDateSyncMixin, models.Model):
                 span = (vt - vf) if (vf is not None and vt is not None) else float('inf')
                 key = (bounded_both, span)
                 if best_bounded is None or key < best_bounded_key:
-                    best_bounded = alias.name
+                    best_bounded = alias
                     best_bounded_key = key
 
         if best_bounded is not None:
             return best_bounded
         if first_unbounded is not None:
             return first_unbounded
-        return self.name
+        return None
+
+    def name_at_jdn(self, jdn, aliases=None):
+        """
+        Returns the historical PersonAlias.name active at ``jdn`` (or ``self.name``).
+        Accepts an optional ``aliases`` iterable or uses prefetched ``aliases`` cache
+        to avoid N+1 queries.
+        """
+        alias = self.resolve_alias_at_jdn(jdn, aliases=aliases)
+        return alias.name if alias is not None else self.name
 
 
 PERSON_ALIAS_TYPE_CHOICES = [
@@ -1068,6 +1086,10 @@ class TimelineEvent(HistoricalDateSyncMixin, models.Model):
     is_era_band = models.BooleanField(default=False, help_text="Render duration event as a shaded background era band on the timeline")
     location = models.ForeignKey(Location, on_delete=models.SET_NULL, blank=True, null=True, related_name='events')
     end_location = models.ForeignKey(Location, on_delete=models.SET_NULL, blank=True, null=True, related_name='events_ending_here', help_text="Optional destination for travel/journeys")
+    is_approximate_route = models.BooleanField(
+        default=True,
+        help_text="Render journey arc on the map as dashed/approximate (uncheck for known exact route with directional arrowhead)",
+    )
     people = models.ManyToManyField(Person, through='EventParticipant', blank=True, related_name='events')
     timelines = models.ManyToManyField(Timeline, blank=True, related_name='events')
     image = models.ImageField(upload_to='event_images/', blank=True, null=True)

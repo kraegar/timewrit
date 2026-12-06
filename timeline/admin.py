@@ -516,7 +516,7 @@ class TimelineEventAdmin(SimpleHistoryAdmin, OwnedAdmin):
             )
         }),
         ('Location', {
-            'fields': ('location', 'end_location')
+            'fields': ('location', 'end_location', 'is_approximate_route')
         }),
         ('Relationships', {
             'fields': ('parent', 'timelines')

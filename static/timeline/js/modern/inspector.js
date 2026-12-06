@@ -673,10 +673,11 @@
     const ev = (window.TW.state.events || []).find(e => Number(e.id) === Number(eventId));
     if (!ev) return;
 
-    const { escapeHtml, formatDate, computeAgeAtDate, renderMarkdown, renderDisputedFacts, renderSourcesList } = window.TW.utils;
+    const { escapeHtml, formatDate, computeAgeAtDate, renderMarkdown, renderDisputedFacts, renderSourcesList, formatAliasTooltip, formatAgeBadge, formatTimeRange } = window.TW.utils;
     const evIsoDate = ev.start_date || ev.start;
     const startStr = formatDate(evIsoDate, ev.start_date_precision, ev.start_date_granularity);
     const endStr = ev.end_date ? ` — ${formatDate(ev.end_date, ev.end_date_precision, ev.end_date_granularity)}` : '';
+    const timeRange = formatTimeRange(ev.start_time, ev.end_time);
 
     const disputedSources = [];
     if (ev.disputed_facts) {
@@ -700,28 +701,41 @@
         </div>
       </div>` : '';
 
-    const participantsByName = {};
-    (ev.participants || []).forEach(part => {
-      if (part && part.person_name) participantsByName[part.person_name] = part;
-    });
-    const peopleHtml = (ev.people && ev.people.length) ? `
+    const participantRows = (ev.participants && ev.participants.length)
+      ? ev.participants.map(part => {
+          const canon = part.name || part.person_name;
+          const p = window.TW.state.peopleById?.[part.person_id] || window.TW.state.peopleByName[canon];
+          const displayName = part.display_name || canon;
+          const age = (part.age_at_event !== null && part.age_at_event !== undefined)
+            ? part.age_at_event
+            : (p ? computeAgeAtDate(p.birth_date, evIsoDate) : null);
+          const ageLbl = formatAgeBadge(age, part.birth_date_precision || p?.birth_date_precision, part.age_at_event_label);
+          return { p, canon, displayName, role: part.role || '', ageLbl, validFrom: part.alias_valid_from, validTo: part.alias_valid_to };
+        })
+      : (ev.people || []).map(name => {
+          const p = window.TW.state.peopleByName[name];
+          const age = p ? computeAgeAtDate(p.birth_date, evIsoDate) : null;
+          const ageLbl = formatAgeBadge(age, p?.birth_date_precision);
+          return { p, canon: name, displayName: name, role: '', ageLbl, validFrom: null, validTo: null };
+        });
+
+    const peopleHtml = participantRows.length ? `
       <div>
         <div class="tw-section-label">People Involved</div>
         <div style="display:flex;flex-wrap:wrap;gap:6px;">
-          ${ev.people.map(name => {
-            const p = window.TW.state.peopleByName[name];
-            const part = participantsByName[name];
-            const displayName = (part && part.display_name) || name;
-            const roleTag = (part && part.role) ? ` <span style="opacity:.75;font-weight:500;">· ${escapeHtml(part.role)}</span>` : '';
-            const age = p ? computeAgeAtDate(p.birth_date, evIsoDate) : null;
-            const ageTag = age !== null ? ` <span style="opacity:.7;font-weight:500;">(${age})</span>` : '';
-            const titleText = [
-              displayName !== name ? `Canonical: ${name}` : '',
-              age !== null ? `${displayName} was ${age} years old` : displayName,
-            ].filter(Boolean).join(' · ');
-            return p
-              ? `<button type="button" class="tw-chip tw-chip-btn" data-open-person="${p.id}" title="${escapeHtml(titleText)}"><i class="fa-solid fa-user" style="color:var(--emerald);font-size:10px;"></i>${escapeHtml(displayName)}${roleTag}${ageTag}</button>`
-              : `<span class="tw-chip">${escapeHtml(displayName)}${roleTag}</span>`;
+          ${participantRows.map(row => {
+            const roleTag = row.role ? ` <span style="opacity:.75;font-weight:500;">· ${escapeHtml(row.role)}</span>` : '';
+            const ageTag = row.ageLbl ? ` <span style="opacity:.7;font-weight:500;">(${escapeHtml(row.ageLbl)})</span>` : '';
+            const titleText = formatAliasTooltip(
+              row.displayName,
+              row.canon,
+              row.validFrom,
+              row.validTo,
+              row.ageLbl ? `${row.displayName} (${row.ageLbl})` : row.displayName
+            );
+            return row.p
+              ? `<button type="button" class="tw-chip tw-chip-btn" data-open-person="${row.p.id}" title="${escapeHtml(titleText)}"><i class="fa-solid fa-user" style="color:var(--emerald);font-size:10px;"></i>${escapeHtml(row.displayName)}${roleTag}${ageTag}</button>`
+              : `<span class="tw-chip" title="${escapeHtml(titleText)}">${escapeHtml(row.displayName)}${roleTag}${ageTag}</span>`;
           }).join('')}
         </div>
       </div>` : '';
@@ -787,12 +801,14 @@
     const locChips = [];
     if (ev.location) {
       const locLabel = ev.location.display_name || ev.location.name;
-      locChips.push(`<button type="button" class="tw-chip tw-chip-btn" data-open-location="${ev.location.id}"><i class="fa-solid fa-location-dot" style="color:var(--amber);font-size:10px;"></i>${escapeHtml(locLabel)}</button>`);
+      const locTip = formatAliasTooltip(locLabel, ev.location.name, ev.location.alias_valid_from, ev.location.alias_valid_to);
+      locChips.push(`<button type="button" class="tw-chip tw-chip-btn" data-open-location="${ev.location.id}" title="${escapeHtml(locTip)}"><i class="fa-solid fa-location-dot" style="color:var(--amber);font-size:10px;"></i>${escapeHtml(locLabel)}</button>`);
     }
     if (ev.end_location) {
       const endLocLabel = ev.end_location.display_name || ev.end_location.name;
+      const endLocTip = formatAliasTooltip(endLocLabel, ev.end_location.name, ev.end_location.alias_valid_from, ev.end_location.alias_valid_to);
       locChips.push(`<span style="color:var(--text-muted);font-size:12px;">&rarr;</span>`);
-      locChips.push(`<button type="button" class="tw-chip tw-chip-btn" data-open-location="${ev.end_location.id}"><i class="fa-solid fa-flag-checkered" style="color:var(--accent);font-size:10px;"></i>${escapeHtml(endLocLabel)}</button>`);
+      locChips.push(`<button type="button" class="tw-chip tw-chip-btn" data-open-location="${ev.end_location.id}" title="${escapeHtml(endLocTip)}"><i class="fa-solid fa-flag-checkered" style="color:var(--accent);font-size:10px;"></i>${escapeHtml(endLocLabel)}</button>`);
     }
 
     const storiesHtml = (ev.stories && ev.stories.length) ? `
@@ -829,7 +845,7 @@
       <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
         <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
           ${ev.is_era_band ? '<span class="tw-chip" style="font-size:10.5px;color:var(--purple);"><i class="fa-solid fa-layer-group"></i> Era Band</span>' : ''}
-          <span style="font-size:13px;font-weight:700;color:var(--text-primary);"><i class="fa-regular fa-calendar" style="margin-right:5px;color:var(--accent);"></i>${escapeHtml(startStr + endStr)}${ev.start_time ? ` · ${escapeHtml(String(ev.start_time).slice(0, 5))}` : ''}</span>
+          <span style="font-size:13px;font-weight:700;color:var(--text-primary);"><i class="fa-regular fa-calendar" style="margin-right:5px;color:var(--accent);"></i>${escapeHtml(startStr + endStr)}${timeRange ? ` · ${escapeHtml(timeRange)}` : ''}</span>
         </div>
         ${evIsoDate ? `<button type="button" class="tw-btn tw-btn-ghost" data-snapshot-date="${escapeHtml(String(evIsoDate).split('T')[0])}" title="Open Time-Slice Snapshot for this date" style="padding:3px 8px;font-size:11px;color:var(--purple);"><i class="fa-solid fa-hourglass-half"></i> Snapshot</button>` : ''}
       </div>

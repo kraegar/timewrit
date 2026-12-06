@@ -61,7 +61,21 @@
 
   function _isAnnotationVisible(ann) {
     if (!markupVisible) return false;
-    return _isOverlayActive(ann.overlay_id);
+    if (!_isOverlayActive(ann.overlay_id)) return false;
+    if (window.TW.state.syncMapToTimeline && window.TW.state.timelineWindowJdn) {
+      const win = window.TW.state.timelineWindowJdn;
+      if (ann.event_start_date_jdn !== null && ann.event_start_date_jdn !== undefined) {
+        const evStart = Number(ann.event_start_date_jdn);
+        const evEnd = ann.event_end_date_jdn !== null && ann.event_end_date_jdn !== undefined
+          ? Number(ann.event_end_date_jdn)
+          : evStart;
+        if (evStart > win.endJdn || evEnd < win.startJdn) return false;
+      } else if (ann.overlay_map_date_jdn !== null && ann.overlay_map_date_jdn !== undefined) {
+        const ovJdn = Number(ann.overlay_map_date_jdn);
+        if (ovJdn < win.startJdn || ovJdn > win.endJdn) return false;
+      }
+    }
+    return true;
   }
 
   function _annBounds(ann) {

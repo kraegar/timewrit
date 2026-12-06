@@ -755,6 +755,7 @@ def export_workspace_bundle(user=None, timeline_ids=None):
             "location_name": ev.location.name if loc_ok else None,
             "end_location_export_uid": export_uid("location", ev.end_location_id) if end_loc_ok else None,
             "end_location_name": ev.end_location.name if end_loc_ok else None,
+            "is_approximate_route": bool(ev.is_approximate_route),
             "timeline_export_uids": [export_uid("timeline", tl.id) for tl in vis_timelines],
             "timelines": [tl.name for tl in vis_timelines],
             "participants": participants_out,

@@ -192,9 +192,61 @@
       _applyBasemapToEntry(entry, preferredKey, false);
     }
 
-    const { escapeHtml, formatDate, isoToTimeMs } = window.TW.utils;
+    const { escapeHtml, formatDate, isoToTimeMs, isoToJdn, formatAliasTooltip, formatAgeBadge, formatTimeRange } = window.TW.utils;
     const allBounds = [];
     const locEvents = new Map();
+
+    const syncWindowOn = Boolean(window.TW.state.syncMapToTimeline && window.TW.state.timelineWindowJdn);
+    const winJdn = window.TW.state.timelineWindowJdn;
+
+    const syncLabelEl = document.getElementById('m-map-sync-window-label');
+    if (syncLabelEl) {
+      if (syncWindowOn && winJdn && winJdn.startIso && winJdn.endIso) {
+        syncLabelEl.textContent = `${formatDate(winJdn.startIso)} – ${formatDate(winJdn.endIso)}`;
+        syncLabelEl.classList.remove('hidden');
+      } else {
+        syncLabelEl.classList.add('hidden');
+      }
+    }
+
+    function _curvedArcPoints(p1, p2, steps = 20) {
+      const lat1 = p1[0], lng1 = p1[1];
+      const lat2 = p2[0], lng2 = p2[1];
+      const dLat = lat2 - lat1;
+      const dLng = lng2 - lng1;
+      const dist = Math.hypot(dLat, dLng);
+      if (dist < 1e-6) return [p1, p2];
+      // Perpendicular offset for smooth geodesic-like curve
+      const offset = Math.min(dist * 0.18, 6);
+      const midLat = (lat1 + lat2) / 2 - (dLng / dist) * offset;
+      const midLng = (lng1 + lng2) / 2 + (dLat / dist) * offset;
+      const pts = [];
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const u = 1 - t;
+        pts.push([
+          u * u * lat1 + 2 * u * t * midLat + t * t * lat2,
+          u * u * lng1 + 2 * u * t * midLng + t * t * lng2,
+        ]);
+      }
+      return pts;
+    }
+
+    function _createArrowheadMarker(prevPt, endPt, color = '#2563eb') {
+      const dLat = endPt[0] - prevPt[0];
+      const dLng = endPt[1] - prevPt[1];
+      // Screen angle: +lng is right (x), +lat is up (-y)
+      const angleDeg = (Math.atan2(-dLat, dLng) * 180) / Math.PI;
+      const icon = L.divIcon({
+        className: 'tw-journey-arrow-icon',
+        html: `<div style="transform:rotate(${angleDeg.toFixed(1)}deg);width:16px;height:16px;display:flex;align-items:center;justify-content:center;">
+          <svg viewBox="0 0 16 16" width="14" height="14"><path d="M2 2 L14 8 L2 14 L5 8 Z" fill="${color}" stroke="#ffffff" stroke-width="1"/></svg>
+        </div>`,
+        iconSize: [16, 16],
+        iconAnchor: [8, 8],
+      });
+      return L.marker(endPt, { icon, interactive: true });
+    }
 
     (window.TW.state.events || []).forEach(ev => {
       const startCoords = ev.location && _parseCoords(ev.location.coordinates);
@@ -202,6 +254,19 @@
 
       if (startCoords) allBounds.push(startCoords);
       if (endCoords) allBounds.push(endCoords);
+
+      // Filter by active timeline viewport window when Sync Map to Timeline Window is enabled
+      if (syncWindowOn && winJdn) {
+        const evStart = ev.start_date_jdn !== undefined && ev.start_date_jdn !== null
+          ? Number(ev.start_date_jdn)
+          : isoToJdn(ev.start_date || ev.start);
+        const evEnd = ev.end_date_jdn !== undefined && ev.end_date_jdn !== null
+          ? Number(ev.end_date_jdn)
+          : (ev.end_date ? isoToJdn(ev.end_date) : evStart);
+        if (evStart !== null && evEnd !== null) {
+          if (evStart > winJdn.endJdn || evEnd < winJdn.startJdn) return;
+        }
+      }
 
       // Filter by playback timestamp when playback is active
       if (cutoffMs !== null) {
@@ -216,27 +281,62 @@
       }
 
       if (startCoords && endCoords) {
-        const line = L.polyline([startCoords, endCoords], {
-          color: '#2563eb',
-          weight: 2.5,
-          dashArray: '6, 6',
-          opacity: 0.75,
+        const isApprox = ev.is_approximate_route !== false;
+        const arcPts = _curvedArcPoints(startCoords, endCoords, 22);
+        const arcColor = isApprox ? '#2563eb' : '#059669';
+        const line = L.polyline(arcPts, {
+          color: arcColor,
+          weight: isApprox ? 2.5 : 3,
+          dashArray: isApprox ? '7, 7' : null,
+          opacity: 0.82,
         });
-        line.bindPopup(`<strong>${escapeHtml(ev.event_title || ev.content)}</strong><br>${escapeHtml(ev.location.name)} &rarr; ${escapeHtml(ev.end_location.name)}`);
+        const origLabel = ev.location.display_name || ev.location.name;
+        const destLabel = ev.end_location.display_name || ev.end_location.name;
+        const dStr = formatDate(ev.start_date || ev.start, ev.start_date_precision, ev.start_date_granularity);
+        const partList = (ev.participants || []).slice(0, 4).map(pt => {
+          const dn = pt.display_name || pt.person_name || pt.name;
+          const ageLbl = formatAgeBadge(pt.age_at_event, pt.birth_date_precision, pt.age_at_event_label);
+          return ageLbl ? `${dn} (${ageLbl})` : dn;
+        });
+        const tipLines = [
+          `<strong>${escapeHtml(ev.event_title || ev.content)}</strong>`,
+          `<span style="font-size:11px;color:#64748b;">${escapeHtml(dStr)} · ${isApprox ? 'Approximate route' : 'Known route'}</span>`,
+          `<div>${escapeHtml(origLabel)} &rarr; ${escapeHtml(destLabel)}</div>`,
+        ];
+        if (partList.length) {
+          tipLines.push(`<div style="font-size:11px;color:#059669;margin-top:2px;">${escapeHtml(partList.join(', '))}</div>`);
+        }
+        line.bindTooltip(tipLines.join('<br>'), { sticky: true });
+        line.on('click', () => window.TW.inspector.openEvent(Number(ev.id)));
         line.addTo(entry.layerGroup);
+
+        if (!isApprox && arcPts.length >= 2) {
+          const arrow = _createArrowheadMarker(arcPts[arcPts.length - 2], arcPts[arcPts.length - 1], arcColor);
+          arrow.bindTooltip(tipLines.join('<br>'));
+          arrow.on('click', () => window.TW.inspector.openEvent(Number(ev.id)));
+          arrow.addTo(entry.layerGroup);
+        }
       }
     });
 
     locEvents.forEach(({ loc, coords, events }) => {
+      const displayLocName = loc.display_name || loc.name;
+      const locTip = formatAliasTooltip(displayLocName, loc.name, loc.alias_valid_from, loc.alias_valid_to);
       const listHtml = events.slice(0, 8).map(ev => {
         const d = formatDate(ev.start_date || ev.start, ev.start_date_precision, ev.start_date_granularity);
-        return `<li style="margin:4px 0;"><a href="#" data-map-event="${ev.id}" style="color:#2563eb;font-weight:600;">${escapeHtml(ev.event_title || ev.content)}</a> <span style="color:#64748b;font-size:11px;">(${escapeHtml(d)})</span></li>`;
+        const tRange = formatTimeRange(ev.start_time, ev.end_time);
+        const partChips = (ev.participants || []).slice(0, 3).map(pt => {
+          const dn = pt.display_name || pt.person_name || pt.name;
+          const ageLbl = formatAgeBadge(pt.age_at_event, pt.birth_date_precision, pt.age_at_event_label);
+          return ageLbl ? `${dn} (${ageLbl})` : dn;
+        }).join(', ');
+        return `<li style="margin:4px 0;"><a href="#" data-map-event="${ev.id}" style="color:#2563eb;font-weight:600;">${escapeHtml(ev.event_title || ev.content)}</a> <span style="color:#64748b;font-size:11px;">(${escapeHtml(tRange ? `${d} · ${tRange}` : d)})</span>${partChips ? `<div style="font-size:10.5px;color:#475569;">${escapeHtml(partChips)}</div>` : ''}</li>`;
       }).join('');
       const more = events.length > 8 ? `<div style="font-size:11px;color:#64748b;">+${events.length - 8} more events</div>` : '';
       const popupHtml = `
         <div style="min-width:200px;max-width:280px;">
           <div style="font-weight:700;font-size:14px;margin-bottom:6px;">
-            <a href="#" data-map-loc="${loc.id}" style="color:#0f172a;text-decoration:underline;">${escapeHtml(loc.name)}</a>
+            <a href="#" data-map-loc="${loc.id}" title="${escapeHtml(locTip)}" style="color:#0f172a;text-decoration:underline;">${escapeHtml(displayLocName)}</a>
           </div>
           <ul style="margin:0;padding-left:16px;font-size:12px;">${listHtml}</ul>
           ${more}
@@ -302,19 +402,88 @@
     }
   }
 
+  function syncMapToWindow() {
+    if (window.TW.state.activeView === 'map') {
+      _renderMapInto('m-map-canvas', null, true);
+    }
+    if (window.TW.state.activeView === 'timeline' && window.TW.state.splitMap) {
+      _renderMapInto('m-split-map-canvas', null, true);
+    }
+    window.TW.mapOverlays?.syncToTimelineWindow?.();
+    window.TW.mapMarkup?.syncVisibility?.();
+  }
+
+  function _collectCompareLaneStats(events, ctx, laneNum) {
+    const laneEvents = events.filter(ev => ctx.matchesLane(ev, laneNum));
+    const figureCounts = new Map();
+    const sourceIds = new Set();
+    laneEvents.forEach(ev => {
+      if (Array.isArray(ev.participants) && ev.participants.length) {
+        ev.participants.forEach(pt => {
+          const dn = pt.display_name || pt.person_name || pt.name;
+          if (dn) figureCounts.set(dn, (figureCounts.get(dn) || 0) + 1);
+        });
+      } else {
+        (ev.people || []).forEach(name => {
+          if (name) figureCounts.set(name, (figureCounts.get(name) || 0) + 1);
+        });
+      }
+      if (Array.isArray(ev.source_ids)) {
+        ev.source_ids.forEach(sid => sourceIds.add(sid));
+      } else {
+        (ev.citations || []).forEach(c => { if (c && c.source_id) sourceIds.add(c.source_id); });
+        (ev.sourced_notes || []).forEach(n => { if (n && n.source_id) sourceIds.add(n.source_id); });
+      }
+    });
+    const topFigures = Array.from(figureCounts.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 3)
+      .map(([name]) => name);
+    return { count: laneEvents.length, topFigures, sourceCount: sourceIds.size };
+  }
+
+  function _renderCompareContrastStrip(events, ctx) {
+    if (!ctx || !ctx.active || (!ctx.lane1.value && !ctx.lane2.value)) return '';
+    const { escapeHtml } = window.TW.utils;
+    const s1 = _collectCompareLaneStats(events, ctx, 1);
+    const s2 = _collectCompareLaneStats(events, ctx, 2);
+    const sharedCount = events.filter(ev => ctx.matchesLane(ev, 1) && ctx.matchesLane(ev, 2)).length;
+    const renderCol = (label, color, stats) => `
+      <div style="display:flex;flex-direction:column;gap:4px;border-left:3px solid ${color};padding-left:10px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <strong style="font-size:12.5px;color:var(--text-primary);">${escapeHtml(label || 'Unselected')}</strong>
+          <span class="tw-chip" style="font-size:10.5px;">${stats.count} event${stats.count === 1 ? '' : 's'} · ${stats.sourceCount} source${stats.sourceCount === 1 ? '' : 's'}</span>
+        </div>
+        <div style="font-size:11.5px;color:var(--text-secondary);">
+          ${stats.topFigures.length ? `Key figures: <strong>${escapeHtml(stats.topFigures.join(', '))}</strong>` : '<span style="color:var(--text-muted);font-style:italic;">No key figures in window</span>'}
+        </div>
+      </div>`;
+    return `
+      <div class="tw-compare-contrast-strip">
+        ${renderCol(ctx.lane1.label, '#2563eb', s1)}
+        ${renderCol(ctx.lane2.label, '#7c3aed', s2)}
+        ${sharedCount ? `<div style="grid-column:1/-1;font-size:11.5px;color:var(--purple);font-weight:700;"><span class="tw-shared-badge" style="margin:0 6px 0 0;">Shared</span> ${sharedCount} event${sharedCount === 1 ? '' : 's'} shared across both</div>` : ''}
+      </div>`;
+  }
+
   // -------------------------------------------------------------------------
   // 2. Narrative Reading View
   // -------------------------------------------------------------------------
   function renderReading() {
     const feed = document.getElementById('m-reading-feed');
     if (!feed) return;
-    const { escapeHtml, formatDate, renderMarkdown } = window.TW.utils;
-    const events = window.TW.state.events || [];
+    const { escapeHtml, formatDate, renderMarkdown, compareEventsChronologically, formatTimeRange, formatAliasTooltip, formatAgeBadge } = window.TW.utils;
+    const rawEvents = (window.TW.state.events || []).slice().sort(compareEventsChronologically);
 
-    if (!events.length) {
+    if (!rawEvents.length) {
       feed.innerHTML = `<div class="tw-card" style="padding:40px;text-align:center;color:var(--text-muted);">No events match the current filters.</div>`;
       return;
     }
+
+    const compareCtx = window.TW.timeline?.getCompareContext?.();
+    const events = (compareCtx && compareCtx.active && (compareCtx.lane1.value || compareCtx.lane2.value))
+      ? rawEvents.filter(ev => compareCtx.matchesLane(ev, 1) || compareCtx.matchesLane(ev, 2))
+      : rawEvents;
 
     const presentIds = new Set(events.map(e => e.id));
     const childrenByParent = new Map();
@@ -331,8 +500,44 @@
     function renderCard(ev, isSub = false) {
       const startLabel = formatDate(ev.start_date || ev.start, ev.start_date_precision, ev.start_date_granularity);
       const endLabel = ev.end_date ? ` — ${formatDate(ev.end_date, ev.end_date_precision, ev.end_date_granularity)}` : '';
-      const locText = ev.location_name ? `<span><i class="fa-solid fa-location-dot" style="color:var(--amber);"></i> ${escapeHtml(ev.location_name)}${ev.end_location_name ? ` &rarr; ${escapeHtml(ev.end_location_name)}` : ''}</span>` : '';
-      const peopleText = (ev.people && ev.people.length) ? `<span><i class="fa-solid fa-users" style="color:var(--emerald);"></i> ${escapeHtml(ev.people.join(', '))}</span>` : '';
+      const timeRange = formatTimeRange(ev.start_time, ev.end_time);
+      const timeBadge = timeRange ? `<span class="tw-time-badge" style="margin:0;">${escapeHtml(timeRange)}</span>` : '';
+
+      let locText = '';
+      if (ev.location) {
+        const lName = ev.location.display_name || ev.location.name;
+        const lTip = formatAliasTooltip(lName, ev.location.name, ev.location.alias_valid_from, ev.location.alias_valid_to);
+        const endName = ev.end_location ? (ev.end_location.display_name || ev.end_location.name) : '';
+        locText = `<span title="${escapeHtml(lTip)}"><i class="fa-solid fa-location-dot" style="color:var(--amber);"></i> ${escapeHtml(lName)}${endName ? ` &rarr; ${escapeHtml(endName)}` : ''}</span>`;
+      } else if (ev.location_name) {
+        locText = `<span><i class="fa-solid fa-location-dot" style="color:var(--amber);"></i> ${escapeHtml(ev.location_name)}${ev.end_location_name ? ` &rarr; ${escapeHtml(ev.end_location_name)}` : ''}</span>`;
+      }
+
+      const partItems = (ev.participants && ev.participants.length)
+        ? ev.participants.map(pt => {
+            const dn = pt.display_name || pt.person_name || pt.name;
+            const ageLbl = formatAgeBadge(pt.age_at_event, pt.birth_date_precision, pt.age_at_event_label);
+            const tip = formatAliasTooltip(dn, pt.name || pt.person_name, pt.alias_valid_from, pt.alias_valid_to);
+            return `<span title="${escapeHtml(tip)}">${escapeHtml(dn)}${ageLbl ? ` <span style="opacity:.75;">(${escapeHtml(ageLbl)})</span>` : ''}</span>`;
+          })
+        : (ev.people || []).map(n => `<span>${escapeHtml(n)}</span>`);
+      const peopleText = partItems.length
+        ? `<span><i class="fa-solid fa-users" style="color:var(--emerald);"></i> ${partItems.join(', ')}</span>`
+        : '';
+
+      let compareBadges = '';
+      if (compareCtx && compareCtx.active) {
+        const in1 = compareCtx.matchesLane(ev, 1);
+        const in2 = compareCtx.matchesLane(ev, 2);
+        if (in1 && in2) {
+          compareBadges = `<span class="tw-shared-badge" style="margin:0;">Shared</span>`;
+        } else if (in1) {
+          compareBadges = `<span class="tw-chip" style="font-size:10px;border-left:3px solid #2563eb;">${escapeHtml(compareCtx.lane1.label)}</span>`;
+        } else if (in2) {
+          compareBadges = `<span class="tw-chip" style="font-size:10px;border-left:3px solid #7c3aed;">${escapeHtml(compareCtx.lane2.label)}</span>`;
+        }
+      }
+
       const thumb = (ev.images && ev.images.length) ? `<img src="${escapeHtml(ev.images[0].url)}" alt="" style="width:110px;height:82px;object-fit:cover;border-radius:8px;flex-shrink:0;border:1px solid var(--border-subtle);">` : '';
       const children = childrenByParent.get(ev.id) || [];
       const subHtml = children.length
@@ -346,6 +551,8 @@
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
                 ${isSub ? '<span style="color:var(--accent-text);font-weight:700;font-size:12px;">↳</span>' : ''}
                 <span class="tw-reading-date" style="margin:0;">${escapeHtml(startLabel + endLabel)}</span>
+                ${timeBadge}
+                ${compareBadges}
               </div>
               <h3 class="tw-reading-title" style="${isSub ? 'font-size:16.5px;' : ''}">${escapeHtml(ev.event_title || ev.content)}</h3>
               <div style="display:flex;flex-wrap:wrap;gap:14px;font-size:12px;color:var(--text-secondary);margin-bottom:10px;">
@@ -359,7 +566,8 @@
         </article>`;
     }
 
-    feed.innerHTML = topLevel.map(ev => renderCard(ev, false)).join('');
+    const contrastHtml = _renderCompareContrastStrip(events, compareCtx);
+    feed.innerHTML = contrastHtml + topLevel.map(ev => renderCard(ev, false)).join('');
 
     feed.onclick = (e) => {
       if (e.target.closest('a')) return;
@@ -422,7 +630,8 @@
   function renderPeople(filterText = '') {
     const grid = document.getElementById('m-people-grid');
     if (!grid) return;
-    const { escapeHtml, formatDate } = window.TW.utils;
+    const { escapeHtml, formatDate, formatAliasTooltip, formatTimeRange, formatAgeBadge } = window.TW.utils;
+    const compareCtx = window.TW.timeline?.getCompareContext?.();
     const q = filterText.trim().toLowerCase();
     const people = (window.TW.state.entities.people || []).filter(p =>
       !q || p.name.toLowerCase().includes(q) || (p.disambiguation || '').toLowerCase().includes(q)
@@ -594,7 +803,8 @@
       bar.innerHTML = '';
       return;
     }
-    const { escapeHtml, formatDate } = window.TW.utils;
+    const { escapeHtml, formatDate, formatAliasTooltip, formatTimeRange, formatAgeBadge } = window.TW.utils;
+    const compareCtx = window.TW.timeline?.getCompareContext?.();
     const primary = candidateOverlays[0];
     const opVal = Math.round((tourOverlayOpacity !== null ? tourOverlayOpacity : (primary.default_opacity ?? 0.75)) * 100);
     const pDate = primary.map_date ? formatDate(primary.map_date, 'exact', primary.map_date_granularity || 'year') : (primary.map_date_label || '');
@@ -1198,7 +1408,8 @@
     const container = document.getElementById('m-snapshot-content');
     const boundsEl = document.getElementById('m-snapshot-bounds');
     if (!container) return;
-    const { escapeHtml, formatDate } = window.TW.utils;
+    const { escapeHtml, formatDate, formatAliasTooltip, formatTimeRange, formatAgeBadge } = window.TW.utils;
+    const compareCtx = window.TW.timeline?.getCompareContext?.();
 
     if (boundsEl) {
       if (data.min_date && data.max_date) {
@@ -1224,11 +1435,14 @@
     const events = data.events || [];
 
     const peopleListHtml = people.length ? people.map(p => {
+      const displayName = p.display_name || p.name;
+      const pTip = formatAliasTooltip(displayName, p.name, p.alias_valid_from, p.alias_valid_to);
       const avatar = p.image
         ? `<img src="${escapeHtml(p.image)}" alt="" style="width:36px;height:36px;border-radius:8px;object-fit:cover;flex-shrink:0;border:1px solid var(--border-subtle);">`
-        : `<div style="width:36px;height:36px;border-radius:8px;background:var(--emerald-soft);color:var(--emerald);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px;flex-shrink:0;">${escapeHtml(p.name.charAt(0).toUpperCase())}</div>`;
-      const agePill = p.age !== null
-        ? `<span class="tw-chip" style="font-size:11px;font-weight:700;color:var(--emerald);background:var(--emerald-soft);border-color:rgba(16,185,129,.3);">Age ${p.age}</span>`
+        : `<div style="width:36px;height:36px;border-radius:8px;background:var(--emerald-soft);color:var(--emerald);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px;flex-shrink:0;">${escapeHtml(displayName.charAt(0).toUpperCase())}</div>`;
+      const ageText = p.age_label || (p.age !== null ? `age ${p.age}` : null);
+      const agePill = ageText
+        ? `<span class="tw-chip" style="font-size:11px;font-weight:700;color:var(--emerald);background:var(--emerald-soft);border-color:rgba(16,185,129,.3);">${escapeHtml(ageText)}</span>`
         : `<span class="tw-chip" style="font-size:10.5px;color:var(--text-muted);">Age ?</span>`;
       const locLine = p.last_known
         ? `<div style="font-size:11.5px;color:var(--text-secondary);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${escapeHtml(p.last_known.event_title || '')}">
@@ -1238,11 +1452,11 @@
            </div>`
         : `<div style="font-size:11px;color:var(--text-muted);font-style:italic;margin-top:3px;">Last location unknown</div>`;
       return `
-        <button type="button" class="tw-card" data-snap-person="${p.id}" style="padding:10px 12px;display:flex;align-items:center;gap:10px;text-align:left;cursor:pointer;width:100%;border:1px solid var(--border-subtle);background:var(--bg-surface);">
+        <button type="button" class="tw-card" data-snap-person="${p.id}" title="${escapeHtml(pTip)}" style="padding:10px 12px;display:flex;align-items:center;gap:10px;text-align:left;cursor:pointer;width:100%;border:1px solid var(--border-subtle);background:var(--bg-surface);">
           ${avatar}
           <div style="min-width:0;flex:1;">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-              <span style="font-weight:700;font-size:13px;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(p.name)}</span>
+              <span style="font-weight:700;font-size:13px;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(displayName)}</span>
               ${agePill}
             </div>
             ${locLine}
@@ -1251,20 +1465,22 @@
     }).join('') : `<p style="margin:0;font-size:12.5px;color:var(--text-muted);font-style:italic;">No people recorded as alive on this date in the active timelines.</p>`;
 
     const locsListHtml = locations.length ? locations.map(l => {
+      const displayLoc = l.display_name || l.period_name || l.name;
+      const locTip = formatAliasTooltip(displayLoc, l.name, l.alias_valid_from, l.alias_valid_to);
       const aliasTag = l.is_alias
         ? `<span class="tw-chip" style="font-size:10px;color:var(--purple);background:var(--purple-soft);border-color:rgba(124,58,237,.3);">Period Name</span>`
         : '';
       const modernNote = l.is_alias
-        ? `<div style="font-size:11px;color:var(--text-muted);margin-top:2px;">Modern name: ${escapeHtml(l.name)}</div>`
+        ? `<div style="font-size:11px;color:var(--text-muted);margin-top:2px;">Canonical: ${escapeHtml(l.name)}</div>`
         : (l.parent_name ? `<div style="font-size:11px;color:var(--text-muted);margin-top:2px;">${escapeHtml(l.parent_name)}</div>` : '');
       return `
-        <button type="button" class="tw-card" data-snap-location="${l.id}" style="padding:10px 12px;display:flex;align-items:center;gap:10px;text-align:left;cursor:pointer;width:100%;border:1px solid var(--border-subtle);background:var(--bg-surface);">
+        <button type="button" class="tw-card" data-snap-location="${l.id}" title="${escapeHtml(locTip)}" style="padding:10px 12px;display:flex;align-items:center;gap:10px;text-align:left;cursor:pointer;width:100%;border:1px solid var(--border-subtle);background:var(--bg-surface);">
           <div style="width:32px;height:32px;border-radius:8px;background:var(--amber-soft);color:var(--amber);display:flex;align-items:center;justify-content:center;flex-shrink:0;">
             <i class="fa-solid fa-location-dot"></i>
           </div>
           <div style="min-width:0;flex:1;">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-              <span style="font-weight:700;font-size:13px;color:var(--text-primary);">${escapeHtml(l.period_name || l.name)}</span>
+              <span style="font-weight:700;font-size:13px;color:var(--text-primary);">${escapeHtml(displayLoc)}</span>
               ${aliasTag}
             </div>
             ${modernNote}
@@ -1284,14 +1500,24 @@
       } else {
         badgeText = ev.diff_days > 0 ? `+${ev.diff_days}d` : `${ev.diff_days}d`;
       }
+      const timeRange = formatTimeRange(ev.start_time, ev.end_time);
+      const sharedBadge = (compareCtx && compareCtx.active && compareCtx.matchesLane(ev, 1) && compareCtx.matchesLane(ev, 2))
+        ? `<span class="tw-shared-badge" style="margin:0;">Shared</span>`
+        : '';
+      const partSummary = (ev.participants || []).slice(0, 3).map(pt => {
+        const dn = pt.display_name || pt.person_name || pt.name;
+        const ageLbl = formatAgeBadge(pt.age_at_event, pt.birth_date_precision, pt.age_at_event_label);
+        return ageLbl ? `${dn} (${ageLbl})` : dn;
+      }).join(', ');
       return `
         <button type="button" class="tw-card" data-snap-event="${ev.id}" style="padding:10px 12px;display:flex;flex-direction:column;gap:4px;text-align:left;cursor:pointer;width:100%;border:1px solid var(--border-subtle);background:var(--bg-surface);">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;">
-            <span style="font-size:11px;font-weight:700;color:var(--text-muted);">${escapeHtml(formatDate(ev.start_date, ev.start_date_precision, ev.start_date_granularity))}</span>
-            <span class="tw-chip" style="font-size:10.5px;font-weight:700;${badgeStyle}">${badgeText}</span>
+            <span style="font-size:11px;font-weight:700;color:var(--text-muted);">${escapeHtml(formatDate(ev.start_date, ev.start_date_precision, ev.start_date_granularity))}${timeRange ? ` <span class="tw-time-badge" style="margin-left:4px;">${escapeHtml(timeRange)}</span>` : ''}</span>
+            <span style="display:inline-flex;align-items:center;gap:4px;">${sharedBadge}<span class="tw-chip" style="font-size:10.5px;font-weight:700;${badgeStyle}">${badgeText}</span></span>
           </div>
           <div style="font-weight:700;font-size:13px;color:var(--text-primary);">${escapeHtml(ev.title)}</div>
           ${ev.location_name ? `<div style="font-size:11.5px;color:var(--text-secondary);"><i class="fa-solid fa-location-dot" style="color:var(--amber);font-size:10px;margin-right:4px;"></i>${escapeHtml(ev.location_name)}</div>` : ''}
+          ${partSummary ? `<div style="font-size:11px;color:var(--emerald);"><i class="fa-solid fa-users" style="font-size:9.5px;margin-right:4px;"></i>${escapeHtml(partSummary)}</div>` : ''}
         </button>`;
     }).join('') : `<p style="margin:0;font-size:12.5px;color:var(--text-muted);font-style:italic;">No events within ±${data.window_days} days of this date.</p>`;
 
@@ -1308,7 +1534,9 @@
         </button>
       </div>` : '';
 
+    const contrastHtml = _renderCompareContrastStrip(events, compareCtx);
     container.innerHTML = `
+      ${contrastHtml}
       ${eraMapBannerHtml}
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:18px;align-items:start;">
         <div class="tw-card" style="padding:16px;">
@@ -1419,6 +1647,7 @@
     renderMap,
     renderSplitMap,
     updatePlaybackMap,
+    syncMapToWindow,
     syncBasemapFromTimelines,
     getMapEntry: (elementId) => maps[elementId] || null,
     renderReading,
