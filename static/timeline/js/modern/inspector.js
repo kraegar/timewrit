@@ -1225,9 +1225,7 @@
         <div style="display:flex;gap:14px;align-items:flex-start;">
           ${portrait}
           <div style="flex:1;display:flex;flex-direction:column;gap:6px;font-size:13px;">
-            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-              ${p.disambiguation ? `<span class="tw-chip">${escapeHtml(p.disambiguation)}</span>` : ''}
-            </div>
+            ${p.disambiguation ? `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;"><span class="tw-chip">${escapeHtml(p.disambiguation)}</span></div>` : ''}
             <div><strong>Born:</strong> ${escapeHtml(birthStr)}${p.birth_location_name ? ` — ${escapeHtml(p.birth_location_name)}` : ''}</div>
             <div><strong>Died:</strong> ${escapeHtml(deathStr)}${p.death_location_name ? ` — ${escapeHtml(p.death_location_name)}` : ''}</div>
             ${p.burial_location ? `<div><strong>Burial:</strong> ${escapeHtml(p.burial_location)}</div>` : ''}
@@ -1487,10 +1485,11 @@
 
       const bodyHtml = `
         ${photo}
+        ${(loc.parent_name || loc.coordinates) ? `
         <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
           ${loc.parent_name ? `<span class="tw-chip"><i class="fa-solid fa-layer-group" style="font-size:10px;"></i> ${escapeHtml(loc.display_name || loc.parent_name)}</span>` : ''}
           ${loc.coordinates ? `<span class="tw-chip" style="font-family:var(--font-mono);font-size:11px;"><i class="fa-solid fa-map-pin" style="color:var(--emerald);"></i> ${escapeHtml(loc.coordinates)}</span>` : ''}
-        </div>
+        </div>` : ''}
         ${loc.established_date || loc.ceased_date ? `
           <div style="font-size:13px;display:flex;gap:16px;flex-wrap:wrap;">
             ${loc.established_date ? `<span><strong>Established:</strong> ${escapeHtml(formatDate(loc.established_date, loc.established_date_precision, loc.established_date_granularity))}</span>` : ''}

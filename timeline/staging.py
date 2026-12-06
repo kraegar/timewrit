@@ -3,6 +3,7 @@ import re
 
 import requests
 from django.contrib.contenttypes.models import ContentType
+from django.core.cache import cache
 from django.db import transaction
 from django.db.models import Q
 
@@ -1096,6 +1097,9 @@ def commit_batch(batch, user):
         batch.save(update_fields=['status', 'updated_at'])
 
         skipped_count = batch.records.filter(review_status__in=['pending', 'rejected']).count()
+
+    if approved_records:
+        cache.clear()
 
     return {
         'committed_count': len(approved_records),

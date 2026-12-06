@@ -47,6 +47,7 @@ from django.contrib import messages
 from django.utils.text import slugify
 from datetime import date as date_cls, datetime
 from django.views.decorators.cache import cache_page
+from django.views.decorators.debug import sensitive_post_parameters
 from django.views.decorators.vary import vary_on_cookie
 from collections import defaultdict
 from django.contrib.auth.decorators import login_required, user_passes_test
@@ -6771,6 +6772,7 @@ def staging_batch_commit_json(request, batch_id):
     })
 
 
+@sensitive_post_parameters('api_key')
 def staging_extract_gemini_json(request):
     """Optional BYOK Gemini REST extraction endpoint; never stores or logs user API keys."""
     from .staging import extract_with_gemini_byok, serialize_batch

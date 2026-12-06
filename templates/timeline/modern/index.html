@@ -186,7 +186,7 @@
             <span id="m-display-badge" class="tw-badge hidden">0</span>
             <i class="fa-solid fa-chevron-down" style="font-size:9px;opacity:.6;"></i>
           </button>
-          <div class="tw-popover tw-popover-right tw-display-popover hidden" data-dropdown-menu>
+          <div id="m-display-menu" class="tw-popover tw-display-popover hidden" data-dropdown-menu>
             <div class="tw-popover-header">
               <span>Timeline Display</span>
               <button type="button" id="m-display-reset" class="tw-btn tw-btn-ghost hidden" style="padding:2px 4px;font-size:10px;color:var(--rose);">RESET</button>
@@ -260,7 +260,7 @@
         <button type="button" id="m-tools-trigger" class="tw-btn" data-dropdown-trigger title="Research Tools, Staging &amp; Export / Import">
           <i class="fa-solid fa-toolbox" style="color:var(--accent);"></i><span>Tools</span><i class="fa-solid fa-chevron-down" style="font-size:9px;opacity:.6;"></i>
         </button>
-        <div class="tw-popover tw-popover-right hidden" data-dropdown-menu>
+        <div id="m-tools-menu" class="tw-popover tw-popover-right hidden" data-dropdown-menu>
           {% if user.is_authenticated and user.is_staff or can_edit_workspace %}
           <div class="tw-popover-header">Research &amp; Import Tools</div>
           <div class="tw-popover-body">
@@ -275,8 +275,8 @@
             <button type="button" id="m-export-pdf" class="tw-menu-item"><i class="fa-solid fa-file-pdf" style="color:var(--rose);"></i> PDF Report...</button>
             <button type="button" id="m-export-md" class="tw-menu-item"><i class="fa-solid fa-file-lines" style="color:var(--accent);"></i> Markdown (.md)</button>
             <button type="button" id="m-export-csv" class="tw-menu-item"><i class="fa-solid fa-file-csv" style="color:var(--emerald);"></i> CSV (.csv)</button>
-            <button type="button" id="m-export-full-json" class="tw-menu-item"><i class="fa-solid fa-box-archive" style="color:var(--accent);"></i> Export Full JSON</button>
-            <button type="button" id="m-export-json" class="tw-menu-item"><i class="fa-solid fa-file-code" style="color:var(--emerald);"></i> Portable JSON</button>
+            <button type="button" id="m-export-full-json" class="tw-menu-item" title="Lossless full workspace backup (schema v2.0)"><i class="fa-solid fa-box-archive" style="color:var(--accent);"></i> Export Full JSON (v2.0)</button>
+            <button type="button" id="m-export-json" class="tw-menu-item" title="Portable JSON of the currently filtered view"><i class="fa-solid fa-file-code" style="color:var(--emerald);"></i> Export Filtered View JSON</button>
             <button type="button" id="m-export-gedcom" class="tw-menu-item"><i class="fa-solid fa-users-viewfinder" style="color:var(--purple);"></i> GEDCOM (.ged)</button>
           </div>
         </div>
