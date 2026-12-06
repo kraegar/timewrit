@@ -6,5 +6,6 @@ class TimelineConfig(AppConfig):
     name = 'timeline'
 
     def ready(self):
-        from .signals import register_media_signals
+        from .signals import register_media_signals, register_provenance_signals
         register_media_signals()
+        register_provenance_signals()

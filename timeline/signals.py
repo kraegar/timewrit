@@ -2,12 +2,30 @@ import io
 import logging
 import os
 
+from django.contrib.contenttypes.models import ContentType
 from django.core.files.uploadedfile import InMemoryUploadedFile, UploadedFile
 from django.db.models.signals import post_delete, pre_save
 from django.dispatch import receiver
 from PIL import Image, ImageOps
 
-from .models import Attachment, EventImage, HelpImage, Location, MapAnnotation, MapOverlay, Person, Story, StoryEvent, TimelineEvent
+from .models import (
+    Attachment,
+    DisputedFact,
+    EntityCitation,
+    EventImage,
+    HelpImage,
+    Location,
+    MapAnnotation,
+    MapOverlay,
+    Person,
+    ResearchQuestion,
+    Source,
+    SourcedNote,
+    Story,
+    StoryEvent,
+    Timeline,
+    TimelineEvent,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +47,8 @@ FILE_MODELS = (
     (StoryEvent, 'image'),
     (Attachment, 'file'),
 )
+PROVENANCE_PARENT_MODELS = (TimelineEvent, Person, Location, Source, Timeline)
+PROVENANCE_MODELS = (EntityCitation, SourcedNote, DisputedFact, ResearchQuestion)
 
 
 def _is_file_referenced_elsewhere(model_cls, field_name, file_name, exclude_pk=None):
@@ -169,5 +189,26 @@ def register_media_signals():
             _make_post(model_cls, field_name),
             sender=model_cls,
             dispatch_uid=f'tw_post_delete_{model_cls.__name__}_{field_name}',
+            weak=False,
+        )
+
+
+def _handle_provenance_post_delete(sender, instance, **kwargs):
+    if instance.pk is None:
+        return
+    content_type = ContentType.objects.get_for_model(sender)
+    for provenance_model in PROVENANCE_MODELS:
+        provenance_model.objects.filter(
+            content_type=content_type,
+            object_id=instance.pk,
+        ).delete()
+
+
+def register_provenance_signals():
+    for model_cls in PROVENANCE_PARENT_MODELS:
+        post_delete.connect(
+            _handle_provenance_post_delete,
+            sender=model_cls,
+            dispatch_uid=f'tw_provenance_post_delete_{model_cls.__name__}',
             weak=False,
         )
