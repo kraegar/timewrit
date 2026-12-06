@@ -6297,12 +6297,21 @@ class StagingWorkflowTests(TestCase):
     def test_legacy_import_page_replaces_csv_prompt_with_staging_prompt(self):
         self.client.force_login(self.user)
         resp = self.client.get(reverse('import_data'))
-        self.assertEqual(resp.status_code, 200)
-        html = resp.content.decode('utf-8')
-        self.assertIn('Copy LLM Extraction Prompt', html)
-        self.assertIn('open_staging=1', html)
-        self.assertNotIn('openPromptModal', html)
-        self.assertNotIn('updatePromptTemplate', html)
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(resp.url, f"{reverse('index')}?open_staging=1")
+
+    def test_topbar_add_links_deep_link_on_non_workspace_pages(self):
+        self.client.force_login(self.user)
+        for url_name in ('sources_library', 'help_index'):
+            resp = self.client.get(reverse(url_name))
+            self.assertEqual(resp.status_code, 200)
+            html = resp.content.decode('utf-8')
+            self.assertIn(f'href="{reverse("index")}?open_bulk=1"', html)
+            self.assertIn(f'href="{reverse("index")}?open_staging=1"', html)
+            self.assertIn(f'href="{reverse("index")}?view=map"', html)
+            self.assertNotIn('href="#" data-quick-add="bulk"', html)
+            self.assertNotIn('href="#" data-quick-add="staging"', html)
+            self.assertNotIn('href="#" data-quick-add="map_overlay"', html)
 
 
 class Batch3BInterchangeTests(TestCase):

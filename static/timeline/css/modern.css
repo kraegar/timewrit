@@ -1845,8 +1845,10 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
   display: flex;
   align-items: center;
   gap: 4px;
-  flex-wrap: wrap;
-  justify-content: center;
+  flex-wrap: nowrap;
+  justify-content: flex-start;
+  overflow-x: auto;
+  scrollbar-width: thin;
   max-width: calc(100% - 140px);
   padding: 4px 6px;
   background: var(--bg-surface);
@@ -1865,6 +1867,7 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
   border-radius: var(--radius-full);
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
   transition: background 0.12s, color 0.12s;
 }
 .tw-strip-btn:hover {

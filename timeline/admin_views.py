@@ -108,10 +108,8 @@ def import_data(request):
         except Exception as e:
             messages.error(request, f'Import failed: {str(e)}')
             
-    from .staging import STAGING_EXTRACTION_PROMPT
-    return render(request, 'timeline/import.html', {
-        'staging_prompt': STAGING_EXTRACTION_PROMPT,
-    })
+    from django.urls import reverse
+    return redirect(f"{reverse('index')}?open_staging=1")
 
 @staff_member_required
 def cloning_guide(request):

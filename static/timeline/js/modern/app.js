@@ -961,13 +961,16 @@
           window.TW.views.openStoryTour(null);
         }
       }
+      if (urlParams.get('open_bulk') === '1') {
+        window.TW.editor?.openBulkEntryModal?.();
+      }
       if (urlParams.get('open_staging') === '1') {
         window.TW.staging?.open();
       }
       if (urlParams.get('open_guide') === '1') {
         window.TW.guide?.open(urlParams.get('guide_tab') || undefined);
       }
-      _maybeShowWelcomeModal(Boolean(openParam || tourParam || urlParams.get('open_staging') === '1' || urlParams.get('open_guide') === '1'));
+      _maybeShowWelcomeModal(Boolean(openParam || tourParam || urlParams.get('open_bulk') === '1' || urlParams.get('open_staging') === '1' || urlParams.get('open_guide') === '1'));
     });
   }
 

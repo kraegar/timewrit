@@ -1741,7 +1741,7 @@
   function openTimelineOverview() {
     const selectedIds = new Set(window.TW.api.getSelectedTimelines().map(Number));
     const metaList = (window.TIMEWRIT_CONFIG.timelinesMeta || []).filter(t => selectedIds.has(Number(t.id)));
-    const { escapeHtml, renderMarkdown } = window.TW.utils;
+    const { escapeHtml, formatDate, renderMarkdown } = window.TW.utils;
     const isAuth = Boolean(window.TIMEWRIT_CONFIG?.isAuthenticated);
 
     let bodyHtml = '';
@@ -2127,6 +2127,7 @@
       form.addEventListener('submit', async (e) => {
         e.preventDefault();
         const tlId = Number(form.dataset.tlId);
+        const tl = (window.TIMEWRIT_CONFIG.timelinesMeta || []).find(t => Number(t.id) === tlId) || {};
         const saveBtn = form.querySelector('button[type="submit"]');
         saveBtn.disabled = true;
         try {
