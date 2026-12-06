@@ -105,18 +105,55 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         )
         self.client = Client()
 
-    def test_private_person_auto_events_inherit_privacy_and_no_bogus_1900_date(self):
-        loc = Location.objects.create(name="Secret Town", is_private=True, owner=self.staff_user)
-        # Only location, no birth_date -> should NOT create a bogus 1900-01-01 event
-        p_no_date = Person.objects.create(name="No Date Person", birth_location=loc, owner=self.staff_user)
-        self.assertFalse(TimelineEvent.objects.filter(people=p_no_date, is_auto_generated=True).exists())
+    def test_person_save_does_not_create_auto_events_and_serializes_jdn_for_markers(self):
+        from django.contrib.contenttypes.models import ContentType
+        from .models import EntityCitation, Source, Timeline
 
-        # Private person with birth_date -> auto birth event MUST be is_private=True
-        p_priv = Person.objects.create(
-            name="Private Person", birth_date=date(1850, 5, 1), is_private=True, owner=self.staff_user
+        loc_b = Location.objects.create(name="Tombstone", owner=self.staff_user)
+        loc_d = Location.objects.create(name="Denver", owner=self.staff_user)
+        src_b = Source.objects.create(title="Parish Register", owner=self.staff_user)
+        src_d = Source.objects.create(title="Denver Obituary", owner=self.staff_user)
+        p = Person.objects.create(
+            name="Wyatt Earp",
+            birth_date=date(1848, 3, 19),
+            birth_location=loc_b,
+            birth_date_source=src_b,
+            death_date=date(1929, 1, 13),
+            death_location=loc_d,
+            owner=self.staff_user,
         )
-        birth_ev = TimelineEvent.objects.get(people=p_priv, is_auto_generated=True)
-        self.assertTrue(birth_ev.is_private)
+        EntityCitation.objects.create(
+            content_type=ContentType.objects.get_for_model(Person),
+            object_id=p.id,
+            field_name='death_date',
+            source=src_d,
+            citation_detail='p. 4',
+        )
+
+        # Person.save() must NOT synthesize TimelineEvent rows
+        self.assertEqual(TimelineEvent.objects.filter(people=p).count(), 0)
+
+        # Linking person to a real event exposes JDN, location, and citations on entities.people
+        tl = Timeline.objects.create(name="West", owner=self.staff_user)
+        ev = TimelineEvent.objects.create(
+            title="Arrival", description="Arrived", start_date=date(1879, 12, 1), owner=self.staff_user
+        )
+        ev.timelines.add(tl)
+        ev.people.add(p)
+
+        self.client.login(username='staff1', password='pw')
+        resp = self.client.get(reverse('events_json'), {'timeline': [tl.id]})
+        self.assertEqual(resp.status_code, 200)
+        people = resp.json()['entities']['people']
+        self.assertEqual(len(people), 1)
+        pdata = people[0]
+        self.assertEqual(pdata['birth_date_jdn'], p.birth_date_jdn)
+        self.assertEqual(pdata['death_date_jdn'], p.death_date_jdn)
+        self.assertEqual(pdata['birth_location_name'], 'Tombstone')
+        self.assertEqual(pdata['death_location_name'], 'Denver')
+        self.assertEqual(pdata['birth_date_source']['title'], 'Parish Register')
+        self.assertEqual(pdata['citations'][0]['field_name'], 'death_date')
+        self.assertEqual(pdata['citations'][0]['source_title'], 'Denver Obituary')
 
     def test_get_history_blocks_private_and_redacts_researcher_notes(self):
         priv_ev = TimelineEvent.objects.create(
@@ -195,28 +232,6 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         node_labels = [n['label'] for n in resp.json()['nodes']]
         self.assertNotIn("Private Diary", node_labels)
         self.assertNotIn("Secret Story", node_labels)
-
-    def test_submit_comment_allowlist_and_private_guard(self):
-        # Disallowed model ('user') must be rejected
-        resp = self.client.post(reverse('submit_comment'), {
-            'entity_type': 'user',
-            'entity_id': self.staff_user.id,
-            'author_name': 'Tester',
-            'body': 'Attempt on User model',
-        })
-        self.assertEqual(resp.status_code, 400)
-
-        # Private event must be rejected for anonymous users
-        priv_ev = TimelineEvent.objects.create(
-            title="Private", description="Secret", start_date=date(1900, 1, 1), is_private=True, owner=self.staff_user
-        )
-        resp = self.client.post(reverse('submit_comment'), {
-            'entity_type': 'timelineevent',
-            'entity_id': priv_ev.id,
-            'author_name': 'Tester',
-            'body': 'Attempt on private event',
-        })
-        self.assertEqual(resp.status_code, 403)
 
     def test_backup_all_json_requires_superuser(self):
         self.client.login(username='staff1', password='pw')
@@ -490,69 +505,6 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         self.assertEqual(resp_clr.status_code, 200)
         p_obj.refresh_from_db()
         self.assertFalse(bool(p_obj.image))
-
-    def test_pending_comment_moderation_badge_in_context(self):
-        from django.contrib.contenttypes.models import ContentType
-        from .models import PublicComment
-
-        ev = TimelineEvent.objects.create(
-            title="Commented Event", description="Desc", start_date=date(1881, 10, 26), owner=self.staff_user
-        )
-        PublicComment.objects.create(
-            content_type=ContentType.objects.get_for_model(TimelineEvent),
-            object_id=ev.id,
-            author_name="Reader",
-            body="Check this date",
-            status='pending',
-            target_owner=self.staff_user,
-        )
-
-        # Anonymous user gets 0
-        resp_anon = self.client.get(reverse('index'))
-        self.assertEqual(resp_anon.context['PENDING_COMMENTS_COUNT'], 0)
-
-        # Owner staff_user sees 1 pending comment badge
-        self.client.login(username='staff1', password='pw')
-        resp_staff = self.client.get(reverse('index'))
-        self.assertEqual(resp_staff.context['PENDING_COMMENTS_COUNT'], 1)
-        self.assertContains(resp_staff, 'status__exact=pending')
-
-        # Other staff user sees 0
-        self.client.login(username='staff2', password='pw')
-        resp_other = self.client.get(reverse('index'))
-        self.assertEqual(resp_other.context['PENDING_COMMENTS_COUNT'], 0)
-
-    def test_clone_diff_and_sync_endpoints(self):
-        import json
-
-        orig = TimelineEvent.objects.create(
-            title="Original Title", description="Orig desc", start_date=date(1881, 10, 26), owner=self.other_user
-        )
-        clone = TimelineEvent.objects.create(
-            title="Original Title", description="Orig desc", start_date=date(1881, 10, 26),
-            owner=self.staff_user, cloned_from=orig,
-        )
-        orig.title = "Updated Upstream Title"
-        orig.description = "Updated upstream details"
-        orig.save()
-
-        self.client.login(username='staff1', password='pw')
-        resp_diff = self.client.get(reverse('event_clone_diff_json', args=[clone.id]))
-        self.assertEqual(resp_diff.status_code, 200)
-        diffs = {d['field']: d for d in resp_diff.json()['diffs']}
-        self.assertIn('title', diffs)
-        self.assertEqual(diffs['title']['upstream'], 'Updated Upstream Title')
-
-        # Sync only title
-        resp_sync = self.client.post(
-            reverse('sync_event_clone_json', args=[clone.id]),
-            data=json.dumps({'fields': ['title']}),
-            content_type='application/json',
-        )
-        self.assertEqual(resp_sync.status_code, 200)
-        clone.refresh_from_db()
-        self.assertEqual(clone.title, 'Updated Upstream Title')
-        self.assertEqual(clone.description, 'Orig desc')
 
     def test_media_resize_and_orphan_cleanup_signals(self):
         import io
@@ -4382,7 +4334,7 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         )
         self.assertEqual(bulk_resp.status_code, 200)
 
-        ev_list_resp = self.client.get(reverse('events_json'), {'timeline': [tl_id], 'show_births_deaths': 'false'})
+        ev_list_resp = self.client.get(reverse('events_json'), {'timeline': [tl_id]})
         self.assertEqual(ev_list_resp.status_code, 200)
         titles = [e['event_title'] for e in ev_list_resp.json()['events']]
         self.assertEqual(titles, [

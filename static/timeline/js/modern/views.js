@@ -1161,8 +1161,7 @@
       }
     } else {
       const allEvents = window.TW.state.events || [];
-      let visibleStops = allEvents.filter(e => !e.is_auto_generated);
-      if (!visibleStops.length) visibleStops = allEvents.slice();
+      let visibleStops = allEvents.slice();
       if (!visibleStops.length) {
         window.TW.editor?.showToast('No events found for this tour in the active timelines.', true);
         return;

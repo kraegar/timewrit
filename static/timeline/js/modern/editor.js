@@ -327,7 +327,7 @@
             <input type="checkbox" class="m-sn-private" ${n.is_private ? 'checked' : ''}> Private
           </label>
         </div>
-        <input type="text" class="tw-input m-sn-dispute-group" value="${escapeHtml(n.dispute_group || '')}" placeholder="Dispute group (optional, e.g. who-fired-first)" style="padding:4px 8px;font-size:11.5px;">
+        <input type="text" class="tw-input m-sn-dispute-group" value="${escapeHtml(n.dispute_group || '')}" placeholder="Competing accounts group (optional — give 2+ quotes the same tag, e.g. who-fired-first, to compare side-by-side)" style="padding:4px 8px;font-size:11.5px;">
       </div>`;
   }
 
@@ -351,7 +351,7 @@
           ${rowsHtml}
         </div>
         <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">
-          Break descriptions into individual cited statements or verbatim quotes.
+          Break descriptions into individual cited statements or verbatim quotes. Give 2+ competing primary-source quotes the same group tag to compare them side-by-side.
         </div>
       </div>`;
   }

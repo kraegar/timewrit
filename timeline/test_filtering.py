@@ -79,33 +79,24 @@ class LogicalFilteringTest(TestCase):
         self.assertEqual(events[0]['content'], "Event 2")
 
     def test_additive_auto_events(self):
-        """Birth/Death events should be added based on the people in the base timeline scope."""
-        # Person A is in Event 1 (Main Timeline)
-        # Their birth event (auto-generated) should appear when Main Timeline is selected + show_births_deaths=True (default)
+        """People in timeline scope are serialized with birth_date_jdn for on-the-fly markers (no synthetic events)."""
         resp = self.client.get(f"{reverse('events_json')}?timeline={self.tl_main.id}")
-        events = resp.json()['events']
-        # Should have Event 1, Event 2, and Birth of Person A
-        # (Event 2 doesn't have Person A, but Event 1 does)
-        titles = [e['content'] for e in events]
-        self.assertIn("Event 1", titles)
-        self.assertIn("Birth of Person A", titles)
-        self.assertIn("Event 2", titles)
-        self.assertEqual(len(events), 3)
-        
-        # Person B is NOT in any event in Main Timeline. Their birth should NOT appear.
-        self.assertNotIn("Birth of Person B", titles)
+        data = resp.json()
+        titles = [e['content'] for e in data['events']]
+        self.assertEqual(set(titles), {"Event 1", "Event 2"})
+
+        people_by_name = {p['name']: p for p in data['entities']['people']}
+        self.assertIn("Person A", people_by_name)
+        self.assertIsNotNone(people_by_name["Person A"].get('birth_date_jdn'))
+        # Person B is NOT in any event in Main Timeline.
+        self.assertNotIn("Person B", people_by_name)
 
     def test_subtractive_person_filter(self):
-        """Person filter should be subtractive on the base scope (Timeline + Auto)."""
-        # Base scope: Main Timeline -> {Event 1 (Person A), Event 2 (No one), Birth A}
-        # Filter for Person A
+        """Person filter should be subtractive on the base scope."""
         resp = self.client.get(f"{reverse('events_json')}?timeline={self.tl_main.id}&person={self.person_a.id}")
         events = resp.json()['events']
-        # Result should be {Event 1, Birth A}
-        self.assertEqual(len(events), 2)
-        titles = [e['content'] for e in events]
-        self.assertIn("Event 1", titles)
-        self.assertIn("Birth of Person A", titles)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]['content'], "Event 1")
 
     def test_no_results_if_no_timeline(self):
         """If no timeline is selected, no events should return even if a story is selected."""

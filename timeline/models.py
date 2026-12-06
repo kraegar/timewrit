@@ -314,7 +314,6 @@ class Location(HistoricalDateSyncMixin, models.Model):
     disputed_facts = GenericRelation('DisputedFact')
     sourced_notes = GenericRelation('SourcedNote')
     citations = GenericRelation('EntityCitation')
-    public_comments = GenericRelation('PublicComment')
     research_questions = GenericRelation('ResearchQuestion')
     history = HistoricalRecords(excluded_fields=['updated_at'])
     is_private = models.BooleanField(default=False, help_text="Check to hide this item from public view")
@@ -417,7 +416,6 @@ class Person(HistoricalDateSyncMixin, models.Model):
     disputed_facts = GenericRelation('DisputedFact')
     sourced_notes = GenericRelation('SourcedNote')
     citations = GenericRelation('EntityCitation')
-    public_comments = GenericRelation('PublicComment')
     research_questions = GenericRelation('ResearchQuestion')
     history = HistoricalRecords(excluded_fields=['updated_at'])
     is_private = models.BooleanField(default=False, help_text="Check to hide this item from public view")
@@ -427,77 +425,6 @@ class Person(HistoricalDateSyncMixin, models.Model):
 
     class Meta:
         ordering = ['name']
-
-    def save(self, *args, **kwargs):
-        super().save(*args, **kwargs)
-        
-        # Handle Birth Event (only when birth_date or birth_date_jdn is known)
-        birth_jdn = self.get_historical_jdn('birth_date')
-        if birth_jdn is not None:
-            birth_title = f"Birth of {self.name}"
-            # Find by people link + auto-flag + title keywords to be robust to renames
-            event = TimelineEvent.objects.filter(
-                people=self,
-                is_auto_generated=True
-            ).filter(models.Q(title__icontains='birth')).first()
-
-            if not event:
-                event = TimelineEvent(
-                    title=birth_title,
-                    is_auto_generated=True,
-                    owner=self.owner,
-                    is_private=self.is_private,
-                    description=f"Automatic event for the birth of {self.name}."
-                )
-                event.set_historical_date('start_date', birth_jdn)
-                event.save()
-                event.people.add(self)
-            
-            # Update fields
-            event.title = birth_title
-            event.owner = self.owner
-            event.is_private = self.is_private
-            event.set_historical_date('start_date', birth_jdn)
-            event.start_date_precision = self.birth_date_precision or 'exact'
-            event.start_date_granularity = self.birth_date_granularity or 'day'
-            event.start_date_source = self.birth_date_source
-            event.location = self.birth_location
-            event.location_source = self.birth_location_source
-            event.save()
-
-        # Handle Death Event (only when death_date or death_date_jdn is known)
-        death_jdn = self.get_historical_jdn('death_date')
-        if death_jdn is not None:
-            death_title = f"Death of {self.name}"
-            # Find by people link + auto-flag + title keywords
-            event = TimelineEvent.objects.filter(
-                people=self,
-                is_auto_generated=True
-            ).filter(models.Q(title__icontains='death')).first()
-
-            if not event:
-                event = TimelineEvent(
-                    title=death_title,
-                    is_auto_generated=True,
-                    owner=self.owner,
-                    is_private=self.is_private,
-                    description=f"Automatic event for the death of {self.name}."
-                )
-                event.set_historical_date('start_date', death_jdn)
-                event.save()
-                event.people.add(self)
-            
-            # Update fields
-            event.title = death_title
-            event.owner = self.owner
-            event.is_private = self.is_private
-            event.set_historical_date('start_date', death_jdn)
-            event.start_date_precision = self.death_date_precision or 'exact'
-            event.start_date_granularity = self.death_date_granularity or 'day'
-            event.start_date_source = self.death_date_source
-            event.location = self.death_location
-            event.location_source = self.death_location_source
-            event.save()
 
     def get_relationships(self, relationship_cache=None):
         """
@@ -1175,7 +1102,6 @@ class TimelineEvent(HistoricalDateSyncMixin, models.Model):
     researcher_notes = models.TextField(blank=True, null=True, help_text="Private notes for research follow-up")
     needs_research = models.BooleanField(default=False, help_text="Flag for researcher follow-up")
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='unverified', db_index=True)
-    is_auto_generated = models.BooleanField(default=False, help_text="True if created automatically (e.g. births/deaths)", db_index=True)
     owner = models.ForeignKey(User, on_delete=models.CASCADE, related_name='events', null=True, blank=True)
     cloned_from = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='clones')
     created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True)
@@ -1185,7 +1111,6 @@ class TimelineEvent(HistoricalDateSyncMixin, models.Model):
     disputed_facts = GenericRelation('DisputedFact')
     sourced_notes = GenericRelation('SourcedNote')
     citations = GenericRelation('EntityCitation')
-    public_comments = GenericRelation('PublicComment')
     research_questions = GenericRelation('ResearchQuestion')
     history = HistoricalRecords(excluded_fields=['updated_at'])
     is_private = models.BooleanField(default=False, help_text="Check to hide this item from public view")
@@ -1272,7 +1197,6 @@ class Story(models.Model):
     is_private = models.BooleanField(default=False, help_text="Check to hide this item from public view")
     
     sourced_notes = GenericRelation('SourcedNote')
-    public_comments = GenericRelation('PublicComment')
     research_questions = GenericRelation('ResearchQuestion')
     
     def __str__(self):
@@ -1415,7 +1339,9 @@ class DisputedFact(models.Model):
         ('death_date', 'Death Date'),
         ('description', 'Description'),
         ('location', 'Location'),
+        ('end_location', 'End Location'),
         ('name', 'Name'),
+        ('title', 'Title'),
         ('claim', 'Specific Claim / Detail'),
     ]
 
@@ -1457,47 +1383,6 @@ class DisputedFact(models.Model):
 
     def __str__(self):
         return f"Disputed {self.field_name}: {self.alternative_value}"
-
-    class Meta:
-        ordering = ['-created_at']
-        indexes = [
-            models.Index(fields=["content_type", "object_id"]),
-        ]
-
-class PublicComment(models.Model):
-    """
-    Publicly submitted comments or corrections on timeline entities.
-    Must be approved by the data owner before being visible.
-    """
-    STATUS_CHOICES = [
-        ('pending', 'Pending Approval'),
-        ('approved', 'Approved'),
-        ('spam', 'Spam/Rejected'),
-    ]
-
-    content_type = models.ForeignKey(ContentType, on_delete=models.CASCADE)
-    object_id = models.PositiveIntegerField()
-    content_object = GenericForeignKey('content_type', 'object_id')
-
-    author_name = models.CharField(max_length=100)
-    email = models.EmailField(blank=True, null=True, help_text="Optional email for the researcher to reply")
-    body = models.TextField(help_text="The comment or correction content")
-    
-    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending', db_index=True)
-    
-    # Denormalized owner field for easy admin filtering without complex GenericForeignKey queries
-    target_owner = models.ForeignKey(User, on_delete=models.CASCADE, related_name='received_comments', null=True, blank=True)
-    
-    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
-
-    def save(self, *args, **kwargs):
-        # Auto-stamp the target owner if not set, by checking the related content_object
-        if not self.target_owner and self.content_object and hasattr(self.content_object, 'owner'):
-            self.target_owner = self.content_object.owner
-        super().save(*args, **kwargs)
-
-    def __str__(self):
-        return f"Comment by {self.author_name} [{self.get_status_display()}]"
 
     class Meta:
         ordering = ['-created_at']

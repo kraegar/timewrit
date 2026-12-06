@@ -7,6 +7,7 @@
     activeView: 'timeline',
     searchScope: 'events', // 'events' | 'all'
     events: [],
+    people: [],
     entities: { locations: [], people: [], stories: [], sources: [] },
     availableEntities: { locations: [], people: [], tags: [] },
     locationsById: {},
@@ -52,14 +53,12 @@
     const endDate = document.getElementById('m-end-date')?.value;
     const certainty = document.getElementById('m-certainty-select')?.value;
     const evidence = document.getElementById('m-evidence-select')?.value;
-    const showBD = document.getElementById('m-show-births-deaths')?.checked;
 
     const normDate = (v) => (window.TW.utils?.parseUserDateInput?.(v)?.iso || v);
     if (startDate) params.set('start_date', normDate(startDate));
     if (endDate) params.set('end_date', normDate(endDate));
     if (certainty) params.set('certainty', certainty);
     if (evidence) params.set('evidence', evidence);
-    if (showBD === false) params.set('show_births_deaths', 'false');
 
     return params;
   }
@@ -67,6 +66,7 @@
   function indexEntities(data) {
     state.events = data.events || [];
     state.entities = data.entities || { locations: [], people: [], stories: [], sources: [] };
+    state.people = state.entities.people || [];
     state.availableEntities = data.available_entities || { locations: [], people: [], tags: [] };
 
     state.locationsById = {};

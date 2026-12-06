@@ -174,16 +174,6 @@ def serialize_sourced_notes(notes_manager, sources_cache=None, include_private=F
         })
     return items
 
-def serialize_public_comments(comments_manager):
-    return [
-        {
-            'author_name': c.author_name,
-            'body': c.body,
-            'created_at': c.created_at.isoformat()
-        }
-        for c in comments_manager.all() if c.status == 'approved'
-    ]
-
 def serialize_research_questions(questions_manager, request_user=None, include_private=False):
     if not request_user or not request_user.is_authenticated:
         return []
@@ -324,7 +314,6 @@ def serialize_location(location, sources_cache=None, event_date=None, request_us
         'disputed_facts': serialize_disputed_facts(location.disputed_facts, sources_cache),
         'sourced_notes': serialize_sourced_notes(location.sourced_notes, sources_cache, include_private=include_private, request_user=request_user),
         'citations': serialize_entity_citations(location.citations, sources_cache, include_private=include_private, request_user=request_user),
-        'public_comments': serialize_public_comments(location.public_comments),
         'research_questions': serialize_research_questions(location.research_questions, request_user, include_private=include_private),
         'is_private': location.is_private,
     }
@@ -419,12 +408,14 @@ def serialize_person(person, sources_cache=None, include_details=True, relations
             'link': person.link,
             'wikipedia_url': person.wikipedia_url,
             'birth_date': person.get_historical_iso('birth_date'),
+            'birth_date_jdn': person.get_historical_jdn('birth_date'),
             'birth_date_precision': person.birth_date_precision,
             'birth_date_granularity': person.birth_date_granularity,
             'birth_date_source': serialize_source(person.birth_date_source, sources_cache, include_private),
             'birth_location_name': person.birth_location.name if person.birth_location else None,
             'birth_location_source': serialize_source(person.birth_location_source, sources_cache, include_private),
             'death_date': person.get_historical_iso('death_date'),
+            'death_date_jdn': person.get_historical_jdn('death_date'),
             'death_date_precision': person.death_date_precision,
             'death_date_granularity': person.death_date_granularity,
             'death_date_source': serialize_source(person.death_date_source, sources_cache, include_private),
@@ -440,7 +431,6 @@ def serialize_person(person, sources_cache=None, include_details=True, relations
             'disputed_facts': serialize_disputed_facts(person.disputed_facts, sources_cache),
             'sourced_notes': serialize_sourced_notes(person.sourced_notes, sources_cache, include_private=include_private, request_user=request_user),
             'citations': serialize_entity_citations(person.citations, sources_cache, include_private=include_private, request_user=request_user),
-            'public_comments': serialize_public_comments(person.public_comments),
             'research_questions': serialize_research_questions(person.research_questions, request_user, include_private=include_private)
         })
 
@@ -511,7 +501,6 @@ def serialize_story(story, request_user=None, include_private=False, sources_cac
         'tags': serialize_tags(story.tags),
         'sourced_notes': serialize_sourced_notes(story.sourced_notes, sources_cache, include_private=include_private, request_user=request_user),
         'owner': story.owner.username if story.owner else None,
-        'public_comments': serialize_public_comments(story.public_comments),
         'research_questions': serialize_research_questions(story.research_questions, request_user)
     }
 
@@ -527,11 +516,6 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
     """
     Serializes a TimelineEvent with 100% field parity for Deep Archive.
     """
-    is_stale = False
-    if event.cloned_from and event.cloned_from.updated_at and event.updated_at:
-        if event.cloned_from.updated_at > event.updated_at:
-            is_stale = True
-
     images = []
     main_url = _safe_image_url(event.image)
     main_path = _safe_image_url(event.image, relative=True) if include_private else None
@@ -595,8 +579,6 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
         'owner': event.owner.username if event.owner else None,
         'status': event.status,
         'is_private': event.is_private,
-        'is_auto_generated': event.is_auto_generated,
-        'is_stale': is_stale,
         'timelines': [tl.name for tl in event.timelines.all()],
         'people': [p.name for p in event.people.all()],
         'participants': serialize_event_participants(event.participants, sources_cache, include_private=include_private, request_user=request_user, event_jdn=start_jdn),
