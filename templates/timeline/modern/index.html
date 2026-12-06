@@ -1223,14 +1223,16 @@
   {% include 'timeline/modern/_json_import_modal.html' %}
   {% include 'timeline/modern/_guide_modal.html' %}
 
+  {{ timelines_meta|json_script:"tw-timelines-meta" }}
+  {{ user_default_timeline_ids|json_script:"tw-user-default-tls" }}
   <script>
     window.TIMEWRIT_CONFIG = {
       isAuthenticated: {{ user.is_authenticated|yesno:"true,false" }},
       isStaff: {{ user.is_staff|yesno:"true,false" }},
       canEditWorkspace: {{ can_edit_workspace|yesno:"true,false" }},
       csrfToken: "{{ csrf_token }}",
-      timelinesMeta: {{ timelines_meta_json|safe }},
-      userDefaultTimelineIds: {{ user_default_timeline_ids_json|safe }},
+      timelinesMeta: JSON.parse(document.getElementById("tw-timelines-meta").textContent),
+      userDefaultTimelineIds: JSON.parse(document.getElementById("tw-user-default-tls").textContent),
       urls: {
         eventsJson: "{% url 'events_json' %}",
         timeslice: "{% url 'timeslice_json' %}",

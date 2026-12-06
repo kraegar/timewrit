@@ -38,6 +38,8 @@ def gedcom_import_view(request):
         try:
             importer = GedcomImporter(tmp_path, request.user, timeline=target_timeline)
             count = importer.import_all()
+            from django.core.cache import cache
+            cache.clear()
             messages.success(request, f"Successfully imported {count} individuals from GEDCOM.")
         except Exception as e:
             messages.error(request, f"Error importing GEDCOM: {str(e)}")
@@ -82,6 +84,8 @@ def import_data(request):
                 return redirect('import_data')
 
             count, reports = importer.import_data(uploaded_file)
+            from django.core.cache import cache
+            cache.clear()
             
             # Distinguish between actual errors and the success summary report
             errors = [r for r in reports if "Imported:" not in r]

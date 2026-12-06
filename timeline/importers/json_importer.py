@@ -9,6 +9,7 @@ from ..models import (
     normalize_default_window_bounds,
 )
 from django.contrib.auth.models import User
+from django.core.cache import cache
 from django.db.models import Q
 from ..dates import parse_historical_date
 from django.db import transaction
@@ -93,9 +94,10 @@ class JsonEventImporter:
 
                 # 7. Merge Audit Logs
                 self._import_merge_audit_logs(entities.get('merge_audit_logs', []))
+            cache.clear()
             
-        except Exception as e:
-            errors.append(f"Critical error during deep import: {str(e)}")
+        except Exception as exc:
+            errors.append(f"Critical error during deep import: {str(exc)}")
 
         summary = ", ".join([f"{count} {key.capitalize()}" for key, count in self.stats.items()])
         return created_count, errors if errors else [f"Imported: {summary}"]
@@ -401,9 +403,11 @@ class JsonEventImporter:
 
                 # Attachments & Gallery
                 self._import_attachments(event, e.get('attachments', []), 'event')
+                primary_img_path = event.image.name if event.image else self._safe_relative_image(e)
                 for img in e.get('images', []):
-                    if img.get('path') and not str(img['path']).startswith(('http://', 'https://')):
-                        EventImage.objects.get_or_create(event=event, image=img['path'], defaults={'caption': img.get('caption', '')})
+                    img_p = img.get('path')
+                    if img_p and not str(img_p).startswith(('http://', 'https://')) and img_p != primary_img_path:
+                        EventImage.objects.get_or_create(event=event, image=img_p, defaults={'caption': img.get('caption', '')})
 
                 count += 1
                 self.stats['events'] += 1
@@ -658,6 +662,7 @@ class JsonEventImporter:
 
                 created_count, event_errors = self._import_events(events_list)
                 errors.extend(event_errors)
+            cache.clear()
         except Exception as exc:
             errors.append(f"Error during portable JSON import: {str(exc)}")
             created_count = 0
@@ -1193,9 +1198,10 @@ class JsonEventImporter:
 
                     # Attachments & gallery
                     self._import_attachments(ev_obj, e.get("attachments") or [], "event")
+                    primary_img_path = ev_obj.image.name if ev_obj.image else self._safe_relative_image(e)
                     for img in e.get("images") or []:
                         img_p = self._safe_relative_image({"image_path": img.get("path")})
-                        if img_p:
+                        if img_p and img_p != primary_img_path:
                             EventImage.objects.get_or_create(
                                 event=ev_obj, image=img_p, defaults={"caption": img.get("caption") or ""}
                             )
@@ -1438,6 +1444,9 @@ class JsonEventImporter:
                 "warnings": warnings,
                 "summary": summary,
             }
+
+        if mode == "commit":
+            cache.clear()
 
         return {
             "ok": True,

@@ -664,7 +664,7 @@ class SecurityPrivacyAndRegressionTests(TestCase):
 
         # Index page exposes staff1's saved default timeline IDs
         resp_idx = self.client.get(reverse('index'))
-        self.assertEqual(json.loads(resp_idx.context['user_default_timeline_ids_json']), [tl1.id])
+        self.assertEqual(resp_idx.context['user_default_timeline_ids'], [tl1.id])
 
         # Staff1 can rename their own timeline
         resp_ren = self.client.post(
@@ -3117,7 +3117,7 @@ class SecurityPrivacyAndRegressionTests(TestCase):
                 self.client.force_login(viewer_user)
                 idx_vw = self.client.get(reverse('index'))
                 self.assertFalse(idx_vw.context['can_edit_workspace'])
-                vw_tl_ids = {t['id']: t for t in json.loads(idx_vw.context['timelines_meta_json'])}
+                vw_tl_ids = {t['id']: t for t in idx_vw.context['timelines_meta']}
                 self.assertIn(tl_parent.id, vw_tl_ids)
                 self.assertIn(tl_child.id, vw_tl_ids)
                 self.assertEqual(vw_tl_ids[tl_parent.id]['role'], 'viewer')
@@ -3151,7 +3151,7 @@ class SecurityPrivacyAndRegressionTests(TestCase):
                 # Non-collaborator outsider does NOT see private shared timelines or their overlays/annotations
                 self.client.force_login(outsider_user)
                 idx_out = self.client.get(reverse('index'))
-                out_tl_ids = {t['id'] for t in json.loads(idx_out.context['timelines_meta_json'])}
+                out_tl_ids = {t['id'] for t in idx_out.context['timelines_meta']}
                 self.assertNotIn(tl_parent.id, out_tl_ids)
                 self.assertEqual(self.client.get(reverse('map_overlays_json'), {'timeline': [tl_parent.id]}).json()['overlays'], [])
                 self.assertEqual(self.client.get(reverse('map_annotations_json'), {'timeline': [tl_parent.id]}).json()['annotations'], [])
@@ -3707,7 +3707,7 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         # Public visitor does NOT receive private sourced_notes in index timelines_meta_json
         self.client.logout()
         pub_idx = self.client.get(reverse('index'))
-        pub_tls = {t['id']: t for t in json.loads(pub_idx.context['timelines_meta_json'])}
+        pub_tls = {t['id']: t for t in pub_idx.context['timelines_meta']}
         self.assertEqual(pub_tls[tl_parent.id]['sourced_notes'], [])
         self.assertFalse(pub_tls[tl_parent.id]['needs_research'])
 
@@ -4229,7 +4229,7 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         # 4. index() includes map_basemap inside timelines_meta_json
         idx = self.client.get(reverse('index'))
         self.assertEqual(idx.status_code, 200)
-        meta_by_id = {m['id']: m for m in json.loads(idx.context['timelines_meta_json'])}
+        meta_by_id = {m['id']: m for m in idx.context['timelines_meta']}
         self.assertEqual(meta_by_id[tl_id]['map_basemap'], 'parchment')
 
     def test_bce_dates_and_custom_calendar_skin(self):
@@ -4462,7 +4462,7 @@ class SecurityPrivacyAndRegressionTests(TestCase):
 
         idx = self.client.get(reverse('index'))
         self.assertEqual(idx.status_code, 200)
-        meta_by_id = {m['id']: m for m in json.loads(idx.context['timelines_meta_json'])}
+        meta_by_id = {m['id']: m for m in idx.context['timelines_meta']}
         self.assertEqual(meta_by_id[tl_id]['calendar_config']['months'][2], 'Ches')
 
         # Event on astro 1400-03-15 -> display with offset 100 & month Ches = "Ches 15, 1500 DR"
@@ -4582,7 +4582,7 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         # 2. Exposed inside index() timelines_meta_json
         idx = self.client.get(reverse('index'))
         self.assertEqual(idx.status_code, 200)
-        meta_by_id = {m['id']: m for m in json.loads(idx.context['timelines_meta_json'])}
+        meta_by_id = {m['id']: m for m in idx.context['timelines_meta']}
         self.assertEqual(meta_by_id[tl_id]['default_window_start'], '1880-01-01')
         self.assertEqual(meta_by_id[tl_id]['default_window_end'], '1881-12-31')
 
@@ -5405,7 +5405,7 @@ class CitationsNotesAndStatusConsolidationTests(TestCase):
         src_pub = self.client.get(reverse('source_detail_json', args=[src.id])).json()['source']
         self.assertEqual(src_pub['sourced_notes'], [])
         idx_pub = self.client.get(reverse('index'))
-        pub_tls = {t['id']: t for t in json.loads(idx_pub.context['timelines_meta_json'])}
+        pub_tls = {t['id']: t for t in idx_pub.context['timelines_meta']}
         self.assertEqual(pub_tls[tl.id]['sourced_notes'], [])
 
         # Backup -> wipe -> restore round-trip
@@ -7509,6 +7509,270 @@ class PreReleasePolishTests(TestCase):
         summary = commit_batch(batch, self.owner)
         self.assertEqual(summary['committed_count'], 1)
         self.assertIsNone(cache.get('tw_polish_sentinel'))
+
+
+class ReleaseAuditSecurityAndPerfTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        from django.contrib.auth import get_user_model
+        from .models import Source, SourcedNote, DisputedFact, Story, StoryEvent, Tag, EventImage
+
+        User = get_user_model()
+        self.owner = User.objects.create_user(username='audit_owner', password='pw', is_staff=True)
+        self.other = User.objects.create_user(username='audit_other', password='pw', is_staff=True)
+
+        self.pub_tl = Timeline.objects.create(name='Audit Public TL', owner=self.owner, is_private=False)
+        self.priv_tl = Timeline.objects.create(name='Audit Private TL', owner=self.owner, is_private=True)
+
+        self.pub_loc = Location.objects.create(name='Public City', owner=self.owner, is_private=False)
+        self.priv_loc = Location.objects.create(name='Secret Bunker', owner=self.owner, is_private=True)
+
+        self.pub_person = Person.objects.create(
+            name='Public Witness',
+            birth_date=date(1850, 1, 1),
+            birth_location=self.priv_loc,
+            owner=self.owner,
+            is_private=False,
+        )
+        self.priv_person = Person.objects.create(
+            name='Secret Informant',
+            birth_date=date(1852, 1, 1),
+            owner=self.owner,
+            is_private=True,
+        )
+
+        self.pub_src = Source.objects.create(title='Public Gazette', owner=self.owner, is_private=False)
+        self.priv_src = Source.objects.create(title='Classified Dossier', owner=self.owner, is_private=True)
+
+        self.pub_ev = TimelineEvent.objects.create(
+            title='Public Hearing',
+            description='Open session',
+            start_date=date(1880, 5, 1),
+            location=self.pub_loc,
+            owner=self.owner,
+            is_private=False,
+        )
+        self.pub_ev.timelines.add(self.pub_tl)
+        self.pub_ev.people.add(self.pub_person, self.priv_person)
+
+        self.priv_ev = TimelineEvent.objects.create(
+            title='Classified Briefing',
+            description='Eyes only',
+            start_date=date(1880, 5, 2),
+            location=self.priv_loc,
+            owner=self.owner,
+            is_private=True,
+        )
+        self.priv_ev.timelines.add(self.pub_tl)
+        self.priv_ev.people.add(self.priv_person)
+
+        ev_ct = ContentType.objects.get_for_model(TimelineEvent)
+        EntityCitation.objects.create(content_type=ev_ct, object_id=self.pub_ev.id, field_name='title', source=self.priv_src)
+        SourcedNote.objects.create(
+            content_type=ev_ct,
+            object_id=self.pub_ev.id,
+            text='Secret researcher note text',
+            source=self.priv_src,
+            owner=self.owner,
+            is_private=True,
+        )
+        DisputedFact.objects.create(
+            content_type=ev_ct,
+            object_id=self.pub_ev.id,
+            field_name='start_date',
+            alternative_value='1880-05-03',
+            source=self.priv_src,
+            owner=self.owner,
+        )
+
+        self.pub_story = Story.objects.create(title='Public Arc', owner=self.owner, is_private=False)
+        StoryEvent.objects.create(story=self.pub_story, event=self.pub_ev, sequence=1)
+        StoryEvent.objects.create(story=self.pub_story, event=self.priv_ev, sequence=2)
+
+    def test_authenticated_non_collaborator_blocked_from_private_records(self):
+        self.client.force_login(self.other)
+
+        # timeslice_json
+        ts_resp = self.client.get(reverse('timeslice_json') + f'?timeline={self.pub_tl.id}&date=1880-05-01&window_days=10')
+        self.assertEqual(ts_resp.status_code, 200)
+        ts_data = ts_resp.json()
+        self.assertEqual([e['title'] for e in ts_data['events']], ['Public Hearing'])
+        self.assertEqual([p['name'] for p in ts_data['people']], ['Public Witness'])
+        self.assertNotIn(self.priv_src.id, ts_data['events'][0]['source_ids'])
+        self.assertEqual([l['name'] for l in ts_data['locations']], ['Public City'])
+
+        # sources_library & source_detail_view
+        lib_resp = self.client.get(reverse('sources_library'))
+        self.assertEqual(lib_resp.status_code, 200)
+        self.assertNotContains(lib_resp, 'Classified Dossier')
+        self.assertNotContains(lib_resp, 'Secret researcher note text')
+        det_resp = self.client.get(reverse('source_detail', args=[self.priv_src.id]))
+        self.assertEqual(det_resp.status_code, 403)
+
+        # network_graph_api
+        ng_resp = self.client.get(reverse('network_graph_api') + f'?timeline={self.pub_tl.id}')
+        self.assertEqual(ng_resp.status_code, 200)
+        ng_labels = {n['label'] for n in ng_resp.json()['nodes']}
+        self.assertIn('Public Hearing', ng_labels)
+        self.assertNotIn('Classified Briefing', ng_labels)
+        self.assertNotIn('Secret Informant', ng_labels)
+        self.assertNotIn('Secret Bunker', ng_labels)
+        self.assertNotIn('Classified Dossier', ng_labels)
+
+        # export_markdown & export_pdf
+        md_resp = self.client.get(reverse('export_markdown') + f'?timeline={self.pub_tl.id}')
+        self.assertEqual(md_resp.status_code, 200)
+        md_text = md_resp.content.decode('utf-8')
+        self.assertIn('Public Hearing', md_text)
+        self.assertNotIn('Classified Briefing', md_text)
+        self.assertNotIn('Secret Informant', md_text)
+        self.assertNotIn('Secret Bunker', md_text)
+        self.assertNotIn('Classified Dossier', md_text)
+        self.assertNotIn('Secret researcher note text', md_text)
+
+        pdf_resp = self.client.get(reverse('export_pdf') + f'?timeline={self.pub_tl.id}')
+        self.assertEqual(pdf_resp.status_code, 200)
+
+        # story_tour_json
+        tour_resp = self.client.get(reverse('story_tour_json', args=[self.pub_story.id]))
+        self.assertEqual(tour_resp.status_code, 200)
+        tour_titles = [s['event']['event_title'] for s in tour_resp.json()['steps'] if s.get('event')]
+        self.assertEqual(tour_titles, ['Public Hearing'])
+        self.assertEqual(tour_resp.json()['sources'], [])
+
+        # events_json available_entities
+        ev_resp = self.client.get(reverse('events_json') + f'?timeline={self.pub_tl.id}')
+        self.assertEqual(ev_resp.status_code, 200)
+        avail = ev_resp.json()['available_entities']
+        self.assertEqual([p['name'] for p in avail['people']], ['Public Witness'])
+        self.assertEqual([l['name'] for l in avail['locations']], ['Public City'])
+
+    def test_serialize_disputed_facts_omits_private_source_for_unauthorized_users(self):
+        from .serializers import serialize_disputed_facts
+
+        sources_cache = {}
+        res_anon = serialize_disputed_facts(self.pub_ev.disputed_facts, sources_cache=sources_cache, request_user=None)
+        self.assertEqual(len(res_anon['start_date']), 1)
+        self.assertIsNone(res_anon['start_date'][0]['source'])
+        self.assertIsNone(res_anon['start_date'][0]['source_id'])
+        self.assertNotIn(self.priv_src.id, sources_cache)
+
+        sources_cache_other = {}
+        res_other = serialize_disputed_facts(self.pub_ev.disputed_facts, sources_cache=sources_cache_other, request_user=self.other)
+        self.assertIsNone(res_other['start_date'][0]['source'])
+        self.assertNotIn(self.priv_src.id, sources_cache_other)
+
+        sources_cache_owner = {}
+        res_owner = serialize_disputed_facts(self.pub_ev.disputed_facts, sources_cache=sources_cache_owner, request_user=self.owner)
+        self.assertEqual(res_owner['start_date'][0]['source']['title'], 'Classified Dossier')
+        self.assertIn(self.priv_src.id, sources_cache_owner)
+
+    def test_index_escapes_script_breakout_via_json_script(self):
+        Timeline.objects.create(
+            name='XSS </script><script>alert(1)</script> TL',
+            owner=self.owner,
+            is_private=False,
+        )
+        resp = self.client.get(reverse('index'))
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode('utf-8')
+        self.assertNotIn('</script><script>alert(1)</script>', html)
+        self.assertIn('id="tw-timelines-meta"', html)
+        self.assertIn('id="tw-user-default-tls"', html)
+
+    def test_upload_validation_rejects_oversized_json_and_invalid_images(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        self.client.force_login(self.owner)
+
+        # Oversized JSON body (>10 MB)
+        oversized = SimpleUploadedFile('big.json', b'{"schema_version":"2.0"}' + (b' ' * (10 * 1024 * 1024 + 10)), content_type='application/json')
+        resp_big = self.client.post(reverse('import_full_json') + '?mode=dry_run', {'file': oversized})
+        self.assertEqual(resp_big.status_code, 400)
+        self.assertFalse(resp_big.json()['ok'])
+
+        # Invalid image on save_event_json
+        bad_img = SimpleUploadedFile('evil.png', b'not-a-real-image', content_type='image/png')
+        resp_ev = self.client.post(
+            reverse('save_event_json'),
+            {
+                'payload': json.dumps({'title': 'Bad Image Event', 'start_date': '1880-06-01', 'timeline_ids': [self.pub_tl.id]}),
+                'image': bad_img,
+            },
+        )
+        self.assertEqual(resp_ev.status_code, 400)
+
+        # Invalid image on add_event_gallery_image_json
+        bad_gal = SimpleUploadedFile('evil2.png', b'not-an-image', content_type='image/png')
+        resp_gal = self.client.post(reverse('add_event_gallery_image_json', args=[self.pub_ev.id]), {'image': bad_gal})
+        self.assertEqual(resp_gal.status_code, 400)
+
+    def test_import_bundle_cache_clear_dedup_images_and_unscoped_story(self):
+        from .importers.json_importer import JsonEventImporter
+        from .models import EventImage, Story
+
+        bundle = {
+            'schema_version': '2.0',
+            'tags': [],
+            'timelines': [{'export_uid': 'tl:1', 'name': 'Audit Import TL'}],
+            'sources': [],
+            'locations': [],
+            'people': [],
+            'events': [
+                {
+                    'export_uid': 'ev:1',
+                    'title': 'Imported Photo Event',
+                    'start_date': '1881-01-01',
+                    'timeline_export_uids': ['tl:1'],
+                    'timelines': ['Audit Import TL'],
+                    'image_path': 'event_images/hero.jpg',
+                    'images': [
+                        {'path': 'event_images/hero.jpg', 'caption': 'Duplicate primary'},
+                        {'path': 'event_images/extra.jpg', 'caption': 'Extra photo'},
+                    ],
+                }
+            ],
+            'stories': [
+                {
+                    'export_uid': 'st:1',
+                    'title': 'Unscoped Story',
+                    'timeline_export_uid': None,
+                    'timeline_name': None,
+                    'stops': [],
+                }
+            ],
+            'map_overlays': [],
+            'map_annotations': [],
+            'merge_audit_logs': [],
+        }
+
+        importer = JsonEventImporter(user=self.owner)
+        cache.set('tw_import_sentinel', 'stale', 60)
+        dry_res = importer.import_bundle(bundle, mode='dry_run')
+        self.assertTrue(dry_res['ok'])
+        self.assertEqual(cache.get('tw_import_sentinel'), 'stale')
+
+        commit_res = importer.import_bundle(bundle, mode='commit')
+        self.assertTrue(commit_res['ok'])
+        self.assertIsNone(cache.get('tw_import_sentinel'))
+
+        imported_ev = TimelineEvent.objects.get(title='Imported Photo Event', owner=self.owner)
+        self.assertEqual(list(EventImage.objects.filter(event=imported_ev).values_list('image', flat=True)), ['event_images/extra.jpg'])
+
+        imported_story = Story.objects.get(title='Unscoped Story', owner=self.owner)
+        self.assertIsNone(imported_story.timeline)
+
+    def test_tag_and_story_color_hex_normalization(self):
+        from .models import Tag, Story
+
+        t = Tag(name='Audit Color Tag', color='#3B82F6bg-red-500')
+        t.full_clean()
+        t.save()
+        self.assertEqual(t.color, '#3B82F6')
+
+        s = Story.objects.create(title='Audit Color Story', color='#8B5CF6bg-purple-500', owner=self.owner)
+        self.assertEqual(s.color, '#8B5CF6')
+
 
 
 

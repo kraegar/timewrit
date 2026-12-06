@@ -177,12 +177,43 @@ def _format_hierarchy(instance, attr='name', sep=' > '):
     return sep.join(reversed(parts))
 
 
+_HEX6_RE = re.compile(r'^#([0-9a-fA-F]{6})')
+_HEX3_RE = re.compile(r'^#([0-9a-fA-F]{3})(?:$|[^0-9a-fA-F])')
+
+
+def normalize_hex_color(raw_color, default="#3B82F6"):
+    """
+    Normalizes `#`-prefixed hex colors, stripping legacy Tailwind class suffixes
+    (e.g. `#3B82F6bg-red-500` -> `#3B82F6`). Non-`#` values are preserved.
+    """
+    val = (raw_color or "").strip()
+    if not val:
+        return default
+    if val.startswith("#"):
+        m6 = _HEX6_RE.match(val)
+        if m6:
+            return f"#{m6.group(1)}"
+        m3 = _HEX3_RE.match(val)
+        if m3:
+            return f"#{m3.group(1)}"
+        return default
+    return val
+
+
 class Tag(models.Model):
     name = models.CharField(max_length=50, unique=True)
     color = models.CharField(max_length=50, default="#3B82F6", help_text="Hex color code (e.g. #3B82F6) or Tailwind color class")
     researcher_notes = models.TextField(blank=True, null=True, help_text="Private notes for research follow-up")
     needs_research = models.BooleanField(default=False, help_text="Flag for researcher follow-up")
     created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True)
+
+    def clean(self):
+        super().clean()
+        self.color = normalize_hex_color(self.color, default="#3B82F6")
+
+    def save(self, *args, **kwargs):
+        self.color = normalize_hex_color(self.color, default="#3B82F6")
+        super().save(*args, **kwargs)
     
     def __str__(self):
         return self.name
@@ -1192,6 +1223,14 @@ class Story(models.Model):
     
     sourced_notes = GenericRelation('SourcedNote')
     research_questions = GenericRelation('ResearchQuestion')
+
+    def clean(self):
+        super().clean()
+        self.color = normalize_hex_color(self.color, default="#8B5CF6")
+
+    def save(self, *args, **kwargs):
+        self.color = normalize_hex_color(self.color, default="#8B5CF6")
+        super().save(*args, **kwargs)
     
     def __str__(self):
         return self.title
