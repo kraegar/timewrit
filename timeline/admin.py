@@ -571,12 +571,24 @@ class DisputedFactAdmin(OwnedAdmin):
     actions = ['clone_to_my_collection']
 
 
+@admin.register(EntityCitation)
+class EntityCitationAdmin(admin.ModelAdmin):
+    list_select_related = ('content_type', 'source')
+    list_display = ('field_name', 'source', 'citation_detail', 'content_type', 'object_id', 'content_object', 'created_at')
+    list_filter = ('field_name', 'content_type')
+    search_fields = ('field_name', 'citation_detail', 'source__title')
+    raw_id_fields = ('source',)
+    readonly_fields = ('created_at',)
+
+
 @admin.register(SourcedNote)
 class SourcedNoteAdmin(OwnedAdmin):
-    list_display = ('label', 'note_type', 'dispute_group', 'is_private', 'date_context', 'content_type', 'content_object', 'source', 'citation_detail', 'owner_display')
+    list_select_related = ('content_type', 'source', 'owner')
+    list_display = ('label', 'note_type', 'dispute_group', 'is_private', 'date_context', 'content_type', 'object_id', 'content_object', 'source', 'citation_detail', 'owner_display')
     list_filter = ('note_type', 'is_private', 'content_type', 'owner')
     search_fields = ('label', 'dispute_group', 'text', 'citation_detail', 'date_context', 'source__title', 'owner__username')
     autocomplete_fields = ('source',)
+    readonly_fields = ('owner', 'created_at', 'updated_at')
     actions = ['clone_to_my_collection']
 
 @admin.register(ResearchQuestion)

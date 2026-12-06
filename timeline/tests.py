@@ -7783,6 +7783,117 @@ class ReleaseAuditSecurityAndPerfTests(TestCase):
         self.assertEqual(s.color, '#8B5CF6')
 
 
+class ProvenanceCascadeAndAdminTests(TestCase):
+    def _attach_provenance(self, obj, owner, ref_source):
+        from django.contrib.contenttypes.models import ContentType
+        from .models import DisputedFact, EntityCitation, ResearchQuestion, SourcedNote
+
+        ct = ContentType.objects.get_for_model(obj)
+        ec = EntityCitation.objects.create(
+            content_type=ct,
+            object_id=obj.pk,
+            field_name='description',
+            source=ref_source,
+            citation_detail='p. 12',
+        )
+        sn = SourcedNote.objects.create(
+            content_type=ct,
+            object_id=obj.pk,
+            note_type='fact',
+            text=f'Note for {obj}',
+            source=ref_source,
+            owner=owner,
+        )
+        df = DisputedFact.objects.create(
+            content_type=ct,
+            object_id=obj.pk,
+            field_name='description',
+            alternative_value='Alternative claim',
+            source=ref_source,
+            owner=owner,
+        )
+        rq = ResearchQuestion.objects.create(
+            content_type=ct,
+            object_id=obj.pk,
+            question='Verify date?',
+            owner=owner,
+        )
+        return ct, obj.pk, (ec.pk, sn.pk, df.pk, rq.pk)
+
+    def test_parent_deletion_cascades_all_provenance_records(self):
+        from django.contrib.auth.models import User
+        from .models import (
+            DisputedFact,
+            EntityCitation,
+            Location,
+            Person,
+            ResearchQuestion,
+            Source,
+            SourcedNote,
+            Timeline,
+            TimelineEvent,
+        )
+
+        owner = User.objects.create_user(username='prov_owner', password='pw')
+        ref_source = Source.objects.create(title='Reference Ledger', owner=owner)
+        control_event = TimelineEvent.objects.create(title='Control Event', start_date='1880-01-01', owner=owner)
+        _, _, control_pks = self._attach_provenance(control_event, owner, ref_source)
+
+        parents = [
+            TimelineEvent.objects.create(title='Delete Event', start_date='1881-01-01', owner=owner),
+            Person.objects.create(name='Delete Person', owner=owner),
+            Location.objects.create(name='Delete Location', owner=owner),
+            Source.objects.create(title='Delete Source', owner=owner),
+            Timeline.objects.create(name='Delete Timeline', owner=owner),
+        ]
+
+        for parent in parents:
+            ct, parent_pk, _ = self._attach_provenance(parent, owner, ref_source)
+            parent.delete()
+            for model_cls in (EntityCitation, SourcedNote, DisputedFact, ResearchQuestion):
+                self.assertFalse(
+                    model_cls.objects.filter(content_type=ct, object_id=parent_pk).exists(),
+                    f'{model_cls.__name__} orphan remained after deleting {ct.model}',
+                )
+
+        bulk_ev = TimelineEvent.objects.create(title='Bulk Delete Event', start_date='1882-01-01', owner=owner)
+        bulk_ct, bulk_pk, _ = self._attach_provenance(bulk_ev, owner, ref_source)
+        TimelineEvent.objects.filter(pk=bulk_ev.pk).delete()
+        for model_cls in (EntityCitation, SourcedNote, DisputedFact, ResearchQuestion):
+            self.assertFalse(
+                model_cls.objects.filter(content_type=bulk_ct, object_id=bulk_pk).exists(),
+                f'{model_cls.__name__} orphan remained after queryset bulk delete',
+            )
+
+        ec_pk, sn_pk, df_pk, rq_pk = control_pks
+        self.assertTrue(EntityCitation.objects.filter(pk=ec_pk).exists())
+        self.assertTrue(SourcedNote.objects.filter(pk=sn_pk).exists())
+        self.assertTrue(DisputedFact.objects.filter(pk=df_pk).exists())
+        self.assertTrue(ResearchQuestion.objects.filter(pk=rq_pk).exists())
+
+    def test_provenance_models_registered_and_accessible_in_admin(self):
+        from django.contrib import admin
+        from django.contrib.auth.models import User
+        from django.urls import reverse
+        from .models import DisputedFact, EntityCitation, ResearchQuestion, SourcedNote
+
+        for model_cls in (EntityCitation, SourcedNote, DisputedFact, ResearchQuestion):
+            self.assertTrue(admin.site.is_registered(model_cls), f'{model_cls.__name__} not registered in admin')
+
+        superuser = User.objects.create_superuser(
+            username='prov_admin',
+            email='prov_admin@example.com',
+            password='pw',
+        )
+        self.client.force_login(superuser)
+
+        ec_resp = self.client.get(reverse('admin:timeline_entitycitation_changelist'))
+        self.assertEqual(ec_resp.status_code, 200)
+
+        sn_resp = self.client.get(reverse('admin:timeline_sourcednote_changelist'))
+        self.assertEqual(sn_resp.status_code, 200)
+
+
 
 
 
