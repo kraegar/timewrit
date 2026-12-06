@@ -5726,6 +5726,233 @@ class EntityMergeTestCase(TestCase):
         self.assertTrue(MergeAuditLog.objects.filter(survivor_id=p1.id, absorbed_id=p2.id).exists())
 
 
+class DuplicateDetectionTestCase(TestCase):
+    def setUp(self):
+        from django.contrib.auth.models import Group, User
+        self.owner = User.objects.create_user(username='dup_owner', password='pw')
+        self.other = User.objects.create_user(username='dup_other', password='pw')
+        self.researcher = User.objects.create_user(username='dup_researcher', password='pw')
+        group, _ = Group.objects.get_or_create(name='Researchers')
+        self.researcher.groups.add(group)
+
+        self.tl = Timeline.objects.create(name='Dup TL', owner=self.owner)
+        self.other_tl = Timeline.objects.create(name='Other Dup TL', owner=self.other)
+
+    def test_person_scoring_tiers_and_contradictions(self):
+        from .dates import astro_to_jdn
+        from .duplicates import find_duplicates
+        from .models import EventParticipant, PersonAlias
+
+        tombstone = Location.objects.create(name='Tombstone', owner=self.owner)
+
+        # 1. Definite: honorific + middle initial stripped + compatible birth year
+        p_def_a = Person.objects.create(
+            name='Capt. John H. Holliday',
+            birth_date_jdn=astro_to_jdn(1851, 8, 14),
+            owner=self.owner,
+        )
+        p_def_b = Person.objects.create(
+            name='John Holliday',
+            birth_date_jdn=astro_to_jdn(1851, 1, 1),
+            owner=self.owner,
+        )
+
+        # 2. Definite via alias + shared location
+        p_alias_a = Person.objects.create(name='Morgan Earp', birth_location=tombstone, owner=self.owner)
+        PersonAlias.objects.create(person=p_alias_a, name='Doc', alias_type='nickname')
+        p_alias_b = Person.objects.create(name='Doc', birth_location=tombstone, owner=self.owner)
+
+        # 3. Probable: J. Smith vs John A. Smith with compatible birth year
+        p_prob_a = Person.objects.create(
+            name='J. Smith',
+            birth_date_jdn=astro_to_jdn(1840, 1, 1),
+            owner=self.owner,
+        )
+        p_prob_b = Person.objects.create(
+            name='John A. Smith',
+            birth_date_jdn=astro_to_jdn(1841, 1, 1),
+            owner=self.owner,
+        )
+
+        # 4. Possible: moderate similarity (0.68-0.81) without contradictions
+        p_poss_a = Person.objects.create(name='William Wallace', owner=self.owner)
+        p_poss_b = Person.objects.create(name='Willem Wallas', owner=self.owner)
+
+        # 5. Hard-excluded: contradictory exact birth years (> 2 years apart)
+        p_contra_b_a = Person.objects.create(
+            name='William Clanton',
+            birth_date_jdn=astro_to_jdn(1862, 1, 1),
+            birth_date_precision='exact',
+            owner=self.owner,
+        )
+        p_contra_b_b = Person.objects.create(
+            name='William Clanton',
+            birth_date_jdn=astro_to_jdn(1870, 1, 1),
+            birth_date_precision='exact',
+            owner=self.owner,
+        )
+
+        # 6. Hard-excluded: contradictory exact death years (> 2 years apart)
+        p_contra_d_a = Person.objects.create(
+            name='Robert McLaury',
+            death_date_jdn=astro_to_jdn(1881, 10, 26),
+            death_date_precision='exact',
+            owner=self.owner,
+        )
+        p_contra_d_b = Person.objects.create(
+            name='Robert McLaury',
+            death_date_jdn=astro_to_jdn(1895, 1, 1),
+            death_date_precision='exact',
+            owner=self.owner,
+        )
+
+        # 7. Circa birth years > 2 years apart should NOT be hard-excluded
+        p_circa_a = Person.objects.create(
+            name='Frank Leslie',
+            birth_date_jdn=astro_to_jdn(1842, 1, 1),
+            birth_date_precision='circa',
+            owner=self.owner,
+        )
+        p_circa_b = Person.objects.create(
+            name='Frank Leslie',
+            birth_date_jdn=astro_to_jdn(1848, 1, 1),
+            birth_date_precision='circa',
+            owner=self.owner,
+        )
+
+        ev = TimelineEvent.objects.create(
+            title='O.K. Corral',
+            start_date_jdn=astro_to_jdn(1881, 10, 26),
+            owner=self.owner,
+        )
+        ev.timelines.add(self.tl)
+        EventParticipant.objects.create(event=ev, person=p_def_a)
+
+        res = find_duplicates('person', self.owner)
+        def_pairs = {frozenset((c['left']['id'], c['right']['id'])): c for c in res['definite']}
+        prob_pairs = {frozenset((c['left']['id'], c['right']['id'])): c for c in res['probable']}
+        poss_pairs = {frozenset((c['left']['id'], c['right']['id'])): c for c in res['possible']}
+        all_pairs = set(def_pairs) | set(prob_pairs) | set(poss_pairs)
+
+        self.assertIn(frozenset((p_def_a.id, p_def_b.id)), def_pairs)
+        self.assertIn(frozenset((p_alias_a.id, p_alias_b.id)), def_pairs)
+        alias_reasons = ' '.join(def_pairs[frozenset((p_alias_a.id, p_alias_b.id))]['reasons'])
+        self.assertIn("Matches alias 'Doc'", alias_reasons)
+        self.assertIn('Both linked to Tombstone', alias_reasons)
+
+        self.assertIn(frozenset((p_prob_a.id, p_prob_b.id)), prob_pairs)
+        self.assertIn(frozenset((p_poss_a.id, p_poss_b.id)), poss_pairs)
+        self.assertIn(frozenset((p_circa_a.id, p_circa_b.id)), all_pairs)
+
+        self.assertNotIn(frozenset((p_contra_b_a.id, p_contra_b_b.id)), all_pairs)
+        self.assertNotIn(frozenset((p_contra_d_a.id, p_contra_d_b.id)), all_pairs)
+
+    def test_location_close_vs_distant_coordinates(self):
+        from .duplicates import find_duplicates
+
+        # Close (< 5 km): ~0.3 km apart -> Definite
+        loc_a = Location.objects.create(name='St. Louis', coordinates='38.6270, -90.1994', owner=self.owner)
+        loc_b = Location.objects.create(name='St Louis', coordinates='38.6285, -90.1970', owner=self.owner)
+
+        # Distant (> 5 km): Tombstone vs Tucson (~100 km apart) -> Excluded
+        loc_far_a = Location.objects.create(name='Silver City', coordinates='31.7126, -110.0676', owner=self.owner)
+        loc_far_b = Location.objects.create(name='Silver City', coordinates='32.7701, -108.2803', owner=self.owner)
+
+        res = find_duplicates('location', self.owner)
+        def_pairs = {frozenset((c['left']['id'], c['right']['id'])) for c in res['definite']}
+        all_pairs = (
+            def_pairs
+            | {frozenset((c['left']['id'], c['right']['id'])) for c in res['probable']}
+            | {frozenset((c['left']['id'], c['right']['id'])) for c in res['possible']}
+        )
+        self.assertIn(frozenset((loc_a.id, loc_b.id)), def_pairs)
+        self.assertNotIn(frozenset((loc_far_a.id, loc_far_b.id)), all_pairs)
+
+    def test_source_matching_author_and_year(self):
+        from .duplicates import find_duplicates
+        from .models import Source
+
+        s_a = Source.objects.create(
+            title='The Tombstone Epitaph',
+            author='John P. Clum',
+            publication_date='1881',
+            owner=self.owner,
+        )
+        s_b = Source.objects.create(
+            title='Tombstone Epitaph',
+            author='John P. Clum',
+            publication_date='October 1881',
+            owner=self.owner,
+        )
+
+        res = find_duplicates('source', self.owner)
+        def_pairs = {frozenset((c['left']['id'], c['right']['id'])): c for c in res['definite']}
+        self.assertIn(frozenset((s_a.id, s_b.id)), def_pairs)
+        reasons_txt = ' '.join(def_pairs[frozenset((s_a.id, s_b.id))]['reasons'])
+        self.assertIn('Matching author', reasons_txt)
+        self.assertIn('Matching year', reasons_txt)
+
+    def test_api_permissions_scoping_and_session_dismissal(self):
+        import json
+        from .dates import astro_to_jdn
+        from .models import EventParticipant
+
+        p1 = Person.objects.create(name='Wyatt Earp', birth_date_jdn=astro_to_jdn(1848, 3, 19), owner=self.owner)
+        p2 = Person.objects.create(name='Wyatt Earp', birth_date_jdn=astro_to_jdn(1848, 3, 19), owner=self.owner)
+        p_other_1 = Person.objects.create(name='Ike Clanton', owner=self.other)
+        p_other_2 = Person.objects.create(name='Ike Clanton', owner=self.other)
+
+        ev = TimelineEvent.objects.create(title='Scoped Event', start_date_jdn=astro_to_jdn(1881, 10, 26), owner=self.owner)
+        ev.timelines.add(self.tl)
+        EventParticipant.objects.create(event=ev, person=p1)
+        EventParticipant.objects.create(event=ev, person=p2)
+
+        # Anonymous user rejected
+        resp = self.client.get('/api/duplicates/?type=person')
+        self.assertEqual(resp.status_code, 403)
+
+        # Non-editor user (no owned/collab timelines) rejected
+        self.client.force_login(self.other)
+        resp = self.client.get(f'/api/duplicates/?type=person&timeline_id={self.tl.id}')
+        self.assertEqual(resp.status_code, 403)
+
+        # Owner sees only own/editable pairs, not other user's pairs
+        self.client.force_login(self.owner)
+        resp = self.client.get(f'/api/duplicates/?type=person&timeline_id={self.tl.id}')
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertEqual(data['counts']['definite'], 1)
+        pair_ids = {data['definite'][0]['left']['id'], data['definite'][0]['right']['id']}
+        self.assertEqual(pair_ids, {p1.id, p2.id})
+
+        # Researcher sees all
+        self.client.force_login(self.researcher)
+        resp = self.client.get('/api/duplicates/?type=person')
+        self.assertEqual(resp.status_code, 200)
+        all_pair_sets = {
+            frozenset((c['left']['id'], c['right']['id']))
+            for tier in ('definite', 'probable', 'possible')
+            for c in resp.json()[tier]
+        }
+        self.assertIn(frozenset((p_other_1.id, p_other_2.id)), all_pair_sets)
+
+        # Dismiss pair in session as owner
+        self.client.force_login(self.owner)
+        resp = self.client.post(
+            '/api/duplicates/dismiss/',
+            data=json.dumps({'entity_type': 'person', 'left_id': p1.id, 'right_id': p2.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()['pair_key'], f'person:{min(p1.id, p2.id)}:{max(p1.id, p2.id)}')
+
+        # Subsequent scan omits dismissed pair
+        resp = self.client.get(f'/api/duplicates/?type=person&timeline_id={self.tl.id}')
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()['counts']['total'], 0)
+
+
+
 
 
 

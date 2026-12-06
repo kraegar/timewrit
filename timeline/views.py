@@ -5871,3 +5871,90 @@ def merge_execute_json(request):
         'entity': serialized_entity,
         'audit_log': serialize_merge_audit_log(audit_log),
     })
+
+
+DISMISSED_DUPLICATES_SESSION_KEY = 'tw_dismissed_duplicates'
+
+
+def duplicates_json(request):
+    """Returns candidate duplicate pairs grouped by confidence tier for editable entities."""
+    from .duplicates import SUPPORTED_DUPLICATE_TYPES, find_duplicates
+
+    if request.method != 'GET':
+        return JsonResponse({'error': 'GET required'}, status=405)
+    if not can_use_workspace_editor(request.user):
+        return JsonResponse({'error': 'Editor access required'}, status=403)
+
+    entity_type = (request.GET.get('type') or 'person').strip().lower()
+    if entity_type not in SUPPORTED_DUPLICATE_TYPES:
+        return JsonResponse({'error': 'Invalid type. Must be person, location, or source.'}, status=400)
+
+    raw_tl = (request.GET.get('timeline_id') or '').strip()
+    timeline_id = None
+    if raw_tl:
+        try:
+            timeline_id = int(raw_tl)
+            if timeline_id <= 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            return JsonResponse({'error': 'Invalid timeline_id.'}, status=400)
+
+    dismissed = set(request.session.get(DISMISSED_DUPLICATES_SESSION_KEY, []))
+    try:
+        result = find_duplicates(
+            entity_type,
+            request.user,
+            timeline_id=timeline_id,
+            dismissed_keys=dismissed,
+        )
+    except Timeline.DoesNotExist:
+        return JsonResponse({'error': 'Timeline not found.'}, status=404)
+    except PermissionError as exc:
+        return JsonResponse({'error': str(exc)}, status=403)
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=400)
+
+    return JsonResponse({'status': 'ok', **result})
+
+
+def dismiss_duplicate_json(request):
+    """Records a pair as 'Not a Duplicate' in the current researcher's session."""
+    from .duplicates import SUPPORTED_DUPLICATE_TYPES, _canonical_pair_key
+
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not can_use_workspace_editor(request.user):
+        return JsonResponse({'error': 'Editor access required'}, status=403)
+
+    try:
+        payload = json.loads(request.body.decode('utf-8'))
+    except Exception:
+        return JsonResponse({'error': 'Invalid JSON payload'}, status=400)
+
+    entity_type = (payload.get('entity_type') or '').strip().lower()
+    if entity_type not in SUPPORTED_DUPLICATE_TYPES:
+        return JsonResponse({'error': 'Invalid entity_type. Must be person, location, or source.'}, status=400)
+
+    raw_left = payload.get('left_id') if payload.get('left_id') is not None else payload.get('id_a')
+    raw_right = payload.get('right_id') if payload.get('right_id') is not None else payload.get('id_b')
+    try:
+        left_id = int(raw_left)
+        right_id = int(raw_right)
+    except (TypeError, ValueError):
+        return JsonResponse({'error': 'Valid left_id and right_id are required.'}, status=400)
+
+    if left_id <= 0 or right_id <= 0 or left_id == right_id:
+        return JsonResponse({'error': 'left_id and right_id must be distinct positive integers.'}, status=400)
+
+    pair_key = _canonical_pair_key(entity_type, left_id, right_id)
+    dismissed = list(request.session.get(DISMISSED_DUPLICATES_SESSION_KEY, []))
+    if pair_key not in dismissed:
+        dismissed.append(pair_key)
+        request.session[DISMISSED_DUPLICATES_SESSION_KEY] = dismissed
+        request.session.modified = True
+
+    return JsonResponse({
+        'status': 'ok',
+        'pair_key': pair_key,
+        'dismissed_count': len(dismissed),
+    })

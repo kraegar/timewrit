@@ -1,0 +1,59 @@
+<div id="m-duplicates-modal" class="tw-modal-overlay hidden" style="z-index:130;">
+  <div class="tw-modal" style="max-width:940px;width:95vw;max-height:88vh;display:flex;flex-direction:column;">
+    <div class="tw-modal-header">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <strong style="font-size:15px;">
+          <i class="fa-solid fa-clone" style="color:var(--accent);margin-right:8px;"></i>Find &amp; Merge Duplicates
+        </strong>
+        <span id="m-dup-scanned-info" style="font-size:11.5px;color:var(--text-muted);"></span>
+      </div>
+      <button type="button" id="m-dup-close" class="tw-btn tw-btn-ghost tw-btn-icon" title="Close">
+        <i class="fa-solid fa-xmark"></i>
+      </button>
+    </div>
+
+    <div style="padding:12px 18px;border-bottom:1px solid var(--border-subtle);background:var(--bg-subtle);display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+        <div class="tw-scope-switch" role="group" aria-label="Entity Type">
+          <button type="button" class="tw-scope-btn active" data-dup-type="person">People</button>
+          <button type="button" class="tw-scope-btn" data-dup-type="location">Locations</button>
+          <button type="button" class="tw-scope-btn" data-dup-type="source">Sources</button>
+        </div>
+        <select id="m-dup-timeline-select" class="tw-select" style="min-width:190px;max-width:260px;" title="Scope scan to a timeline">
+          <option value="">All Editable Records</option>
+        </select>
+        <button type="button" id="m-dup-refresh-btn" class="tw-btn tw-btn-soft" title="Rescan for duplicates">
+          <i class="fa-solid fa-rotate"></i><span>Rescan</span>
+        </button>
+      </div>
+
+      <div id="m-dup-tier-summary" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+        <span class="tw-chip" style="background:var(--emerald-soft);color:var(--emerald);border-color:transparent;">
+          <strong id="m-dup-count-definite">0</strong>&nbsp;Definite
+        </span>
+        <span class="tw-chip" style="background:var(--amber-soft);color:var(--amber);border-color:transparent;">
+          <strong id="m-dup-count-probable">0</strong>&nbsp;Probable
+        </span>
+        <span class="tw-chip" style="background:var(--accent-soft);color:var(--accent-text);border-color:transparent;">
+          <strong id="m-dup-count-possible">0</strong>&nbsp;Possible
+        </span>
+      </div>
+    </div>
+
+    <div id="m-dup-error" class="hidden" style="margin:12px 18px 0;padding:8px 12px;border-radius:8px;background:var(--rose-soft);color:var(--rose);font-size:12px;font-weight:600;"></div>
+
+    <div id="m-dup-body" class="tw-modal-body" style="flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:16px;">
+      <div style="padding:24px;text-align:center;color:var(--text-muted);">
+        Click <strong>Rescan</strong> or select an entity type to scan for duplicates.
+      </div>
+    </div>
+
+    <div class="tw-modal-footer" style="justify-content:space-between;">
+      <span style="font-size:11.5px;color:var(--text-muted);">
+        <i class="fa-solid fa-shield-halved" style="color:var(--emerald);margin-right:4px;"></i>
+        No records are ever auto-merged. Dismissed pairs stay hidden for this session.
+      </span>
+      <button type="button" id="m-dup-footer-close" class="tw-btn">Close</button>
+    </div>
+  </div>
+</div>

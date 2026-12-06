@@ -623,7 +623,11 @@
       });
     });
 
-    // 10. Share Link + Unified Exports
+    // 10. Share Link + Unified Exports + Find Duplicates
+    document.getElementById('m-find-duplicates-btn')?.addEventListener('click', () => {
+      window.TW.duplicates?.open();
+    });
+
     document.getElementById('m-share-btn')?.addEventListener('click', async () => {
       syncUrlState();
       try {
@@ -706,7 +710,7 @@
           welcomeModal.classList.add('hidden');
         }
         document.querySelectorAll('[data-dropdown-menu]').forEach(m => m.classList.add('hidden'));
-        ['m-tree-modal', 'm-history-modal', 'm-pdf-modal', 'm-bulk-modal', 'm-lightbox'].forEach(id => {
+        ['m-tree-modal', 'm-history-modal', 'm-pdf-modal', 'm-bulk-modal', 'm-duplicates-modal', 'm-lightbox'].forEach(id => {
           document.getElementById(id)?.classList.add('hidden');
         });
         gsBox?.classList.add('hidden');
