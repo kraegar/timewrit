@@ -7020,6 +7020,409 @@ class Batch4AVizAndCompareTests(TestCase):
         self.assertEqual(ann_item['overlay_map_date_jdn'], ov.get_historical_jdn('map_date'))
 
 
+from django.contrib.auth.models import User
+from .models import (
+    DisputedFact,
+    EventParticipant,
+    LocationAlias,
+    PersonAlias,
+    ResearchQuestion,
+    Source,
+    SourcedNote,
+    Story,
+    TimelineCollaborator,
+)
+
+
+class FinalStabilizationIntegrationTests(TestCase):
+    def setUp(self):
+        self.editor = User.objects.create_user(username='stab_editor', password='pw', is_staff=True)
+        self.collab_editor = User.objects.create_user(username='stab_collab', password='pw')
+        self.non_editor = User.objects.create_user(username='stab_viewer', password='pw')
+        self.timeline = Timeline.objects.create(name='Roman Republic', owner=self.editor)
+        TimelineCollaborator.objects.create(
+            timeline=self.timeline,
+            user=self.collab_editor,
+            role='editor',
+            added_by=self.editor,
+        )
+
+    def test_unified_cross_entity_search_and_strict_privacy(self):
+        token = 'xylophone_archive_99'
+        src_pub = Source.objects.create(
+            title=f'Consular Fasti {token}',
+            author=f'Livy {token}',
+            archive_reference=f'Box 42 {token}',
+            owner=self.editor,
+            is_private=False,
+        )
+        src_priv = Source.objects.create(
+            title=f'Private Dossier {token}',
+            archive_reference=f'Vault 9 {token}',
+            owner=self.editor,
+            is_private=True,
+        )
+        loc = Location.objects.create(
+            name='Rome',
+            description=f'Civic center {token}',
+            owner=self.editor,
+            is_private=False,
+        )
+        LocationAlias.objects.create(location=loc, name=f'Roma Quadrata {token}')
+
+        person = Person.objects.create(
+            name='Marcus Tullius',
+            disambiguation=f'Orator {token}',
+            description=f'Statesman {token}',
+            owner=self.editor,
+            is_private=False,
+        )
+        PersonAlias.objects.create(person=person, name=f'Tullius {token}', alias_type='variant')
+
+        ev = TimelineEvent.objects.create(
+            title=f'Senate Debate {token}',
+            description=f'Heated debate {token}',
+            start_date=datetime.date(1880, 5, 1),
+            location=loc,
+            owner=self.editor,
+            is_private=False,
+        )
+        ev.timelines.add(self.timeline)
+        ev.people.add(person)
+
+        priv_ev = TimelineEvent.objects.create(
+            title=f'Secret Council {token}',
+            start_date=datetime.date(1880, 5, 2),
+            owner=self.editor,
+            is_private=True,
+        )
+        priv_ev.timelines.add(self.timeline)
+
+        pub_note = SourcedNote.objects.create(
+            content_object=ev,
+            note_type='quote',
+            label=f'Oration {token}',
+            text=f'Verbatim quote containing {token} in the senate.',
+            source=src_pub,
+            citation_detail=f'fol. 12r {token}',
+            is_private=False,
+            owner=self.editor,
+        )
+        priv_note = SourcedNote.objects.create(
+            content_object=ev,
+            note_type='note',
+            label='Private',
+            text=f'Secret researcher memo {token}',
+            source=src_pub,
+            is_private=True,
+            owner=self.editor,
+        )
+        EntityCitation.objects.create(
+            content_object=person,
+            field_name='description',
+            source=src_pub,
+            citation_detail=f'p. 77 {token}',
+        )
+        DisputedFact.objects.create(
+            content_object=ev,
+            field_name='start_date',
+            claim_label=f'Calendar dispute {token}',
+            alternative_value=f'Ides {token}',
+            source=src_pub,
+            owner=self.editor,
+        )
+        story = Story.objects.create(
+            title=f'Republic Arc {token}',
+            subtitle=f'Crisis {token}',
+            description=f'Narrative {token}',
+            timeline=self.timeline,
+            owner=self.editor,
+            is_private=False,
+        )
+        ResearchQuestion.objects.create(
+            content_object=ev,
+            question=f'Verify date {token}?',
+            owner=self.editor,
+        )
+
+        # 1. Anonymous user: finds all public categories, never private parent or private note or research questions
+        anon_resp = self.client.get(reverse('global_search_json'), {'q': token})
+        self.assertEqual(anon_resp.status_code, 200)
+        anon_res = anon_resp.json()['results']
+        self.assertEqual([x['id'] for x in anon_res['events']], [ev.id])
+        self.assertEqual([x['id'] for x in anon_res['people']], [person.id])
+        self.assertEqual([x['id'] for x in anon_res['locations']], [loc.id])
+        self.assertEqual([x['id'] for x in anon_res['sources']], [src_pub.id])
+        self.assertEqual([x['id'] for x in anon_res['stories']], [story.id])
+        self.assertEqual([x['id'] for x in anon_res['notes']], [pub_note.id])
+        self.assertEqual(len(anon_res['citations']), 1)
+        self.assertEqual(len(anon_res['disputes']), 1)
+        self.assertEqual(anon_res['questions'], [])
+
+        # 2. Authenticated non-editor: still strictly excludes is_private=True parent & SourcedNote.is_private
+        self.client.force_login(self.non_editor)
+        viewer_res = self.client.get(reverse('global_search_json'), {'q': token}).json()['results']
+        self.assertEqual([x['id'] for x in viewer_res['events']], [ev.id])
+        self.assertEqual([x['id'] for x in viewer_res['sources']], [src_pub.id])
+        self.assertEqual([x['id'] for x in viewer_res['notes']], [pub_note.id])
+        self.assertEqual(len(viewer_res['questions']), 1)
+
+        # 3. Editor: sees private entities and private SourcedNote
+        self.client.force_login(self.editor)
+        ed_res = self.client.get(reverse('global_search_json'), {'q': token}).json()['results']
+        self.assertEqual({x['id'] for x in ed_res['events']}, {ev.id, priv_ev.id})
+        self.assertEqual({x['id'] for x in ed_res['sources']}, {src_pub.id, src_priv.id})
+        self.assertEqual({x['id'] for x in ed_res['notes']}, {pub_note.id, priv_note.id})
+
+    def test_revision_history_all_five_models_merge_logs_and_permissions(self):
+        from .merge import execute_merge
+
+        src = Source.objects.create(title='Initial Chronicle', author='Tacitus', owner=self.editor)
+        src.title = 'Revised Chronicle'
+        src.save()
+
+        loc = Location.objects.create(name='Old Forum', owner=self.editor)
+        loc.name = 'Roman Forum'
+        loc.save()
+
+        p_surv = Person.objects.create(name='Gaius Marius', owner=self.editor)
+        p_surv.disambiguation = 'Consul'
+        p_surv.save()
+        p_abs = Person.objects.create(name='C. Marius', owner=self.editor)
+
+        ev = TimelineEvent.objects.create(title='Draft Event', start_date=datetime.date(1881, 1, 1), owner=self.editor)
+        ev.timelines.add(self.timeline)
+        ev.title = 'Final Event'
+        ev.save()
+
+        sn_pub = SourcedNote.objects.create(content_object=ev, text='First quote', is_private=False, owner=self.editor)
+        sn_pub.text = 'Updated quote'
+        sn_pub.save()
+
+        sn_priv = SourcedNote.objects.create(content_object=ev, text='Private draft', is_private=True, owner=self.editor)
+
+        execute_merge('person', p_surv, p_abs, user=self.editor)
+
+        self.client.force_login(self.editor)
+        for model_key, obj_id in [
+            ('person', p_surv.id),
+            ('location', loc.id),
+            ('timelineevent', ev.id),
+            ('source', src.id),
+            ('sourcednote', sn_pub.id),
+        ]:
+            resp = self.client.get(reverse('get_history', args=[model_key, obj_id]))
+            self.assertEqual(resp.status_code, 200, f"Failed history for {model_key}")
+            hist = resp.json()['history']
+            self.assertGreaterEqual(len(hist), 2)
+            if model_key == 'person':
+                self.assertTrue(any(h.get('change_type') == 'merge' for h in hist))
+
+        # Non-editor cannot read private SourcedNote history
+        self.client.force_login(self.non_editor)
+        priv_resp = self.client.get(reverse('get_history', args=['sourcednote', sn_priv.id]))
+        self.assertEqual(priv_resp.status_code, 403)
+
+    def test_toolbar_tools_dropdown_smoke(self):
+        self.client.force_login(self.editor)
+        resp = self.client.get(reverse('index'))
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode('utf-8')
+        self.assertIn('id="m-tools-trigger"', html)
+        self.assertIn('id="m-find-duplicates-btn"', html)
+        self.assertIn('id="m-staging-btn"', html)
+        self.assertIn('id="m-import-json-btn"', html)
+        self.assertIn('id="m-export-full-json"', html)
+        self.assertIn('<span>Stories</span>', html)
+        self.assertIn('id="m-display-trigger"', html)
+
+    def test_end_to_end_staging_merge_and_v2_interchange_workflow(self):
+        from .dates import astro_to_jdn
+        from .duplicates import find_duplicates
+        from .importers.json_importer import JsonEventImporter
+        from .interchange import export_workspace_bundle
+        from .merge import execute_merge
+        from .permissions import can_edit_timeline
+        from .staging import commit_batch, create_staging_batch, update_staged_record
+
+        src = Source.objects.create(
+            title='Plutarch Lives',
+            author='Plutarch',
+            source_tier='secondary',
+            owner=self.editor,
+        )
+
+        # 1. Stage an IngestionBatch with verbatim_quote and is_inferred=True -> approve & commit
+        raw_payload = {
+            'title': 'Rubicon Batch',
+            'records': [
+                {
+                    'record_type': 'location',
+                    'verbatim_quote': 'He halted at the Rubicon river.',
+                    'citation_detail': 'Caes. 32.4',
+                    'is_inferred': False,
+                    'payload': {'name': 'Rubicon River', 'coordinates': '44.1422,12.4044'},
+                },
+                {
+                    'record_type': 'person',
+                    'verbatim_quote': 'Caesar addressed his officers.',
+                    'citation_detail': 'Caes. 32.5',
+                    'is_inferred': True,
+                    'payload': {'name': 'Julius Caesar', 'disambiguation': 'Dictator'},
+                },
+                {
+                    'record_type': 'event',
+                    'verbatim_quote': 'Let the die be cast.',
+                    'citation_detail': 'Caes. 32.8',
+                    'is_inferred': False,
+                    'payload': {
+                        'title': 'Crossing the Rubicon',
+                        'start_date': '1880-01-10',
+                        'location_name': 'Rubicon River',
+                        'participants': [{'name': 'Julius Caesar', 'role': 'General'}],
+                    },
+                },
+            ],
+        }
+        batch = create_staging_batch(
+            self.editor,
+            raw_payload,
+            title='Rubicon Batch',
+            timeline_id=self.timeline.id,
+            source_id=src.id,
+        )
+        for rec in batch.records.all():
+            update_staged_record(rec, self.editor, {'review_status': 'approved'})
+        commit_summary = commit_batch(batch, self.editor)
+        self.assertEqual(commit_summary['committed_count'], 3)
+
+        survivor = Person.objects.get(name='Julius Caesar', owner=self.editor)
+        committed_ev = TimelineEvent.objects.get(title='Crossing the Rubicon', owner=self.editor)
+        committed_loc = Location.objects.get(name='Rubicon River', owner=self.editor)
+        self.assertTrue(
+            SourcedNote.objects.filter(
+                content_type=ContentType.objects.get_for_model(TimelineEvent),
+                object_id=committed_ev.id,
+                text__icontains='Let the die be cast.',
+            ).exists()
+        )
+        self.assertTrue(
+            EntityCitation.objects.filter(
+                content_type=ContentType.objects.get_for_model(TimelineEvent),
+                object_id=committed_ev.id,
+                citation_detail='Caes. 32.8',
+            ).exists()
+        )
+
+        # 2. Duplicate detection -> atomic merge -> verify MergeAuditLog, PersonAlias, EventParticipant, EntityCitation
+        dup_ev = TimelineEvent.objects.create(
+            title='Siege of Alesia',
+            start_date=datetime.date(1880, 9, 1),
+            location=committed_loc,
+            owner=self.editor,
+        )
+        dup_ev.timelines.add(self.timeline)
+        absorbed = Person.objects.create(name='Julius Ceasar', owner=self.editor)
+        EventParticipant.objects.create(event=dup_ev, person=absorbed, role='Commander')
+        EntityCitation.objects.create(
+            content_object=absorbed,
+            field_name='name',
+            source=src,
+            citation_detail='Caes. 1.1',
+        )
+
+        dups = find_duplicates('person', self.editor, timeline_id=self.timeline.id)
+        all_pairs = dups['definite'] + dups['probable'] + dups['possible']
+        self.assertTrue(
+            any({p['left']['id'], p['right']['id']} == {survivor.id, absorbed.id} for p in all_pairs),
+            'Expected duplicate detector to flag Julius Caesar & Julius Ceasar',
+        )
+
+        survivor, audit_log = execute_merge('person', survivor, absorbed, user=self.editor)
+        self.assertEqual(audit_log.survivor_id, survivor.id)
+        self.assertEqual(audit_log.absorbed_label, 'Julius Ceasar')
+        self.assertTrue(PersonAlias.objects.filter(person=survivor, name='Julius Ceasar').exists())
+        self.assertTrue(EventParticipant.objects.filter(event=dup_ev, person=survivor, role='Commander').exists())
+        self.assertTrue(
+            EntityCitation.objects.filter(
+                content_type=ContentType.objects.get_for_model(Person),
+                object_id=survivor.id,
+                citation_detail='Caes. 1.1',
+            ).exists()
+        )
+
+        # 3. Enrich with BCE *_jdn dates, dated aliases, SourcedNote (dispute_group + is_private),
+        #    is_approximate_route=False, export schema_version "2.0", wipe, and re-import.
+        bce_49_jdn = astro_to_jdn(-48, 1, 10)  # 49 BCE
+        bce_100_jdn = astro_to_jdn(-99, 7, 12)  # 100 BCE
+        committed_ev.set_historical_date('start_date', bce_49_jdn)
+        committed_ev.is_approximate_route = False
+        committed_ev.end_location = committed_loc
+        committed_ev.save()
+
+        survivor.set_historical_date('birth_date', bce_100_jdn)
+        survivor.save()
+        PersonAlias.objects.create(
+            person=survivor,
+            name='Imperator Caesar',
+            alias_type='title',
+            valid_from_jdn=astro_to_jdn(-48, 1, 1),
+            valid_to_jdn=astro_to_jdn(-43, 3, 15),
+        )
+        LocationAlias.objects.create(
+            location=committed_loc,
+            name='Flumen Rubico',
+            valid_from_jdn=astro_to_jdn(-100, 1, 1),
+            valid_to_jdn=astro_to_jdn(0, 1, 1),
+        )
+        SourcedNote.objects.create(
+            content_object=committed_ev,
+            note_type='quote',
+            label='Crossing',
+            text='Private contested account',
+            source=src,
+            dispute_group='rubicon-wording',
+            is_private=True,
+            owner=self.editor,
+        )
+
+        bundle = export_workspace_bundle(user=self.editor, timeline_ids=[self.timeline.id])
+        self.assertEqual(bundle['schema_version'], '2.0')
+
+        # Wipe workspace entities & collaborations before re-import
+        TimelineEvent.objects.all().delete()
+        Person.objects.all().delete()
+        Location.objects.all().delete()
+        Source.objects.all().delete()
+        Timeline.objects.all().delete()
+
+        res = JsonEventImporter(user=self.editor).import_bundle(bundle, mode='commit')
+        self.assertTrue(res['ok'], res.get('errors'))
+
+        restored_tl = Timeline.objects.get(name='Roman Republic', owner=self.editor)
+        self.assertTrue(can_edit_timeline(self.collab_editor, restored_tl))
+
+        restored_ev = TimelineEvent.objects.get(title='Crossing the Rubicon', owner=self.editor)
+        self.assertEqual(restored_ev.start_date_jdn, bce_49_jdn)
+        self.assertFalse(restored_ev.is_approximate_route)
+
+        restored_person = Person.objects.get(name='Julius Caesar', owner=self.editor)
+        self.assertEqual(restored_person.birth_date_jdn, bce_100_jdn)
+        self.assertEqual(restored_person.name_at_jdn(bce_49_jdn), 'Imperator Caesar')
+
+        restored_loc = Location.objects.get(name='Rubicon River', owner=self.editor)
+        self.assertEqual(restored_loc.name_at_jdn(bce_49_jdn), 'Flumen Rubico')
+
+        restored_priv_note = SourcedNote.objects.get(
+            content_type=ContentType.objects.get_for_model(TimelineEvent),
+            object_id=restored_ev.id,
+            dispute_group='rubicon-wording',
+        )
+        self.assertTrue(restored_priv_note.is_private)
+        self.assertEqual(restored_priv_note.text, 'Private contested account')
+
+
+
 
 
 

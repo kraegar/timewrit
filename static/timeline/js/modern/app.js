@@ -161,7 +161,22 @@
     switchView('snapshot');
   }
 
-  function renderGlobalSearchPopover(results) {
+  function _highlightSearchMatch(text, query) {
+    const { escapeHtml } = window.TW.utils;
+    const raw = String(text || '');
+    if (!query) return escapeHtml(raw);
+    const escapedQuery = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (!escapedQuery) return escapeHtml(raw);
+    const re = new RegExp(`(${escapedQuery})`, 'ig');
+    const parts = raw.split(re);
+    return parts.map((part, idx) => (
+      idx % 2 === 1
+        ? `<mark class="tw-search-hl">${escapeHtml(part)}</mark>`
+        : escapeHtml(part)
+    )).join('');
+  }
+
+  function renderGlobalSearchPopover(results, query = '') {
     const box = document.getElementById('m-global-search-results');
     if (!box) return;
     const { escapeHtml } = window.TW.utils;
@@ -171,6 +186,10 @@
       ['locations', 'Locations', 'location'],
       ['sources', 'Sources', 'source'],
       ['stories', 'Stories', 'story'],
+      ['notes', 'Quotes & Notes', 'note'],
+      ['citations', 'Citations', 'citation'],
+      ['disputes', 'Disputed Facts', 'dispute'],
+      ['questions', 'Research Questions', 'question'],
     ];
 
     let html = '';
@@ -179,11 +198,51 @@
       if (!list.length) return;
       html += `<div class="tw-search-cat">${label}</div>`;
       list.forEach(item => {
+        if (kind === 'note' || kind === 'citation' || kind === 'dispute' || kind === 'question') {
+          const parentTitle = item.parent_label || `${item.parent_type || 'Entity'} #${item.parent_id}`;
+          let badge = '';
+          if (kind === 'note') {
+            const typeLbl = item.note_type === 'quote' ? 'Quote' : (item.note_type === 'note' ? 'Analysis' : 'Fact');
+            badge = item.label ? `${typeLbl} · ${item.label}` : typeLbl;
+            if (item.source_title) badge += ` · ${item.source_title}`;
+          } else if (kind === 'citation') {
+            badge = `${item.field_name || 'citation'} · ${item.source_title || 'Source'}`;
+          } else if (kind === 'dispute') {
+            badge = item.claim_label || item.field_name || 'Dispute';
+          } else {
+            badge = `Question (${item.status || 'open'})`;
+          }
+          const hlNoteAttr = kind === 'note' ? `data-gs-highlight-note="${item.id}"` : '';
+          const hlDisputeAttr = kind === 'dispute' ? `data-gs-highlight-dispute="${item.id}"` : '';
+          html += `<div class="tw-search-item" data-gs-kind="${kind}" data-gs-id="${item.id}" data-gs-parent-type="${escapeHtml(item.parent_type || '')}" data-gs-parent-id="${item.parent_id || ''}" ${hlNoteAttr} ${hlDisputeAttr}>
+            <div class="tw-search-item-title">${escapeHtml(parentTitle)} <span class="tw-search-parent-tag">${escapeHtml(badge)}</span></div>
+            ${item.snippet ? `<div class="tw-search-snippet">${_highlightSearchMatch(item.snippet, query)}</div>` : ''}
+          </div>`;
+          return;
+        }
+
         const title = item.title || item.name;
-        const meta = item.date || item.disambiguation || item.author || '';
+        const metaParts = [];
+        if (item.date) metaParts.push(item.date);
+        if (item.disambiguation) metaParts.push(item.disambiguation);
+        if (item.author) metaParts.push(item.author);
+        if (item.subtitle) metaParts.push(item.subtitle);
+        const metaHtml = metaParts.length
+          ? `<div class="tw-search-item-meta">${_highlightSearchMatch(metaParts.join(' · '), query)}</div>`
+          : '';
+        const aliasHtml = item.matched_alias
+          ? `<div class="tw-search-item-meta">Alias: ${_highlightSearchMatch(item.matched_alias, query)}</div>`
+          : '';
+        const hintHtml = item.match_hint
+          ? `<div class="tw-search-item-meta">Ref: ${_highlightSearchMatch(item.match_hint, query)}</div>`
+          : '';
+        const snippetHtml = item.snippet
+          ? `<div class="tw-search-snippet">${_highlightSearchMatch(item.snippet, query)}</div>`
+          : '';
+
         html += `<div class="tw-search-item" data-gs-kind="${kind}" data-gs-id="${item.id}">
-          <div class="tw-search-item-title">${escapeHtml(title)}</div>
-          ${meta ? `<div class="tw-search-item-meta">${escapeHtml(meta)}</div>` : ''}
+          <div class="tw-search-item-title">${_highlightSearchMatch(title, query)}</div>
+          ${metaHtml}${aliasHtml}${hintHtml}${snippetHtml}
         </div>`;
       });
     });
@@ -412,7 +471,7 @@
         if (window.TW.state.searchScope === 'all') {
           if (q.length < 2) { gsBox?.classList.add('hidden'); return; }
           const data = await window.TW.api.fetchGlobalSearch(q);
-          renderGlobalSearchPopover(data.results || {});
+          renderGlobalSearchPopover(data.results || {}, q);
         } else {
           gsBox?.classList.add('hidden');
           refresh();
@@ -426,10 +485,23 @@
       gsBox.classList.add('hidden');
       const id = Number(item.dataset.gsId);
       const kind = item.dataset.gsKind;
-      if (kind === 'person') window.TW.inspector.openPerson(id);
-      else if (kind === 'location') window.TW.inspector.openLocation(id);
-      else if (kind === 'event') window.TW.inspector.openEvent(id);
-      else if (kind === 'source') window.location.href = '/sources/';
+      const openEntity = (eType, eId, opts = {}) => {
+        if (eType === 'person') window.TW.inspector.openPerson(eId, opts);
+        else if (eType === 'location') window.TW.inspector.openLocation(eId, opts);
+        else if (eType === 'event') window.TW.inspector.openEvent(eId, opts);
+        else if (eType === 'source') window.location.href = `/sources/${eId}/`;
+        else if (eType === 'story') window.TW.views?.openStoryTour?.(eId);
+      };
+      if (kind === 'note' || kind === 'citation' || kind === 'dispute' || kind === 'question') {
+        const pType = item.dataset.gsParentType;
+        const pId = Number(item.dataset.gsParentId);
+        const opts = {};
+        if (item.dataset.gsHighlightNote) opts.highlightNoteId = Number(item.dataset.gsHighlightNote);
+        if (item.dataset.gsHighlightDispute) opts.highlightDisputeId = Number(item.dataset.gsHighlightDispute);
+        if (pType && pId) openEntity(pType, pId, opts);
+        return;
+      }
+      openEntity(kind, id);
     });
 
     document.addEventListener('click', (e) => {
@@ -655,11 +727,16 @@
       });
     });
 
-    // 10. Share Link + Unified Exports + Find Duplicates + Import Staging
+    // 10. Share Link + Unified Tools Dropdown (Duplicates, Staging, Exports, JSON Import)
+    const _closeDropdownMenus = () => {
+      document.querySelectorAll('[data-dropdown-menu]').forEach(m => m.classList.add('hidden'));
+    };
     document.getElementById('m-find-duplicates-btn')?.addEventListener('click', () => {
+      _closeDropdownMenus();
       window.TW.duplicates?.open();
     });
     document.getElementById('m-staging-btn')?.addEventListener('click', () => {
+      _closeDropdownMenus();
       window.TW.staging?.open();
     });
 
@@ -695,6 +772,7 @@
       window.location.href = `${window.TIMEWRIT_CONFIG.urls.exportGedcom}?${window.TW.api.buildFilterParams().toString()}`;
     });
     document.getElementById('m-export-pdf')?.addEventListener('click', () => {
+      _closeDropdownMenus();
       document.getElementById('m-pdf-modal')?.classList.remove('hidden');
     });
     document.getElementById('m-pdf-download')?.addEventListener('click', () => {

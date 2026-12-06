@@ -29,6 +29,7 @@ from .models import (
     StoryEvent,
     Tag,
     Timeline,
+    TimelineCollaborator,
     TimelineEvent,
 )
 from .permissions import (
@@ -531,6 +532,15 @@ def export_workspace_bundle(user=None, timeline_ids=None):
             t_data["needs_research"] = bool(t.needs_research)
         tags_out.append(t_data)
 
+    collabs_by_tl = defaultdict(list)
+    if is_editor and tl_map:
+        for collab in (
+            TimelineCollaborator.objects.select_related("user")
+            .filter(timeline_id__in=tl_map.keys())
+            .order_by("user__username", "id")
+        ):
+            collabs_by_tl[collab.timeline_id].append(collab)
+
     timelines_out = []
     for tl in sorted(tl_map.values(), key=lambda x: (x.name.lower(), x.id)):
         parent_ok = tl.parent_id and tl.parent_id in tl_map
@@ -549,6 +559,10 @@ def export_workspace_bundle(user=None, timeline_ids=None):
             "needs_research": bool(tl.needs_research) if is_editor else False,
             "is_private": bool(tl.is_private),
             "owner": tl.owner.username if tl.owner else None,
+            "collaborators": [
+                {"username": c.user.username, "role": c.role}
+                for c in collabs_by_tl.get(tl.id, [])
+            ] if is_editor else [],
             "sourced_notes": _fmt_notes(tl, tl_notes.get(tl.id, [])),
             "research_questions": _fmt_rqs("timeline", tl, tl_rqs.get(tl.id, [])),
         })
