@@ -258,6 +258,7 @@ class Source(HistoricalDateSyncMixin, models.Model):
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
     tags = models.ManyToManyField(Tag, blank=True, related_name='sources')
     sourced_notes = GenericRelation('SourcedNote')
+    history = HistoricalRecords(excluded_fields=['updated_at'])
     is_private = models.BooleanField(default=False, help_text="Check to hide this item from public view")
 
     def clean(self):

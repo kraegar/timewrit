@@ -3236,14 +3236,27 @@ def _get_filtered_events(request):
     # 2.5 Search Mask
     search_query = request.GET.get('search')
     if search_query:
+        can_edit_search = can_use_workspace_editor(request.user)
+        note_q = (
+            Q(sourced_notes__text__icontains=search_query)
+            | Q(sourced_notes__label__icontains=search_query)
+            | Q(sourced_notes__citation_detail__icontains=search_query)
+        )
+        if not can_edit_search:
+            note_q = Q(sourced_notes__is_private=False) & note_q
         events = events.filter(
-            Q(title__icontains=search_query) | 
-            Q(description__icontains=search_query) |
-            Q(location__aliases__name__icontains=search_query) |
-            Q(end_location__aliases__name__icontains=search_query) |
-            Q(people__name__icontains=search_query) |
-            Q(people__birth_location__aliases__name__icontains=search_query) |
-            Q(people__death_location__aliases__name__icontains=search_query)
+            Q(title__icontains=search_query)
+            | Q(description__icontains=search_query)
+            | Q(location__aliases__name__icontains=search_query)
+            | Q(end_location__aliases__name__icontains=search_query)
+            | Q(people__name__icontains=search_query)
+            | Q(people__aliases__name__icontains=search_query)
+            | Q(people__birth_location__aliases__name__icontains=search_query)
+            | Q(people__death_location__aliases__name__icontains=search_query)
+            | Q(citations__citation_detail__icontains=search_query)
+            | Q(disputed_facts__claim_label__icontains=search_query)
+            | Q(disputed_facts__alternative_value__icontains=search_query)
+            | note_q
         ).distinct()
 
     # 2.6 Date Mask
@@ -4487,26 +4500,62 @@ def source_detail_view(request, source_id):
     })
 
 def get_history(request, model_name, obj_id):
-    model_map = {'TimelineEvent': TimelineEvent, 'Person': Person, 'Location': Location}
-    ModelClass = model_map.get(model_name)
-    if not ModelClass:
+    """
+    Read-only revision history endpoint returning field-level diffs across
+    HistoricalRecords (Person, Location, TimelineEvent, Source, SourcedNote)
+    interleaved with any MergeAuditLog entries involving that entity.
+    """
+    model_map = {
+        'TimelineEvent': (TimelineEvent, None),
+        'timelineevent': (TimelineEvent, None),
+        'event': (TimelineEvent, None),
+        'Person': (Person, 'person'),
+        'person': (Person, 'person'),
+        'Location': (Location, 'location'),
+        'location': (Location, 'location'),
+        'Source': (Source, 'source'),
+        'source': (Source, 'source'),
+        'SourcedNote': (SourcedNote, None),
+        'sourcednote': (SourcedNote, None),
+        'sourced_note': (SourcedNote, None),
+    }
+    entry = model_map.get(model_name)
+    if not entry:
         return JsonResponse({'error': 'Invalid model'}, status=400)
-    
-    obj = get_object_or_404(ModelClass, pk=obj_id)
-    if getattr(obj, 'is_private', False) and not request.user.is_authenticated:
-        return JsonResponse({'error': 'Private entity'}, status=403)
+    ModelClass, merge_entity_type = entry
 
-    include_private_fields = request.user.is_authenticated and request.user.is_staff
-    private_history_fields = {'researcher_notes', 'needs_research'}
+    if ModelClass is SourcedNote:
+        obj = get_object_or_404(SourcedNote.objects.select_related('content_type', 'owner'), pk=obj_id)
+        parent = obj.content_object
+        if parent is not None and not _can_view_private_record(parent, request.user):
+            return JsonResponse({'error': 'Private entity'}, status=403)
+        if obj.is_private:
+            if not request.user.is_authenticated or not (
+                is_global_researcher(request.user)
+                or obj.owner_id == request.user.id
+                or _can_edit_entity(request.user, obj)
+            ):
+                return JsonResponse({'error': 'Private sourced note'}, status=403)
+    else:
+        obj = get_object_or_404(ModelClass, pk=obj_id)
+        if not _can_view_private_record(obj, request.user):
+            return JsonResponse({'error': 'Private entity'}, status=403)
 
-    history_records = obj.history.all()
-    
+    include_private_fields = _can_edit_entity(request.user, obj)
+    private_history_fields = {'researcher_notes', 'needs_research', 'is_private'}
+    history_type_map = {'+': 'create', '~': 'update', '-': 'delete'}
+
+    history_records = obj.history.select_related('history_user').all()
+
     history_data = []
-    # simple_history orders by -history_date by default
     previous_record = None
-    
-    # We iterate from oldest to newest to compute diffs forwards
+
+    # Iterate oldest -> newest to compute forward field-level diffs
     for record in reversed(list(history_records)):
+        if ModelClass is SourcedNote and not include_private_fields and getattr(record, 'is_private', False):
+            previous_record = record
+            continue
+
         changes = []
         if previous_record:
             diff = record.diff_against(previous_record)
@@ -4515,24 +4564,69 @@ def get_history(request, model_name, obj_id):
                     continue
                 changes.append({
                     'field': change.field,
-                    'old': str(change.old),
-                    'new': str(change.new)
+                    'old': '' if change.old is None else str(change.old),
+                    'new': '' if change.new is None else str(change.new),
                 })
         else:
             changes.append({'field': 'All', 'old': '', 'new': 'Created'})
-            
+
+        iso_ts = record.history_date.isoformat()
         history_data.append({
             'history_id': record.history_id,
-            'date': record.history_date.isoformat(),
+            'date': iso_ts,
+            'timestamp': iso_ts,
             'user': record.history_user.username if record.history_user else 'System',
             'type': record.get_history_type_display(),
-            'changes': changes
+            'change_type': history_type_map.get(record.history_type, 'update'),
+            'changes': changes,
         })
         previous_record = record
-        
-    # Reverse back so newest is first for the frontend
-    history_data.reverse()
-    return JsonResponse({'history': history_data})
+
+    if merge_entity_type:
+        merge_logs = (
+            MergeAuditLog.objects.select_related('merged_by')
+            .filter(entity_type=merge_entity_type)
+            .filter(Q(survivor_id=obj.pk) | Q(absorbed_id=obj.pk))
+        )
+        for log in merge_logs:
+            iso_ts = log.merged_at.isoformat()
+            summary = log.summary or {}
+            summary_parts = [f"{k}: {v}" for k, v in summary.items() if v]
+            changes = [{
+                'field': 'merged_record',
+                'old': f"{log.absorbed_label} (#{log.absorbed_id})",
+                'new': f"{log.survivor_label} (#{log.survivor_id})",
+            }]
+            if summary_parts:
+                changes.append({
+                    'field': 'merge_summary',
+                    'old': '',
+                    'new': ', '.join(summary_parts),
+                })
+            history_data.append({
+                'history_id': f'merge-{log.id}',
+                'date': iso_ts,
+                'timestamp': iso_ts,
+                'user': log.merged_by.username if log.merged_by else 'System',
+                'type': 'Merged',
+                'change_type': 'merge',
+                'merge_audit': {
+                    'id': log.id,
+                    'survivor_id': log.survivor_id,
+                    'survivor_label': log.survivor_label,
+                    'absorbed_id': log.absorbed_id,
+                    'absorbed_label': log.absorbed_label,
+                    'summary': summary,
+                },
+                'changes': changes,
+            })
+
+    history_data.sort(key=lambda item: item['date'], reverse=True)
+    return JsonResponse({
+        'entity_type': model_name,
+        'entity_id': obj.pk,
+        'history': history_data,
+    })
 
 
 
@@ -5565,10 +5659,59 @@ def export_pdf(request):
     
     return FileResponse(buffer, as_attachment=True, filename=filename)
 
+def _extract_search_snippet(text, query, radius=65):
+    """Returns a concise whitespace-normalized excerpt centered around the first match."""
+    cleaned = re.sub(r'\s+', ' ', strip_tags(str(text or ''))).strip()
+    if not cleaned:
+        return ''
+    q_low = (query or '').lower()
+    idx = cleaned.lower().find(q_low) if q_low else -1
+    if idx == -1:
+        return cleaned[:radius * 2] + ('...' if len(cleaned) > radius * 2 else '')
+    start = max(0, idx - radius)
+    end = min(len(cleaned), idx + len(q_low) + radius)
+    prefix = '...' if start > 0 else ''
+    suffix = '...' if end < len(cleaned) else ''
+    return f"{prefix}{cleaned[start:end]}{suffix}"
+
+
+def _bulk_resolve_generic_parents(records):
+    """
+    Bulk-resolves GenericForeignKey parents for SourcedNote, EntityCitation,
+    DisputedFact, and ResearchQuestion without N+1 queries.
+    Returns a dict: (content_type_id, object_id) -> (parent_obj, parent_type, parent_label).
+    """
+    model_specs = [
+        (TimelineEvent, 'event', lambda o: o.title),
+        (Person, 'person', lambda o: o.name),
+        (Location, 'location', lambda o: o.name),
+        (Source, 'source', lambda o: o.title),
+        (Story, 'story', lambda o: o.title),
+        (Timeline, 'timeline', lambda o: o.name),
+    ]
+    ct_map = ContentType.objects.get_for_models(*[m for m, _, _ in model_specs])
+    spec_by_ct_id = {ct_map[m].id: (m, ptype, lbl_fn) for m, ptype, lbl_fn in model_specs}
+
+    ids_by_ct = defaultdict(set)
+    for rec in records:
+        if rec.content_type_id in spec_by_ct_id:
+            ids_by_ct[rec.content_type_id].add(rec.object_id)
+
+    resolved = {}
+    for ct_id, obj_ids in ids_by_ct.items():
+        model_cls, ptype, lbl_fn = spec_by_ct_id[ct_id]
+        objs = model_cls.objects.in_bulk(obj_ids)
+        for oid, obj in objs.items():
+            resolved[(ct_id, oid)] = (obj, ptype, lbl_fn(obj))
+    return resolved
+
+
 def global_search_json(request):
     """
-    Returns search results across all major entity types in a categorized JSON format.
-    Publicly accessible to support the Wikipedia-style frontend.
+    Unified cross-entity search returning categorized JSON results across
+    Events, People, Locations, Sources, Stories, SourcedNotes, EntityCitations,
+    DisputedFacts, ResearchQuestions, and Attachments.
+    Strictly enforces is_private=False on parent entities and SourcedNotes for non-editors.
     """
     query = request.GET.get('q', '').strip()
     if not query or len(query) < 2:
@@ -5580,100 +5723,313 @@ def global_search_json(request):
         'locations': [],
         'sources': [],
         'stories': [],
-        'attachments': []
+        'notes': [],
+        'citations': [],
+        'disputes': [],
+        'questions': [],
+        'attachments': [],
     }
 
-    # Helper to check privacy
-    is_public = not request.user.is_authenticated
-
-
-    # 1. Events - Deduplicate by Title alone to handle varied dates for same event
-    events_qs = TimelineEvent.objects.filter(
-        Q(title__icontains=query)
-        | Q(description__icontains=query)
-        | Q(sourced_notes__text__icontains=query)
+    is_editor = can_use_workspace_editor(request.user)
+    is_global = is_global_researcher(request.user)
+    q_low = query.lower()
+    note_match_q = (
+        Q(sourced_notes__text__icontains=query)
         | Q(sourced_notes__label__icontains=query)
+        | Q(sourced_notes__citation_detail__icontains=query)
     )
-    if is_public:
-        events_qs = events_qs.exclude(is_private=True)
-    events_qs = events_qs.distinct().order_by('title', '-start_date')
-    
+    if not is_editor:
+        note_match_q = Q(sourced_notes__is_private=False) & note_match_q
+
+    def _can_see_entity(obj):
+        if obj is None:
+            return False
+        if not getattr(obj, 'is_private', False):
+            return True
+        if not is_editor:
+            return False
+        if is_global:
+            return True
+        return _can_view_private_record(obj, request.user)
+
+    def _can_see_note(note, parent):
+        if not _can_see_entity(parent):
+            return False
+        if getattr(note, 'is_private', False):
+            if not is_editor:
+                return False
+            return is_global or note.owner_id == request.user.id or _can_edit_entity(request.user, parent)
+        return True
+
+    # 1. Events
+    events_qs = TimelineEvent.objects.filter(
+        Q(title__icontains=query) | Q(description__icontains=query) | note_match_q
+    )
+    if not is_editor:
+        events_qs = events_qs.filter(is_private=False)
+    events_qs = events_qs.distinct().order_by('title', '-start_date_jdn')
+
     seen_event_titles = set()
     for e in events_qs:
+        if not _can_see_entity(e):
+            continue
         key = e.title.strip().lower()
         if key not in seen_event_titles:
-            results['events'].append({'id': e.id, 'title': e.title, 'date': str(e.start_date)})
+            snippet = ''
+            if q_low not in (e.title or '').lower() and q_low in (e.description or '').lower():
+                snippet = _extract_search_snippet(e.description, query)
+            results['events'].append({
+                'id': e.id,
+                'title': e.title,
+                'date': e.get_historical_iso('start_date') or (str(e.start_date) if e.start_date else ''),
+                'snippet': snippet,
+            })
             seen_event_titles.add(key)
-            if len(results['events']) >= 10: break
+            if len(results['events']) >= 10:
+                break
 
-    # 2. People - Deduplicate by Name
-    people_qs = Person.objects.filter(
+    # 2. People (name, disambiguation, description, aliases__name)
+    people_qs = Person.objects.prefetch_related('aliases').filter(
         Q(name__icontains=query)
         | Q(disambiguation__icontains=query)
-        | Q(sourced_notes__text__icontains=query)
-        | Q(sourced_notes__label__icontains=query)
+        | Q(description__icontains=query)
+        | Q(aliases__name__icontains=query)
+        | note_match_q
     )
-    if is_public:
-        people_qs = people_qs.exclude(is_private=True)
+    if not is_editor:
+        people_qs = people_qs.filter(is_private=False)
     people_qs = people_qs.distinct().order_by('name')
     seen_people = set()
     for p in people_qs:
+        if not _can_see_entity(p):
+            continue
         key = p.name.strip().lower()
         if key not in seen_people:
-            results['people'].append({'id': p.id, 'name': p.name, 'disambiguation': p.disambiguation})
+            matched_alias = next(
+                (a.name for a in p.aliases.all() if q_low in (a.name or '').lower()),
+                '',
+            )
+            snippet = ''
+            if not matched_alias and q_low not in (p.name or '').lower() and q_low in (p.description or '').lower():
+                snippet = _extract_search_snippet(p.description, query)
+            results['people'].append({
+                'id': p.id,
+                'name': p.name,
+                'disambiguation': p.disambiguation,
+                'matched_alias': matched_alias,
+                'snippet': snippet,
+            })
             seen_people.add(key)
-            if len(results['people']) >= 10: break
+            if len(results['people']) >= 10:
+                break
 
-    # 3. Locations - Deduplicate by Name
-    locations_qs = Location.objects.filter(
+    # 3. Locations (name, description, aliases__name)
+    locations_qs = Location.objects.prefetch_related('aliases').filter(
         Q(name__icontains=query)
+        | Q(description__icontains=query)
         | Q(aliases__name__icontains=query)
-        | Q(sourced_notes__text__icontains=query)
-        | Q(sourced_notes__label__icontains=query)
+        | note_match_q
     )
-    if is_public:
-        locations_qs = locations_qs.exclude(is_private=True)
+    if not is_editor:
+        locations_qs = locations_qs.filter(is_private=False)
     locations_qs = locations_qs.distinct().order_by('name')
     seen_locations = set()
-    for l in locations_qs:
-        key = l.name.strip().lower()
+    for loc in locations_qs:
+        if not _can_see_entity(loc):
+            continue
+        key = loc.name.strip().lower()
         if key not in seen_locations:
-            results['locations'].append({'id': l.id, 'name': l.name})
+            matched_alias = next(
+                (a.name for a in loc.aliases.all() if q_low in (a.name or '').lower()),
+                '',
+            )
+            snippet = ''
+            if not matched_alias and q_low not in (loc.name or '').lower() and q_low in (loc.description or '').lower():
+                snippet = _extract_search_snippet(loc.description, query)
+            results['locations'].append({
+                'id': loc.id,
+                'name': loc.name,
+                'matched_alias': matched_alias,
+                'snippet': snippet,
+            })
             seen_locations.add(key)
-            if len(results['locations']) >= 10: break
+            if len(results['locations']) >= 10:
+                break
 
-    # 4. Sources - Deduplicate by Title
+    # 4. Sources (title, author, archive_reference)
     sources_qs = Source.objects.filter(
-        Q(title__icontains=query) | Q(author__icontains=query)
+        Q(title__icontains=query)
+        | Q(author__icontains=query)
+        | Q(archive_reference__icontains=query)
     )
-    if is_public:
-        sources_qs = sources_qs.exclude(is_private=True)
+    if not is_editor:
+        sources_qs = sources_qs.filter(is_private=False)
     sources_qs = sources_qs.distinct().order_by('title')
     seen_sources = set()
     for s in sources_qs:
+        if not _can_see_entity(s):
+            continue
         key = s.title.strip().lower()
         if key not in seen_sources:
-            results['sources'].append({'id': s.id, 'title': s.title, 'author': s.author})
+            match_hint = ''
+            if s.archive_reference and q_low in s.archive_reference.lower():
+                match_hint = s.archive_reference
+            results['sources'].append({
+                'id': s.id,
+                'title': s.title,
+                'author': s.author,
+                'archive_reference': s.archive_reference or '',
+                'match_hint': match_hint,
+            })
             seen_sources.add(key)
-            if len(results['sources']) >= 10: break
+            if len(results['sources']) >= 10:
+                break
 
-    # 5. Stories - Deduplicate by Title
+    # 5. Stories (title, subtitle, description)
     stories_qs = Story.objects.filter(
-        Q(title__icontains=query) | Q(description__icontains=query)
+        Q(title__icontains=query) | Q(subtitle__icontains=query) | Q(description__icontains=query)
     )
-    if is_public:
-        stories_qs = stories_qs.exclude(is_private=True)
+    if not is_editor:
+        stories_qs = stories_qs.filter(is_private=False)
     stories_qs = stories_qs.distinct().order_by('title')
     seen_stories = set()
     for st in stories_qs:
+        if not _can_see_entity(st):
+            continue
         key = st.title.strip().lower()
         if key not in seen_stories:
-            results['stories'].append({'id': st.id, 'title': st.title})
+            snippet = ''
+            if q_low not in (st.title or '').lower() and q_low in (st.description or '').lower():
+                snippet = _extract_search_snippet(st.description, query)
+            results['stories'].append({
+                'id': st.id,
+                'title': st.title,
+                'subtitle': st.subtitle or '',
+                'snippet': snippet,
+            })
             seen_stories.add(key)
-            if len(results['stories']) >= 10: break
+            if len(results['stories']) >= 10:
+                break
 
-    # 6. Attachments - Deduplicate by Title (restricted to authenticated users since Attachment has no is_private flag)
-    if not is_public:
+    # 6. SourcedNotes (text, label, citation_detail)
+    notes_qs = SourcedNote.objects.select_related('source', 'content_type').filter(
+        Q(text__icontains=query) | Q(label__icontains=query) | Q(citation_detail__icontains=query)
+    )
+    if not is_editor:
+        notes_qs = notes_qs.filter(is_private=False)
+    notes_list = list(notes_qs.order_by('-id')[:40])
+    note_parents = _bulk_resolve_generic_parents(notes_list)
+    for n in notes_list:
+        parent_info = note_parents.get((n.content_type_id, n.object_id))
+        if not parent_info:
+            continue
+        parent_obj, parent_type, parent_label = parent_info
+        if not _can_see_note(n, parent_obj):
+            continue
+        if q_low in (n.text or '').lower():
+            snippet = _extract_search_snippet(n.text, query)
+        elif n.citation_detail and q_low in n.citation_detail.lower():
+            snippet = f"{n.citation_detail} — {_extract_search_snippet(n.text, '', radius=45)}"
+        else:
+            snippet = _extract_search_snippet(n.text, '', radius=55)
+        results['notes'].append({
+            'id': n.id,
+            'note_type': n.note_type,
+            'label': n.label or '',
+            'citation_detail': n.citation_detail or '',
+            'source_title': n.source.title if n.source and _can_see_entity(n.source) else '',
+            'snippet': snippet,
+            'parent_type': parent_type,
+            'parent_id': n.object_id,
+            'parent_label': parent_label,
+            'is_private': bool(n.is_private),
+        })
+        if len(results['notes']) >= 12:
+            break
+
+    # 7. EntityCitations (citation_detail)
+    cits_qs = EntityCitation.objects.select_related('source', 'content_type').filter(
+        Q(citation_detail__icontains=query)
+    )
+    if not is_editor:
+        cits_qs = cits_qs.filter(source__is_private=False)
+    cits_list = list(cits_qs.order_by('-id')[:40])
+    cit_parents = _bulk_resolve_generic_parents(cits_list)
+    for c in cits_list:
+        parent_info = cit_parents.get((c.content_type_id, c.object_id))
+        if not parent_info:
+            continue
+        parent_obj, parent_type, parent_label = parent_info
+        if not _can_see_entity(parent_obj) or not _can_see_entity(c.source):
+            continue
+        results['citations'].append({
+            'id': c.id,
+            'field_name': c.field_name,
+            'citation_detail': c.citation_detail,
+            'source_id': c.source_id,
+            'source_title': c.source.title,
+            'snippet': c.citation_detail,
+            'parent_type': parent_type,
+            'parent_id': c.object_id,
+            'parent_label': parent_label,
+        })
+        if len(results['citations']) >= 10:
+            break
+
+    # 8. DisputedFacts (claim_label, alternative_value)
+    disputes_qs = DisputedFact.objects.select_related('source', 'content_type').filter(
+        Q(claim_label__icontains=query) | Q(alternative_value__icontains=query)
+    )
+    disputes_list = list(disputes_qs.order_by('-id')[:40])
+    dispute_parents = _bulk_resolve_generic_parents(disputes_list)
+    for d in disputes_list:
+        parent_info = dispute_parents.get((d.content_type_id, d.object_id))
+        if not parent_info:
+            continue
+        parent_obj, parent_type, parent_label = parent_info
+        if not _can_see_entity(parent_obj):
+            continue
+        snippet = _extract_search_snippet(d.alternative_value, query)
+        results['disputes'].append({
+            'id': d.id,
+            'field_name': d.field_name,
+            'claim_label': d.claim_label or '',
+            'snippet': snippet,
+            'parent_type': parent_type,
+            'parent_id': d.object_id,
+            'parent_label': parent_label,
+        })
+        if len(results['disputes']) >= 10:
+            break
+
+    # 9. ResearchQuestions (question) - authenticated users only
+    if request.user.is_authenticated:
+        rqs_list = list(
+            ResearchQuestion.objects.select_related('content_type')
+            .filter(Q(question__icontains=query))
+            .order_by('-id')[:40]
+        )
+        rq_parents = _bulk_resolve_generic_parents(rqs_list)
+        for rq in rqs_list:
+            parent_info = rq_parents.get((rq.content_type_id, rq.object_id))
+            if not parent_info:
+                continue
+            parent_obj, parent_type, parent_label = parent_info
+            if not _can_see_entity(parent_obj):
+                continue
+            results['questions'].append({
+                'id': rq.id,
+                'status': rq.status,
+                'snippet': _extract_search_snippet(rq.question, query),
+                'parent_type': parent_type,
+                'parent_id': rq.object_id,
+                'parent_label': parent_label,
+            })
+            if len(results['questions']) >= 10:
+                break
+
+    # 10. Attachments - authenticated users only
+    if request.user.is_authenticated:
         attachments_qs = Attachment.objects.filter(
             Q(title__icontains=query) | Q(description__icontains=query)
         ).distinct().order_by('title')
@@ -5683,7 +6039,8 @@ def global_search_json(request):
             if key not in seen_attachments:
                 results['attachments'].append({'id': a.id, 'title': a.title, 'type': a.file_type})
                 seen_attachments.add(key)
-                if len(results['attachments']) >= 10: break
+                if len(results['attachments']) >= 10:
+                    break
 
     return JsonResponse({'results': results})
 

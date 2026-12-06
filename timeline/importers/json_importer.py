@@ -3,11 +3,12 @@ import io
 from typing import List, Dict, Any, Tuple
 from ..models import (
     TimelineEvent, EventParticipant, Location, Person, PersonAlias, Tag, Story, StoryEvent, 
-    Timeline, Source, PersonRelationship, LocationAlias, 
+    Timeline, TimelineCollaborator, Source, PersonRelationship, LocationAlias, 
     Attachment, EventImage, DisputedFact, SourcedNote, EntityCitation,
     ResearchQuestion, MergeAuditLog, MapOverlay, MapAnnotation,
     normalize_default_window_bounds,
 )
+from django.contrib.auth.models import User
 from django.db.models import Q
 from ..dates import parse_historical_date
 from django.db import transaction
@@ -907,6 +908,20 @@ class JsonEventImporter:
                     )
                     _reg("timeline", tl, obj)
                     _bump("timelines", created)
+                    for collab in tl.get("collaborators") or []:
+                        if not isinstance(collab, dict):
+                            continue
+                        uname = (collab.get("username") or "").strip()
+                        role = collab.get("role") or "editor"
+                        if not uname or role not in ("editor", "viewer"):
+                            continue
+                        collab_user = User.objects.filter(username=uname).first()
+                        if collab_user and collab_user.id != obj.owner_id:
+                            TimelineCollaborator.objects.update_or_create(
+                                timeline=obj,
+                                user=collab_user,
+                                defaults={"role": role, "added_by": self.user},
+                            )
 
                 # 3. Sources (parent-first)
                 for s in self._v2_toposort_parents(data.get("sources") or [], "title"):
@@ -1390,7 +1405,6 @@ class JsonEventImporter:
                             _bump("research_questions", rq_created)
 
                 # 12. Merge Audit Logs
-                from django.contrib.auth.models import User
                 for entry in data.get("merge_audit_logs") or []:
                     entity_type = entry.get("entity_type")
                     survivor_id = entry.get("survivor_id")
