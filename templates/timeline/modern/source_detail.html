@@ -35,6 +35,9 @@
       <a href="{% url 'sources_library' %}" class="tw-btn"><i class="fa-solid fa-arrow-left"></i> Citation Library</a>
       <a href="/" class="tw-btn tw-btn-soft"><i class="fa-solid fa-timeline"></i> Workspace</a>
       {% if can_edit_source %}
+      <button type="button" id="m-src-detail-merge-btn" class="tw-btn tw-btn-soft" onclick="window.openSourceMergeModal && window.openSourceMergeModal({{ source.id }})" title="Merge Duplicate Source">
+        <i class="fa-solid fa-code-merge"></i> Merge Duplicate…
+      </button>
       <button type="button" id="m-src-detail-edit-btn" class="tw-btn tw-btn-primary" onclick="window.openSourceModal && window.openSourceModal({{ source.id }})" title="Edit Source Metadata">
         <i class="fa-solid fa-pen-to-square"></i> Edit Source
       </button>
@@ -363,6 +366,7 @@
 {% block scripts %}
 {% if can_edit_source %}
 {% include 'timeline/modern/_source_modal.html' %}
+{% include 'timeline/modern/_merge_modal.html' %}
 <script>
 (function () {
   function _csrf() {

@@ -452,6 +452,9 @@
       }
       refresh();
     });
+    document.getElementById('m-merge-tags-btn')?.addEventListener('click', () => {
+      window.TW.editor?.openMergeModal?.('tag', null);
+    });
     document.getElementById('m-filters-clear')?.addEventListener('click', () => {
       window.TW.state.selectedFilters.locations.clear();
       window.TW.state.selectedFilters.people.clear();

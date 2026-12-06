@@ -87,6 +87,9 @@
           <a id="m-src-admin-link" href="#" target="_blank" class="tw-btn tw-btn-ghost hidden" style="font-size:11.5px;">
             <i class="fa-solid fa-arrow-up-right-from-square"></i> Full Admin
           </a>
+          <button type="button" id="m-src-merge" class="tw-btn tw-btn-soft hidden" style="font-size:11.5px;">
+            <i class="fa-solid fa-code-merge"></i> Merge Duplicate…
+          </button>
           <button type="button" id="m-src-delete" class="tw-btn tw-btn-danger hidden" style="font-size:11.5px;">
             <i class="fa-solid fa-trash"></i> Delete Source
           </button>
@@ -112,6 +115,7 @@
   const errEl = document.getElementById('m-src-error');
   const titleHead = document.getElementById('m-src-modal-title');
   const adminLink = document.getElementById('m-src-admin-link');
+  const mergeBtn = document.getElementById('m-src-merge');
   const deleteBtn = document.getElementById('m-src-delete');
   const parentSel = document.getElementById('m-src-parent');
   const tagsBox = document.getElementById('m-src-tags');
@@ -158,6 +162,10 @@
     errEl.classList.add('hidden');
     errEl.textContent = '';
     submitBtn.disabled = false;
+    if (mergeBtn) {
+      mergeBtn.classList.add('hidden');
+      mergeBtn.onclick = null;
+    }
     if (deleteBtn) {
       deleteBtn.classList.add('hidden');
       deleteBtn.disabled = false;
@@ -211,6 +219,13 @@
       document.getElementById('m-src-notes').value = privNote ? (privNote.text || '') : '';
       _renderParentOpts(s.id, s.parent_id);
       _renderTags(s.tag_ids || []);
+      if (mergeBtn && s.can_edit) {
+        mergeBtn.classList.remove('hidden');
+        mergeBtn.onclick = () => {
+          closeModal();
+          if (window.openSourceMergeModal) window.openSourceMergeModal(s.id);
+        };
+      }
       if (deleteBtn && s.can_delete) {
         deleteBtn.classList.remove('hidden');
       }

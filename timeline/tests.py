@@ -5438,6 +5438,295 @@ class CitationsNotesAndStatusConsolidationTests(TestCase):
         self.assertTrue(r_story.sourced_notes.filter(text='Story private note', is_private=True).exists())
 
 
+class EntityMergeTestCase(TestCase):
+    def setUp(self):
+        from django.contrib.auth.models import Group, User
+        from .models import Source, Tag
+
+        self.owner = User.objects.create_user(username='merge_owner', password='pw')
+        self.other = User.objects.create_user(username='merge_other', password='pw')
+        self.researcher = User.objects.create_user(username='merge_researcher', password='pw')
+        group, _ = Group.objects.get_or_create(name='Researchers')
+        self.researcher.groups.add(group)
+
+        self.tl = Timeline.objects.create(name='Merge TL', owner=self.owner)
+        self.src1 = Source.objects.create(title='Source One', owner=self.owner)
+        self.src2 = Source.objects.create(title='Source Two', owner=self.owner)
+        self.tag1 = Tag.objects.create(name='Lawmen', color='#2563EB')
+        self.tag2 = Tag.objects.create(name='Sheriffs', color='#10B981')
+
+    def test_person_merge_transfers_all_relations_and_handles_collisions(self):
+        from .merge import preview_merge, execute_merge
+        from .dates import astro_to_jdn
+        from .models import DisputedFact, EventParticipant, PersonAlias, PersonRelationship, ResearchQuestion, SourcedNote
+
+        loc_birth = Location.objects.create(name='Monmouth, IL', owner=self.owner)
+        p_surv = Person.objects.create(
+            name='Wyatt Earp',
+            description='Marshal',
+            owner=self.owner,
+        )
+        p_abs = Person.objects.create(
+            name='Wyatt Berry Stapp Earp',
+            description='Should not overwrite survivor description',
+            birth_location=loc_birth,
+            wikipedia_url='https://en.wikipedia.org/wiki/Wyatt_Earp',
+            owner=self.owner,
+        )
+        p_abs.set_historical_date('birth_date', astro_to_jdn(1848, 3, 19))
+        p_abs.save()
+        p_abs.tags.add(self.tag1)
+
+        PersonAlias.objects.create(person=p_surv, name='Wyatt', alias_type='nickname')
+        PersonAlias.objects.create(person=p_abs, name='wyatt', alias_type='variant')  # duplicate
+        PersonAlias.objects.create(person=p_abs, name='Lion of Tombstone', alias_type='nickname')
+
+        ev_shared = TimelineEvent.objects.create(title='OK Corral', start_date=date(1881, 10, 26), owner=self.owner)
+        ev_shared.timelines.add(self.tl)
+        ev_only_abs = TimelineEvent.objects.create(title='Dodge City', start_date=date(1876, 5, 1), owner=self.owner)
+        ev_only_abs.timelines.add(self.tl)
+
+        # Colliding EventParticipant: survivor has blank role & null source
+        EventParticipant.objects.create(event=ev_shared, person=p_surv, role='', source=None)
+        EventParticipant.objects.create(event=ev_shared, person=p_abs, role='Deputy Marshal', source=self.src1)
+        EventParticipant.objects.create(event=ev_only_abs, person=p_abs, role='Assistant Marshal', source=self.src2)
+
+        # Relationships: self-loop + duplicate + unique
+        p_third = Person.objects.create(name='Doc Holliday', owner=self.owner)
+        PersonRelationship.objects.create(from_person=p_surv, to_person=p_abs, relationship_type='other')  # self-loop
+        PersonRelationship.objects.create(from_person=p_surv, to_person=p_third, relationship_type='friend')
+        PersonRelationship.objects.create(from_person=p_abs, to_person=p_third, relationship_type='friend')  # dup
+        PersonRelationship.objects.create(from_person=p_abs, to_person=p_third, relationship_type='ally')  # unique
+
+        # EntityCitation collision
+        ct_person = ContentType.objects.get_for_model(Person)
+        EntityCitation.objects.create(content_type=ct_person, object_id=p_surv.id, field_name='description', source=self.src1, citation_detail='')
+        EntityCitation.objects.create(content_type=ct_person, object_id=p_abs.id, field_name='description', source=self.src1, citation_detail='p. 42')
+        EntityCitation.objects.create(content_type=ct_person, object_id=p_abs.id, field_name='birth_date', source=self.src2, citation_detail='p. 9')
+
+        # SourcedNote + linked DisputedFact + ResearchQuestion
+        note = SourcedNote.objects.create(content_type=ct_person, object_id=p_abs.id, text='Born in Illinois', source=self.src1, owner=self.owner)
+        df = DisputedFact.objects.create(content_type=ct_person, object_id=p_abs.id, field_name='birth_date', alternative_value='1849', disputed_note=note, source=self.src2, owner=self.owner)
+        rq = ResearchQuestion.objects.create(content_type=ct_person, object_id=p_abs.id, question='Check census?', owner=self.owner)
+
+        preview = preview_merge('person', p_surv, p_abs, user=self.owner)
+        self.assertEqual(preview['summary']['events'], 2)
+        self.assertEqual(preview['summary']['aliases'], 2)  # 'Wyatt Berry Stapp Earp' + 'Lion of Tombstone'
+        self.assertEqual(preview['summary']['relationships'], 1)
+        self.assertIn('birth_date', preview['fields_to_fill'])
+        self.assertNotIn('description', preview['fields_to_fill'])
+
+        abs_id = p_abs.id
+        survivor, log = execute_merge('person', p_surv, p_abs, user=self.owner)
+        self.assertFalse(Person.objects.filter(pk=abs_id).exists())
+        survivor.refresh_from_db()
+
+        self.assertEqual(survivor.description, 'Marshal')
+        self.assertEqual(survivor.birth_location_id, loc_birth.id)
+        self.assertEqual(survivor.get_historical_iso('birth_date'), '1848-03-19')
+        self.assertEqual(survivor.wikipedia_url, 'https://en.wikipedia.org/wiki/Wyatt_Earp')
+        self.assertTrue(survivor.tags.filter(pk=self.tag1.pk).exists())
+
+        alias_names = set(survivor.aliases.values_list('name', flat=True))
+        self.assertIn('Wyatt Berry Stapp Earp', alias_names)
+        self.assertIn('Lion of Tombstone', alias_names)
+        self.assertEqual(survivor.aliases.filter(name__iexact='Wyatt').count(), 1)
+
+        ep_shared = EventParticipant.objects.get(event=ev_shared, person=survivor)
+        self.assertEqual(ep_shared.role, 'Deputy Marshal')
+        self.assertEqual(ep_shared.source_id, self.src1.id)
+        self.assertTrue(EventParticipant.objects.filter(event=ev_only_abs, person=survivor).exists())
+
+        # No self-loops, duplicate 'friend' dropped, 'ally' kept
+        self.assertFalse(PersonRelationship.objects.filter(from_person=survivor, to_person=survivor).exists())
+        self.assertEqual(PersonRelationship.objects.filter(from_person=survivor, to_person=p_third, relationship_type='friend').count(), 1)
+        self.assertTrue(PersonRelationship.objects.filter(from_person=survivor, to_person=p_third, relationship_type='ally').exists())
+
+        # Citations & GenericRelations
+        cit_desc = EntityCitation.objects.get(content_type=ct_person, object_id=survivor.id, field_name='description', source=self.src1)
+        self.assertEqual(cit_desc.citation_detail, 'p. 42')
+        self.assertTrue(EntityCitation.objects.filter(content_type=ct_person, object_id=survivor.id, field_name='birth_date', source=self.src2).exists())
+        note.refresh_from_db()
+        df.refresh_from_db()
+        rq.refresh_from_db()
+        self.assertEqual(note.object_id, survivor.id)
+        self.assertEqual(df.object_id, survivor.id)
+        self.assertEqual(df.disputed_note_id, note.id)
+        self.assertEqual(rq.object_id, survivor.id)
+
+        self.assertEqual(log.entity_type, 'person')
+        self.assertEqual(log.survivor_id, survivor.id)
+        self.assertEqual(log.absorbed_id, abs_id)
+        self.assertEqual(log.merged_by_id, self.owner.id)
+
+    def test_location_merge_preserves_aliases_hierarchy_and_events(self):
+        from .merge import execute_merge
+        from .models import LocationAlias
+
+        region = Location.objects.create(name='Arizona Territory', owner=self.owner)
+        loc_abs = Location.objects.create(name='Tombstone, AZ', parent=region, coordinates='31.7129,-110.0676', owner=self.owner)
+        loc_surv = Location.objects.create(name='Tombstone', parent=loc_abs, owner=self.owner)
+        child_site = Location.objects.create(name='Crystal Palace Saloon', parent=loc_abs, owner=self.owner)
+
+        LocationAlias.objects.create(location=loc_abs, name='Goose Flats')
+        ev = TimelineEvent.objects.create(title='Fire', start_date=date(1882, 5, 25), location=loc_abs, end_location=loc_abs, owner=self.owner)
+        p = Person.objects.create(name='Miner', birth_location=loc_abs, death_location=loc_abs, owner=self.owner)
+
+        abs_id = loc_abs.id
+        survivor, log = execute_merge('location', loc_surv, loc_abs, user=self.owner)
+        self.assertFalse(Location.objects.filter(pk=abs_id).exists())
+        survivor.refresh_from_db()
+        child_site.refresh_from_db()
+        ev.refresh_from_db()
+        p.refresh_from_db()
+
+        self.assertEqual(survivor.parent_id, region.id)
+        self.assertEqual(child_site.parent_id, survivor.id)
+        self.assertEqual(survivor.coordinates, '31.7129,-110.0676')
+        self.assertEqual(ev.location_id, survivor.id)
+        self.assertEqual(ev.end_location_id, survivor.id)
+        self.assertEqual(p.birth_location_id, survivor.id)
+        self.assertEqual(p.death_location_id, survivor.id)
+        alias_names = set(survivor.aliases.values_list('name', flat=True))
+        self.assertIn('Tombstone, AZ', alias_names)
+        self.assertIn('Goose Flats', alias_names)
+        self.assertEqual(log.entity_type, 'location')
+
+    def test_source_merge_deduplicates_citations_and_repoints_fks(self):
+        from .merge import execute_merge
+        from .models import EventParticipant, MapAnnotation, MapOverlay, PersonRelationship, Source, SourcedNote
+
+        s_surv = Source.objects.create(title='Tombstone Epitaph', owner=self.owner)
+        s_abs = Source.objects.create(title='The Tombstone Epitaph', author='John Clum', publication_date='1881', owner=self.owner)
+        s_child = Source.objects.create(title='Epitaph Oct 27', parent=s_abs, owner=self.owner)
+
+        ev = TimelineEvent.objects.create(title='Shooting', start_date=date(1881, 10, 26), owner=self.owner)
+        ct_ev = ContentType.objects.get_for_model(TimelineEvent)
+        EntityCitation.objects.create(content_type=ct_ev, object_id=ev.id, field_name='description', source=s_surv, citation_detail='')
+        EntityCitation.objects.create(content_type=ct_ev, object_id=ev.id, field_name='description', source=s_abs, citation_detail='p. 1')
+        EntityCitation.objects.create(content_type=ct_ev, object_id=ev.id, field_name='start_date', source=s_abs, citation_detail='col. 2')
+
+        note = SourcedNote.objects.create(content_type=ct_ev, object_id=ev.id, text='Quote', source=s_abs, owner=self.owner)
+        p1 = Person.objects.create(name='A', owner=self.owner)
+        p2 = Person.objects.create(name='B', owner=self.owner)
+        rel = PersonRelationship.objects.create(from_person=p1, to_person=p2, relationship_type='ally', source=s_abs)
+        ep = EventParticipant.objects.create(event=ev, person=p1, source=s_abs)
+        ov = MapOverlay.objects.create(title='Sanborn 1882', source=s_abs, image='map_overlays/test.png', owner=self.owner)
+        ann = MapAnnotation.objects.create(label='Pin', source=s_abs, geometry={'point': [31.7, -110.0]}, owner=self.owner)
+
+        abs_id = s_abs.id
+        survivor, log = execute_merge('source', s_surv, s_abs, user=self.owner)
+        self.assertFalse(Source.objects.filter(pk=abs_id).exists())
+        survivor.refresh_from_db()
+        s_child.refresh_from_db()
+        note.refresh_from_db()
+        rel.refresh_from_db()
+        ep.refresh_from_db()
+        ov.refresh_from_db()
+        ann.refresh_from_db()
+
+        self.assertEqual(survivor.author, 'John Clum')
+        self.assertEqual(s_child.parent_id, survivor.id)
+        self.assertEqual(EntityCitation.objects.get(content_type=ct_ev, object_id=ev.id, field_name='description', source=survivor).citation_detail, 'p. 1')
+        self.assertTrue(EntityCitation.objects.filter(content_type=ct_ev, object_id=ev.id, field_name='start_date', source=survivor).exists())
+        self.assertEqual(note.source_id, survivor.id)
+        self.assertEqual(rel.source_id, survivor.id)
+        self.assertEqual(ep.source_id, survivor.id)
+        self.assertEqual(ov.source_id, survivor.id)
+        self.assertEqual(ann.source_id, survivor.id)
+        self.assertEqual(log.entity_type, 'source')
+
+    def test_tag_merge_unions_all_m2ms(self):
+        from .merge import execute_merge
+        from .models import Story, Tag
+
+        ev = TimelineEvent.objects.create(title='Tagged Ev', start_date=date(1880, 1, 1), owner=self.owner)
+        p = Person.objects.create(name='Tagged Person', owner=self.owner)
+        loc = Location.objects.create(name='Tagged Loc', owner=self.owner)
+        story = Story.objects.create(title='Tagged Story', owner=self.owner)
+
+        self.tag2.tagged_events.add(ev)
+        self.tag2.people.add(p)
+        self.tag2.locations.add(loc)
+        self.tag2.sources.add(self.src1)
+        self.tag2.stories.add(story)
+
+        abs_id = self.tag2.id
+        survivor, log = execute_merge('tag', self.tag1, self.tag2, user=self.owner)
+        self.assertFalse(Tag.objects.filter(pk=abs_id).exists())
+        self.assertTrue(survivor.tagged_events.filter(pk=ev.pk).exists())
+        self.assertTrue(survivor.people.filter(pk=p.pk).exists())
+        self.assertTrue(survivor.locations.filter(pk=loc.pk).exists())
+        self.assertTrue(survivor.sources.filter(pk=self.src1.pk).exists())
+        self.assertTrue(survivor.stories.filter(pk=story.pk).exists())
+        self.assertEqual(log.entity_type, 'tag')
+
+    def test_merge_endpoints_and_permissions(self):
+        from .models import MergeAuditLog
+
+        p1 = Person.objects.create(name='Alice', owner=self.owner)
+        p2 = Person.objects.create(name='Alice B', owner=self.owner)
+        p_other = Person.objects.create(name='Bob', owner=self.other)
+
+        # Unauthenticated -> 403
+        resp = self.client.post(
+            '/api/merge/preview/',
+            data=json.dumps({'entity_type': 'person', 'survivor_id': p1.id, 'absorbed_id': p2.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 403)
+
+        # User without edit rights -> 403
+        self.client.force_login(self.other)
+        resp = self.client.post(
+            '/api/merge/preview/',
+            data=json.dumps({'entity_type': 'person', 'survivor_id': p1.id, 'absorbed_id': p2.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 403)
+
+        # Owner cannot merge someone else's unshared record -> 403
+        self.client.force_login(self.owner)
+        resp = self.client.post(
+            '/api/merge/execute/',
+            data=json.dumps({'entity_type': 'person', 'survivor_id': p1.id, 'absorbed_id': p_other.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 403)
+
+        # Self-merge -> 400
+        resp = self.client.post(
+            '/api/merge/preview/',
+            data=json.dumps({'entity_type': 'person', 'survivor_id': p1.id, 'absorbed_id': p1.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 400)
+
+        # Preview succeeds without deleting p2
+        resp = self.client.post(
+            '/api/merge/preview/',
+            data=json.dumps({'entity_type': 'person', 'survivor_id': p1.id, 'absorbed_id': p2.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(Person.objects.filter(pk=p2.id).exists())
+
+        # Execute succeeds and returns serialized survivor + audit log
+        resp = self.client.post(
+            '/api/merge/execute/',
+            data=json.dumps({'entity_type': 'person', 'survivor_id': p1.id, 'absorbed_id': p2.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertEqual(data['status'], 'ok')
+        self.assertEqual(data['survivor_id'], p1.id)
+        self.assertEqual(data['audit_log']['absorbed_id'], p2.id)
+        self.assertFalse(Person.objects.filter(pk=p2.id).exists())
+        self.assertTrue(MergeAuditLog.objects.filter(survivor_id=p1.id, absorbed_id=p2.id).exists())
+
+
+
 
 
 

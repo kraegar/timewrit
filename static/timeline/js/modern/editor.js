@@ -431,7 +431,10 @@
       <div class="tw-form-field">
         <div style="display:flex;justify-content:space-between;align-items:center;">
           <label>Tags</label>
-          <button type="button" class="tw-btn tw-btn-ghost" data-qc-add-checklist="tag" data-qc-target="tag_ids" style="padding:2px 6px;font-size:11px;color:var(--accent-text);">+ New Tag</button>
+          <div style="display:inline-flex;gap:6px;align-items:center;">
+            <button type="button" class="tw-btn tw-btn-ghost" data-merge-tags="1" style="padding:2px 6px;font-size:11px;color:var(--text-secondary);" title="Merge duplicate tags">Merge…</button>
+            <button type="button" class="tw-btn tw-btn-ghost" data-qc-add-checklist="tag" data-qc-target="tag_ids" style="padding:2px 6px;font-size:11px;color:var(--accent-text);">+ New Tag</button>
+          </div>
         </div>
         ${_multiChecklist('tag_ids', tagsList, selectedIds, true, 'tag')}
       </div>`;
@@ -777,12 +780,22 @@
     }
   }
 
-  function _openEditorShell(eyebrow, title, adminUrl, formHtml) {
+  function _openEditorShell(eyebrow, title, adminUrl, formHtml, mergeTarget = null) {
     const drawer = document.getElementById('m-inspector');
     const backdrop = document.getElementById('m-inspector-backdrop');
     document.getElementById('m-inspector-eyebrow').textContent = eyebrow;
     document.getElementById('m-inspector-title').textContent = title;
     document.getElementById('m-inspector-edit-btn')?.classList.add('hidden');
+    const mergeBtn = document.getElementById('m-inspector-merge-btn');
+    if (mergeBtn) {
+      if (mergeTarget && mergeTarget.id && (mergeTarget.type === 'person' || mergeTarget.type === 'location')) {
+        mergeBtn.classList.remove('hidden');
+        mergeBtn.onclick = () => openMergeModal(mergeTarget.type, mergeTarget.id);
+      } else {
+        mergeBtn.classList.add('hidden');
+        mergeBtn.onclick = null;
+      }
+    }
 
     const adminLink = document.getElementById('m-inspector-admin-link');
     if (adminLink) {
@@ -801,6 +814,9 @@
     _wireQuickSourceAdd(body);
     body.querySelectorAll('select[data-qc-kind]').forEach(sel => {
       wireQuickCreateSelect(sel, sel.dataset.qcKind);
+    });
+    body.querySelectorAll('[data-merge-tags]').forEach(btn => {
+      btn.addEventListener('click', () => openMergeModal('tag', null));
     });
     body.querySelectorAll('[data-qc-add-checklist]').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -1233,7 +1249,8 @@
       : `/admin/timeline/person/${personId}/change/`;
 
     _openEditorShell(isNew ? 'New Person' : 'Edit Person', 'Loading...', adminUrl,
-      `<div style="text-align:center;padding:36px;color:var(--text-muted);"><i class="fa-solid fa-spinner fa-spin"></i> Loading editor...</div>`);
+      `<div style="text-align:center;padding:36px;color:var(--text-muted);"><i class="fa-solid fa-spinner fa-spin"></i> Loading editor...</div>`,
+      isNew ? null : { type: 'person', id: personId });
 
     try {
       const [opts, p] = await Promise.all([
@@ -1446,7 +1463,8 @@
       : `/admin/timeline/location/${locationId}/change/`;
 
     _openEditorShell(isNew ? 'New Location' : 'Edit Location', 'Loading...', adminUrl,
-      `<div style="text-align:center;padding:36px;color:var(--text-muted);"><i class="fa-solid fa-spinner fa-spin"></i> Loading editor...</div>`);
+      `<div style="text-align:center;padding:36px;color:var(--text-muted);"><i class="fa-solid fa-spinner fa-spin"></i> Loading editor...</div>`,
+      isNew ? null : { type: 'location', id: locationId });
 
     try {
       const [opts, loc] = await Promise.all([
@@ -2316,11 +2334,204 @@
     tbody.querySelector('.m-bk-title')?.focus();
   }
 
+  // -------------------------------------------------------------------------
+  // 6. Inline Entity Merge Modal (Person, Location, Source, Tag)
+  // -------------------------------------------------------------------------
+  async function openMergeModal(entityType, initialSurvivorId = null, opts = {}) {
+    const etype = String(entityType || '').toLowerCase();
+    const keyMap = { person: 'people', location: 'locations', source: 'sources', tag: 'tags' };
+    const labelMap = { person: 'Person', location: 'Location', source: 'Source', tag: 'Tag' };
+    const optKey = keyMap[etype];
+    if (!optKey) return;
+
+    const modal = document.getElementById('m-merge-modal');
+    if (!modal) return;
+    const { escapeHtml } = window.TW.utils;
+    const titleEl = document.getElementById('m-merge-modal-title');
+    const errEl = document.getElementById('m-merge-error');
+    const survSel = document.getElementById('m-merge-survivor-select');
+    const absSel = document.getElementById('m-merge-absorbed-select');
+    const searchInp = document.getElementById('m-merge-search');
+    const swapBtn = document.getElementById('m-merge-swap-btn');
+    const previewBox = document.getElementById('m-merge-preview-box');
+    const confirmBtn = document.getElementById('m-merge-confirm-btn');
+
+    titleEl.innerHTML = `<i class="fa-solid fa-code-merge" style="color:var(--accent);margin-right:8px;"></i>Merge Duplicate ${escapeHtml(labelMap[etype])}`;
+    errEl.classList.add('hidden');
+    errEl.textContent = '';
+    confirmBtn.disabled = true;
+    searchInp.value = '';
+    previewBox.innerHTML = '<div style="color:var(--text-muted);"><i class="fa-solid fa-spinner fa-spin"></i> Loading records...</div>';
+    modal.classList.remove('hidden');
+
+    let items = [];
+    try {
+      const editorOpts = await loadEditorOptions(true);
+      items = editorOpts[optKey] || [];
+    } catch (err) {
+      errEl.textContent = err.message || 'Could not load records';
+      errEl.classList.remove('hidden');
+      return;
+    }
+
+    if (items.length < 2) {
+      previewBox.innerHTML = `<div style="color:var(--text-muted);">At least two ${escapeHtml(labelMap[etype].toLowerCase())}s are required to merge.</div>`;
+      survSel.innerHTML = items.map(it => `<option value="${it.id}">${escapeHtml(it.name)}</option>`).join('');
+      absSel.innerHTML = '<option value="">— None available —</option>';
+      return;
+    }
+
+    function _populate(filterText = '', forcedSurv = null, forcedAbs = null) {
+      const q = filterText.trim().toLowerCase();
+      const curSurv = forcedSurv != null ? String(forcedSurv) : (survSel.value || (initialSurvivorId ? String(initialSurvivorId) : String(items[0].id)));
+      const curAbs = forcedAbs != null ? String(forcedAbs) : (absSel.value || '');
+      survSel.innerHTML = items.map(it => `<option value="${it.id}" ${String(it.id) === curSurv ? 'selected' : ''}>${escapeHtml(it.name)}</option>`).join('');
+
+      const absOpts = ['<option value="">— Select duplicate to absorb —</option>'];
+      items.forEach(it => {
+        if (String(it.id) === String(survSel.value)) return;
+        if (q && !it.name.toLowerCase().includes(q)) return;
+        absOpts.push(`<option value="${it.id}" ${String(it.id) === curAbs ? 'selected' : ''}>${escapeHtml(it.name)}</option>`);
+      });
+      absSel.innerHTML = absOpts.join('');
+    }
+
+    function _renderPreviewHtml(preview) {
+      const s = preview.summary || {};
+      const badges = [
+        ['Aliases', s.aliases],
+        ['Events', s.events],
+        ['Relationships', s.relationships],
+        ['Citations', s.citations],
+        ['Sourced Notes', s.notes],
+        ['Disputes', s.disputes],
+        ['Research Qs', s.research_questions],
+        ['People', s.people],
+        ['Locations', s.locations],
+        ['Sources', s.sources],
+        ['Stories', s.stories],
+        ['Child Items', s.children],
+        ['Map Overlays', s.map_overlays],
+        ['Map Markup', s.map_annotations],
+        ['Attachments', s.attachments],
+      ].filter(([, val]) => Number(val) > 0);
+
+      const badgesHtml = badges.length
+        ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;">
+            ${badges.map(([label, val]) => `<span class="tw-chip"><strong>${val}</strong>&nbsp;${escapeHtml(label)}</span>`).join('')}
+          </div>`
+        : `<div style="margin-top:6px;font-size:12px;color:var(--text-muted);">No linked records to transfer (scalar fields/tags will still be merged).</div>`;
+
+      const fillHtml = (preview.fields_to_fill && preview.fields_to_fill.length)
+        ? `<div style="margin-top:8px;font-size:12px;color:var(--text-secondary);"><strong>Blank fields to fill:</strong> ${preview.fields_to_fill.map(f => `<code>${escapeHtml(f)}</code>`).join(', ')}</div>`
+        : '';
+
+      const warnHtml = (preview.warnings && preview.warnings.length)
+        ? `<div style="margin-top:8px;padding:7px 9px;border-radius:6px;background:var(--amber-soft);color:var(--amber);font-size:11.5px;">
+            ${preview.warnings.map(w => `<div><i class="fa-solid fa-triangle-exclamation" style="margin-right:5px;"></i>${escapeHtml(w)}</div>`).join('')}
+          </div>`
+        : '';
+
+      return `
+        <div style="font-weight:700;color:var(--text-primary);">
+          Merge <span style="color:var(--rose);">${escapeHtml(preview.absorbed.label)}</span>
+          <i class="fa-solid fa-arrow-right" style="margin:0 6px;color:var(--text-muted);"></i>
+          <span style="color:var(--emerald);">${escapeHtml(preview.survivor.label)}</span>
+        </div>
+        ${badgesHtml}
+        ${fillHtml}
+        ${warnHtml}
+      `;
+    }
+
+    async function _refreshPreview() {
+      errEl.classList.add('hidden');
+      const sid = Number(survSel.value);
+      const aid = Number(absSel.value);
+      confirmBtn.disabled = true;
+      if (!sid || !aid || sid === aid) {
+        previewBox.innerHTML = '<div style="color:var(--text-muted);font-style:italic;">Select a duplicate record to preview the merge impact.</div>';
+        return;
+      }
+      previewBox.innerHTML = '<div style="color:var(--text-muted);"><i class="fa-solid fa-spinner fa-spin"></i> Calculating impact...</div>';
+      try {
+        const previewUrl = window.TIMEWRIT_CONFIG?.urls?.mergePreview || '/api/merge/preview/';
+        const resp = await fetch(previewUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+          body: JSON.stringify({ entity_type: etype, survivor_id: sid, absorbed_id: aid }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || 'Preview failed');
+        previewBox.innerHTML = _renderPreviewHtml(data.preview);
+        confirmBtn.disabled = false;
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.classList.remove('hidden');
+        previewBox.innerHTML = '';
+      }
+    }
+
+    _populate('', initialSurvivorId ? String(initialSurvivorId) : String(items[0].id), '');
+    _refreshPreview();
+
+    searchInp.oninput = () => _populate(searchInp.value);
+    survSel.onchange = () => { _populate(searchInp.value); _refreshPreview(); };
+    absSel.onchange = _refreshPreview;
+
+    swapBtn.onclick = () => {
+      const s = survSel.value;
+      const a = absSel.value;
+      if (!a) return;
+      _populate(searchInp.value, a, s);
+      _refreshPreview();
+    };
+
+    const closeFn = () => modal.classList.add('hidden');
+    document.getElementById('m-merge-close').onclick = closeFn;
+    document.getElementById('m-merge-cancel').onclick = closeFn;
+
+    confirmBtn.onclick = async () => {
+      const sid = Number(survSel.value);
+      const aid = Number(absSel.value);
+      if (!sid || !aid || sid === aid) return;
+      confirmBtn.disabled = true;
+      errEl.classList.add('hidden');
+      try {
+        const execUrl = window.TIMEWRIT_CONFIG?.urls?.mergeExecute || '/api/merge/execute/';
+        const resp = await fetch(execUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+          body: JSON.stringify({ entity_type: etype, survivor_id: sid, absorbed_id: aid }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || 'Merge failed');
+        optionsCache = null;
+        closeFn();
+        showToast(`${labelMap[etype]} merged successfully!`);
+        if (window.TW.app?.refresh) {
+          await window.TW.app.refresh({ preserveWindow: true });
+        }
+        if (etype === 'person' && window.TW.inspector?.openPerson) {
+          await window.TW.inspector.openPerson(data.survivor_id);
+        } else if (etype === 'location' && window.TW.inspector?.openLocation) {
+          await window.TW.inspector.openLocation(data.survivor_id);
+        }
+        if (typeof opts.onMerged === 'function') opts.onMerged(data);
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.classList.remove('hidden');
+        confirmBtn.disabled = false;
+      }
+    };
+  }
+
   window.TW.editor = {
     openEventEditor,
     openPersonEditor,
     openLocationEditor,
     openBulkEntryModal,
+    openMergeModal,
     openQuickCreateModal,
     closeQuickCreateModal,
     wireQuickCreateSelect,

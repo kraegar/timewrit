@@ -131,6 +131,7 @@
 {% block scripts %}
 {% if can_edit_workspace %}
 {% include 'timeline/modern/_source_modal.html' %}
+{% include 'timeline/modern/_merge_modal.html' %}
 {% endif %}
 <script>
   document.getElementById('m-sources-add-btn')?.addEventListener('click', () => {

@@ -588,3 +588,19 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
         })
     
     return data
+
+
+def serialize_merge_audit_log(log):
+    """Serializes a MergeAuditLog record for API responses and JSON backups."""
+    return {
+        'id': log.id,
+        'entity_type': log.entity_type,
+        'survivor_id': log.survivor_id,
+        'survivor_label': log.survivor_label,
+        'absorbed_id': log.absorbed_id,
+        'absorbed_label': log.absorbed_label,
+        'snapshot_json': log.snapshot_json or {},
+        'summary': log.summary or {},
+        'merged_by': log.merged_by.username if log.merged_by else None,
+        'merged_at': log.merged_at.isoformat() if log.merged_at else None,
+    }

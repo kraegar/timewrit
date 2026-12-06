@@ -5,7 +5,7 @@ from ..models import (
     TimelineEvent, EventParticipant, Location, Person, PersonAlias, Tag, Story, StoryEvent, 
     Timeline, Source, PersonRelationship, LocationAlias, 
     Attachment, EventImage, DisputedFact, SourcedNote, EntityCitation,
-    ResearchQuestion
+    ResearchQuestion, MergeAuditLog
 )
 from ..dates import parse_historical_date
 from django.db import transaction
@@ -74,6 +74,9 @@ class JsonEventImporter:
 
                 # 6. Generic Relations (Disputed Facts, Research Questions, etc.)
                 self._import_generic_relations(entities)
+
+                # 7. Merge Audit Logs
+                self._import_merge_audit_logs(entities.get('merge_audit_logs', []))
             
         except Exception as e:
             errors.append(f"Critical error during deep import: {str(e)}")
@@ -565,6 +568,37 @@ class JsonEventImporter:
                         }
                     )
                     self.stats['research_questions'] += 1
+
+    def _import_merge_audit_logs(self, logs: List[Dict]):
+        if not logs:
+            return
+        from django.contrib.auth.models import User
+        for entry in logs:
+            entity_type = entry.get('entity_type')
+            survivor_id = entry.get('survivor_id')
+            absorbed_id = entry.get('absorbed_id')
+            survivor_label = entry.get('survivor_label') or ''
+            absorbed_label = entry.get('absorbed_label') or ''
+            if not entity_type or survivor_id is None or absorbed_id is None:
+                continue
+            merged_by = None
+            username = entry.get('merged_by')
+            if username:
+                merged_by = User.objects.filter(username=username).first()
+            _, created = MergeAuditLog.objects.get_or_create(
+                entity_type=entity_type,
+                survivor_id=survivor_id,
+                absorbed_id=absorbed_id,
+                survivor_label=survivor_label[:255],
+                absorbed_label=absorbed_label[:255],
+                defaults={
+                    'snapshot_json': entry.get('snapshot_json') or {},
+                    'summary': entry.get('summary') or {},
+                    'merged_by': merged_by,
+                },
+            )
+            if created:
+                self.stats['merge_audit_logs'] += 1
 
     def _legacy_import(self, data):
         """
