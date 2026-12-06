@@ -1,7 +1,7 @@
 from django.test import TestCase, Client
 from django.urls import reverse
 from django.contrib.contenttypes.models import ContentType
-from .models import TimelineEvent, Location, Person, Timeline, EntityCitation
+from .models import TimelineEvent, Location, Person, Timeline, EntityCitation, IngestionBatch
 from .importers.csv_importer import EventImporter
 import io
 import json
@@ -5950,6 +5950,359 @@ class DuplicateDetectionTestCase(TestCase):
         resp = self.client.get(f'/api/duplicates/?type=person&timeline_id={self.tl.id}')
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.json()['counts']['total'], 0)
+
+
+class StagingWorkflowTests(TestCase):
+    def setUp(self):
+        from django.contrib.auth.models import User
+        from .models import Source
+        self.user = User.objects.create_user(username='staging_editor', password='pw', is_staff=True)
+        self.other = User.objects.create_user(username='staging_other', password='pw', is_staff=True)
+        self.viewer = User.objects.create_user(username='staging_viewer', password='pw', is_staff=False)
+        self.tl = Timeline.objects.create(name='Tombstone 1881', owner=self.user)
+        self.other_tl = Timeline.objects.create(name='Other TL', owner=self.other)
+        self.source = Source.objects.create(title='Tombstone Epitaph', owner=self.user)
+
+    def test_schema_endpoint_requires_editor_and_returns_prompt(self):
+        self.client.force_login(self.viewer)
+        resp = self.client.get('/api/staging/schema/')
+        self.assertEqual(resp.status_code, 403)
+
+        self.client.force_login(self.user)
+        resp = self.client.get('/api/staging/schema/')
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertIn('prompt', data)
+        self.assertIn('schema', data)
+        self.assertIn('verbatim_quote', data['prompt'])
+        self.assertIn('is_inferred', data['prompt'])
+
+    def test_batch_creation_validation_and_permissions(self):
+        self.client.force_login(self.user)
+
+        # Empty records list rejected
+        resp = self.client.post(
+            '/api/staging/batches/',
+            data=json.dumps({'title': 'Bad', 'records': []}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 400)
+
+        # Invalid record_type rejected
+        resp = self.client.post(
+            '/api/staging/batches/',
+            data=json.dumps({'records': [{'record_type': 'bogus', 'payload': {'name': 'X'}}]}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 400)
+
+        # Missing required payload field rejected
+        resp = self.client.post(
+            '/api/staging/batches/',
+            data=json.dumps({'records': [{'record_type': 'person', 'payload': {}}]}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 400)
+
+        # Unauthorized timeline rejected
+        resp = self.client.post(
+            '/api/staging/batches/',
+            data=json.dumps({
+                'timeline_id': self.other_tl.id,
+                'records': [{'record_type': 'person', 'payload': {'name': 'Virgil Earp'}}],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 403)
+
+    def test_auto_matching_incremental_patch_and_inferred_preservation(self):
+        import datetime
+        existing_person = Person.objects.create(
+            name='Wyatt Earp',
+            birth_date=datetime.date(1848, 3, 19),
+            description='Curated bio.',
+            owner=self.user,
+        )
+        existing_loc = Location.objects.create(
+            name='Tombstone, Arizona',
+            owner=self.user,
+        )
+        existing_event = TimelineEvent.objects.create(
+            title='Gunfight at the O.K. Corral',
+            start_date=datetime.date(1881, 10, 26),
+            location=existing_loc,
+            owner=self.user,
+        )
+        existing_event.timelines.add(self.tl)
+
+        self.client.force_login(self.user)
+        payload = {
+            'title': 'Epitaph Oct 27',
+            'timeline_id': self.tl.id,
+            'source_id': self.source.id,
+            'raw_json': {
+                'records': [
+                    {
+                        'record_type': 'person',
+                        'verbatim_quote': 'Wyatt Earp was unhurt.',
+                        'citation_detail': 'p. 2, col. 1',
+                        'is_inferred': False,
+                        'payload': {'name': 'Wyatt Earp', 'aliases': ['W. S. Earp']},
+                    },
+                    {
+                        'record_type': 'location',
+                        'verbatim_quote': 'In Tombstone, Arizona...',
+                        'citation_detail': 'p. 2',
+                        'is_inferred': False,
+                        'payload': {'name': 'Tombstone, Arizona'},
+                    },
+                    {
+                        'record_type': 'event',
+                        'verbatim_quote': 'The shooting took place near the corral.',
+                        'citation_detail': 'p. 2, col. 2',
+                        'is_inferred': True,
+                        'payload': {
+                            'title': 'Gunfight at the O.K. Corral',
+                            'start_date': '1881-10-26',
+                        },
+                    },
+                ],
+            },
+        }
+        resp = self.client.post('/api/staging/batches/', data=json.dumps(payload), content_type='application/json')
+        self.assertEqual(resp.status_code, 201)
+        batch_data = resp.json()['batch']
+        recs = batch_data['records']
+        self.assertEqual(recs[0]['matched_entity_id'], existing_person.id)
+        self.assertEqual(recs[1]['matched_entity_id'], existing_loc.id)
+        self.assertEqual(recs[2]['matched_entity_id'], existing_event.id)
+        self.assertTrue(recs[2]['is_inferred'])
+
+        # Incremental patch: edit payload, reviewer_notes, and approve record 0
+        rec0_id = recs[0]['id']
+        patch_resp = self.client.patch(
+            f'/api/staging/records/{rec0_id}/',
+            data=json.dumps({
+                'review_status': 'approved',
+                'reviewer_notes': 'Confirmed against 1880 census.',
+                'payload': {'name': 'Wyatt Earp', 'aliases': ['W. S. Earp', 'Marshal Earp']},
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(patch_resp.status_code, 200)
+        self.assertEqual(patch_resp.json()['record']['review_status'], 'approved')
+        self.assertEqual(patch_resp.json()['counts']['approved'], 1)
+
+        # Bulk approve_non_inferred approves record 1 (is_inferred=False) but leaves record 2 (is_inferred=True) pending
+        bulk_resp = self.client.post(
+            f"/api/staging/batches/{batch_data['id']}/bulk-review/",
+            data=json.dumps({'action': 'approve_non_inferred'}),
+            content_type='application/json',
+        )
+        self.assertEqual(bulk_resp.status_code, 200)
+        self.assertEqual(bulk_resp.json()['updated_count'], 1)
+        updated_recs = {r['id']: r for r in bulk_resp.json()['batch']['records']}
+        self.assertEqual(updated_recs[recs[1]['id']]['review_status'], 'approved')
+        self.assertEqual(updated_recs[recs[2]['id']]['review_status'], 'pending')
+
+    def test_atomic_commit_enriches_matched_creates_new_and_attaches_quote_notes(self):
+        from .models import EventParticipant, PersonAlias, SourcedNote
+        existing_person = Person.objects.create(
+            name='Doc Holliday',
+            description='Existing curated description.',
+            owner=self.user,
+        )
+        self.client.force_login(self.user)
+
+        resp = self.client.post(
+            '/api/staging/batches/',
+            data=json.dumps({
+                'title': 'Atomic Commit Test',
+                'timeline_id': self.tl.id,
+                'source_id': self.source.id,
+                'raw_json': {
+                    'records': [
+                        {
+                            'record_type': 'person',
+                            'verbatim_quote': 'Dr. John H. Holliday was present.',
+                            'citation_detail': 'p. 3, col. 1',
+                            'is_inferred': False,
+                            'payload': {'name': 'Doc Holliday', 'description': 'Should not overwrite', 'aliases': ['John H. Holliday']},
+                        },
+                        {
+                            'record_type': 'event',
+                            'verbatim_quote': 'On March 15, 44 BCE, Caesar was slain.',
+                            'citation_detail': 'fol. 4',
+                            'is_inferred': False,
+                            'payload': {
+                                'title': 'Assassination of Caesar',
+                                'start_date': '44 BCE',
+                                'participants': [{'name': 'Doc Holliday', 'role': 'Anachronistic Witness'}],
+                            },
+                        },
+                        {
+                            'record_type': 'sourced_note',
+                            'verbatim_quote': 'Direct quote note text.',
+                            'citation_detail': 'p. 5',
+                            'is_inferred': False,
+                            'payload': {
+                                'target_type': 'person',
+                                'target_name': 'Doc Holliday',
+                                'note_type': 'quote',
+                                'label': 'Testimony',
+                                'text': 'Direct quote note text.',
+                            },
+                        },
+                        {
+                            'record_type': 'person',
+                            'verbatim_quote': 'Rejected person quote.',
+                            'citation_detail': 'p. 9',
+                            'is_inferred': True,
+                            'payload': {'name': 'Rejected Person'},
+                        },
+                        {
+                            'record_type': 'location',
+                            'verbatim_quote': 'Pending location quote.',
+                            'citation_detail': 'p. 10',
+                            'is_inferred': True,
+                            'payload': {'name': 'Pending Location'},
+                        },
+                    ],
+                },
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 201)
+        batch = resp.json()['batch']
+        recs = batch['records']
+
+        # Approve first 3, reject 4th, leave 5th pending
+        for idx in range(3):
+            self.client.patch(
+                f"/api/staging/records/{recs[idx]['id']}/",
+                data=json.dumps({'review_status': 'approved'}),
+                content_type='application/json',
+            )
+        self.client.patch(
+            f"/api/staging/records/{recs[3]['id']}/",
+            data=json.dumps({'review_status': 'rejected'}),
+            content_type='application/json',
+        )
+
+        commit_resp = self.client.post(
+            f"/api/staging/batches/{batch['id']}/commit/",
+            data=json.dumps({}),
+            content_type='application/json',
+        )
+        self.assertEqual(commit_resp.status_code, 200)
+        summary = commit_resp.json()['summary']
+        self.assertEqual(summary['committed_count'], 3)
+        self.assertEqual(summary['skipped_count'], 2)
+        self.assertEqual(summary['sourced_notes_attached'], 2)  # person + event; sourced_note doesn't duplicate itself
+        self.assertEqual(summary['batch_status'], 'draft')  # pending location remains
+
+        # Existing curated description was NOT overwritten, alias was added
+        existing_person.refresh_from_db()
+        self.assertEqual(existing_person.description, 'Existing curated description.')
+        self.assertTrue(PersonAlias.objects.filter(person=existing_person, name='John H. Holliday').exists())
+
+        # New BCE event created with JDN and linked to timeline + participant
+        ev = TimelineEvent.objects.get(title='Assassination of Caesar')
+        self.assertIsNotNone(ev.start_date_jdn)
+        self.assertTrue(ev.timelines.filter(pk=self.tl.id).exists())
+        self.assertTrue(EventParticipant.objects.filter(event=ev, person=existing_person, role='Anachronistic Witness').exists())
+
+        # Verbatim quote SourcedNotes attached to both matched person and new event
+        person_ct = ContentType.objects.get_for_model(Person)
+        event_ct = ContentType.objects.get_for_model(TimelineEvent)
+        self.assertTrue(
+            SourcedNote.objects.filter(
+                content_type=person_ct,
+                object_id=existing_person.id,
+                note_type='quote',
+                text='Dr. John H. Holliday was present.',
+                source=self.source,
+                citation_detail='p. 3, col. 1',
+            ).exists()
+        )
+        self.assertTrue(
+            SourcedNote.objects.filter(
+                content_type=event_ct,
+                object_id=ev.id,
+                note_type='quote',
+                text='On March 15, 44 BCE, Caesar was slain.',
+                source=self.source,
+            ).exists()
+        )
+
+        # Rejected and pending records were NOT created
+        self.assertFalse(Person.objects.filter(name='Rejected Person').exists())
+        self.assertFalse(Location.objects.filter(name='Pending Location').exists())
+
+        # Committed record cannot be patched
+        locked_resp = self.client.patch(
+            f"/api/staging/records/{recs[0]['id']}/",
+            data=json.dumps({'review_status': 'rejected'}),
+            content_type='application/json',
+        )
+        self.assertEqual(locked_resp.status_code, 400)
+
+    def test_byok_gemini_extraction_endpoint_mocked_and_never_stores_key(self):
+        from unittest.mock import MagicMock, patch
+
+        self.client.force_login(self.user)
+        fake_gemini_payload = {
+            'title': 'Epitaph Extract',
+            'records': [
+                {
+                    'record_type': 'person',
+                    'verbatim_quote': 'Ike Clanton fled the scene.',
+                    'citation_detail': 'p. 1',
+                    'is_inferred': False,
+                    'payload': {'name': 'Ike Clanton'},
+                }
+            ],
+        }
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            'candidates': [{'content': {'parts': [{'text': json.dumps(fake_gemini_payload)}]}}]
+        }
+
+        secret_key = 'AIza-test-user-byok-key-12345'
+        with patch('timeline.staging.requests.post', return_value=mock_resp) as mock_post:
+            resp = self.client.post(
+                '/api/staging/extract/',
+                data=json.dumps({
+                    'source_text': 'Ike Clanton fled the scene.',
+                    'api_key': secret_key,
+                    'timeline_id': self.tl.id,
+                    'source_id': self.source.id,
+                }),
+                content_type='application/json',
+            )
+
+        self.assertEqual(resp.status_code, 201)
+        mock_post.assert_called_once()
+        _, kwargs = mock_post.call_args
+        self.assertEqual(kwargs['headers']['x-goog-api-key'], secret_key)
+        self.assertNotIn(secret_key, mock_post.call_args[0][0])  # never in URL query string
+
+        batch = IngestionBatch.objects.get(pk=resp.json()['batch']['id'])
+        self.assertNotIn(secret_key, json.dumps(batch.raw_json))
+        self.assertEqual(batch.records.count(), 1)
+        self.assertEqual(batch.records.first().payload['name'], 'Ike Clanton')
+
+    def test_legacy_import_page_replaces_csv_prompt_with_staging_prompt(self):
+        self.client.force_login(self.user)
+        resp = self.client.get(reverse('import_data'))
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode('utf-8')
+        self.assertIn('Copy LLM Extraction Prompt', html)
+        self.assertIn('open_staging=1', html)
+        self.assertNotIn('openPromptModal', html)
+        self.assertNotIn('updatePromptTemplate', html)
+
 
 
 

@@ -1785,3 +1785,104 @@ class MergeAuditLog(models.Model):
             f"Merged {self.entity_type} '{self.absorbed_label}' (#{self.absorbed_id}) "
             f"-> '{self.survivor_label}' (#{self.survivor_id})"
         )
+
+
+INGESTION_BATCH_STATUS_CHOICES = [
+    ('draft', 'Draft'),
+    ('committed', 'Committed'),
+    ('archived', 'Archived'),
+]
+
+STAGED_RECORD_TYPE_CHOICES = [
+    ('person', 'Person'),
+    ('location', 'Location'),
+    ('event', 'Event'),
+    ('sourced_note', 'Sourced Note'),
+    ('relationship', 'Relationship'),
+    ('dispute', 'Disputed Fact'),
+]
+
+STAGED_RECORD_REVIEW_STATUS_CHOICES = [
+    ('pending', 'Pending Review'),
+    ('approved', 'Approved'),
+    ('rejected', 'Rejected'),
+    ('committed', 'Committed'),
+]
+
+
+class IngestionBatch(models.Model):
+    """
+    Transient pre-commit staging container for LLM-extracted historical records
+    awaiting human fact-checking and approval.
+    """
+    title = models.CharField(max_length=255)
+    source = models.ForeignKey(
+        Source,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='ingestion_batches',
+    )
+    raw_json = models.JSONField(default=dict, blank=True)
+    status = models.CharField(
+        max_length=20,
+        choices=INGESTION_BATCH_STATUS_CHOICES,
+        default='draft',
+        db_index=True,
+    )
+    timeline = models.ForeignKey(
+        Timeline,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='ingestion_batches',
+    )
+    owner = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name='ingestion_batches',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-updated_at', '-id']
+        verbose_name_plural = 'Ingestion Batches'
+
+    def __str__(self):
+        return f"{self.title} ({self.get_status_display()})"
+
+
+class StagedRecord(models.Model):
+    """
+    Individual staged entity, note, relationship, or dispute extracted from a
+    source passage, preserving verbatim quote provenance and inference flags.
+    """
+    batch = models.ForeignKey(
+        IngestionBatch,
+        on_delete=models.CASCADE,
+        related_name='records',
+    )
+    record_type = models.CharField(
+        max_length=20,
+        choices=STAGED_RECORD_TYPE_CHOICES,
+        db_index=True,
+    )
+    payload = models.JSONField(default=dict)
+    verbatim_quote = models.TextField(blank=True, default='')
+    citation_detail = models.CharField(max_length=255, blank=True, default='')
+    is_inferred = models.BooleanField(default=False)
+    matched_entity_id = models.PositiveIntegerField(null=True, blank=True)
+    review_status = models.CharField(
+        max_length=20,
+        choices=STAGED_RECORD_REVIEW_STATUS_CHOICES,
+        default='pending',
+        db_index=True,
+    )
+    reviewer_notes = models.TextField(blank=True, default='')
+
+    class Meta:
+        ordering = ['id']
+
+    def __str__(self):
+        return f"[{self.get_record_type_display()}] {self.get_review_status_display()} (Batch #{self.batch_id})"
