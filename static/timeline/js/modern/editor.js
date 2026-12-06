@@ -2537,6 +2537,7 @@
     wireQuickCreateSelect,
     buildEntityOptionsHtml: _entitySelect,
     getCachedOptions: () => optionsCache,
+    invalidateOptionsCache: () => { optionsCache = null; },
     loadEditorOptions,
     showToast,
   };
