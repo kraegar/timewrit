@@ -1,0 +1,199 @@
+<div id="m-guide-modal" class="tw-modal-overlay hidden" style="z-index:136;" role="dialog" aria-modal="true" aria-labelledby="m-guide-title">
+  <div class="tw-modal" style="max-width:860px;width:95vw;max-height:90vh;display:flex;flex-direction:column;">
+    <div class="tw-modal-header">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <strong id="m-guide-title" style="font-size:15px;">
+          <i class="fa-regular fa-circle-question" style="color:var(--accent);margin-right:8px;"></i>TimeWrit Workflow Guide
+        </strong>
+        <span style="font-size:11.5px;color:var(--text-muted);">Research, World-Building &amp; Quick Reference</span>
+      </div>
+      <button type="button" id="m-guide-close" class="tw-btn tw-btn-ghost tw-btn-icon" title="Close (Esc)">
+        <i class="fa-solid fa-xmark"></i>
+      </button>
+    </div>
+
+    <div class="tw-guide-tabs" role="tablist" aria-label="Workflow Guide Perspectives">
+      <button type="button" class="tw-guide-tab active" role="tab" aria-selected="true" data-guide-tab="research">
+        <i class="fa-solid fa-landmark" style="color:var(--accent);"></i>
+        <span>Historical Research</span>
+      </button>
+      <button type="button" class="tw-guide-tab" role="tab" aria-selected="false" data-guide-tab="writing">
+        <i class="fa-solid fa-feather-pointed" style="color:var(--purple);"></i>
+        <span>Creative Writing &amp; World-Building</span>
+      </button>
+      <button type="button" class="tw-guide-tab" role="tab" aria-selected="false" data-guide-tab="reference">
+        <i class="fa-solid fa-keyboard" style="color:var(--emerald);"></i>
+        <span>Quick Reference</span>
+      </button>
+    </div>
+
+    <div class="tw-modal-body" style="flex:1;overflow-y:auto;">
+      <!-- Tab 1: Historical Research Workflow -->
+      <div id="m-guide-panel-research" data-guide-panel="research" role="tabpanel">
+        <p class="tw-guide-intro">
+          TimeWrit is designed around evidence-first historiography: establish provenance, preserve uncertainty and competing claims, and analyze chronology alongside geography.
+        </p>
+
+        <div class="tw-guide-card">
+          <span class="tw-guide-step-num">1</span>
+          <div>
+            <h3 class="tw-guide-card-title">Sources &amp; Provenance First</h3>
+            <div class="tw-guide-card-body">
+              Create your sources in <strong>Bibliography</strong> (or inline via <code>+ New Source</code>) with a reliability tier (<code>primary</code>, <code>secondary</code>, <code>tertiary</code> / TimeWrit historiography badges) and archive call number. Inside any Inspector, use the collapsible <code>+ Add Citation / Note / Dispute / Question</code> pills:
+              <ul style="margin:6px 0 0;padding-left:18px;">
+                <li><strong>Field Citations</strong> (<code>EntityCitation</code>): Back specific fields (a date, birthplace, or location) with page/folio detail.</li>
+                <li><strong>Sourced Notes</strong> (<code>SourcedNote</code>): Store verbatim quotes, transcriptions, analytical commentary, and internal researcher notes (<code>is_private=True</code>, hidden from public exports &amp; search).</li>
+                <li><strong>Disputed Facts</strong> (<code>DisputedFact</code>): Record conflicting claims side-by-side using <code>claim_label</code> and <code>dispute_group</code> without overwriting the primary record.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <div class="tw-guide-card">
+          <span class="tw-guide-step-num">2</span>
+          <div>
+            <h3 class="tw-guide-card-title">Dates, Eras &amp; Period Naming</h3>
+            <div class="tw-guide-card-body">
+              All dates sync to astronomical Julian Day Numbers (<code>*_jdn</code>) for exact BCE/CE sorting and cross-era age math.
+              <ul style="margin:6px 0 0;padding-left:18px;">
+                <li><strong>Precision &amp; Granularity</strong>: Mark uncertain dates with <code>circa</code>, <code>before</code>, <code>after</code>, or <code>between</code>, and set display granularity (day/month/year).</li>
+                <li><strong>Sub-Day &amp; Era Framing</strong>: Order same-day events with <code>start_time</code> / <code>day_order</code>, and toggle <code>is_era_band</code> on span events to render them as background era bands.</li>
+                <li><strong>Visual Lenses &amp; Aliases</strong>: Switch <strong>Display ▾ → Color Cards By</strong> between <code>Tag</code>, <code>Evidence</code>, and <code>Timeline</code>. Add date-bounded <code>PersonAlias</code> and <code>LocationAlias</code> records so views resolve <code>name_at_jdn</code> and automatic age-at-date badges.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <div class="tw-guide-card">
+          <span class="tw-guide-step-num">3</span>
+          <div>
+            <h3 class="tw-guide-card-title">AI-Assisted Extraction &amp; Deduplication</h3>
+            <div class="tw-guide-card-body">
+              Open <strong>Tools ▾ → Import JSON Staging…</strong> to copy the zero-cost extraction prompt for <code>gemini.google.com</code> (or run optional BYOK Google AI Studio extraction in-browser). Review each staged record's <code>verbatim_quote</code> and <code>is_inferred</code> flag before committing. Afterward, run <strong>Tools ▾ → Find Duplicates…</strong> and use atomic <strong>Merge Duplicate…</strong> (logged in <code>MergeAuditLog</code>) to consolidate people, locations, or events cleanly.
+            </div>
+          </div>
+        </div>
+
+        <div class="tw-guide-card">
+          <span class="tw-guide-step-num">4</span>
+          <div>
+            <h3 class="tw-guide-card-title">Spatial &amp; Comparative Analysis</h3>
+            <div class="tw-guide-card-body">
+              Georeference historical scans with <strong>Map → Historical Maps</strong> (<code>MapOverlay</code>), set origin → destination <strong>End Location</strong> journey arcs (with <code>is_approximate_route</code> dashed styling), and enable <strong>Sync Map to Timeline Window</strong> (or <strong>+ Map</strong> split playback). Use <strong>Display ▾ → Compare Two Entities</strong> for side-by-side lanes with dual-calendar readouts, inspect <strong>Revision History</strong> on any entity, and export lossless <code>schema_version: "2.0"</code> JSON backups via <strong>Tools ▾ → Export Full JSON</strong>.
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Creative Writing & World-Building Lens -->
+      <div id="m-guide-panel-writing" data-guide-panel="writing" role="tabpanel" class="hidden">
+        <p class="tw-guide-intro">
+          Novelists, game masters, and world-builders can use TimeWrit's exact same research primitives as a continuity engine—no separate schema required.
+        </p>
+
+        <div class="tw-guide-lens-grid">
+          <div class="tw-guide-lens-card">
+            <div class="tw-guide-lens-head">
+              <i class="fa-solid fa-calendar-days" style="color:var(--accent);"></i>
+              <span>Custom Calendars &amp; Epochs</span>
+            </div>
+            <div class="tw-guide-card-body">
+              Configure <code>Timeline.calendar_config</code> with custom month names, era labels, year offsets, and year-zero rules. Astronomical <code>*_jdn</code> math keeps your lore dates exact across millennia.
+            </div>
+          </div>
+
+          <div class="tw-guide-lens-card">
+            <div class="tw-guide-lens-head">
+              <i class="fa-solid fa-book-open" style="color:var(--emerald);"></i>
+              <span>Chapters &amp; Narrative Beats</span>
+            </div>
+            <div class="tw-guide-card-body">
+              Layer <code>Story</code> &amp; <code>StoryEvent</code> interludes over your world's history to sequence chapters, scene beats, and character POV threads—then preview them as a <strong>Guided Tour</strong>.
+            </div>
+          </div>
+
+          <div class="tw-guide-lens-card">
+            <div class="tw-guide-lens-head">
+              <i class="fa-solid fa-masks-theater" style="color:var(--purple);"></i>
+              <span>Identities &amp; Age Continuity</span>
+            </div>
+            <div class="tw-guide-card-body">
+              Use date-bounded <code>PersonAlias</code> (<code>name_at_jdn</code>) for secret identities, regnal titles, or married names, and check <strong>Snapshot</strong> at any scene date to verify character ages and locations.
+            </div>
+          </div>
+
+          <div class="tw-guide-lens-card">
+            <div class="tw-guide-lens-head">
+              <i class="fa-solid fa-scale-balanced" style="color:var(--amber);"></i>
+              <span>Unreliable Narrators &amp; Secrets</span>
+            </div>
+            <div class="tw-guide-card-body">
+              Model in-world rumor, propaganda, or conflicting legends with <code>DisputedFact</code> &amp; <code>dispute_group</code>, while keeping behind-the-scenes plot secrets in private author notes (<code>SourcedNote</code> with <code>is_private=True</code>).
+            </div>
+          </div>
+
+          <div class="tw-guide-lens-card" style="grid-column:1 / -1;">
+            <div class="tw-guide-lens-head">
+              <i class="fa-solid fa-compass-drafting" style="color:var(--rose);"></i>
+              <span>Fictional Maps &amp; Travel Routes</span>
+            </div>
+            <div class="tw-guide-card-body">
+              Switch the map basemap to <strong>Parchment</strong>, <strong>Ocean</strong>, <strong>Dark Slate</strong>, or <strong>Blank</strong>, upload custom continent or city art as a <code>MapOverlay</code>, and plot character travel routes with origin → destination journey arcs (<code>is_approximate_route</code>).
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Keyboard Shortcuts & Data Hygiene -->
+      <div id="m-guide-panel-reference" data-guide-panel="reference" role="tabpanel" class="hidden">
+        <h3 class="tw-guide-card-title" style="margin-bottom:8px;">Workspace Shortcuts &amp; Controls</h3>
+        <table class="tw-guide-kbd-table">
+          <thead>
+            <tr>
+              <th style="width:180px;">Shortcut / Control</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><span class="tw-kbd">/</span> or <span class="tw-kbd">Ctrl+K</span> / <span class="tw-kbd">⌘K</span></td>
+              <td>Focus Unified Cross-Entity Search (toggle <strong>All</strong> to search aliases, verbatim quotes, citations, and disputes).</td>
+            </tr>
+            <tr>
+              <td><span class="tw-kbd">Esc</span></td>
+              <td>Close the active modal, lightbox, Inspector drawer, search results, or Story Tour.</td>
+            </tr>
+            <tr>
+              <td><strong>Zoom</strong> <code>−</code> / <strong>Fit</strong> / <code>+</code></td>
+              <td>Adjust Timeline zoom or frame all visible events in one click.</td>
+            </tr>
+            <tr>
+              <td><strong>Display ▾ → Compare</strong></td>
+              <td>Toggle dual-lane <strong>Compare Mode</strong> with dual-calendar readouts and contrast strips.</td>
+            </tr>
+            <tr>
+              <td><span class="tw-kbd">←</span> / <span class="tw-kbd">→</span></td>
+              <td>Step backward or forward between stops during a <strong>Guided Story Tour</strong>.</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h3 class="tw-guide-card-title" style="margin-bottom:8px;">5-Point Data Hygiene Checklist</h3>
+        <ol class="tw-guide-checklist">
+          <li><strong>Cite before committing:</strong> Attach an <code>EntityCitation</code> or <code>SourcedNote</code> when adding dates or claims; review <code>is_inferred</code> flags in Staging.</li>
+          <li><strong>Date with precision &amp; alias bounds:</strong> Use <code>circa</code>/<code>before</code>/<code>after</code> for uncertain dates and set <code>valid_from</code> / <code>valid_to</code> on aliases so <code>name_at_jdn</code> stays accurate.</li>
+          <li><strong>Deduplicate regularly:</strong> Run <strong>Tools ▾ → Find Duplicates…</strong> after bulk or staged imports and merge via <strong>Merge Duplicate…</strong>.</li>
+          <li><strong>Separate public canon from private drafts:</strong> Mark internal working notes <code>is_private=True</code> on <code>SourcedNote</code> or top-level entities before sharing or exporting.</li>
+          <li><strong>Back up in v2.0 JSON:</strong> Use <strong>Tools ▾ → Export Full JSON</strong> (<code>schema_version: "2.0"</code>) for lossless archive backups; reserve CSV for flat tabular bulk entry.</li>
+        </ol>
+      </div>
+    </div>
+
+    <div class="tw-modal-footer" style="justify-content:space-between;flex-wrap:wrap;">
+      <a href="{% url 'help_index' %}" class="tw-btn tw-btn-ghost">
+        <i class="fa-solid fa-book-bookmark"></i><span>Open Full Help Center</span>
+      </a>
+      <button type="button" id="m-guide-footer-close" class="tw-btn tw-btn-primary">Done</button>
+    </div>
+  </div>
+</div>

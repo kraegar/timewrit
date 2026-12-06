@@ -51,6 +51,11 @@
       <a href="/admin/" class="tw-nav-link" title="Manage Library">
         <i class="fa-solid fa-database"></i><span>Manage</span>
       </a>
+      {% block topbar_guide %}
+      <a href="{% url 'index' %}?open_guide=1" class="tw-nav-link" title="Researcher &amp; Author Workflow Guide">
+        <i class="fa-regular fa-circle-question"></i><span>Guide</span>
+      </a>
+      {% endblock %}
       <a href="{% url 'help_index' %}" class="tw-nav-link {% if 'help' in request.resolver_match.url_name %}active{% endif %}" title="Help Center">
         <i class="fa-solid fa-circle-question"></i><span>Help</span>
       </a>

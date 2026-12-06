@@ -7422,6 +7422,29 @@ class FinalStabilizationIntegrationTests(TestCase):
         self.assertEqual(restored_priv_note.text, 'Private contested account')
 
 
+class WorkflowGuideModalSmokeTest(TestCase):
+    """Smoke tests for the in-app Researcher & Author Workflow Guide modal and topbar link."""
+
+    def test_workspace_renders_workflow_guide_modal_and_tabs(self):
+        resp = self.client.get(reverse('index'))
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode('utf-8')
+        self.assertIn('id="m-guide-btn"', html)
+        self.assertIn('id="m-guide-modal"', html)
+        self.assertIn('data-guide-tab="research"', html)
+        self.assertIn('data-guide-tab="writing"', html)
+        self.assertIn('data-guide-tab="reference"', html)
+        self.assertIn('js/modern/guide.js', html)
+
+    def test_open_guide_deep_link_and_sources_topbar(self):
+        resp_deep = self.client.get(reverse('index'), {'open_guide': '1'})
+        self.assertEqual(resp_deep.status_code, 200)
+
+        resp_sources = self.client.get(reverse('sources_library'))
+        self.assertEqual(resp_sources.status_code, 200)
+        self.assertIn('?open_guide=1', resp_sources.content.decode('utf-8'))
+
+
 
 
 
