@@ -1,5 +1,20 @@
 from .dates import compute_age_jdn
 from .models import Tag, Source, Location, Person, PersonRelationship, Timeline, TimelineEvent, Story, StoryEvent, Attachment, format_date_with_precision
+from .permissions import can_view_private_record, is_global_researcher
+
+
+def _can_serialize_private(obj, include_private=False, request_user=None):
+    """
+    Returns True when `obj` is non-private, `include_private=True`, or
+    `request_user` is permitted to view the private record.
+    """
+    if obj is None:
+        return False
+    if not getattr(obj, 'is_private', False) or include_private:
+        return True
+    if not request_user or not getattr(request_user, 'is_authenticated', False):
+        return False
+    return can_view_private_record(obj, request_user)
 
 
 
@@ -39,11 +54,14 @@ def serialize_attachments(attachments_manager, include_private=False):
         } for attachment in attachments_manager.all()
     ]
 
-def serialize_disputed_facts(disputed_facts_manager, sources_cache=None):
+def serialize_disputed_facts(disputed_facts_manager, sources_cache=None, include_private=False, request_user=None):
     from collections import defaultdict
     disputes = defaultdict(list)
     for df in disputed_facts_manager.all():
         if not df.is_resolved:
+            src = df.source
+            if src and not _can_serialize_private(src, include_private=include_private, request_user=request_user):
+                src = None
             disputes[df.field_name].append({
                 'id': df.id,
                 'field_name': df.field_name,
@@ -51,8 +69,8 @@ def serialize_disputed_facts(disputed_facts_manager, sources_cache=None):
                 'disputed_note_id': df.disputed_note_id,
                 'disputed_note_text': (df.disputed_note.text or '') if df.disputed_note_id and df.disputed_note else '',
                 'alternative_value': df.alternative_value,
-                'source_id': df.source_id,
-                'source': serialize_source(df.source, sources_cache),
+                'source_id': src.id if src else None,
+                'source': serialize_source(src, sources_cache, include_private=include_private, request_user=request_user) if src else None,
                 'citation_detail': df.citation_detail or '',
                 'notes': df.notes,
                 'is_resolved': False,
@@ -82,11 +100,10 @@ def serialize_resolved_disputed_facts(disputed_facts_manager, sources_cache=None
 
 
 def serialize_entity_citations(citations_manager, sources_cache=None, include_private=False, request_user=None):
-    is_public = (not include_private) and not (request_user and getattr(request_user, 'is_authenticated', False))
     items = []
     for cit in citations_manager.all():
         src = cit.source
-        if is_public and getattr(src, 'is_private', False):
+        if not _can_serialize_private(src, include_private=include_private, request_user=request_user):
             continue
         serialize_source(src, sources_cache, include_private=include_private, request_user=request_user)
         items.append({
@@ -125,14 +142,13 @@ def _compute_age_at_event(person, event_jdn):
 
 
 def serialize_event_participants(participants_manager, sources_cache=None, include_private=False, request_user=None, event_jdn=None):
-    is_public = (not include_private) and not (request_user and getattr(request_user, 'is_authenticated', False))
     items = []
     for ep in participants_manager.all():
         p = ep.person
-        if is_public and getattr(p, 'is_private', False):
+        if not _can_serialize_private(p, include_private=include_private, request_user=request_user):
             continue
         src = ep.source
-        if src and is_public and getattr(src, 'is_private', False):
+        if src and not _can_serialize_private(src, include_private=include_private, request_user=request_user):
             src = None
         alias = p.resolve_alias_at_jdn(event_jdn) if event_jdn is not None else None
         display_name = alias.name if alias is not None else p.name
@@ -155,32 +171,25 @@ def serialize_event_participants(participants_manager, sources_cache=None, inclu
 
 
 def serialize_sourced_notes(notes_manager, sources_cache=None, include_private=False, request_user=None):
-    is_public = (not include_private) and not (request_user and getattr(request_user, 'is_authenticated', False))
-    can_view_private = bool(
-        include_private
-        or (
-            request_user
-            and getattr(request_user, 'is_authenticated', False)
-        )
-    )
+    is_auth = bool(request_user and getattr(request_user, 'is_authenticated', False))
+    is_global = None
     items = []
     for note in notes_manager.all():
         if note.is_private:
-            if not can_view_private:
-                continue
-            if not include_private and not (
-                getattr(request_user, 'is_staff', False) or note.owner_id == request_user.id
-            ):
-                continue
+            if not include_private and not (is_auth and note.owner_id == request_user.id):
+                if is_global is None:
+                    is_global = is_global_researcher(request_user) if is_auth else False
+                if not is_global:
+                    continue
         src = note.source
-        if src and is_public and getattr(src, 'is_private', False):
+        if src and not _can_serialize_private(src, include_private=include_private, request_user=request_user):
             src = None
         linked_disputes = []
         for df in note.disputes.all():
             if not include_private and df.is_resolved:
                 continue
             d_src = df.source
-            if d_src and is_public and getattr(d_src, 'is_private', False):
+            if d_src and not _can_serialize_private(d_src, include_private=include_private, request_user=request_user):
                 d_src = None
             linked_disputes.append({
                 'id': df.id,
@@ -346,7 +355,7 @@ def serialize_location(location, sources_cache=None, event_date=None, request_us
         'tags': serialize_tags(location.tags),
         'attachments': serialize_attachments(location.attachments, include_private),
         'aliases': [serialize_location_alias(a) for a in location.aliases.all()],
-        'disputed_facts': serialize_disputed_facts(location.disputed_facts, sources_cache),
+        'disputed_facts': serialize_disputed_facts(location.disputed_facts, sources_cache, include_private=include_private, request_user=request_user),
         'sourced_notes': serialize_sourced_notes(location.sourced_notes, sources_cache, include_private=include_private, request_user=request_user),
         'citations': serialize_entity_citations(location.citations, sources_cache, include_private=include_private, request_user=request_user),
         'research_questions': serialize_research_questions(location.research_questions, request_user, include_private=include_private),
@@ -393,14 +402,13 @@ def serialize_person(person, sources_cache=None, include_details=True, relations
     }
     
     if include_details:
-        is_public = (not include_private) and not (request_user and getattr(request_user, 'is_authenticated', False))
         relationships_data = []
         for r in person.get_relationships(relationship_cache=relationship_cache):
             to_p = r['to_person']
-            if is_public and getattr(to_p, 'is_private', False):
+            if not _can_serialize_private(to_p, include_private=include_private, request_user=request_user):
                 continue
             rel_src = r.get('source')
-            if rel_src and is_public and getattr(rel_src, 'is_private', False):
+            if rel_src and not _can_serialize_private(rel_src, include_private=include_private, request_user=request_user):
                 rel_src = None
             rel_start_iso = r.get('start_date_iso') or (r['start_date'].isoformat() if r.get('start_date') else None)
             rel_end_iso = r.get('end_date_iso') or (r['end_date'].isoformat() if r.get('end_date') else None)
@@ -455,7 +463,7 @@ def serialize_person(person, sources_cache=None, include_details=True, relations
             'family_tree': person.get_family_tree_data(relationship_cache=relationship_cache) if include_family_tree else None,
             'tags': serialize_tags(person.tags),
             'attachments': serialize_attachments(person.attachments, include_private),
-            'disputed_facts': serialize_disputed_facts(person.disputed_facts, sources_cache),
+            'disputed_facts': serialize_disputed_facts(person.disputed_facts, sources_cache, include_private=include_private, request_user=request_user),
             'sourced_notes': serialize_sourced_notes(person.sourced_notes, sources_cache, include_private=include_private, request_user=request_user),
             'citations': serialize_entity_citations(person.citations, sources_cache, include_private=include_private, request_user=request_user),
             'research_questions': serialize_research_questions(person.research_questions, request_user, include_private=include_private)
@@ -559,8 +567,10 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
     end_iso = event.get_historical_iso('end_date')
     start_jdn = event.get_historical_jdn('start_date')
     end_jdn = event.get_historical_jdn('end_date') or start_jdn
-    loc_alias = event.location.resolve_alias_at_jdn(start_jdn) if event.location else None
-    end_loc_alias = event.end_location.resolve_alias_at_jdn(end_jdn) if event.end_location else None
+    ev_loc = event.location if _can_serialize_private(event.location, include_private=include_private, request_user=request_user) else None
+    ev_end_loc = event.end_location if _can_serialize_private(event.end_location, include_private=include_private, request_user=request_user) else None
+    loc_alias = ev_loc.resolve_alias_at_jdn(start_jdn) if ev_loc else None
+    end_loc_alias = ev_end_loc.resolve_alias_at_jdn(end_jdn) if ev_end_loc else None
     timelines_list = list(event.timelines.all())
     data = {
         'id': event.id,
@@ -588,24 +598,24 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
         'end_time': event.end_time.strftime('%H:%M:%S') if event.end_time else None,
         'day_order': event.day_order,
         'is_era_band': bool(event.is_era_band),
-        'location_name': event.location.name if event.location else None,
+        'location_name': ev_loc.name if ev_loc else None,
         'location': {
-            'id': event.location.id,
-            'name': event.location.name,
-            'display_name': loc_alias.name if loc_alias is not None else event.location.name,
+            'id': ev_loc.id,
+            'name': ev_loc.name,
+            'display_name': loc_alias.name if loc_alias is not None else ev_loc.name,
             'alias_valid_from': loc_alias.get_historical_iso('valid_from') if loc_alias is not None else None,
             'alias_valid_to': loc_alias.get_historical_iso('valid_to') if loc_alias is not None else None,
-            'coordinates': event.location.coordinates
-        } if event.location else None,
-        'end_location_name': event.end_location.name if event.end_location else None,
+            'coordinates': ev_loc.coordinates
+        } if ev_loc else None,
+        'end_location_name': ev_end_loc.name if ev_end_loc else None,
         'end_location': {
-            'id': event.end_location.id,
-            'name': event.end_location.name,
-            'display_name': end_loc_alias.name if end_loc_alias is not None else event.end_location.name,
+            'id': ev_end_loc.id,
+            'name': ev_end_loc.name,
+            'display_name': end_loc_alias.name if end_loc_alias is not None else ev_end_loc.name,
             'alias_valid_from': end_loc_alias.get_historical_iso('valid_from') if end_loc_alias is not None else None,
             'alias_valid_to': end_loc_alias.get_historical_iso('valid_to') if end_loc_alias is not None else None,
-            'coordinates': event.end_location.coordinates
-        } if event.end_location else None,
+            'coordinates': ev_end_loc.coordinates
+        } if ev_end_loc else None,
         'is_approximate_route': bool(event.is_approximate_route),
         'owner': event.owner.username if event.owner else None,
         'is_private': event.is_private,
@@ -615,7 +625,7 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
         'participants': serialize_event_participants(event.participants, sources_cache, include_private=include_private, request_user=request_user, event_jdn=start_jdn),
         'tags': serialize_tags(event.tags),
         'attachments': serialize_attachments(event.attachments, include_private),
-        'disputed_facts': serialize_disputed_facts(event.disputed_facts, sources_cache),
+        'disputed_facts': serialize_disputed_facts(event.disputed_facts, sources_cache, include_private=include_private, request_user=request_user),
         'sourced_notes': serialize_sourced_notes(event.sourced_notes, sources_cache, include_private=include_private, request_user=request_user),
         'citations': serialize_entity_citations(event.citations, sources_cache, include_private=include_private, request_user=request_user),
         'research_questions': serialize_research_questions(event.research_questions, request_user, include_private=include_private),

@@ -3,6 +3,7 @@ from django.db.models import Q
 from .models import (
     Attachment,
     DisputedFact,
+    EntityCitation,
     Location,
     MapAnnotation,
     MapOverlay,
@@ -331,3 +332,231 @@ def can_view_private_record(obj, user):
         owner_id = getattr(obj, 'owner_id', None)
         return owner_id is None or owner_id in get_timeline_team_user_ids(linked_tl_ids)
     return False
+
+
+class ViewerAccess:
+    """
+    Request-scoped privacy and collaborator access helper.
+    Computes viewable timeline IDs and team user IDs once per request and
+    provides consistent queryset filtering and object-level checks across
+    read, search, and export views.
+    """
+
+    def __init__(self, user):
+        self.user = user
+        self.is_authenticated = bool(user and getattr(user, 'is_authenticated', False))
+        self.is_global = is_global_researcher(user) if self.is_authenticated else False
+        if self.is_authenticated and not self.is_global:
+            self.viewable_tl_ids = get_viewable_private_timeline_ids(user)
+            self.team_user_ids = (
+                get_timeline_team_user_ids(self.viewable_tl_ids)
+                if self.viewable_tl_ids
+                else set()
+            )
+        else:
+            self.viewable_tl_ids = set()
+            self.team_user_ids = set()
+        self._cache = {}
+
+    @property
+    def is_public(self):
+        return not self.is_authenticated
+
+    def _team_scope(self, prefix=''):
+        return Q(**{f'{prefix}owner__isnull': True}) | Q(**{f'{prefix}owner_id__in': self.team_user_ids})
+
+    def can_view(self, obj):
+        if obj is None:
+            return False
+        if not getattr(obj, 'is_private', False):
+            return True
+        if not self.is_authenticated:
+            return False
+        if self.is_global or getattr(obj, 'owner_id', None) == self.user.id:
+            return True
+        if not self.viewable_tl_ids:
+            return False
+        key = (type(obj), getattr(obj, 'pk', None))
+        if key[1] is not None and key in self._cache:
+            return self._cache[key]
+        allowed = can_view_private_record(obj, self.user)
+        if key[1] is not None:
+            self._cache[key] = allowed
+        return allowed
+
+    def can_view_note(self, note, parent=None):
+        if note is None:
+            return False
+        if parent is not None and not self.can_view(parent):
+            return False
+        if not getattr(note, 'is_private', False):
+            return True
+        if not self.is_authenticated:
+            return False
+        if self.is_global or getattr(note, 'owner_id', None) == self.user.id:
+            return True
+        if parent is not None and can_edit_entity(self.user, parent):
+            return True
+        return False
+
+    def filter_timelines(self, qs):
+        if self.is_global:
+            return qs
+        if not self.is_authenticated:
+            return qs.exclude(is_private=True)
+        if not self.viewable_tl_ids:
+            return qs.filter(Q(is_private=False) | Q(owner=self.user))
+        return qs.filter(Q(is_private=False) | Q(owner=self.user) | Q(id__in=self.viewable_tl_ids))
+
+    def filter_events(self, qs):
+        if self.is_global:
+            return qs
+        if not self.is_authenticated:
+            return qs.exclude(is_private=True)
+        if not self.viewable_tl_ids:
+            return qs.filter(Q(is_private=False) | Q(owner=self.user))
+        allowed_pks = TimelineEvent.objects.filter(
+            Q(is_private=False)
+            | Q(owner=self.user)
+            | (Q(timelines__id__in=self.viewable_tl_ids) & self._team_scope())
+        ).values('pk')
+        return qs.filter(pk__in=allowed_pks)
+
+    def filter_people(self, qs):
+        if self.is_global:
+            return qs
+        if not self.is_authenticated:
+            return qs.exclude(is_private=True)
+        if not self.viewable_tl_ids:
+            return qs.filter(Q(is_private=False) | Q(owner=self.user))
+        allowed_pks = Person.objects.filter(
+            Q(is_private=False)
+            | Q(owner=self.user)
+            | ((Q(events__timelines__id__in=self.viewable_tl_ids) | Q(map_annotations__timeline_id__in=self.viewable_tl_ids)) & self._team_scope())
+        ).values('pk')
+        return qs.filter(pk__in=allowed_pks)
+
+    def filter_locations(self, qs):
+        if self.is_global:
+            return qs
+        if not self.is_authenticated:
+            return qs.exclude(is_private=True)
+        if not self.viewable_tl_ids:
+            return qs.filter(Q(is_private=False) | Q(owner=self.user))
+        allowed_pks = Location.objects.filter(
+            Q(is_private=False)
+            | Q(owner=self.user)
+            | (Q(events__timelines__id__in=self.viewable_tl_ids) & self._team_scope())
+            | (Q(events_ending_here__timelines__id__in=self.viewable_tl_ids) & self._team_scope())
+        ).values('pk')
+        return qs.filter(pk__in=allowed_pks)
+
+    def filter_stories(self, qs):
+        if self.is_global:
+            return qs
+        if not self.is_authenticated:
+            return qs.exclude(is_private=True)
+        if not self.viewable_tl_ids:
+            return qs.filter(Q(is_private=False) | Q(owner=self.user))
+        allowed_pks = Story.objects.filter(
+            Q(is_private=False)
+            | Q(owner=self.user)
+            | ((Q(timeline_id__in=self.viewable_tl_ids) | Q(storyevent__event__timelines__id__in=self.viewable_tl_ids)) & self._team_scope())
+        ).values('pk')
+        return qs.filter(pk__in=allowed_pks)
+
+    def filter_sources(self, qs):
+        if self.is_global:
+            return qs
+        if not self.is_authenticated:
+            return qs.exclude(is_private=True)
+        if not self.viewable_tl_ids:
+            return qs.filter(Q(is_private=False) | Q(owner=self.user))
+        ev_ids = list(
+            TimelineEvent.objects.filter(timelines__id__in=self.viewable_tl_ids).values_list('id', flat=True).distinct()
+        )
+        linked_src_ids = set()
+        if ev_ids:
+            from django.contrib.contenttypes.models import ContentType
+            ev_ct_id = ContentType.objects.get_for_model(TimelineEvent).id
+            linked_src_ids.update(
+                EntityCitation.objects.filter(content_type_id=ev_ct_id, object_id__in=ev_ids)
+                .values_list('source_id', flat=True)
+            )
+            linked_src_ids.update(
+                SourcedNote.objects.filter(content_type_id=ev_ct_id, object_id__in=ev_ids, source_id__isnull=False)
+                .values_list('source_id', flat=True)
+            )
+        linked_src_ids.update(
+            MapOverlay.objects.filter(timeline_id__in=self.viewable_tl_ids, source_id__isnull=False)
+            .values_list('source_id', flat=True)
+        )
+        linked_src_ids.update(
+            MapAnnotation.objects.filter(timeline_id__in=self.viewable_tl_ids, source_id__isnull=False)
+            .values_list('source_id', flat=True)
+        )
+        linked_src_ids.discard(None)
+        if not linked_src_ids:
+            return qs.filter(Q(is_private=False) | Q(owner=self.user))
+        return qs.filter(
+            Q(is_private=False)
+            | Q(owner=self.user)
+            | (Q(id__in=linked_src_ids) & self._team_scope())
+        )
+
+    def filter_overlays(self, qs):
+        if self.is_global:
+            return qs
+        if not self.is_authenticated:
+            return qs.filter(is_private=False).filter(
+                Q(timeline__isnull=True) | Q(timeline__is_private=False)
+            )
+        if not self.viewable_tl_ids:
+            return qs.filter(Q(is_private=False) | Q(owner=self.user)).filter(
+                Q(timeline__isnull=True) | Q(timeline__is_private=False) | Q(timeline__owner=self.user)
+            )
+        return qs.filter(
+            Q(is_private=False) | Q(owner=self.user) | (Q(timeline_id__in=self.viewable_tl_ids) & self._team_scope())
+        ).filter(
+            Q(timeline__isnull=True) | Q(timeline__is_private=False) | Q(timeline__owner=self.user) | Q(timeline_id__in=self.viewable_tl_ids)
+        )
+
+    def filter_annotations(self, qs):
+        if self.is_global:
+            return qs
+        if not self.is_authenticated:
+            return qs.filter(is_private=False).filter(
+                Q(timeline__isnull=True) | Q(timeline__is_private=False)
+            ).filter(
+                Q(overlay__isnull=True) | Q(overlay__is_private=False)
+            )
+        if not self.viewable_tl_ids:
+            return qs.filter(Q(is_private=False) | Q(owner=self.user)).filter(
+                Q(timeline__isnull=True) | Q(timeline__is_private=False) | Q(timeline__owner=self.user)
+            ).filter(
+                Q(overlay__isnull=True) | Q(overlay__is_private=False) | Q(overlay__owner=self.user)
+            )
+        return qs.filter(
+            Q(is_private=False)
+            | Q(owner=self.user)
+            | ((Q(timeline_id__in=self.viewable_tl_ids) | Q(overlay__timeline_id__in=self.viewable_tl_ids)) & self._team_scope())
+        ).filter(
+            Q(timeline__isnull=True) | Q(timeline__is_private=False) | Q(timeline__owner=self.user) | Q(timeline_id__in=self.viewable_tl_ids)
+        ).filter(
+            Q(overlay__isnull=True)
+            | Q(overlay__is_private=False)
+            | Q(overlay__owner=self.user)
+            | (Q(overlay__timeline_id__in=self.viewable_tl_ids) & self._team_scope(prefix='overlay__'))
+        )
+
+    def filter_sourced_notes(self, qs):
+        if self.is_global:
+            return qs
+        if not self.is_authenticated:
+            return qs.exclude(is_private=True)
+        if not self.team_user_ids:
+            return qs.filter(Q(is_private=False) | Q(owner=self.user))
+        return qs.filter(
+            Q(is_private=False) | Q(owner=self.user) | Q(owner_id__in=self.team_user_ids)
+        )
+

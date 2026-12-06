@@ -18,6 +18,7 @@ from .models import (
     DATE_PRECISION_CHOICES, DATE_GRANULARITY_CHOICES,
 )
 from .permissions import (
+    ViewerAccess,
     can_delete_entity,
     can_edit_entity as _can_edit_entity,
     can_edit_timeline,
@@ -207,6 +208,7 @@ def _apply_primary_image(obj, request, payload):
     """Handles adding, replacing, or clearing an entity's primary ImageField."""
     uploaded = request.FILES.get('image')
     if uploaded:
+        _validate_uploaded_image(uploaded, 'Image')
         obj.image = uploaded
     elif payload.get('clear_image'):
         obj.image = None
@@ -434,7 +436,10 @@ def save_event_json(request):
     event.link = (payload.get('link') or '').strip() or None
     event.wikipedia_url = (payload.get('wikipedia_url') or '').strip() or None
     event.needs_research = bool(payload.get('needs_research', False))
-    _apply_primary_image(event, request, payload)
+    try:
+        _apply_primary_image(event, request, payload)
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=400)
 
     from django.core.exceptions import ValidationError
     try:
@@ -540,7 +545,10 @@ def save_person_json(request):
     person.link = (payload.get('link') or '').strip() or None
     person.wikipedia_url = (payload.get('wikipedia_url') or '').strip() or None
     person.needs_research = bool(payload.get('needs_research', False))
-    _apply_primary_image(person, request, payload)
+    try:
+        _apply_primary_image(person, request, payload)
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=400)
     person.save()
 
     if 'tag_ids' in payload:
@@ -595,7 +603,10 @@ def save_location_json(request):
     loc.link = (payload.get('link') or '').strip() or None
     loc.wikipedia_url = (payload.get('wikipedia_url') or '').strip() or None
     loc.needs_research = bool(payload.get('needs_research', False))
-    _apply_primary_image(loc, request, payload)
+    try:
+        _apply_primary_image(loc, request, payload)
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=400)
 
     from django.core.exceptions import ValidationError
     try:
@@ -1452,6 +1463,10 @@ def add_event_gallery_image_json(request, event_id):
     img_file = request.FILES.get('image')
     if not img_file:
         return JsonResponse({'error': 'Image file is required.'}, status=400)
+    try:
+        _validate_uploaded_image(img_file, 'Image')
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=400)
     caption = (request.POST.get('caption') or '').strip() or None
     ev_img = EventImage.objects.create(event=event, image=img_file, caption=caption)
     from django.core.cache import cache
@@ -2445,12 +2460,12 @@ def story_tour_json(request, story_id):
     Story header/cover/conclusion, ordered StoryEvent steps (including
     narrative-only interludes), cited sources, and scoped MapOverlays + MapAnnotations.
     """
-    is_public = not request.user.is_authenticated
+    access = ViewerAccess(request.user)
     story = get_object_or_404(Story, pk=story_id)
-    if not _can_view_private_record(story, request.user):
+    if not access.can_view(story):
         return JsonResponse({'error': 'Private story'}, status=403)
 
-    people_qs = Person.objects.all() if not is_public else Person.objects.exclude(is_private=True)
+    people_qs = access.filter_people(Person.objects.all())
     steps_qs = (
         StoryEvent.objects.filter(story=story)
         .select_related(
@@ -2496,13 +2511,13 @@ def story_tour_json(request, story_id):
 
     for step in steps_qs:
         ev = step.event
-        if ev and is_public and ev.is_private:
+        if ev and not access.can_view(ev):
             continue
 
         ev_data = None
         if ev:
             for tl in ev.timelines.all():
-                if not (is_public and tl.is_private):
+                if access.can_view(tl):
                     timeline_ids.add(tl.id)
             ev_data = serialize_event(
                 ev,
@@ -2510,21 +2525,32 @@ def story_tour_json(request, story_id):
                 request_user=request.user,
                 include_private=False,
             )
-            visible_people = [p for p in ev.people.all() if not (is_public and p.is_private)]
+            visible_people = [p for p in ev.people.all() if access.can_view(p)]
             ev_data['people'] = [p.name for p in visible_people]
             ev_data['people_details'] = [{'id': p.id, 'name': p.name} for p in visible_people]
-            if ev.location and is_public and ev.location.is_private:
+            if ev.location and not access.can_view(ev.location):
                 ev_data['location'] = None
                 ev_data['location_name'] = None
                 ev_data['citations'] = [
                     c for c in (ev_data.get('citations') or []) if c.get('field_name') != 'location'
                 ]
-            if ev.end_location and is_public and ev.end_location.is_private:
+            if ev.end_location and not access.can_view(ev.end_location):
                 ev_data['end_location'] = None
                 ev_data['end_location_name'] = None
                 ev_data['citations'] = [
                     c for c in (ev_data.get('citations') or []) if c.get('field_name') != 'end_location'
                 ]
+            priv_df_ids = {
+                df.id for df in ev.disputed_facts.all()
+                if df.source and not access.can_view(df.source)
+            }
+            if priv_df_ids and ev_data.get('disputed_facts'):
+                filtered_disputes = {}
+                for fname, dlist in ev_data['disputed_facts'].items():
+                    kept = [d for d in dlist if d.get('id') not in priv_df_ids]
+                    if kept:
+                        filtered_disputes[fname] = kept
+                ev_data['disputed_facts'] = filtered_disputes
 
         step_overlay = None
         if step.map_overlay_id and step.map_overlay:
@@ -2551,8 +2577,19 @@ def story_tour_json(request, story_id):
             'event': ev_data,
         })
 
-    if is_public:
-        private_source_ids = {sid for sid, sdata in sources_cache.items() if sdata.get('is_private')}
+    if not access.is_global:
+        private_source_ids = {
+            sid for sid, sdata in sources_cache.items()
+            if sdata.get('is_private') and not access.can_view(Source(id=sid, is_private=True, owner=None))
+        }
+        # Note: sources_cache only holds sources already vetted by serializers,
+        # but we keep a defensive check for any private source_id not viewable.
+        if private_source_ids:
+            sources_by_id = Source.objects.in_bulk(private_source_ids)
+            private_source_ids = {
+                sid for sid in private_source_ids
+                if not access.can_view(sources_by_id.get(sid))
+            }
         for sid in private_source_ids:
             sources_cache.pop(sid, None)
         if private_source_ids:
@@ -2574,23 +2611,11 @@ def story_tour_json(request, story_id):
                         filtered_disputes[fname] = kept
                 ev_d['disputed_facts'] = filtered_disputes
 
-    viewable_tl_ids = get_viewable_private_timeline_ids(request.user) if request.user.is_authenticated else set()
-    team_user_ids = get_timeline_team_user_ids(viewable_tl_ids) if viewable_tl_ids else set()
-    team_scope = Q(owner__isnull=True) | Q(owner_id__in=team_user_ids)
-
     # Include visible MapOverlays from timelines referenced by this Story's events
     if timeline_ids:
-        ov_qs = MapOverlay.objects.select_related('timeline', 'source').filter(timeline_id__in=timeline_ids)
-        if is_public:
-            ov_qs = ov_qs.filter(is_private=False).filter(
-                Q(timeline__isnull=True) | Q(timeline__is_private=False)
-            )
-        elif not is_global_researcher(request.user):
-            ov_qs = ov_qs.filter(
-                Q(is_private=False) | Q(owner=request.user) | (Q(timeline_id__in=viewable_tl_ids) & team_scope)
-            ).filter(
-                Q(timeline__isnull=True) | Q(timeline__is_private=False) | Q(timeline__owner=request.user) | Q(timeline_id__in=viewable_tl_ids)
-            )
+        ov_qs = access.filter_overlays(
+            MapOverlay.objects.select_related('timeline', 'source').filter(timeline_id__in=timeline_ids)
+        )
         for ov in ov_qs:
             if ov.id not in overlays_by_id:
                 overlays_by_id[ov.id] = _serialize_map_overlay(ov, request.user)
@@ -2602,25 +2627,11 @@ def story_tour_json(request, story_id):
 
     annotations_list = []
     if timeline_ids or overlays_by_id:
-        ann_qs = (
+        ann_qs = access.filter_annotations(
             MapAnnotation.objects.select_related('timeline', 'overlay', 'event', 'location', 'source')
             .prefetch_related('people')
             .filter(Q(timeline_id__in=timeline_ids) | Q(overlay_id__in=list(overlays_by_id.keys())))
         )
-        if is_public:
-            ann_qs = ann_qs.filter(is_private=False).filter(
-                Q(timeline__isnull=True) | Q(timeline__is_private=False)
-            ).filter(
-                Q(overlay__isnull=True) | Q(overlay__is_private=False)
-            )
-        elif not is_global_researcher(request.user):
-            ann_qs = ann_qs.filter(
-                Q(is_private=False) | Q(owner=request.user) | ((Q(timeline_id__in=viewable_tl_ids) | Q(overlay__timeline_id__in=viewable_tl_ids)) & team_scope)
-            ).filter(
-                Q(timeline__isnull=True) | Q(timeline__is_private=False) | Q(timeline__owner=request.user) | Q(timeline_id__in=viewable_tl_ids)
-            ).filter(
-                Q(overlay__isnull=True) | Q(overlay__is_private=False) | Q(overlay__owner=request.user) | (Q(overlay__timeline_id__in=viewable_tl_ids) & (Q(overlay__owner__isnull=True) | Q(overlay__owner_id__in=team_user_ids)))
-            )
         annotations_list = [_serialize_map_annotation(a, request.user) for a in ann_qs.order_by('created_at', 'id')]
 
     story_data = serialize_story(story, request_user=request.user, include_private=False)
@@ -3045,8 +3056,8 @@ def index(request):
         'tags': tags,
         'stories': stories,
         'can_edit_workspace': can_use_workspace_editor(request.user),
-        'timelines_meta_json': json.dumps(timelines_meta),
-        'user_default_timeline_ids_json': json.dumps(user_default_timeline_ids),
+        'timelines_meta': timelines_meta,
+        'user_default_timeline_ids': user_default_timeline_ids,
     })
 
 
@@ -3350,16 +3361,16 @@ def events_json(request):
         relationship_cache['to'][r.to_person_id].append(r)
 
     # Bulk-fetch StoryEvents upfront to avoid an N+1 query (one DB hit per event).
-    is_public = not request.user.is_authenticated
-    global_ed = is_global_researcher(request.user)
-    editable_tl_ids = get_editable_timeline_ids(request.user) if request.user.is_authenticated and not global_ed else set()
+    access = ViewerAccess(request.user)
+    global_ed = access.is_global
+    editable_tl_ids = get_editable_timeline_ids(request.user) if access.is_authenticated and not global_ed else set()
     story_events_by_event = defaultdict(list)
     se_qs = StoryEvent.objects.filter(event__in=events).select_related('story')
-    if is_public:
+    if access.is_public:
         se_qs = se_qs.exclude(story__is_private=True)
     elif not global_ed:
-        viewable_tl_ids = get_viewable_private_timeline_ids(request.user)
-        team_user_ids = get_timeline_team_user_ids(viewable_tl_ids)
+        viewable_tl_ids = access.viewable_tl_ids
+        team_user_ids = access.team_user_ids
         se_qs = se_qs.filter(
             Q(story__is_private=False)
             | Q(story__owner=request.user)
@@ -3429,16 +3440,16 @@ def events_json(request):
 
     if additional_ids:
         # Bulk load and serialize these additional people (relatives without direct events).
-        extra_people_qs = Person.objects.filter(id__in=additional_ids).select_related(
-            'birth_location', 'death_location',
-        ).prefetch_related(
-            'tags', 'attachments', 'aliases', 'research_questions',
-            'disputed_facts__source', 'disputed_facts__disputed_note',
-            'sourced_notes__source', 'sourced_notes__disputes__source',
-            'citations__source',
+        extra_people_qs = access.filter_people(
+            Person.objects.filter(id__in=additional_ids).select_related(
+                'birth_location', 'death_location',
+            ).prefetch_related(
+                'tags', 'attachments', 'aliases', 'research_questions',
+                'disputed_facts__source', 'disputed_facts__disputed_note',
+                'sourced_notes__source', 'sourced_notes__disputes__source',
+                'citations__source',
+            )
         )
-        if is_public:
-            extra_people_qs = extra_people_qs.exclude(is_private=True)
         for extra_p in extra_people_qs:
             if extra_p.id not in all_people:
                 all_people[extra_p.id] = serialize_person(
@@ -3456,19 +3467,18 @@ def events_json(request):
     
     # Base Scope Querset (Everything in the selected timelines)
     if expanded_timeline_ids:
-        events_in_scope = TimelineEvent.objects.filter(timelines__id__in=expanded_timeline_ids)
-        if is_public:
-            events_in_scope = events_in_scope.exclude(is_private=True)
+        events_in_scope = access.filter_events(TimelineEvent.objects.filter(timelines__id__in=expanded_timeline_ids))
     else:
         events_in_scope = TimelineEvent.objects.none()
     
-    available_people = Person.objects.filter(events__in=events_in_scope).distinct().order_by('name')
-    available_locations = Location.objects.filter(
-        Q(events__in=events_in_scope) | Q(events_ending_here__in=events_in_scope)
+    available_people = access.filter_people(
+        Person.objects.filter(events__in=events_in_scope)
     ).distinct().order_by('name')
-    if is_public:
-        available_people = available_people.exclude(is_private=True)
-        available_locations = available_locations.exclude(is_private=True)
+    available_locations = access.filter_locations(
+        Location.objects.filter(
+            Q(events__in=events_in_scope) | Q(events_ending_here__in=events_in_scope)
+        )
+    ).distinct().order_by('name')
     available_tags = Tag.objects.filter(
         Q(tagged_events__in=events_in_scope) |
         Q(locations__events__in=events_in_scope) |
@@ -3515,17 +3525,23 @@ class SourceTracker:
         bibliography = tracker.bibliography()
     """
 
-    def __init__(self, is_public=False):
+    def __init__(self, is_public=False, access=None):
         self._sources = []   # ordered list of Source objects in citation order
         self._index = {}     # source.id -> 1-based reference number
         self.is_public = is_public
+        self.access = access
 
     def _is_visible(self, source_obj):
         if not source_obj:
             return False
+        if self.access is not None:
+            return self.access.can_view(source_obj)
         if self.is_public and getattr(source_obj, 'is_private', False):
             return False
         return True
+
+    def can_view_source(self, source_obj):
+        return self._is_visible(source_obj)
 
     def ref(self, source_obj):
         """
@@ -3561,10 +3577,10 @@ class SourceTracker:
         return self._sources
 
 
-def _disputed_facts_by_entity(model_cls, object_ids, is_public=False):
+def _disputed_facts_by_entity(model_cls, object_ids, is_public=False, access=None):
     """
     Bulk-fetches DisputedFact rows keyed by object_id for the given model class,
-    filtering out private sources for unauthenticated callers while keeping
+    filtering out private sources for unauthorized callers while keeping
     unattributed (source=None) competing accounts intact.
     """
     ids = list(object_ids)
@@ -3576,15 +3592,17 @@ def _disputed_facts_by_entity(model_cls, object_ids, is_public=False):
         .select_related('source', 'source__parent')
         .order_by('field_name', 'created_at', 'id')
     )
-    if is_public:
+    if access is None and is_public:
         qs = qs.filter(Q(source__isnull=True) | Q(source__is_private=False))
     grouped = defaultdict(list)
     for df in qs:
+        if access is not None and df.source and not access.can_view(df.source):
+            continue
         grouped[df.object_id].append(df)
     return grouped
 
 
-def _sourced_notes_by_entity(model_cls, object_ids, is_public=False):
+def _sourced_notes_by_entity(model_cls, object_ids, is_public=False, access=None, parents_by_id=None):
     """Bulk-fetches ordered SourcedNote rows keyed by object_id for the given model class."""
     ids = list(object_ids)
     if not ids:
@@ -3595,11 +3613,19 @@ def _sourced_notes_by_entity(model_cls, object_ids, is_public=False):
         .select_related('source', 'source__parent')
         .order_by('sequence', 'id')
     )
-    if is_public:
+    if access is not None:
+        qs = access.filter_sourced_notes(qs)
+    elif is_public:
         qs = qs.exclude(is_private=True)
     grouped = defaultdict(list)
     for note in qs:
-        if is_public and note.source and note.source.is_private:
+        if access is not None:
+            parent_obj = parents_by_id.get(note.object_id) if parents_by_id else None
+            if not access.can_view_note(note, parent_obj):
+                continue
+            if note.source and not access.can_view(note.source):
+                note.source = None
+        elif is_public and note.source and note.source.is_private:
             note.source = None
         grouped[note.object_id].append(note)
     return grouped
@@ -3625,7 +3651,7 @@ def _format_sourced_notes_md(notes, tracker):
         cite_str = ""
         ref = tracker.ref(n.source)
         detail = f", {n.citation_detail.strip()}" if n.citation_detail and n.citation_detail.strip() else ""
-        if n.source and not (tracker.is_public and n.source.is_private):
+        if n.source and tracker.can_view_source(n.source):
             cite_str = f" — *{n.source.title}*{detail}{ref}"
         elif detail:
             cite_str = f" *({n.citation_detail.strip()})*"
@@ -3647,7 +3673,7 @@ def _format_disputes_md(disputes, tracker):
         alt_val = (df.alternative_value or '').strip()
         ref = tracker.ref(df.source)
         src_meta = ""
-        if df.source and not (tracker.is_public and df.source.is_private):
+        if df.source and tracker.can_view_source(df.source):
             tier = (
                 f" [{df.source.get_source_tier_display()}]"
                 if df.source.source_tier and df.source.source_tier != 'unspecified'
@@ -3675,7 +3701,7 @@ def _render_disputes_pdf(pdf, disputes, tracker):
         alt_val = (df.alternative_value or '').strip()
         ref = tracker.ref(df.source)
         src_meta = ""
-        if df.source and not (tracker.is_public and df.source.is_private):
+        if df.source and tracker.can_view_source(df.source):
             tier = (
                 f" [{df.source.get_source_tier_display()}]"
                 if df.source.source_tier and df.source.source_tier != 'unspecified'
@@ -3745,7 +3771,7 @@ def export_markdown(request):
     Generates a Markdown report of the filtered events, including people,
     locations, stories, competing accounts, and a tiered bibliography.
     """
-    is_public = not request.user.is_authenticated
+    access = ViewerAccess(request.user)
     cal_cfg = _get_active_calendar_config_for_request(request)
     events = _get_filtered_events(request)
     events_list = list(events)
@@ -3753,14 +3779,20 @@ def export_markdown(request):
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     md_content = f"# Timeline Report\n*Generated on {now}*\n\n---\n\n"
 
-    tracker = SourceTracker(is_public=is_public)
+    tracker = SourceTracker(access=access)
 
     if not events_list:
         md_content += "No events found matching the selected filters.\n"
     else:
         event_ids = [e.id for e in events_list]
-        event_disputes = _disputed_facts_by_entity(TimelineEvent, event_ids, is_public=is_public)
-        event_notes = _sourced_notes_by_entity(TimelineEvent, event_ids, is_public=is_public)
+        events_by_id = {e.id: e for e in events_list}
+        event_disputes = _disputed_facts_by_entity(TimelineEvent, event_ids, access=access)
+        event_notes = _sourced_notes_by_entity(TimelineEvent, event_ids, access=access, parents_by_id=events_by_id)
+
+        stories_by_event = defaultdict(list)
+        for se in StoryEvent.objects.filter(event_id__in=event_ids).select_related('story').order_by('story__title', 'sequence', 'id'):
+            if se.story and access.can_view(se.story):
+                stories_by_event[se.event_id].append(se.story)
 
         for event in events_list:
             s_jdn = event.get_historical_jdn('start_date')
@@ -3774,8 +3806,8 @@ def export_markdown(request):
 
             md_content += f"## 📅 {date_label} | {event.title}\n"
 
-            ev_loc = event.location if (event.location and not (is_public and event.location.is_private)) else None
-            ev_end_loc = event.end_location if (event.end_location and not (is_public and event.end_location.is_private)) else None
+            ev_loc = event.location if access.can_view(event.location) else None
+            ev_end_loc = event.end_location if access.can_view(event.end_location) else None
             if ev_loc or ev_end_loc:
                 loc_str = ""
                 if ev_loc:
@@ -3787,16 +3819,20 @@ def export_markdown(request):
                         loc_str += f"To {ev_end_loc}{tracker.multi_ref(_field_citation_sources(event, 'end_location'))}"
                 md_content += f"**📍 Location:** {loc_str}\n\n"
 
-            people = [p for p in event.people.all() if not (is_public and p.is_private)]
+            people = [p for p in event.people.all() if access.can_view(p)]
             if people:
                 people_list = ", ".join([p.name for p in people])
                 md_content += f"**👥 Involved:** {people_list}\n\n"
 
-            stories = Story.objects.filter(storyevent__event=event)
-            if is_public:
-                stories = stories.exclude(is_private=True)
-            if stories.exists():
-                stories_list = ", ".join([s.title for s in stories])
+            ev_stories = stories_by_event.get(event.id, [])
+            if ev_stories:
+                seen_st = set()
+                unique_stories = []
+                for st in ev_stories:
+                    if st.id not in seen_st:
+                        seen_st.add(st.id)
+                        unique_stories.append(st)
+                stories_list = ", ".join([s.title for s in unique_stories])
                 md_content += f"**📖 Stories:** {stories_list}\n\n"
 
             desc_sources = tracker.multi_ref(_field_citation_sources(event, 'description'))
@@ -3811,14 +3847,24 @@ def export_markdown(request):
             md_content += "\n---\n\n"
 
         # People Appendix
-        all_people = Person.objects.filter(events__id__in=event_ids).prefetch_related('citations__source').distinct().order_by('name')
-        if is_public:
-            all_people = all_people.exclude(is_private=True)
+        all_people = access.filter_people(
+            Person.objects.filter(events__id__in=event_ids)
+            .select_related('birth_location', 'death_location')
+            .prefetch_related('citations__source')
+        ).distinct().order_by('name')
         people_list = list(all_people)
         person_ids = [p.id for p in people_list]
         if people_list:
-            person_disputes = _disputed_facts_by_entity(Person, person_ids, is_public=is_public)
-            person_notes = _sourced_notes_by_entity(Person, person_ids, is_public=is_public)
+            people_by_id = {p.id: p for p in people_list}
+            person_disputes = _disputed_facts_by_entity(Person, person_ids, access=access)
+            person_notes = _sourced_notes_by_entity(Person, person_ids, access=access, parents_by_id=people_by_id)
+            relationship_cache = {'from': defaultdict(list), 'to': defaultdict(list)}
+            for r in PersonRelationship.objects.filter(
+                Q(from_person_id__in=person_ids) | Q(to_person_id__in=person_ids)
+            ).select_related('from_person', 'to_person', 'source'):
+                relationship_cache['from'][r.from_person_id].append(r)
+                relationship_cache['to'][r.to_person_id].append(r)
+
             md_content += "# 👥 People Appendix\n\n"
             for person in people_list:
                 name_display = person.name
@@ -3835,7 +3881,7 @@ def export_markdown(request):
                 if b_jdn is not None:
                     date = format_date_with_precision(b_jdn, person.birth_date_precision or 'exact', person.birth_date_granularity or 'day', calendar_config=cal_cfg)
                     date += tracker.multi_ref(_field_citation_sources(person, 'birth_date'))
-                    b_loc = person.birth_location if (person.birth_location and not (is_public and person.birth_location.is_private)) else None
+                    b_loc = person.birth_location if access.can_view(person.birth_location) else None
                     loc_source = tracker.multi_ref(_field_citation_sources(person, 'birth_location')) if b_loc else ""
                     loc = f" in {b_loc}{loc_source}" if b_loc else ""
                     birth_info = f"**👶 Birth:** {date}{loc}\n"
@@ -3845,7 +3891,7 @@ def export_markdown(request):
                 if d_jdn is not None:
                     date = format_date_with_precision(d_jdn, person.death_date_precision or 'exact', person.death_date_granularity or 'day', calendar_config=cal_cfg)
                     date += tracker.multi_ref(_field_citation_sources(person, 'death_date'))
-                    d_loc = person.death_location if (person.death_location and not (is_public and person.death_location.is_private)) else None
+                    d_loc = person.death_location if access.can_view(person.death_location) else None
                     loc_source = tracker.multi_ref(_field_citation_sources(person, 'death_location')) if d_loc else ""
                     loc = f" in {d_loc}{loc_source}" if d_loc else ""
                     death_info = f"**⚰️ Death:** {date}{loc}\n"
@@ -3859,8 +3905,8 @@ def export_markdown(request):
 
                 # Relationships
                 rels = [
-                    r for r in person.get_relationships()
-                    if not (is_public and getattr(r['to_person'], 'is_private', False))
+                    r for r in person.get_relationships(relationship_cache=relationship_cache)
+                    if access.can_view(r['to_person'])
                 ]
                 if rels:
                     rel_strings = _format_person_relationships(rels, tracker, calendar_config=cal_cfg)
@@ -3880,14 +3926,15 @@ def export_markdown(request):
         all_birth_locations = Location.objects.filter(births__id__in=person_ids).distinct() if person_ids else Location.objects.none()
         all_death_locations = Location.objects.filter(deaths__id__in=person_ids).distinct() if person_ids else Location.objects.none()
 
-        all_locations = (all_event_locations | all_end_locations | all_birth_locations | all_death_locations).prefetch_related('citations__source').distinct().order_by('name')
-        if is_public:
-            all_locations = all_locations.exclude(is_private=True)
+        all_locations = access.filter_locations(
+            (all_event_locations | all_end_locations | all_birth_locations | all_death_locations).prefetch_related('citations__source')
+        ).distinct().order_by('name')
         locations_list = list(all_locations)
 
         if locations_list:
-            loc_disputes = _disputed_facts_by_entity(Location, [l.id for l in locations_list], is_public=is_public)
-            loc_notes = _sourced_notes_by_entity(Location, [l.id for l in locations_list], is_public=is_public)
+            locs_by_id = {l.id: l for l in locations_list}
+            loc_disputes = _disputed_facts_by_entity(Location, [l.id for l in locations_list], access=access)
+            loc_notes = _sourced_notes_by_entity(Location, [l.id for l in locations_list], access=access, parents_by_id=locs_by_id)
             md_content += "# 📍 Locations Appendix\n\n"
             for loc in locations_list:
                 md_content += f"## 🗺️ {loc.name}\n"
@@ -3914,24 +3961,31 @@ def export_markdown(request):
             md_content += "\n---\n\n"
 
         # Stories Appendix
-        all_stories = Story.objects.filter(storyevent__event__id__in=event_ids).distinct().order_by('title')
-        if is_public:
-            all_stories = all_stories.exclude(is_private=True)
-        if all_stories.exists():
+        all_stories_list = list(
+            access.filter_stories(
+                Story.objects.filter(storyevent__event__id__in=event_ids)
+            ).distinct().order_by('title')
+        )
+        if all_stories_list:
+            story_events_by_story = defaultdict(list)
+            for se in (
+                StoryEvent.objects.filter(story_id__in=[s.id for s in all_stories_list])
+                .filter(Q(event__id__in=event_ids) | Q(event__isnull=True))
+                .select_related('event')
+                .order_by('sequence', 'id')
+            ):
+                story_events_by_story[se.story_id].append(se)
+
             md_content += "# 📖 Stories Appendix\n\n"
-            for story in all_stories:
+            for story in all_stories_list:
                 md_content += f"## 📚 {story.title}\n"
                 if story.color:
                     md_content += f"*Theme Color: {story.color}*\n\n"
                 if story.description:
                     md_content += f"> {story.description}\n\n"
 
-                story_events = StoryEvent.objects.filter(
-                    story=story
-                ).filter(
-                    Q(event__id__in=event_ids) | Q(event__isnull=True)
-                ).select_related('event').order_by('sequence', 'id')
-                if story_events.exists():
+                story_events = story_events_by_story.get(story.id, [])
+                if story_events:
                     md_content += "### Story Timeline:\n"
                     for se in story_events:
                         if se.event:
@@ -3961,7 +4015,7 @@ def export_markdown(request):
                 md_content += f"{idx}. **{source.title}**"
                 if source.source_tier and source.source_tier != 'unspecified':
                     md_content += f" *[{source.get_source_tier_display()}]*"
-                if source.parent and not (is_public and source.parent.is_private):
+                if source.parent and access.can_view(source.parent):
                     md_content += f" (in *{source.parent.title}*)"
                 if source.author:
                     md_content += f", by {source.author}"
@@ -4001,15 +4055,13 @@ def sources_library(request):
             self.child_sources = []
             self.tier_tooltip = SOURCE_TIER_TOOLTIPS.get(obj.source_tier, '')
 
-    is_public = not request.user.is_authenticated
-    sources_qs = Source.objects.select_related('parent').all().order_by('title')
-    if is_public:
-        sources_qs = sources_qs.exclude(is_private=True)
+    access = ViewerAccess(request.user)
+    sources_qs = access.filter_sources(Source.objects.select_related('parent').all()).order_by('title')
     sources = list(sources_qs)
     source_stats = {
         s.id: SourceStat(
             s,
-            visible_parent=s.parent if (s.parent and not (is_public and s.parent.is_private)) else None,
+            visible_parent=s.parent if (s.parent and access.can_view(s.parent)) else None,
         )
         for s in sources
     }
@@ -4037,34 +4089,37 @@ def sources_library(request):
         seen_cit_usages.add((sid, ctid, oid))
         if ctid == event_ct.id:
             ev = ev_map.get(oid)
-            if ev and not (is_public and ev.is_private):
+            if ev and access.can_view(ev):
                 source_stats[sid].event_count += 1
                 source_stats[sid].usages.append({'type': 'Event', 'open_kind': 'event', 'title': ev.title, 'id': ev.id, 'link': f'/admin/timeline/timelineevent/{ev.id}/change/'})
         elif ctid == person_ct.id:
             person = p_map.get(oid)
-            if person and not (is_public and person.is_private):
+            if person and access.can_view(person):
                 source_stats[sid].person_count += 1
                 source_stats[sid].usages.append({'type': 'Person', 'open_kind': 'person', 'title': person.name, 'id': person.id, 'link': f'/admin/timeline/person/{person.id}/change/'})
         elif ctid == loc_ct.id:
             loc = loc_map.get(oid)
-            if loc and not (is_public and loc.is_private):
+            if loc and access.can_view(loc):
                 source_stats[sid].loc_count += 1
                 source_stats[sid].usages.append({'type': 'Location', 'open_kind': 'location', 'title': loc.name, 'id': loc.id, 'link': f'/admin/timeline/location/{loc.id}/change/'})
 
     # Disputed Facts / Competing Accounts (credits sources behind conflicting claims!)
-    disputed_qs = DisputedFact.objects.select_related('content_type', 'source').filter(source__isnull=False)
-    for df in disputed_qs:
+    disputed_list = list(
+        DisputedFact.objects.select_related('content_type', 'source').filter(source_id__in=source_stats.keys())
+    )
+    disputed_parents = _bulk_resolve_generic_parents(disputed_list)
+    for df in disputed_list:
         sid = df.source_id
         if sid not in source_stats:
             continue
-        target = df.content_object
-        if not target:
+        parent_info = disputed_parents.get((df.content_type_id, df.object_id))
+        if not parent_info:
             continue
-        if is_public and getattr(target, 'is_private', False):
+        target, _, target_label = parent_info
+        if not access.can_view(target):
             continue
         model_name = df.content_type.model
         open_kind = 'event' if model_name == 'timelineevent' else model_name
-        target_label = getattr(target, 'title', None) or getattr(target, 'name', str(target))
         source_stats[sid].event_count += 1
         source_stats[sid].usages.append({
             'type': 'Disputed Claim',
@@ -4075,11 +4130,7 @@ def sources_library(request):
         })
 
     # Historical Map Overlays
-    overlays = MapOverlay.objects.select_related('timeline').filter(source__isnull=False)
-    if is_public:
-        overlays = overlays.exclude(is_private=True).filter(
-            Q(timeline__isnull=True) | Q(timeline__is_private=False)
-        )
+    overlays = access.filter_overlays(MapOverlay.objects.select_related('timeline').filter(source__isnull=False))
     for ov in overlays:
         sid = ov.source_id
         if sid not in source_stats:
@@ -4098,13 +4149,7 @@ def sources_library(request):
         })
 
     # Tactical Map Markup / Annotations
-    annotations = MapAnnotation.objects.select_related('timeline', 'overlay').filter(source__isnull=False)
-    if is_public:
-        annotations = annotations.exclude(is_private=True).filter(
-            Q(timeline__isnull=True) | Q(timeline__is_private=False)
-        ).filter(
-            Q(overlay__isnull=True) | Q(overlay__is_private=False)
-        )
+    annotations = access.filter_annotations(MapAnnotation.objects.select_related('timeline', 'overlay').filter(source__isnull=False))
     for ann in annotations:
         sid = ann.source_id
         if sid not in source_stats:
@@ -4122,11 +4167,11 @@ def sources_library(request):
 
     # Person Relationships (documented historical or familial connections)
     rel_sources_qs = PersonRelationship.objects.select_related('from_person', 'to_person').filter(source__isnull=False)
-    if is_public:
-        rel_sources_qs = rel_sources_qs.filter(from_person__is_private=False, to_person__is_private=False)
     for rel in rel_sources_qs:
         sid = rel.source_id
         if sid not in source_stats:
+            continue
+        if not (access.can_view(rel.from_person) and access.can_view(rel.to_person)):
             continue
         source_stats[sid].person_count += 1
         source_stats[sid].usages.append({
@@ -4138,17 +4183,21 @@ def sources_library(request):
         })
 
     # Sourced Notes & Claims across Events, People, and Locations
-    sn_qs = SourcedNote.objects.select_related('content_type', 'source').filter(source__isnull=False)
-    if is_public:
-        sn_qs = sn_qs.exclude(is_private=True)
-    for sn in sn_qs:
+    sn_list = list(
+        access.filter_sourced_notes(
+            SourcedNote.objects.select_related('content_type', 'source').filter(source_id__in=source_stats.keys())
+        )
+    )
+    sn_parents = _bulk_resolve_generic_parents(sn_list)
+    for sn in sn_list:
         sid = sn.source_id
         if sid not in source_stats:
             continue
-        target = sn.content_object
-        if not target:
+        parent_info = sn_parents.get((sn.content_type_id, sn.object_id))
+        if not parent_info:
             continue
-        if is_public and getattr(target, 'is_private', False):
+        target, _, target_label = parent_info
+        if not access.can_view_note(sn, target):
             continue
         model_name = sn.content_type.model
         if model_name == 'timelineevent':
@@ -4165,7 +4214,6 @@ def sources_library(request):
             type_label = 'Location Quote' if sn.note_type == 'quote' else 'Location Note'
         else:
             continue
-        target_label = getattr(target, 'title', None) or getattr(target, 'name', str(target))
         detail_bits = [sn.label, sn.citation_detail]
         suffix = f" ({', '.join(b for b in detail_bits if b)})" if any(detail_bits) else ""
         source_stats[sid].usages.append({
@@ -4229,13 +4277,13 @@ def source_detail_view(request, source_id):
     attributed to a specific Source (or its child excerpts) in chronological order,
     side-by-side with corroborating sources and competing accounts from other sources.
     """
-    is_public = not request.user.is_authenticated
+    access = ViewerAccess(request.user)
     source = get_object_or_404(Source.objects.select_related('parent'), pk=source_id)
-    if source.is_private and is_public:
+    if not access.can_view(source):
         return HttpResponse("Private source", status=403)
 
     visible_parent = (
-        source.parent if (source.parent and not (is_public and source.parent.is_private)) else None
+        source.parent if (source.parent and access.can_view(source.parent)) else None
     )
 
     # Collect visible descendant child sources (cycle-safe BFS)
@@ -4244,9 +4292,7 @@ def source_detail_view(request, source_id):
     frontier = [source.id]
     direct_children = []
     while frontier:
-        children_qs = Source.objects.filter(parent_id__in=frontier).order_by('title')
-        if is_public:
-            children_qs = children_qs.exclude(is_private=True)
+        children_qs = access.filter_sources(Source.objects.filter(parent_id__in=frontier)).order_by('title')
         batch = []
         for ch in children_qs:
             if ch.id not in seen_ids:
@@ -4270,13 +4316,11 @@ def source_detail_view(request, source_id):
         DisputedFact.objects.filter(source_id__in=scope_source_ids).select_related('content_type')
     )
     disputed_event_ids = {df.object_id for df in disputed_by_this_source if df.content_type_id == event_ct.id}
-    notes_qs = (
+    notes_qs = access.filter_sourced_notes(
         SourcedNote.objects.filter(source_id__in=scope_source_ids)
         .select_related('content_type', 'source')
         .order_by('sequence', 'id')
     )
-    if is_public:
-        notes_qs = notes_qs.exclude(is_private=True)
     notes_by_this_source = list(notes_qs)
     notes_event_ids = {sn.object_id for sn in notes_by_this_source if sn.content_type_id == event_ct.id}
     entity_cits_by_this_source = list(
@@ -4300,13 +4344,13 @@ def source_detail_view(request, source_id):
     direct_event_ids = cit_event_ids
     extra_event_ids = (disputed_event_ids | notes_event_ids) - direct_event_ids
 
-    all_events_qs = TimelineEvent.objects.filter(
-        pk__in=(direct_event_ids | extra_event_ids)
-    ).select_related(
-        'location'
-    ).prefetch_related('citations__source', 'disputed_facts__source', 'sourced_notes__source').order_by('start_date_jdn', 'title')
-    if is_public:
-        all_events_qs = all_events_qs.exclude(is_private=True)
+    all_events_qs = access.filter_events(
+        TimelineEvent.objects.filter(
+            pk__in=(direct_event_ids | extra_event_ids)
+        ).select_related(
+            'location'
+        ).prefetch_related('citations__source', 'disputed_facts__source', 'sourced_notes__source')
+    ).order_by('start_date_jdn', 'title')
 
     chronology = []
     corroborated_count = 0
@@ -4319,16 +4363,16 @@ def source_detail_view(request, source_id):
         for cit in ev.citations.all():
             if cit.source_id:
                 ev_cit_source_ids.add(cit.source_id)
-                if cit.source_id not in scope_source_ids and not (is_public and cit.source.is_private):
+                if cit.source_id not in scope_source_ids and access.can_view(cit.source):
                     other_sources[cit.source_id] = cit.source
 
         this_source_notes = []
         for sn in ev.sourced_notes.all():
-            if is_public and sn.is_private:
+            if not access.can_view_note(sn, ev):
                 continue
             if sn.source_id in scope_source_ids:
                 this_source_notes.append(sn)
-            elif sn.source and not (is_public and sn.source.is_private):
+            elif sn.source and access.can_view(sn.source):
                 other_sources[sn.source.id] = sn.source
 
         this_source_claims = []
@@ -4337,7 +4381,7 @@ def source_detail_view(request, source_id):
             if df.source_id in scope_source_ids:
                 this_source_claims.append(df)
             else:
-                if df.source and is_public and df.source.is_private:
+                if df.source and not access.can_view(df.source):
                     continue
                 other_source_disputes.append(df)
 
@@ -4375,37 +4419,38 @@ def source_detail_view(request, source_id):
         })
 
     # Cited People & Locations
-    rel_qs_for_source = PersonRelationship.objects.filter(source_id__in=scope_source_ids)
-    if is_public:
-        rel_qs_for_source = rel_qs_for_source.filter(from_person__is_private=False, to_person__is_private=False)
+    rel_qs_for_source = PersonRelationship.objects.select_related('from_person', 'to_person').filter(source_id__in=scope_source_ids)
     rel_person_ids = set()
-    for fp_id, tp_id in rel_qs_for_source.values_list('from_person_id', 'to_person_id'):
-        rel_person_ids.add(fp_id)
-        rel_person_ids.add(tp_id)
+    for rel in rel_qs_for_source:
+        if access.can_view(rel.from_person) and access.can_view(rel.to_person):
+            rel_person_ids.add(rel.from_person_id)
+            rel_person_ids.add(rel.to_person_id)
 
-    cited_people_qs = Person.objects.filter(
-        Q(pk__in=[df.object_id for df in disputed_by_this_source if df.content_type_id == person_ct.id]) |
-        Q(pk__in=[sn.object_id for sn in notes_by_this_source if sn.content_type_id == person_ct.id]) |
-        Q(pk__in=[c.object_id for c in entity_cits_by_this_source if c.content_type_id == person_ct.id]) |
-        Q(pk__in=rel_person_ids)
+    cited_people_qs = access.filter_people(
+        Person.objects.filter(
+            Q(pk__in=[df.object_id for df in disputed_by_this_source if df.content_type_id == person_ct.id]) |
+            Q(pk__in=[sn.object_id for sn in notes_by_this_source if sn.content_type_id == person_ct.id]) |
+            Q(pk__in=[c.object_id for c in entity_cits_by_this_source if c.content_type_id == person_ct.id]) |
+            Q(pk__in=rel_person_ids)
+        )
     ).distinct().order_by('name')
-    if is_public:
-        cited_people_qs = cited_people_qs.exclude(is_private=True)
 
-    cited_locations_qs = Location.objects.filter(
-        Q(pk__in=[df.object_id for df in disputed_by_this_source if df.content_type_id == loc_ct.id]) |
-        Q(pk__in=[sn.object_id for sn in notes_by_this_source if sn.content_type_id == loc_ct.id]) |
-        Q(pk__in=[c.object_id for c in entity_cits_by_this_source if c.content_type_id == loc_ct.id])
+    cited_locations_qs = access.filter_locations(
+        Location.objects.filter(
+            Q(pk__in=[df.object_id for df in disputed_by_this_source if df.content_type_id == loc_ct.id]) |
+            Q(pk__in=[sn.object_id for sn in notes_by_this_source if sn.content_type_id == loc_ct.id]) |
+            Q(pk__in=[c.object_id for c in entity_cits_by_this_source if c.content_type_id == loc_ct.id])
+        )
     ).distinct().order_by('name')
-    if is_public:
-        cited_locations_qs = cited_locations_qs.exclude(is_private=True)
 
     cited_notes = []
+    note_parents = _bulk_resolve_generic_parents(notes_by_this_source)
     for sn in notes_by_this_source:
-        target = sn.content_object
-        if not target:
+        parent_info = note_parents.get((sn.content_type_id, sn.object_id))
+        if not parent_info:
             continue
-        if is_public and getattr(target, 'is_private', False):
+        target, _, _ = parent_info
+        if not access.can_view_note(sn, target):
             continue
         if sn.content_type_id == event_ct.id:
             entity_type_label = 'Event'
@@ -4429,24 +4474,14 @@ def source_detail_view(request, source_id):
             'via_child': descendant_by_id[sn.source_id].title if sn.source_id in descendant_by_id else None,
         })
 
-    cited_overlays_qs = MapOverlay.objects.select_related('timeline', 'source').filter(
-        source_id__in=scope_source_ids
+    cited_overlays_qs = access.filter_overlays(
+        MapOverlay.objects.select_related('timeline', 'source').filter(source_id__in=scope_source_ids)
     )
-    if is_public:
-        cited_overlays_qs = cited_overlays_qs.exclude(is_private=True).filter(
-            Q(timeline__isnull=True) | Q(timeline__is_private=False)
-        )
     cited_overlays = list(cited_overlays_qs.order_by('map_date_jdn', 'title'))
 
-    cited_annotations_qs = MapAnnotation.objects.select_related('timeline', 'overlay', 'source').filter(
-        source_id__in=scope_source_ids
+    cited_annotations_qs = access.filter_annotations(
+        MapAnnotation.objects.select_related('timeline', 'overlay', 'source').filter(source_id__in=scope_source_ids)
     )
-    if is_public:
-        cited_annotations_qs = cited_annotations_qs.exclude(is_private=True).filter(
-            Q(timeline__isnull=True) | Q(timeline__is_private=False)
-        ).filter(
-            Q(overlay__isnull=True) | Q(overlay__is_private=False)
-        )
     cited_annotations = list(cited_annotations_qs.order_by('label', 'id'))
 
     cited_people = list(cited_people_qs)
@@ -4463,9 +4498,7 @@ def source_detail_view(request, source_id):
     ) if orig_jdn is not None else ''
 
     can_edit_source = _can_edit_entity(request.user, source)
-    all_src_qs = Source.objects.select_related('parent').order_by('title')
-    if is_public:
-        all_src_qs = all_src_qs.exclude(is_private=True)
+    all_src_qs = access.filter_sources(Source.objects.select_related('parent')).order_by('title')
     all_sources_list = [{'id': s.id, 'name': str(s)} for s in all_src_qs]
     all_tags_list = [{'id': t.id, 'name': t.name, 'color': t.color} for t in Tag.objects.order_by('name')]
     from .serializers import serialize_attachments
@@ -4647,13 +4680,12 @@ def network_graph_api(request):
     story_ids = set()
 
     # Bulk-fetch StoryEvents upfront to avoid N+1 queries inside the event loop
-    is_public = not request.user.is_authenticated
+    access = ViewerAccess(request.user)
     se_by_event = defaultdict(list)
-    se_qs = StoryEvent.objects.filter(event__in=events_qs)
-    if is_public:
-        se_qs = se_qs.exclude(story__is_private=True)
+    se_qs = StoryEvent.objects.filter(event__in=events_qs).select_related('story')
     for se in se_qs:
-        se_by_event[se.event_id].append(se)
+        if se.story and access.can_view(se.story):
+            se_by_event[se.event_id].append(se)
 
     # 1. Events
     for e in events_qs:
@@ -4667,16 +4699,17 @@ def network_graph_api(request):
             'title': f'Event Element (ID: {e.pk})'
         })
         
-        if e.location:
+        if e.location and access.can_view(e.location):
             location_ids.add(e.location.pk)
             edges.append({'from': events_node_id, 'to': f'location_{e.location.pk}', 'label': 'occurred at'})
         
         for p in e.people.all():
-            person_ids.add(p.pk)
-            edges.append({'from': f'person_{p.pk}', 'to': events_node_id, 'label': 'participated in'})
+            if access.can_view(p):
+                person_ids.add(p.pk)
+                edges.append({'from': f'person_{p.pk}', 'to': events_node_id, 'label': 'participated in'})
             
         for cit in e.citations.all():
-            if not cit.source_id or (is_public and getattr(cit.source, 'is_private', False)):
+            if not cit.source_id or not access.can_view(cit.source):
                 continue
             source_ids.add(cit.source_id)
             edges.append({'from': events_node_id, 'to': f'source_{cit.source_id}', 'label': f'{cit.field_name} sourced'})
@@ -4686,11 +4719,11 @@ def network_graph_api(request):
             edges.append({'from': events_node_id, 'to': f'story_{se.story_id}', 'label': 'part of story'})
 
     # 2. People
-    people = Person.objects.filter(pk__in=person_ids).prefetch_related(
-        'citations__source', 'relationships_from__to_person', 'relationships_from__source'
+    people = access.filter_people(
+        Person.objects.filter(pk__in=person_ids).prefetch_related(
+            'citations__source', 'relationships_from__to_person', 'relationships_from__source'
+        )
     )
-    if is_public:
-        people = people.exclude(is_private=True)
     people_list = list(people)
     visible_person_ids = {p.pk for p in people_list}
     for p in people_list:
@@ -4704,15 +4737,15 @@ def network_graph_api(request):
             'title': f'Person Entity (ID: {p.pk})'
         })
         
-        if p.birth_location:
+        if p.birth_location and access.can_view(p.birth_location):
             location_ids.add(p.birth_location.pk)
             edges.append({'from': person_node_id, 'to': f'location_{p.birth_location.pk}', 'label': 'born at'})
-        if p.death_location:
+        if p.death_location and access.can_view(p.death_location):
             location_ids.add(p.death_location.pk)
             edges.append({'from': person_node_id, 'to': f'location_{p.death_location.pk}', 'label': 'died at'})
             
         for cit in p.citations.all():
-            if not cit.source_id or (is_public and getattr(cit.source, 'is_private', False)):
+            if not cit.source_id or not access.can_view(cit.source):
                 continue
             source_ids.add(cit.source_id)
             edges.append({'from': person_node_id, 'to': f'source_{cit.source_id}', 'label': f'{cit.field_name} sourced'})
@@ -4729,7 +4762,7 @@ def network_graph_api(request):
                 tip_parts.append(f"{s_str} – {e_str}")
             if rel.notes:
                 tip_parts.append(rel.notes)
-            if rel.source and not (is_public and rel.source.is_private):
+            if rel.source and access.can_view(rel.source):
                 tip_parts.append(f"Source: {rel.source.title}")
 
             edge = {
@@ -4762,9 +4795,9 @@ def network_graph_api(request):
             edges.append(edge)
 
     # 3. Locations
-    locations = Location.objects.filter(pk__in=location_ids).select_related('parent').prefetch_related('citations__source')
-    if is_public:
-        locations = locations.exclude(is_private=True)
+    locations = access.filter_locations(
+        Location.objects.filter(pk__in=location_ids).select_related('parent').prefetch_related('citations__source')
+    )
     for loc in locations:
         loc_node_id = f'location_{loc.pk}'
         nodes.append({
@@ -4781,15 +4814,13 @@ def network_graph_api(request):
                 edges.append({'from': loc_node_id, 'to': f'location_{loc.parent.pk}', 'label': 'part of'})
         
         for cit in loc.citations.all():
-            if not cit.source_id or (is_public and getattr(cit.source, 'is_private', False)):
+            if not cit.source_id or not access.can_view(cit.source):
                 continue
             source_ids.add(cit.source_id)
             edges.append({'from': loc_node_id, 'to': f'source_{cit.source_id}', 'label': f'{cit.field_name} sourced'})
 
     # 4. Stories
-    stories = Story.objects.filter(pk__in=story_ids).prefetch_related('tags')
-    if is_public:
-        stories = stories.exclude(is_private=True)
+    stories = access.filter_stories(Story.objects.filter(pk__in=story_ids).prefetch_related('tags'))
     for s in stories:
         story_node_id = f'story_{s.pk}'
         nodes.append({
@@ -4806,9 +4837,7 @@ def network_graph_api(request):
             pass
 
     # 5. Sources
-    sources = Source.objects.filter(pk__in=source_ids).select_related('parent')
-    if is_public:
-        sources = sources.exclude(is_private=True)
+    sources = access.filter_sources(Source.objects.filter(pk__in=source_ids).select_related('parent'))
     for src in sources:
         src_node_id = f'source_{src.pk}'
         nodes.append({
@@ -4918,6 +4947,7 @@ def export_json(request):
     Exports the filtered timeline events (Public only if logged out)
     for portability.
     """
+    access = ViewerAccess(request.user)
     events = _get_filtered_events(request)
     sources_cache = {}
     
@@ -4926,7 +4956,8 @@ def export_json(request):
     from collections import defaultdict
     story_events_by_event = defaultdict(list)
     for se in StoryEvent.objects.filter(event__in=events).select_related('story'):
-        story_events_by_event[se.event_id].append(se)
+        if se.story and access.can_view(se.story):
+            story_events_by_event[se.event_id].append(se)
 
     for e in events:
         # include_private=False ensuring public portability
@@ -4982,16 +5013,27 @@ def import_full_json(request):
     if not can_use_workspace_editor(request.user):
         return JsonResponse({'error': 'Editor access required'}, status=403)
 
+    MAX_JSON_IMPORT_BYTES = 10 * 1024 * 1024
     mode = (request.GET.get('mode') or request.POST.get('mode') or '').strip().lower()
     raw_bundle = None
 
     uploaded = request.FILES.get('file')
     if uploaded is not None:
+        if uploaded.size is not None and uploaded.size > MAX_JSON_IMPORT_BYTES:
+            return JsonResponse(
+                {'ok': False, 'errors': ['JSON upload exceeds 10 MB limit.'], 'warnings': [], 'summary': {}},
+                status=400,
+            )
         try:
             raw_bundle = json.loads(uploaded.read().decode('utf-8'))
         except Exception as exc:
             return JsonResponse({'ok': False, 'errors': [f'Invalid JSON file: {exc}'], 'warnings': [], 'summary': {}}, status=400)
     else:
+        if len(request.body or b'') > MAX_JSON_IMPORT_BYTES:
+            return JsonResponse(
+                {'ok': False, 'errors': ['JSON upload exceeds 10 MB limit.'], 'warnings': [], 'summary': {}},
+                status=400,
+            )
         try:
             body = json.loads(request.body.decode('utf-8') or '{}')
         except Exception as exc:
@@ -5008,6 +5050,9 @@ def import_full_json(request):
 
     importer = JsonEventImporter(user=request.user)
     result = importer.import_bundle(raw_bundle, mode=mode)
+    if mode == 'commit' and result.get('ok'):
+        from django.core.cache import cache
+        cache.clear()
     status_code = 200 if result.get('ok') else 400
     return JsonResponse(result, status=status_code)
 
@@ -5306,7 +5351,7 @@ def export_pdf(request):
     Generates a professional PDF report using fpdf2, respecting filters and
     user-selected configuration, including competing accounts and tiered bibliography.
     """
-    is_public = not request.user.is_authenticated
+    access = ViewerAccess(request.user)
     cal_cfg = _get_active_calendar_config_for_request(request)
     events = _get_filtered_events(request)
     events_list = list(events)
@@ -5333,7 +5378,7 @@ def export_pdf(request):
     pdf.cell(0, 10, f'Generated on {now}', 0, 1, 'C')
     pdf.ln(10)
 
-    tracker = SourceTracker(is_public=is_public)
+    tracker = SourceTracker(access=access)
     base_right_margin = pdf.r_margin
 
     if 'timeline' in show_sections:
@@ -5341,7 +5386,7 @@ def export_pdf(request):
         if not events_list:
             pdf.body_text("No events found matching the selected filters.")
         else:
-            event_disputes = _disputed_facts_by_entity(TimelineEvent, event_ids, is_public=is_public)
+            event_disputes = _disputed_facts_by_entity(TimelineEvent, event_ids, access=access)
             for event in events_list:
                 # Individual Event Block
                 s_jdn = event.get_historical_jdn('start_date')
@@ -5374,8 +5419,8 @@ def export_pdf(request):
                 pdf.section_title(pdf.s(f"{date_label} | {event.title}"))
 
                 # Metadata
-                ev_loc = event.location if (event.location and not (is_public and event.location.is_private)) else None
-                ev_end_loc = event.end_location if (event.end_location and not (is_public and event.end_location.is_private)) else None
+                ev_loc = event.location if access.can_view(event.location) else None
+                ev_end_loc = event.end_location if access.can_view(event.end_location) else None
                 if ev_loc or ev_end_loc:
                     loc_str = ""
                     if ev_loc:
@@ -5390,7 +5435,7 @@ def export_pdf(request):
                     pdf.set_x(pdf.l_margin)
                     pdf.multi_cell(pdf.epw, 5, pdf.s(f"Location: {loc_str}"), markdown=False, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
-                people_involved = [p for p in event.people.all() if not (is_public and p.is_private)]
+                people_involved = [p for p in event.people.all() if access.can_view(p)]
                 if people_involved:
                     names = ", ".join([p.name for p in people_involved])
                     pdf.set_font(pdf.font_name, 'B', 9)
@@ -5430,14 +5475,23 @@ def export_pdf(request):
                 pdf.ln(5)
 
     if 'people' in show_sections:
-        all_people = Person.objects.filter(events__id__in=event_ids).prefetch_related('citations__source').distinct().order_by('name') if event_ids else Person.objects.none()
-        if is_public:
-            all_people = all_people.exclude(is_private=True)
+        all_people = access.filter_people(
+            Person.objects.filter(events__id__in=event_ids)
+            .select_related('birth_location', 'death_location')
+            .prefetch_related('citations__source')
+        ).distinct().order_by('name') if event_ids else Person.objects.none()
         people_list = list(all_people)
         person_ids = [p.id for p in people_list]
         if people_list:
-            person_disputes = _disputed_facts_by_entity(Person, person_ids, is_public=is_public)
-            person_notes = _sourced_notes_by_entity(Person, person_ids, is_public=is_public)
+            people_by_id = {p.id: p for p in people_list}
+            person_disputes = _disputed_facts_by_entity(Person, person_ids, access=access)
+            person_notes = _sourced_notes_by_entity(Person, person_ids, access=access, parents_by_id=people_by_id)
+            relationship_cache = {'from': defaultdict(list), 'to': defaultdict(list)}
+            for r in PersonRelationship.objects.filter(
+                Q(from_person_id__in=person_ids) | Q(to_person_id__in=person_ids)
+            ).select_related('from_person', 'to_person', 'source'):
+                relationship_cache['from'][r.from_person_id].append(r)
+                relationship_cache['to'][r.to_person_id].append(r)
             pdf.add_page()
             pdf.chapter_title('People Appendix')
             for person in people_list:
@@ -5472,7 +5526,7 @@ def export_pdf(request):
                 if b_jdn is not None:
                     date = format_date_with_precision(b_jdn, person.birth_date_precision or 'exact', person.birth_date_granularity or 'day', calendar_config=cal_cfg)
                     date += tracker.multi_ref(_field_citation_sources(person, 'birth_date'))
-                    b_loc = person.birth_location if (person.birth_location and not (is_public and person.birth_location.is_private)) else None
+                    b_loc = person.birth_location if access.can_view(person.birth_location) else None
                     loc_source = tracker.multi_ref(_field_citation_sources(person, 'birth_location')) if b_loc else ""
                     loc = f" in {b_loc}{loc_source}" if b_loc else ""
                     pdf.set_font(pdf.font_name, 'B', 9)
@@ -5483,7 +5537,7 @@ def export_pdf(request):
                 if d_jdn is not None:
                     date = format_date_with_precision(d_jdn, person.death_date_precision or 'exact', person.death_date_granularity or 'day', calendar_config=cal_cfg)
                     date += tracker.multi_ref(_field_citation_sources(person, 'death_date'))
-                    d_loc = person.death_location if (person.death_location and not (is_public and person.death_location.is_private)) else None
+                    d_loc = person.death_location if access.can_view(person.death_location) else None
                     loc_source = tracker.multi_ref(_field_citation_sources(person, 'death_location')) if d_loc else ""
                     loc = f" in {d_loc}{loc_source}" if d_loc else ""
                     pdf.set_font(pdf.font_name, 'B', 9)
@@ -5497,8 +5551,8 @@ def export_pdf(request):
 
                 # Relationships
                 rels = [
-                    r for r in person.get_relationships()
-                    if not (is_public and getattr(r['to_person'], 'is_private', False))
+                    r for r in person.get_relationships(relationship_cache=relationship_cache)
+                    if access.can_view(r['to_person'])
                 ]
                 if rels:
                     rel_strings = _format_person_relationships(rels, tracker, calendar_config=cal_cfg)
@@ -5540,14 +5594,15 @@ def export_pdf(request):
             all_end_locations = Location.objects.none()
         all_birth_locations = Location.objects.filter(births__id__in=person_ids).distinct() if person_ids else Location.objects.none()
         all_death_locations = Location.objects.filter(deaths__id__in=person_ids).distinct() if person_ids else Location.objects.none()
-        all_locations = (all_event_locations | all_end_locations | all_birth_locations | all_death_locations).prefetch_related('citations__source').distinct().order_by('name')
-        if is_public:
-            all_locations = all_locations.exclude(is_private=True)
+        all_locations = access.filter_locations(
+            (all_event_locations | all_end_locations | all_birth_locations | all_death_locations).prefetch_related('citations__source')
+        ).distinct().order_by('name')
         locations_list = list(all_locations)
 
         if locations_list:
-            loc_disputes = _disputed_facts_by_entity(Location, [l.id for l in locations_list], is_public=is_public)
-            loc_notes = _sourced_notes_by_entity(Location, [l.id for l in locations_list], is_public=is_public)
+            locs_by_id = {l.id: l for l in locations_list}
+            loc_disputes = _disputed_facts_by_entity(Location, [l.id for l in locations_list], access=access)
+            loc_notes = _sourced_notes_by_entity(Location, [l.id for l in locations_list], access=access, parents_by_id=locs_by_id)
             pdf.add_page()
             pdf.chapter_title('Locations Appendix')
             for loc in locations_list:
@@ -5576,24 +5631,31 @@ def export_pdf(request):
                 pdf.ln(5)
 
     if 'stories' in show_sections:
-        all_stories = Story.objects.filter(storyevent__event__id__in=event_ids).distinct().order_by('title') if event_ids else Story.objects.none()
-        if is_public:
-            all_stories = all_stories.exclude(is_private=True)
-        if all_stories.exists():
+        all_stories_list = list(
+            access.filter_stories(
+                Story.objects.filter(storyevent__event__id__in=event_ids)
+            ).distinct().order_by('title')
+        ) if event_ids else []
+        if all_stories_list:
+            story_events_by_story = defaultdict(list)
+            for se in (
+                StoryEvent.objects.filter(story_id__in=[s.id for s in all_stories_list])
+                .filter(Q(event__id__in=event_ids) | Q(event__isnull=True))
+                .select_related('event')
+                .order_by('sequence', 'id')
+            ):
+                story_events_by_story[se.story_id].append(se)
+
             pdf.add_page()
             pdf.chapter_title('Stories Appendix')
-            for story in all_stories:
+            for story in all_stories_list:
                 pdf.section_title(pdf.s(story.title))
                 if story.description:
                     pdf.body_text(story.description, indent=True)
 
-                story_events = StoryEvent.objects.filter(
-                    story=story
-                ).filter(
-                    Q(event__id__in=event_ids) | Q(event__isnull=True)
-                ).select_related('event').order_by('sequence', 'id')
+                story_events = story_events_by_story.get(story.id, [])
 
-                if story_events.exists():
+                if story_events:
                     pdf.set_font(pdf.font_name, 'I', 9)
                     pdf.cell(0, 5, "Story Timeline:", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
                     for se in story_events:
@@ -5628,7 +5690,7 @@ def export_pdf(request):
                 details = []
                 if source.source_tier and source.source_tier != 'unspecified':
                     details.append(source.get_source_tier_display())
-                if source.parent and not (is_public and source.parent.is_private):
+                if source.parent and access.can_view(source.parent):
                     details.append(f"in {source.parent.title}")
                 if source.author:
                     details.append(f"by {source.author}")
@@ -6076,7 +6138,7 @@ def timeslice_json(request):
       - active locations on `date` (with period-accurate LocationAlias names)
       - events occurring within ±window_days (default 90) or ongoing on `date`
     """
-    is_public = not request.user.is_authenticated
+    access = ViewerAccess(request.user)
     timeline_ids = request.GET.getlist('timeline')
     expanded_ids = _filter_visible_timeline_ids(_get_expanded_timelines(timeline_ids), request.user)
     cal_cfg = _get_active_calendar_config_for_timelines(timeline_ids)
@@ -6098,11 +6160,9 @@ def timeslice_json(request):
             'events': [],
         })
 
-    events_in_scope = TimelineEvent.objects.filter(
-        timelines__id__in=expanded_ids
+    events_in_scope = access.filter_events(
+        TimelineEvent.objects.filter(timelines__id__in=expanded_ids)
     ).distinct()
-    if is_public:
-        events_in_scope = events_in_scope.exclude(is_private=True)
 
     # Determine date bounds across the selected timelines
     bounds = events_in_scope.aggregate(min_jdn=models.Min('start_date_jdn'), max_jdn=models.Max('start_date_jdn'))
@@ -6123,11 +6183,11 @@ def timeslice_json(request):
             target_jdn = date_to_jdn(date_cls.today())
 
     # 1. Active Locations in selected timelines + period-accurate LocationAlias
-    locations_qs = Location.objects.filter(
-        Q(events__in=events_in_scope) | Q(events_ending_here__in=events_in_scope)
-    ).distinct().select_related('parent').prefetch_related('aliases')
-    if is_public:
-        locations_qs = locations_qs.exclude(is_private=True)
+    locations_qs = access.filter_locations(
+        Location.objects.filter(
+            Q(events__in=events_in_scope) | Q(events_ending_here__in=events_in_scope)
+        ).distinct().select_related('parent').prefetch_related('aliases')
+    )
 
     active_locations = []
     period_name_by_loc_id = {}
@@ -6171,9 +6231,7 @@ def timeslice_json(request):
             chosen_loc = ev.end_location
         else:
             chosen_loc = ev.location or ev.end_location
-        if not chosen_loc:
-            continue
-        if is_public and chosen_loc.is_private:
+        if not chosen_loc or not access.can_view(chosen_loc):
             continue
         if chosen_loc.id not in period_name_by_loc_id:
             p_name, _ = _resolve_period_location_name(chosen_loc, target_jdn)
@@ -6190,11 +6248,11 @@ def timeslice_json(request):
                 }
 
     # 3. People Alive on target_jdn (scoped to selected timelines)
-    people_qs = Person.objects.filter(
-        events__in=events_in_scope
-    ).distinct().select_related('birth_location').prefetch_related('birth_location__aliases', 'aliases')
-    if is_public:
-        people_qs = people_qs.exclude(is_private=True)
+    people_qs = access.filter_people(
+        Person.objects.filter(
+            events__in=events_in_scope
+        ).distinct().select_related('birth_location').prefetch_related('birth_location__aliases', 'aliases')
+    )
 
     alive_people = []
     for p in people_qs.order_by('name'):
@@ -6224,7 +6282,7 @@ def timeslice_json(request):
         p_display_name = p_alias.name if p_alias is not None else p.name
 
         last_known = last_known_by_pid.get(p.id)
-        if not last_known and p.birth_location and not (is_public and p.birth_location.is_private):
+        if not last_known and p.birth_location and access.can_view(p.birth_location):
             b_name, _ = _resolve_period_location_name(p.birth_location, target_jdn)
             last_known = {
                 'location_id': p.birth_location.id,
@@ -6277,7 +6335,7 @@ def timeslice_json(request):
         is_ongoing = bool(ev_s_jdn is not None and ev_e_jdn is not None and ev_s_jdn <= target_jdn <= ev_e_jdn)
         loc_display = None
         loc_id = None
-        if ev.location and not (is_public and ev.location.is_private):
+        if ev.location and access.can_view(ev.location):
             loc_id = ev.location.id
             loc_display = period_name_by_loc_id.get(ev.location.id)
             if loc_display is None:
@@ -6286,7 +6344,7 @@ def timeslice_json(request):
 
         ev_people = [
             p.name for p in ev.people.all()
-            if not (is_public and p.is_private)
+            if access.can_view(p)
         ]
         ev_participants = serialize_event_participants(
             ev.participants,
@@ -6296,12 +6354,12 @@ def timeslice_json(request):
         ev_timelines = list(ev.timelines.all())
         ev_source_ids = set()
         for cit in ev.citations.all():
-            if cit.source_id and not (is_public and cit.source and cit.source.is_private):
+            if cit.source_id and access.can_view(cit.source):
                 ev_source_ids.add(cit.source_id)
         for sn in ev.sourced_notes.all():
-            if sn.is_private and is_public:
+            if not access.can_view_note(sn, ev):
                 continue
-            if sn.source_id and not (is_public and sn.source and sn.source.is_private):
+            if sn.source_id and access.can_view(sn.source):
                 ev_source_ids.add(sn.source_id)
 
         nearby_events.append({
