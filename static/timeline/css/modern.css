@@ -347,7 +347,7 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
   background: transparent;
   outline: none;
   font-size: 12.5px;
-  width: 225px;
+  width: 265px;
   padding: 4px 6px;
   color: var(--text-primary);
 }

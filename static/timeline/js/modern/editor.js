@@ -66,13 +66,20 @@
     return opts.join('');
   }
 
-  function _multiChecklist(name, list, selectedIds, searchable = false, qcKind = null) {
+  function _multiChecklist(name, list, selectedIds, searchable = false, qcKind = null, pinSelected = false) {
     const { escapeHtml } = window.TW.utils;
     const selSet = new Set((selectedIds || []).map(Number));
+    const rawList = list || [];
+    const orderedList = pinSelected
+      ? [
+          ...rawList.filter(item => selSet.has(Number(item.id))),
+          ...rawList.filter(item => !selSet.has(Number(item.id))),
+        ]
+      : rawList;
     const searchHtml = searchable
       ? `<input type="text" class="tw-input m-checklist-search" data-target="${name}" placeholder="Filter..." style="padding:4px 8px;font-size:11.5px;margin-bottom:6px;">`
       : '';
-    const rows = (list || []).map(item => `
+    const rows = orderedList.map(item => `
       <label class="tw-check-row m-cl-row" data-cl-group="${name}" data-cl-label="${escapeHtml(item.name.toLowerCase())}" style="padding:3px 6px;font-size:12px;">
         <input type="checkbox" name="${name}" value="${item.id}" ${selSet.has(Number(item.id)) ? 'checked' : ''}>
         <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(item.name)}</span>
@@ -1034,7 +1041,7 @@
                 <label>People Involved</label>
                 <button type="button" class="tw-btn tw-btn-ghost" data-qc-add-checklist="person" data-qc-target="person_ids" style="padding:2px 6px;font-size:11px;color:var(--accent-text);">+ New Person</button>
               </div>
-              ${_multiChecklist('person_ids', opts.people, ev.person_ids, true, 'person')}
+              ${_multiChecklist('person_ids', opts.people, ev.person_ids, true, 'person', true)}
               <div id="m-ev-participants-roles" style="display:flex;flex-direction:column;gap:4px;margin-top:6px;"></div>
             </div>
           </div>

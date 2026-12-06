@@ -7445,6 +7445,73 @@ class WorkflowGuideModalSmokeTest(TestCase):
         self.assertIn('?open_guide=1', resp_sources.content.decode('utf-8'))
 
 
+class PreReleasePolishTests(TestCase):
+    """Tests for v1.0 pre-release backend hygiene and frontend polish markers."""
+
+    def setUp(self):
+        self.owner = User.objects.create_user('polish_owner', 'owner@example.com', 'pass1234', is_staff=True)
+        self.other = User.objects.create_user('polish_other', 'other@example.com', 'pass1234')
+
+    def test_staging_extract_gemini_marks_api_key_sensitive(self):
+        from django.test import RequestFactory
+        from .views import staging_extract_gemini_json
+
+        rf = RequestFactory()
+        req = rf.post('/api/staging/extract-gemini/', data=b'{}', content_type='application/json')
+        req.user = self.owner
+        resp = staging_extract_gemini_json(req)
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(getattr(req, 'sensitive_post_parameters', None), ('api_key',))
+
+    def test_get_history_sourced_note_enforces_parent_privacy(self):
+        priv_person = Person.objects.create(name='Secret Agent', owner=self.owner, is_private=True)
+        ct = ContentType.objects.get_for_model(Person)
+        note = SourcedNote.objects.create(
+            content_type=ct,
+            object_id=priv_person.id,
+            note_type='fact',
+            text='Public-flagged note on a private person',
+            is_private=False,
+            owner=self.owner,
+        )
+
+        # Anonymous user -> 403
+        resp_anon = self.client.get(reverse('get_history', args=['sourced_note', note.id]))
+        self.assertEqual(resp_anon.status_code, 403)
+
+        # Unrelated non-editor user -> 403
+        self.client.force_login(self.other)
+        resp_other = self.client.get(reverse('get_history', args=['sourced_note', note.id]))
+        self.assertEqual(resp_other.status_code, 403)
+
+        # Owner -> 200
+        self.client.force_login(self.owner)
+        resp_owner = self.client.get(reverse('get_history', args=['sourced_note', note.id]))
+        self.assertEqual(resp_owner.status_code, 200)
+
+    def test_commit_batch_clears_workspace_cache(self):
+        from django.core.cache import cache
+        from .models import IngestionBatch, StagedRecord
+        from .staging import commit_batch
+
+        tl = Timeline.objects.create(name='Staging Cache TL', owner=self.owner)
+        batch = IngestionBatch.objects.create(title='Cache Test Batch', timeline=tl, owner=self.owner)
+        StagedRecord.objects.create(
+            batch=batch,
+            record_type='person',
+            payload={'name': 'Cache Invalidation Person'},
+            review_status='approved',
+        )
+
+        cache.set('tw_polish_sentinel', 'stale', 60)
+        self.assertEqual(cache.get('tw_polish_sentinel'), 'stale')
+
+        summary = commit_batch(batch, self.owner)
+        self.assertEqual(summary['committed_count'], 1)
+        self.assertIsNone(cache.get('tw_polish_sentinel'))
+
+
+
 
 
 

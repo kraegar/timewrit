@@ -112,7 +112,7 @@
     return chosen;
   }
 
-  function _renderStatusLegend(effectiveMode, timelinePaletteMap, compareCtx) {
+  function _renderStatusLegend(effectiveMode, timelinePaletteMap, compareCtx, hasShared = false) {
     const el = document.getElementById('m-timeline-legend');
     if (!el) return;
     const { escapeHtml } = window.TW.utils;
@@ -142,7 +142,7 @@
         parts.push(`
           <span class="tw-legend-pill">
             ${entries.map(([lbl, col]) => `<span class="tw-legend-item"><span class="tw-dot" style="background:${escapeHtml(col)};"></span> ${escapeHtml(lbl)}</span>`).join('')}
-            ${compareCtx && compareCtx.active ? '<span class="tw-legend-item"><span class="tw-shared-badge" style="margin:0;">Shared</span> Both</span>' : ''}
+            ${compareCtx && compareCtx.active && compareCtx.bothSelected && hasShared ? '<span class="tw-legend-item"><span class="tw-shared-badge" style="margin:0;">Shared</span> Both</span>' : ''}
           </span>`);
       }
     }
@@ -544,6 +544,7 @@
     const l2 = document.getElementById('m-compare-target-2')?.selectedOptions[0]?.text || v2 || '';
     return {
       active,
+      bothSelected: Boolean(v1 && v2),
       lane1: { type: t1, value: v1, label: l1 },
       lane2: { type: t2, value: v2, label: l2 },
       matchesLane: (ev, laneNum) => laneNum === 1
@@ -618,12 +619,14 @@
     ];
 
     const items = [];
+    let hasShared = false;
     const { formatDate, isoToJsDate, isoToJdn, formatTimeRange } = window.TW.utils;
     events.forEach(ev => {
       const m1 = ctx.matchesLane(ev, 1);
       const m2 = ctx.matchesLane(ev, 2);
       if (!m1 && !m2) return;
-      const isShared = m1 && m2;
+      const isShared = Boolean(ctx.bothSelected && m1 && m2);
+      if (isShared) hasShared = true;
       const startBase = isoToJsDate(ev.start);
       if (!startBase) return;
       const startDt = _applySubDayTime(startBase, ev.start_time, ev.day_order, false);
@@ -684,7 +687,7 @@
       }
     });
 
-    return { items, groups };
+    return { items, groups, hasShared };
   }
 
   function _buildGroupedData(events, groupBy, style, effectiveMode, timelinePaletteMap) {
@@ -886,11 +889,11 @@
     const timelinePaletteMap = _buildTimelinePaletteMap();
     const compareCtx = getCompareContext();
 
-    const { items, groups, bdCount = 0 } = window.TW.state.compareMode
+    const { items, groups, bdCount = 0, hasShared = false } = window.TW.state.compareMode
       ? _buildCompareData(events, style, effectiveMode, timelinePaletteMap)
       : _buildGroupedData(events, groupBy, style, effectiveMode, timelinePaletteMap);
 
-    _renderStatusLegend(effectiveMode, timelinePaletteMap, compareCtx);
+    _renderStatusLegend(effectiveMode, timelinePaletteMap, compareCtx, hasShared);
     if (!compareCtx.active) {
       document.getElementById('m-dual-cal-readout')?.classList.add('hidden');
     }

@@ -52,6 +52,13 @@
       if (e.target === modal) close();
     });
 
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !modal.classList.contains('hidden')) {
+        close();
+        e.stopImmediatePropagation();
+      }
+    });
+
     document.querySelectorAll('[data-guide-tab]').forEach(btn => {
       btn.addEventListener('click', () => setTab(btn.dataset.guideTab));
     });

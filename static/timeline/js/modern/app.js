@@ -6,6 +6,23 @@
   let searchDebounce = null;
   let currentOpenParam = null;
 
+  function clampPopoverToViewport(menu, margin = 8) {
+    if (!menu || menu.classList.contains('hidden')) return;
+    menu.style.transform = '';
+    menu.style.maxWidth = 'calc(100vw - 16px)';
+    const rect = menu.getBoundingClientRect();
+    const vw = window.innerWidth;
+    let shift = 0;
+    if (rect.right > vw - margin) {
+      shift = (vw - margin) - rect.right;
+      if (rect.left + shift < margin) shift = margin - rect.left;
+    } else if (rect.left < margin) {
+      shift = margin - rect.left;
+      if (rect.right + shift > vw - margin) shift = (vw - margin) - rect.right;
+    }
+    menu.style.transform = shift ? `translateX(${Math.round(shift)}px)` : '';
+  }
+
   function syncUrlState() {
     const params = window.TW.api.buildFilterParams();
     if (window.TW.state.activeView && window.TW.state.activeView !== 'timeline') {
@@ -252,6 +269,7 @@
     }
     box.innerHTML = html;
     box.classList.remove('hidden');
+    clampPopoverToViewport(box);
   }
 
   function _getCookie(name) {
@@ -729,8 +747,33 @@
 
     // 10. Share Link + Unified Tools Dropdown (Duplicates, Staging, Exports, JSON Import)
     const _closeDropdownMenus = () => {
-      document.querySelectorAll('[data-dropdown-menu]').forEach(m => m.classList.add('hidden'));
+      document.querySelectorAll('[data-dropdown-menu]').forEach(m => {
+        m.classList.add('hidden');
+        m.style.transform = '';
+      });
     };
+
+    document.addEventListener('click', (e) => {
+      const trigger = e.target.closest('[data-dropdown-trigger]');
+      if (trigger) {
+        const menu = trigger.closest('[data-dropdown]')?.querySelector('[data-dropdown-menu]');
+        document.querySelectorAll('[data-dropdown-menu]').forEach(m => {
+          if (m !== menu) m.style.transform = '';
+        });
+        if (menu && !menu.classList.contains('hidden')) {
+          clampPopoverToViewport(menu);
+        } else if (menu) {
+          menu.style.transform = '';
+        }
+      } else if (!e.target.closest('[data-dropdown-menu]')) {
+        document.querySelectorAll('[data-dropdown-menu]').forEach(m => { m.style.transform = ''; });
+      }
+    });
+    window.addEventListener('resize', () => {
+      document.querySelectorAll('[data-dropdown-menu]:not(.hidden)').forEach(m => clampPopoverToViewport(m));
+      const gsEl = document.getElementById('m-global-search-results');
+      if (gsEl && !gsEl.classList.contains('hidden')) clampPopoverToViewport(gsEl);
+    });
     document.getElementById('m-find-duplicates-btn')?.addEventListener('click', () => {
       _closeDropdownMenus();
       window.TW.duplicates?.open();
@@ -751,24 +794,34 @@
     });
 
     document.getElementById('m-export-md')?.addEventListener('click', () => {
+      _closeDropdownMenus();
+      window.TW.editor?.showToast('Downloading Markdown export…');
       window.location.href = `${window.TIMEWRIT_CONFIG.urls.exportMd}?${window.TW.api.buildFilterParams().toString()}`;
     });
     document.getElementById('m-export-csv')?.addEventListener('click', () => {
+      _closeDropdownMenus();
+      window.TW.editor?.showToast('Downloading CSV export…');
       window.location.href = `${window.TIMEWRIT_CONFIG.urls.exportCsv}?${window.TW.api.buildFilterParams().toString()}`;
     });
     document.getElementById('m-export-full-json')?.addEventListener('click', () => {
+      _closeDropdownMenus();
+      window.TW.editor?.showToast('Downloading Full JSON (v2.0)…');
       const selectedTls = Array.from(document.querySelectorAll('.m-timeline-cb:checked')).map(cb => cb.value).filter(Boolean);
       const qs = selectedTls.length ? `?timeline_ids=${encodeURIComponent(selectedTls.join(','))}` : '';
       window.location.href = `${window.TIMEWRIT_CONFIG.urls.exportFullJson}${qs}`;
     });
     document.getElementById('m-import-json-btn')?.addEventListener('click', () => {
-      document.querySelectorAll('[data-dropdown-menu]').forEach(m => m.classList.add('hidden'));
+      _closeDropdownMenus();
       window.TW.jsonImport?.open();
     });
     document.getElementById('m-export-json')?.addEventListener('click', () => {
+      _closeDropdownMenus();
+      window.TW.editor?.showToast('Downloading Filtered View JSON…');
       window.location.href = `${window.TIMEWRIT_CONFIG.urls.exportJson}?${window.TW.api.buildFilterParams().toString()}`;
     });
     document.getElementById('m-export-gedcom')?.addEventListener('click', () => {
+      _closeDropdownMenus();
+      window.TW.editor?.showToast('Downloading GEDCOM export…');
       window.location.href = `${window.TIMEWRIT_CONFIG.urls.exportGedcom}?${window.TW.api.buildFilterParams().toString()}`;
     });
     document.getElementById('m-export-pdf')?.addEventListener('click', () => {
@@ -797,6 +850,11 @@
         const lightboxEl = document.getElementById('m-lightbox');
         if (lightboxEl && !lightboxEl.classList.contains('hidden')) {
           lightboxEl.classList.add('hidden');
+          return;
+        }
+        const guideModal = document.getElementById('m-guide-modal');
+        if (guideModal && !guideModal.classList.contains('hidden')) {
+          window.TW.guide ? window.TW.guide.close() : guideModal.classList.add('hidden');
           return;
         }
         const qcModal = document.getElementById('m-quick-create-modal');
@@ -913,6 +971,6 @@
     });
   }
 
-  window.TW.app = { refresh, switchView, syncUrlState, setOpenUrlParam, openSnapshotAtDate };
+  window.TW.app = { refresh, switchView, syncUrlState, setOpenUrlParam, openSnapshotAtDate, clampPopoverToViewport };
   document.addEventListener('DOMContentLoaded', init);
 })();
