@@ -205,6 +205,15 @@
                   <option value="story">Story</option>
                 </select>
               </label>
+              <label class="tw-display-field">
+                <span class="tw-display-label">Color Cards By</span>
+                <select id="m-color-by-select" class="tw-select" style="width:100%;" title="Color Event Cards By">
+                  <option value="tag">First Tag Color</option>
+                  <option value="evidence">Historiographical Evidence</option>
+                  <option value="timeline">Timeline Palette</option>
+                  <option value="none">Monochrome (None)</option>
+                </select>
+              </label>
               <div class="tw-display-sep"></div>
               <label class="tw-check-row" style="padding:4px 2px;font-size:12px;cursor:pointer;" title="Synthesize lightweight birth &amp; death markers on the timeline from people in scope">
                 <input type="checkbox" id="m-show-births-deaths" style="accent-color:var(--accent);">
@@ -386,20 +395,22 @@
     <section id="m-view-timeline" class="tw-view-pane">
       <div class="tw-timeline-split-wrap">
         <div id="m-timeline-canvas" class="tw-timeline-canvas"></div>
-        <div id="m-split-map-pane" class="tw-split-map-pane hidden">
+        <div id="m-split-map-pane" class="tw-split-map-pane hidden" style="position:relative;">
+          <div style="position:absolute;top:10px;left:50px;z-index:450;">
+            <label class="tw-btn tw-map-overlays-pill" style="cursor:pointer;padding:4px 9px;font-size:11px;gap:6px;" title="Filter map pins, journey arcs, overlays, and markup to the active timeline viewport dates">
+              <input type="checkbox" id="m-split-map-sync-cb" style="accent-color:var(--accent);">
+              <span>Sync to Window</span>
+            </label>
+          </div>
           <div id="m-split-map-canvas" style="width:100%;height:100%;"></div>
         </div>
       </div>
       <footer class="tw-status-bar">
-        <div class="tw-legend">
-          <span class="tw-legend-item"><span class="tw-dot" style="background:#16a34a;"></span> Verified</span>
-          <span class="tw-legend-item"><span class="tw-dot" style="background:#ca8a04;"></span> Unverified</span>
-          <span class="tw-legend-item"><span class="tw-dot" style="background:#64748b;"></span> Estimate</span>
-          <span class="tw-legend-item"><span class="tw-dot" style="background:#e11d48;"></span> Disputed</span>
-          <span class="tw-legend-item" title="Event has an approximate or uncertain date (circa, before, after, or decade)"><span class="tw-legend-uncertain">c.</span> Approx. Date</span>
-          <span class="tw-legend-item" style="opacity:.75;"><span style="border:1px dashed var(--text-muted);width:12px;height:8px;border-radius:3px;display:inline-block;"></span> Auto Birth/Death</span>
+        <div id="m-timeline-legend" class="tw-legend"></div>
+        <div style="display:flex;align-items:center;gap:12px;margin-left:auto;min-width:0;">
+          <div id="m-dual-cal-readout" class="tw-dual-cal-readout hidden"></div>
+          <span id="m-status-count">0 events</span>
         </div>
-        <span id="m-status-count">0 events</span>
       </footer>
     </section>
 
@@ -409,6 +420,12 @@
 
       <!-- Floating Historical Maps + Map Markup Layer Switchers (Top-Left, clear of Leaflet +/- controls) -->
       <div class="tw-map-top-controls">
+        <label class="tw-btn tw-map-overlays-pill" style="cursor:pointer;" title="Filter event pins, journey arcs, dated overlays, and linked markup to the active timeline viewport">
+          <input type="checkbox" id="m-map-sync-window-cb" style="accent-color:var(--accent);">
+          <i class="fa-solid fa-clock-rotate-left" style="color:var(--accent);"></i>
+          <span>Sync Map to Timeline Window</span>
+          <span id="m-map-sync-window-label" class="tw-badge hidden" style="background:var(--accent);"></span>
+        </label>
         <div id="m-overlays-wrap" class="tw-map-control-group hidden">
           <button type="button" id="m-overlays-toggle" class="tw-btn tw-map-overlays-pill" title="Toggle Historical Map Overlays">
             <i class="fa-solid fa-map" style="color:var(--accent);"></i>

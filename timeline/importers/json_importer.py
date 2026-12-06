@@ -353,6 +353,7 @@ class JsonEventImporter:
                         'is_era_band': bool(e.get('is_era_band', False)),
                         'location': location,
                         'end_location': end_loc,
+                        'is_approximate_route': bool(e.get('is_approximate_route', True)),
                         'is_private': e.get('is_private', False),
                         'needs_research': e.get('needs_research', False),
                         'link': e.get('link'),
@@ -1134,6 +1135,7 @@ class JsonEventImporter:
                     ev_obj.is_era_band = bool(e.get("is_era_band", False))
                     ev_obj.location = loc_obj
                     ev_obj.end_location = end_loc_obj
+                    ev_obj.is_approximate_route = bool(e.get("is_approximate_route", True))
                     ev_obj.link = e.get("link") or None
                     ev_obj.wikipedia_url = e.get("wikipedia_url") or None
                     if self._safe_relative_image(e):

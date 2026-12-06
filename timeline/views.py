@@ -398,6 +398,8 @@ def save_event_json(request):
     event.end_date_granularity = payload.get('end_date_granularity') or 'day'
     event.location_id = payload.get('location_id') or None
     event.end_location_id = payload.get('end_location_id') or None
+    if 'is_approximate_route' in payload:
+        event.is_approximate_route = bool(payload.get('is_approximate_route', True))
     if 'start_time' in payload:
         raw_st = (payload.get('start_time') or '').strip()
         if raw_st:
@@ -1964,6 +1966,7 @@ def _serialize_map_overlay(ov, user):
         'source_title': str(src) if src else '',
         'source_tier': src.source_tier if src else '',
         'map_date': ov.get_historical_iso('map_date') or '',
+        'map_date_jdn': ov.get_historical_jdn('map_date'),
         'map_date_granularity': ov.map_date_granularity or 'year',
         'map_date_label': ov.format_map_date(ov.timeline.calendar_config if ov.timeline_id else None),
         'image_url': ov.image.url if ov.image else '',
@@ -2205,6 +2208,9 @@ def _serialize_map_annotation(ann, user):
         'people': [{'id': p.id, 'name': p.name} for p in visible_people],
         'event_id': ev.id if ev else None,
         'event_title': ev.title if ev else '',
+        'event_start_date_jdn': ev.get_historical_jdn('start_date') if ev else None,
+        'event_end_date_jdn': (ev.get_historical_jdn('end_date') or ev.get_historical_jdn('start_date')) if ev else None,
+        'overlay_map_date_jdn': ov.get_historical_jdn('map_date') if ov else None,
         'location_id': loc.id if loc else None,
         'location_name': str(loc) if loc else '',
         'source_id': src.id if src else None,
@@ -3138,7 +3144,7 @@ def _get_filtered_events(request):
         )
 
     events = events_qs.select_related(
-        'parent', 'location', 'owner'
+        'parent', 'location', 'location__parent', 'end_location', 'end_location__parent', 'end_location__owner', 'owner'
     ).prefetch_related(
         'timelines', 
         'additional_images',
@@ -3156,6 +3162,7 @@ def _get_filtered_events(request):
         'location__attachments',
         'location__owner',
         'location__aliases',
+        'location__parent__aliases',
         'location__disputed_facts__source',
         'location__disputed_facts__disputed_note',
         'location__sourced_notes__source',
@@ -3164,6 +3171,7 @@ def _get_filtered_events(request):
         'end_location__tags',
         'end_location__attachments',
         'end_location__aliases',
+        'end_location__parent__aliases',
         'end_location__disputed_facts__source',
         'end_location__disputed_facts__disputed_note',
         'end_location__sourced_notes__source',
@@ -3172,8 +3180,10 @@ def _get_filtered_events(request):
         models.Prefetch('people', queryset=people_qs.select_related(
             'birth_location', 'death_location',
         ).prefetch_related(
+            'aliases',
             'tags',
             'attachments',
+            'research_questions',
             'disputed_facts__source',
             'disputed_facts__disputed_note',
             'sourced_notes__source',
@@ -3289,7 +3299,12 @@ def _get_filtered_events(request):
                 matched_ids.append(ev.id)
         events = events.filter(pk__in=matched_ids)
 
-    return events.order_by('start_date_jdn', 'title')
+    return events.order_by(
+        'start_date_jdn',
+        models.F('start_time').asc(nulls_last=True),
+        models.F('day_order').asc(nulls_last=True),
+        'title',
+    )
 @cache_page(60)  # Cache for 60 seconds
 @vary_on_cookie
 def events_json(request):
@@ -3403,7 +3418,7 @@ def events_json(request):
         extra_people_qs = Person.objects.filter(id__in=additional_ids).select_related(
             'birth_location', 'death_location',
         ).prefetch_related(
-            'tags', 'attachments', 'aliases',
+            'tags', 'attachments', 'aliases', 'research_questions',
             'disputed_facts__source', 'disputed_facts__disputed_note',
             'sourced_notes__source', 'sourced_notes__disputes__source',
             'citations__source',
@@ -5759,7 +5774,9 @@ def timeslice_json(request):
     active_locations = []
     period_name_by_loc_id = {}
     for loc in locations_qs.order_by('name'):
-        period_name, is_alias = _resolve_period_location_name(loc, target_jdn)
+        loc_alias = loc.resolve_alias_at_jdn(target_jdn)
+        period_name = loc_alias.name if loc_alias is not None else loc.name
+        is_alias = bool(loc_alias is not None and loc_alias.name != loc.name)
         period_name_by_loc_id[loc.id] = period_name
         est_jdn = loc.get_historical_jdn('established_date')
         ceased_jdn = loc.get_historical_jdn('ceased_date')
@@ -5770,8 +5787,11 @@ def timeslice_json(request):
         active_locations.append({
             'id': loc.id,
             'name': loc.name,
+            'display_name': period_name,
             'period_name': period_name,
             'is_alias': is_alias,
+            'alias_valid_from': loc_alias.get_historical_iso('valid_from') if loc_alias is not None else None,
+            'alias_valid_to': loc_alias.get_historical_iso('valid_to') if loc_alias is not None else None,
             'parent_name': loc.parent.name if loc.parent else None,
             'coordinates': loc.coordinates,
             'established_date': loc.get_historical_iso('established_date'),
@@ -5814,7 +5834,7 @@ def timeslice_json(request):
     # 3. People Alive on target_jdn (scoped to selected timelines)
     people_qs = Person.objects.filter(
         events__in=events_in_scope
-    ).distinct().select_related('birth_location').prefetch_related('birth_location__aliases')
+    ).distinct().select_related('birth_location').prefetch_related('birth_location__aliases', 'aliases')
     if is_public:
         people_qs = people_qs.exclude(is_private=True)
 
@@ -5830,6 +5850,21 @@ def timeslice_json(request):
         if b_jdn is not None and age is None:
             continue
 
+        b_prec = p.birth_date_precision or 'exact'
+        if age is None:
+            age_label = None
+        elif b_prec in ('circa', 'decade'):
+            age_label = f"c. age {age}"
+        elif b_prec == 'before':
+            age_label = f"age ≥{age}"
+        elif b_prec == 'after':
+            age_label = f"age ≤{age}"
+        else:
+            age_label = f"age {age}"
+
+        p_alias = p.resolve_alias_at_jdn(target_jdn)
+        p_display_name = p_alias.name if p_alias is not None else p.name
+
         last_known = last_known_by_pid.get(p.id)
         if not last_known and p.birth_location and not (is_public and p.birth_location.is_private):
             b_name, _ = _resolve_period_location_name(p.birth_location, target_jdn)
@@ -5844,8 +5879,14 @@ def timeslice_json(request):
         alive_people.append({
             'id': p.id,
             'name': p.name,
+            'display_name': p_display_name,
+            'is_alias': bool(p_alias is not None and p_alias.name != p.name),
+            'alias_valid_from': p_alias.get_historical_iso('valid_from') if p_alias is not None else None,
+            'alias_valid_to': p_alias.get_historical_iso('valid_to') if p_alias is not None else None,
             'disambiguation': p.disambiguation,
             'age': age,
+            'birth_date_precision': b_prec,
+            'age_label': age_label,
             'birth_date': p.get_historical_iso('birth_date'),
             'death_date': p.get_historical_iso('death_date'),
             'image': p.image.url if p.image else None,
@@ -5858,8 +5899,18 @@ def timeslice_json(request):
     nearby_qs = events_in_scope.filter(
         Q(start_date_jdn__gte=win_start, start_date_jdn__lte=win_end) |
         Q(start_date_jdn__lte=target_jdn, end_date_jdn__gte=target_jdn)
-    ).select_related('location').prefetch_related('people', 'location__aliases').order_by('start_date_jdn', 'id')
+    ).select_related('location').prefetch_related(
+        'people', 'timelines', 'location__aliases',
+        'participants__person__aliases', 'participants__source',
+        'citations__source', 'sourced_notes__source',
+    ).order_by(
+        'start_date_jdn',
+        models.F('start_time').asc(nulls_last=True),
+        models.F('day_order').asc(nulls_last=True),
+        'id',
+    )
 
+    from .serializers import serialize_event_participants
     nearby_events = []
     for ev in nearby_qs:
         ev_s_jdn = ev.get_historical_jdn('start_date')
@@ -5879,6 +5930,22 @@ def timeslice_json(request):
             p.name for p in ev.people.all()
             if not (is_public and p.is_private)
         ]
+        ev_participants = serialize_event_participants(
+            ev.participants,
+            request_user=request.user,
+            event_jdn=ev_s_jdn,
+        )
+        ev_timelines = list(ev.timelines.all())
+        ev_source_ids = set()
+        for cit in ev.citations.all():
+            if cit.source_id and not (is_public and cit.source and cit.source.is_private):
+                ev_source_ids.add(cit.source_id)
+        for sn in ev.sourced_notes.all():
+            if sn.is_private and is_public:
+                continue
+            if sn.source_id and not (is_public and sn.source and sn.source.is_private):
+                ev_source_ids.add(sn.source_id)
+
         nearby_events.append({
             'id': ev.id,
             'title': ev.title,
@@ -5886,11 +5953,18 @@ def timeslice_json(request):
             'end_date': ev.get_historical_iso('end_date'),
             'start_date_precision': ev.start_date_precision,
             'start_date_granularity': ev.start_date_granularity,
+            'start_time': ev.start_time.strftime('%H:%M:%S') if ev.start_time else None,
+            'end_time': ev.end_time.strftime('%H:%M:%S') if ev.end_time else None,
+            'day_order': ev.day_order,
             'diff_days': diff_days,
             'is_ongoing': is_ongoing,
             'location_id': loc_id,
             'location_name': loc_display,
             'people': ev_people,
+            'participants': ev_participants,
+            'timelines': [tl.name for tl in ev_timelines],
+            'timeline_ids': [tl.id for tl in ev_timelines],
+            'source_ids': sorted(ev_source_ids),
         })
 
     return JsonResponse({

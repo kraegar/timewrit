@@ -895,6 +895,7 @@
         end_date_granularity: 'day',
         location_id: '',
         end_location_id: '',
+        is_approximate_route: true,
         is_private: false,
         needs_research: false,
         link: '',
@@ -978,6 +979,9 @@
             <div class="tw-form-field">
               <label>Destination (Journey)</label>
               <select name="end_location_id" data-qc-kind="location" class="tw-select" style="width:100%;">${_entitySelect(opts.locations, ev.end_location_id, '— None —', '+ Add New Location…')}</select>
+              <label id="m-ev-approx-route-wrap" class="tw-check-row ${ev.end_location_id ? '' : 'hidden'}" style="padding:4px 0 0;font-size:11.5px;" title="Uncheck if the exact travel route is known to render a solid directional arrow on the map">
+                <input type="checkbox" name="is_approximate_route" ${ev.is_approximate_route !== false ? 'checked' : ''}> Approximate route (dashed arc)
+              </label>
             </div>
           </div>
 
@@ -1109,6 +1113,10 @@
       body.querySelector('[data-qc-checklist="person"]')?.addEventListener('change', (e) => {
         if (e.target && e.target.name === 'person_ids') _syncParticipantRolesUi();
       });
+      body.querySelector('select[name="end_location_id"]')?.addEventListener('change', (e) => {
+        const wrap = body.querySelector('#m-ev-approx-route-wrap');
+        if (wrap) wrap.classList.toggle('hidden', !e.target.value);
+      });
       body.querySelector('#m-edit-cancel').onclick = () => isNew ? window.TW.inspector.closeDrawer() : window.TW.inspector.openEvent(eventId);
       if (!isNew && ev.can_delete) _wireDeleteEntity(body, `events/${eventId}`, 'Event');
 
@@ -1205,6 +1213,7 @@
           is_era_band: Boolean(form.is_era_band && form.is_era_band.checked),
           location_id: form.location_id.value ? Number(form.location_id.value) : null,
           end_location_id: form.end_location_id.value ? Number(form.end_location_id.value) : null,
+          is_approximate_route: form.is_approximate_route ? Boolean(form.is_approximate_route.checked) : true,
           description: form.description.value,
           sourced_notes: _collectSourcedNotesPayload(form),
           link: form.link.value,

@@ -404,6 +404,85 @@
     return age >= 0 ? age : null;
   }
 
+  function astroToJdn(year, month, day) {
+    const y = Number(year) - (month <= 2 ? 1 : 0);
+    const era = Math.floor(y / 400);
+    const yoe = y - era * 400;
+    const doy = Math.floor((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5) + Number(day) - 1;
+    const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy;
+    return era * 146097 + doe - 719468 + 2440588;
+  }
+
+  function isoToJdn(isoStr) {
+    const p = parseHistoricalIso(isoStr);
+    if (!p) return null;
+    return astroToJdn(p.year, p.month, p.day);
+  }
+
+  function jsDateToJdn(jsDate) {
+    if (!jsDate || Number.isNaN(jsDate.getTime())) return null;
+    return astroToJdn(jsDate.getUTCFullYear(), jsDate.getUTCMonth() + 1, jsDate.getUTCDate());
+  }
+
+  function formatTimeRange(startTime, endTime) {
+    const st = startTime ? String(startTime).slice(0, 5) : '';
+    const et = endTime ? String(endTime).slice(0, 5) : '';
+    if (st && et) return `${st}–${et}`;
+    return st || et || '';
+  }
+
+  function compareEventsChronologically(a, b) {
+    const aJdn = a.start_date_jdn !== undefined && a.start_date_jdn !== null ? Number(a.start_date_jdn) : isoToJdn(a.start_date || a.start);
+    const bJdn = b.start_date_jdn !== undefined && b.start_date_jdn !== null ? Number(b.start_date_jdn) : isoToJdn(b.start_date || b.start);
+    if (aJdn !== bJdn) {
+      if (aJdn === null) return 1;
+      if (bJdn === null) return -1;
+      return aJdn - bJdn;
+    }
+    const aTime = a.start_time ? String(a.start_time) : '';
+    const bTime = b.start_time ? String(b.start_time) : '';
+    if (aTime !== bTime) {
+      if (!aTime) return 1;
+      if (!bTime) return -1;
+      return aTime.localeCompare(bTime);
+    }
+    const aOrd = a.day_order !== null && a.day_order !== undefined ? Number(a.day_order) : null;
+    const bOrd = b.day_order !== null && b.day_order !== undefined ? Number(b.day_order) : null;
+    if (aOrd !== bOrd) {
+      if (aOrd === null) return 1;
+      if (bOrd === null) return -1;
+      return aOrd - bOrd;
+    }
+    const aTitle = String(a.event_title || a.title || a.content || '');
+    const bTitle = String(b.event_title || b.title || b.content || '');
+    const tCmp = aTitle.localeCompare(bTitle);
+    if (tCmp !== 0) return tCmp;
+    return Number(a.id || 0) - Number(b.id || 0);
+  }
+
+  function formatAliasTooltip(displayName, canonicalName, validFrom, validTo, extra = '') {
+    const parts = [];
+    if (displayName && canonicalName && displayName !== canonicalName) {
+      parts.push(`Canonical: ${canonicalName}`);
+      if (validFrom || validTo) {
+        const fromLabel = validFrom ? formatDate(validFrom) : '…';
+        const toLabel = validTo ? formatDate(validTo) : '…';
+        parts.push(`Alias used: ${fromLabel} – ${toLabel}`);
+      }
+    }
+    if (extra) parts.push(extra);
+    return parts.join(' · ');
+  }
+
+  function formatAgeBadge(age, precision = 'exact', label = null) {
+    if (label) return label;
+    if (age === null || age === undefined) return '';
+    if (precision === 'circa' || precision === 'decade') return `c. age ${age}`;
+    if (precision === 'before') return `age ≥${age}`;
+    if (precision === 'after') return `age ≤${age}`;
+    return `age ${age}`;
+  }
+
   function wireHistoricalDateInputs(rootEl = document) {
     if (!rootEl || typeof rootEl.querySelectorAll !== 'function') return;
     rootEl.querySelectorAll('input[data-hist-date]').forEach(inp => {
@@ -580,8 +659,15 @@
     isoToTimeMs,
     jsDateToIso,
     addDaysToIso,
+    astroToJdn,
+    isoToJdn,
+    jsDateToJdn,
     formatDate,
     formatAxisLabel,
+    formatTimeRange,
+    compareEventsChronologically,
+    formatAliasTooltip,
+    formatAgeBadge,
     wireHistoricalDateInputs,
     computeAgeAtDate,
     renderSourceTierBadge,

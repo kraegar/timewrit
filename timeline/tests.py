@@ -5,6 +5,7 @@ from .models import TimelineEvent, Location, Person, Timeline, EntityCitation, I
 from .importers.csv_importer import EventImporter
 import io
 import json
+import datetime
 from datetime import date
 from django.core.cache import cache
 
@@ -6756,6 +6757,267 @@ class Batch3BInterchangeTests(TestCase):
         roles = {ep.person.name: ep.role for ep in reimported.participants.all()}
         self.assertEqual(roles.get('Julius Caesar'), 'Victim')
         self.assertEqual(roles.get('Marcus Junius Brutus'), 'Conspirator')
+
+
+class Batch4AVizAndCompareTests(TestCase):
+    def setUp(self):
+        from django.contrib.auth.models import User
+        from .models import LocationAlias
+        self.editor = User.objects.create_user(username='b4editor', password='pw', is_staff=True)
+        self.tl_a = Timeline.objects.create(
+            name='Roman Republic',
+            owner=self.editor,
+            calendar_config={'enabled': True, 'preset': 'roman_auc', 'year_offset': 753, 'ce_label': 'AUC', 'show_ce_label': True},
+        )
+        self.tl_b = Timeline.objects.create(
+            name='Standard Chronicles',
+            owner=self.editor,
+            calendar_config={'enabled': False},
+        )
+        self.origin = Location.objects.create(name='Rome', coordinates='41.9028,12.4964', owner=self.editor)
+        LocationAlias.objects.create(
+            location=self.origin,
+            name='Roma Antiqua',
+            valid_from=None,
+            valid_to=None,
+        )
+        self.dest = Location.objects.create(name='Brundisium', coordinates='40.6327,17.9418', owner=self.editor)
+        LocationAlias.objects.create(
+            location=self.dest,
+            name='Brundisium Portus',
+            valid_from=datetime.date(1800, 1, 1),
+            valid_to=datetime.date(1900, 12, 31),
+        )
+
+    def test_period_accurate_naming_age_and_no_n_plus_1(self):
+        from django.core.cache import cache
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from .dates import astro_to_jdn
+        from .models import EventParticipant, PersonAlias
+
+        p1 = Person.objects.create(name='Octavian', birth_date_precision='circa', owner=self.editor)
+        p1.set_historical_date('birth_date', astro_to_jdn(-62, 9, 23))  # 63 BCE
+        p1.save()
+        PersonAlias.objects.create(
+            person=p1,
+            name='Gaius Octavius',
+            alias_type='birth_name',
+            valid_from_jdn=astro_to_jdn(-62, 9, 23),
+            valid_to_jdn=astro_to_jdn(-43, 5, 1),
+        )
+        PersonAlias.objects.create(
+            person=p1,
+            name='Augustus',
+            alias_type='title',
+            valid_from_jdn=astro_to_jdn(-26, 1, 16),
+            valid_to_jdn=astro_to_jdn(14, 8, 19),
+        )
+
+        ev1 = TimelineEvent.objects.create(title='Youth in Rome', location=self.origin, owner=self.editor)
+        ev1.set_historical_date('start_date', astro_to_jdn(-43, 3, 15))  # 44 BCE (age 18, c. age 18)
+        ev1.save()
+        ev1.timelines.add(self.tl_a)
+        EventParticipant.objects.create(event=ev1, person=p1, role='Heir')
+
+        self.client.force_login(self.editor)
+        cache.clear()
+        with CaptureQueriesContext(connection) as ctx_small:
+            resp = self.client.get(reverse('events_json'), {'timeline': str(self.tl_a.id)})
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        ev_payload = data['events'][0]
+        self.assertEqual(ev_payload['location']['name'], 'Rome')
+        self.assertEqual(ev_payload['location']['display_name'], 'Roma Antiqua')
+        part = ev_payload['participants'][0]
+        self.assertEqual(part['name'], 'Octavian')
+        self.assertEqual(part['display_name'], 'Gaius Octavius')
+        self.assertEqual(part['age_at_event'], 18)
+        self.assertEqual(part['birth_date_precision'], 'circa')
+        self.assertEqual(part['age_at_event_label'], 'c. age 18')
+
+        # Add 3 more people with aliases and 3 more events; query count must remain constant (zero N+1)
+        for idx in range(3):
+            px = Person.objects.create(name=f'Senator {idx}', owner=self.editor)
+            px.set_historical_date('birth_date', astro_to_jdn(-80, 1, 1))
+            px.save()
+            PersonAlias.objects.create(person=px, name=f'Alias {idx}', alias_type='nickname')
+            evx = TimelineEvent.objects.create(title=f'Session {idx}', location=self.origin, owner=self.editor)
+            evx.set_historical_date('start_date', astro_to_jdn(-43, 3, 16 + idx))
+            evx.save()
+            evx.timelines.add(self.tl_a)
+            EventParticipant.objects.create(event=evx, person=px, role='Senator')
+
+        cache.clear()
+        with CaptureQueriesContext(connection) as ctx_large:
+            resp2 = self.client.get(reverse('events_json'), {'timeline': str(self.tl_a.id)})
+        self.assertEqual(resp2.status_code, 200)
+        self.assertEqual(len(ctx_small.captured_queries), len(ctx_large.captured_queries))
+
+    def test_sub_day_ordering_and_era_band(self):
+        from django.core.cache import cache
+
+        ev_late = TimelineEvent.objects.create(
+            title='Evening Speech',
+            start_date=datetime.date(1881, 10, 26),
+            start_time=datetime.time(19, 30),
+            owner=self.editor,
+        )
+        ev_early = TimelineEvent.objects.create(
+            title='Morning Assembly',
+            start_date=datetime.date(1881, 10, 26),
+            start_time=datetime.time(9, 0),
+            owner=self.editor,
+        )
+        ev_ord1 = TimelineEvent.objects.create(
+            title='Undated Slot 1',
+            start_date=datetime.date(1881, 10, 26),
+            day_order=1,
+            owner=self.editor,
+        )
+        ev_ord2 = TimelineEvent.objects.create(
+            title='Undated Slot 2',
+            start_date=datetime.date(1881, 10, 26),
+            day_order=2,
+            owner=self.editor,
+        )
+        ev_era = TimelineEvent.objects.create(
+            title='Autumn Crisis Era',
+            start_date=datetime.date(1881, 10, 1),
+            end_date=datetime.date(1881, 10, 31),
+            is_era_band=True,
+            owner=self.editor,
+        )
+        for ev in (ev_late, ev_early, ev_ord1, ev_ord2, ev_era):
+            ev.timelines.add(self.tl_b)
+
+        self.client.force_login(self.editor)
+        cache.clear()
+        resp = self.client.get(reverse('events_json'), {'timeline': str(self.tl_b.id)})
+        self.assertEqual(resp.status_code, 200)
+        titles = [e['event_title'] for e in resp.json()['events']]
+        self.assertEqual(titles, [
+            'Autumn Crisis Era',
+            'Morning Assembly',
+            'Evening Speech',
+            'Undated Slot 1',
+            'Undated Slot 2',
+        ])
+        era_payload = next(e for e in resp.json()['events'] if e['event_title'] == 'Autumn Crisis Era')
+        self.assertTrue(era_payload['is_era_band'])
+
+        ts_resp = self.client.get(reverse('timeslice_json'), {
+            'timeline': str(self.tl_b.id),
+            'date': '1881-10-26',
+            'window_days': '1',
+        })
+        self.assertEqual(ts_resp.status_code, 200)
+        ts_titles = [e['title'] for e in ts_resp.json()['events'] if e['start_date'] == '1881-10-26']
+        self.assertEqual(ts_titles, ['Morning Assembly', 'Evening Speech', 'Undated Slot 1', 'Undated Slot 2'])
+
+    def test_journey_route_save_and_v2_round_trip(self):
+        from .importers.json_importer import JsonEventImporter
+        from .interchange import export_workspace_bundle
+
+        self.client.force_login(self.editor)
+        save_resp = self.client.post(
+            reverse('save_event_json'),
+            data=json.dumps({
+                'title': 'March to Brundisium',
+                'start_date': '1881-05-01',
+                'location_id': self.origin.id,
+                'end_location_id': self.dest.id,
+                'is_approximate_route': False,
+                'is_era_band': False,
+                'timeline_ids': [self.tl_b.id],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(save_resp.status_code, 200)
+        ev_id = save_resp.json()['id']
+        ev = TimelineEvent.objects.get(pk=ev_id)
+        self.assertFalse(ev.is_approximate_route)
+
+        bundle = export_workspace_bundle(user=self.editor, timeline_ids=[self.tl_b.id])
+        ev_bundle = next(e for e in bundle['events'] if e['title'] == 'March to Brundisium')
+        self.assertFalse(ev_bundle['is_approximate_route'])
+
+        TimelineEvent.objects.all().delete()
+        importer = JsonEventImporter(user=self.editor)
+        res = importer.import_bundle(bundle, mode='commit')
+        self.assertTrue(res['ok'])
+        reimported = TimelineEvent.objects.get(title='March to Brundisium')
+        self.assertFalse(reimported.is_approximate_route)
+        self.assertEqual(reimported.end_location.name, 'Brundisium')
+
+    def test_compare_mode_shared_event_and_timeslice_sources(self):
+        from .models import EntityCitation, EventParticipant, Source
+
+        src = Source.objects.create(title='Primary Letter', source_tier='primary', owner=self.editor)
+        p = Person.objects.create(name='Cicero', owner=self.editor)
+        shared_ev = TimelineEvent.objects.create(
+            title='Treaty Signing',
+            start_date=datetime.date(1881, 6, 1),
+            owner=self.editor,
+        )
+        shared_ev.timelines.add(self.tl_a, self.tl_b)
+        EventParticipant.objects.create(event=shared_ev, person=p, role='Envoy')
+        EntityCitation.objects.create(content_object=shared_ev, field_name='description', source=src)
+
+        self.client.force_login(self.editor)
+        ts_resp = self.client.get(reverse('timeslice_json'), {
+            'timeline': [str(self.tl_a.id), str(self.tl_b.id)],
+            'date': '1881-06-01',
+            'window_days': '5',
+        })
+        self.assertEqual(ts_resp.status_code, 200)
+        ts_data = ts_resp.json()
+        self.assertEqual(len(ts_data['events']), 1)
+        ev_item = ts_data['events'][0]
+        self.assertIn(self.tl_a.id, ev_item['timeline_ids'])
+        self.assertIn(self.tl_b.id, ev_item['timeline_ids'])
+        self.assertEqual(ev_item['source_ids'], [src.id])
+        self.assertEqual(ev_item['participants'][0]['display_name'], 'Cicero')
+
+    def test_map_overlay_and_annotation_jdn_payloads(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from .models import MapAnnotation, MapOverlay
+
+        ov = MapOverlay.objects.create(
+            title='1881 City Plat',
+            timeline=self.tl_b,
+            map_date=datetime.date(1881, 1, 1),
+            map_date_granularity='year',
+            image=SimpleUploadedFile('plat.png', b'fake', content_type='image/png'),
+            corners={'tl': [31.7, -110.1], 'tr': [31.7, -110.0], 'bl': [31.6, -110.1]},
+            owner=self.editor,
+        )
+        ev = TimelineEvent.objects.create(
+            title='Survey Marker',
+            start_date=datetime.date(1881, 6, 15),
+            owner=self.editor,
+        )
+        ev.timelines.add(self.tl_b)
+        MapAnnotation.objects.create(
+            timeline=self.tl_b,
+            overlay=ov,
+            event=ev,
+            kind='pin',
+            label='Survey Pin',
+            geometry={'point': [31.65, -110.05]},
+            owner=self.editor,
+        )
+
+        self.client.force_login(self.editor)
+        ov_resp = self.client.get(reverse('map_overlays_json'), {'timeline': str(self.tl_b.id)})
+        self.assertEqual(ov_resp.status_code, 200)
+        self.assertEqual(ov_resp.json()['overlays'][0]['map_date_jdn'], ov.get_historical_jdn('map_date'))
+
+        ann_resp = self.client.get(reverse('map_annotations_json'), {'timeline': str(self.tl_b.id)})
+        self.assertEqual(ann_resp.status_code, 200)
+        ann_item = ann_resp.json()['annotations'][0]
+        self.assertEqual(ann_item['event_start_date_jdn'], ev.get_historical_jdn('start_date'))
+        self.assertEqual(ann_item['overlay_map_date_jdn'], ov.get_historical_jdn('map_date'))
 
 
 

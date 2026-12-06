@@ -10,6 +10,149 @@
   let playbackMinMs = 0;
   let playbackMaxMs = 0;
 
+  const TIMELINE_PALETTE = [
+    '#2563eb', // Blue
+    '#7c3aed', // Purple
+    '#059669', // Emerald
+    '#d97706', // Amber
+    '#db2777', // Pink
+    '#0891b2', // Cyan
+    '#dc2626', // Red
+    '#4f46e5', // Indigo
+  ];
+
+  function _hexToRgba(hex, alpha) {
+    const clean = String(hex || '').replace('#', '').trim();
+    if (!/^[0-9a-fA-F]{6}$/.test(clean)) return `rgba(100, 116, 139, ${alpha})`;
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  }
+
+  function _buildTimelinePaletteMap() {
+    const map = new Map();
+    const metaList = (window.TIMEWRIT_CONFIG && window.TIMEWRIT_CONFIG.timelinesMeta) || [];
+    metaList.forEach((tl, idx) => {
+      const color = TIMELINE_PALETTE[idx % TIMELINE_PALETTE.length];
+      map.set(tl.name, color);
+    });
+    let extraIdx = metaList.length;
+    (window.TW.state.events || []).forEach(ev => {
+      (ev.timelines || []).forEach(name => {
+        if (!map.has(name)) {
+          map.set(name, TIMELINE_PALETTE[extraIdx % TIMELINE_PALETTE.length]);
+          extraIdx += 1;
+        }
+      });
+    });
+    return map;
+  }
+
+  function _getEvidenceState(ev) {
+    const hasDisputedFacts = ev.disputed_facts && Object.keys(ev.disputed_facts).length > 0;
+    const hasDisputedNotes = (ev.sourced_notes || []).some(n => (n.dispute_group || '').trim().length > 0);
+    if (hasDisputedFacts || hasDisputedNotes) return 'disputed';
+
+    const hasOpenQuestions = (ev.research_questions || []).some(q => q && q.status === 'open');
+    if (ev.needs_research === true || hasOpenQuestions) return 'needs_research';
+
+    const sourcesById = window.TW.state.sourcesById || {};
+    const hasPrimaryCit = (ev.citations || []).some(c => {
+      const src = c && sourcesById[c.source_id];
+      return src && src.source_tier === 'primary';
+    });
+    const hasPrimaryNote = (ev.sourced_notes || []).some(n => {
+      const src = n && ((n.source && n.source.source_tier ? n.source : null) || sourcesById[n.source_id]);
+      return src && src.source_tier === 'primary';
+    });
+    if (hasPrimaryCit || hasPrimaryNote) return 'primary';
+
+    return 'secondary';
+  }
+
+  function _resolveEventColorMeta(ev, effectiveMode, timelinePaletteMap, isShared = false, laneColorOverride = null) {
+    const classes = [];
+    let styleStr = '';
+    const isDark = document.documentElement.classList.contains('dark');
+    const tintAlpha = isDark ? 0.18 : 0.08;
+
+    if (effectiveMode === 'none') {
+      classes.push('tw-color-none');
+    } else if (effectiveMode === 'evidence') {
+      const evState = _getEvidenceState(ev);
+      if (evState === 'disputed') classes.push('tw-ev-disputed');
+      else if (evState === 'needs_research') classes.push('tw-ev-needs-research');
+      else if (evState === 'primary') classes.push('tw-ev-primary');
+      else classes.push('tw-ev-secondary');
+    } else if (effectiveMode === 'timeline') {
+      const primaryTl = (ev.timelines && ev.timelines.length) ? ev.timelines[0] : null;
+      const accent = laneColorOverride || (primaryTl ? timelinePaletteMap.get(primaryTl) : null) || '#64748b';
+      classes.push('tw-color-custom');
+      styleStr = `--tw-card-accent:${accent};--tw-card-tint:${_hexToRgba(accent, tintAlpha)};`;
+    } else {
+      // 'tag' (default)
+      const firstTag = (ev.tags && ev.tags.length) ? ev.tags[0] : null;
+      const rawColor = firstTag && /^#[0-9a-fA-F]{6}$/.test(String(firstTag.color || '').trim())
+        ? firstTag.color.trim()
+        : '#64748b';
+      classes.push('tw-color-custom');
+      styleStr = `--tw-card-accent:${rawColor};--tw-card-tint:${_hexToRgba(rawColor, tintAlpha)};`;
+    }
+
+    if (isShared) classes.push('tw-event-shared');
+    return { classes, styleStr };
+  }
+
+  function _getEffectiveColorMode() {
+    const chosen = window.TW.state.colorBy || 'tag';
+    if (window.TW.state.compareMode && chosen === 'tag') {
+      return 'timeline';
+    }
+    return chosen;
+  }
+
+  function _renderStatusLegend(effectiveMode, timelinePaletteMap, compareCtx) {
+    const el = document.getElementById('m-timeline-legend');
+    if (!el) return;
+    const { escapeHtml } = window.TW.utils;
+    const parts = [];
+
+    if (effectiveMode === 'evidence') {
+      parts.push(`
+        <span class="tw-legend-pill">
+          <span class="tw-legend-item"><span class="tw-dot" style="background:#e11d48;"></span> Disputed</span>
+          <span class="tw-legend-item"><span class="tw-dot" style="background:#d97706;"></span> Needs Research</span>
+          <span class="tw-legend-item"><span class="tw-dot" style="background:#059669;"></span> Primary-Sourced</span>
+          <span class="tw-legend-item"><span class="tw-dot" style="background:#3b82f6;"></span> Secondary / Uncited</span>
+        </span>`);
+    } else if (effectiveMode === 'timeline') {
+      const entries = [];
+      if (compareCtx && compareCtx.active) {
+        if (compareCtx.lane1.label) entries.push([compareCtx.lane1.label, TIMELINE_PALETTE[0]]);
+        if (compareCtx.lane2.label) entries.push([compareCtx.lane2.label, TIMELINE_PALETTE[1]]);
+      } else {
+        const activeTlNames = new Set();
+        (window.TW.state.events || []).forEach(ev => (ev.timelines || []).forEach(n => activeTlNames.add(n)));
+        Array.from(activeTlNames).slice(0, 6).forEach(name => {
+          entries.push([name, timelinePaletteMap.get(name) || '#64748b']);
+        });
+      }
+      if (entries.length) {
+        parts.push(`
+          <span class="tw-legend-pill">
+            ${entries.map(([lbl, col]) => `<span class="tw-legend-item"><span class="tw-dot" style="background:${escapeHtml(col)};"></span> ${escapeHtml(lbl)}</span>`).join('')}
+            ${compareCtx && compareCtx.active ? '<span class="tw-legend-item"><span class="tw-shared-badge" style="margin:0;">Shared</span> Both</span>' : ''}
+          </span>`);
+      }
+    }
+
+    parts.push(`<span class="tw-legend-item" title="Event has an approximate or uncertain date (circa, before, after, or decade)"><span class="tw-legend-uncertain">c.</span> Approx. Date</span>`);
+    parts.push(`<span class="tw-legend-item" style="opacity:.8;"><span style="background:rgba(124,58,237,.14);border-left:2px solid rgba(124,58,237,.5);width:12px;height:10px;display:inline-block;"></span> Era Band</span>`);
+    parts.push(`<span class="tw-legend-item" style="opacity:.75;"><span style="border:1px dashed var(--text-muted);width:12px;height:8px;border-radius:3px;display:inline-block;"></span> Auto Birth/Death</span>`);
+    el.innerHTML = parts.join('');
+  }
+
   let hoverPreviewEl = null;
 
   function _getHoverPreview() {
@@ -60,6 +203,14 @@
   }
 
   function _renderItemTemplate(item) {
+    if (item.isEraBand) {
+      const bandWrap = document.createElement('span');
+      bandWrap.className = 'tw-era-band-label';
+      bandWrap.dataset.openEraEvent = String(item.eventId || '');
+      bandWrap.title = item.tooltipText || item.content || '';
+      bandWrap.textContent = item.labelText || item.content || '';
+      return bandWrap;
+    }
     const wrap = document.createElement('span');
     wrap.className = 'tw-vis-label';
     if (item.isSubEvent) {
@@ -82,9 +233,22 @@
       prec.textContent = item.uncertaintyPrefix;
       wrap.appendChild(prec);
     }
+    if (item.timeLabel) {
+      const tBadge = document.createElement('span');
+      tBadge.className = 'tw-time-badge';
+      tBadge.textContent = item.timeLabel;
+      wrap.appendChild(tBadge);
+    }
     const titleSpan = document.createElement('span');
     titleSpan.textContent = item.labelText !== undefined ? item.labelText : (item.content || '');
     wrap.appendChild(titleSpan);
+    if (item.isShared) {
+      const sh = document.createElement('span');
+      sh.className = 'tw-shared-badge';
+      sh.title = 'Shared across both compared entities';
+      sh.textContent = 'Shared';
+      wrap.appendChild(sh);
+    }
     if (item.childCount > 0) {
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -97,17 +261,39 @@
     return wrap;
   }
 
+  function _compareVisItems(a, b) {
+    const aJdn = a.sortJdn ?? 0;
+    const bJdn = b.sortJdn ?? 0;
+    if (aJdn !== bJdn) return aJdn - bJdn;
+    const aTime = a.sortTime || '';
+    const bTime = b.sortTime || '';
+    if (aTime !== bTime) {
+      if (!aTime) return 1;
+      if (!bTime) return -1;
+      return aTime.localeCompare(bTime);
+    }
+    const aOrd = a.sortDayOrder ?? null;
+    const bOrd = b.sortDayOrder ?? null;
+    if (aOrd !== bOrd) {
+      if (aOrd === null) return 1;
+      if (bOrd === null) return -1;
+      return aOrd - bOrd;
+    }
+    return String(a.labelText || a.content || '').localeCompare(String(b.labelText || b.content || ''));
+  }
+
   function _layoutOptions(style) {
     const { formatAxisLabel } = window.TW.utils;
     const base = {
       height: '100%',
       stack: true,
       showCurrentTime: false,
-      zoomMin: 1000 * 60 * 60 * 24 * 7,
+      zoomMin: 1000 * 60 * 60,
       zoomMax: 1000 * 60 * 60 * 24 * 365 * 20000,
       margin: { item: { horizontal: 8, vertical: 6 } },
       orientation: 'top',
       align: 'center',
+      order: _compareVisItems,
       tooltip: { followMouse: true, overflowMethod: 'cap' },
       template: _renderItemTemplate,
       format: {
@@ -145,13 +331,67 @@
     return '';
   }
 
-  function _eventClassName(ev, isSubEvent = false) {
-    const classes = ['tw-event-item'];
-    if (ev.disputed_facts && Object.keys(ev.disputed_facts).length > 0) {
-      classes.push('tw-event-disputed');
+  function _applySubDayTime(dt, timeStr, dayOrder, isEnd = false) {
+    if (!dt) return null;
+    const copy = new Date(dt.getTime());
+    if (timeStr && /^\d{1,2}:\d{2}/.test(String(timeStr))) {
+      const [hh, mm] = String(timeStr).split(':').map(n => parseInt(n, 10) || 0);
+      copy.setUTCHours(hh, mm, 0, 0);
+      return copy;
     }
+    if (dayOrder !== null && dayOrder !== undefined && !Number.isNaN(Number(dayOrder))) {
+      const mins = Math.max(0, Math.min(23 * 60, Number(dayOrder) * 15));
+      copy.setUTCHours(Math.floor(mins / 60), mins % 60, 0, 0);
+      return copy;
+    }
+    if (isEnd) copy.setUTCHours(23, 59, 0, 0);
+    return copy;
+  }
+
+  function _buildEventTooltip(ev, dateLabel) {
+    const { formatAliasTooltip, formatAgeBadge, formatTimeRange } = window.TW.utils;
+    const lines = [ev.event_title || ev.content];
+    const timeRange = formatTimeRange(ev.start_time, ev.end_time);
+    lines.push(timeRange ? `${dateLabel} · ${timeRange}` : dateLabel);
+
+    if (ev.location) {
+      const locName = ev.location.display_name || ev.location.name;
+      const locTip = formatAliasTooltip(locName, ev.location.name, ev.location.alias_valid_from, ev.location.alias_valid_to);
+      let locStr = `Location: ${locName}`;
+      if (locTip) locStr += ` (${locTip})`;
+      if (ev.end_location) {
+        const endName = ev.end_location.display_name || ev.end_location.name;
+        locStr += ` → ${endName}`;
+      }
+      lines.push(locStr);
+    }
+
+    const parts = ev.participants || [];
+    if (parts.length) {
+      const pLabels = parts.slice(0, 6).map(pt => {
+        const dName = pt.display_name || pt.person_name || pt.name;
+        const ageLbl = formatAgeBadge(pt.age_at_event, pt.birth_date_precision, pt.age_at_event_label);
+        const canonical = pt.name || pt.person_name;
+        const aliasTip = formatAliasTooltip(dName, canonical, pt.alias_valid_from, pt.alias_valid_to);
+        let txt = ageLbl ? `${dName} (${ageLbl})` : dName;
+        if (aliasTip) txt += ` [${aliasTip}]`;
+        return txt;
+      });
+      if (parts.length > 6) pLabels.push(`+${parts.length - 6} more`);
+      lines.push(`People: ${pLabels.join(', ')}`);
+    }
+
+    if (ev.description) {
+      lines.push(ev.description.slice(0, 140) + (ev.description.length > 140 ? '…' : ''));
+    }
+    return lines.filter(Boolean).join('\n');
+  }
+
+  function _eventClassName(ev, isSubEvent = false, extraClasses = []) {
+    const classes = ['tw-event-item'];
     if (isSubEvent) classes.push('tw-sub-event');
     if (_isDateUncertain(ev)) classes.push('tw-date-uncertain');
+    extraClasses.forEach(c => { if (c) classes.push(c); });
     return classes.join(' ');
   }
 
@@ -285,67 +525,173 @@
     return `${prefix}<span>${escapeHtml(ev.event_title || ev.content)}</span>${toggle}`;
   }
 
-  function _buildCompareData(events, style) {
-    const t1 = document.getElementById('m-compare-type-1')?.value;
-    const v1 = document.getElementById('m-compare-target-1')?.value;
-    const t2 = document.getElementById('m-compare-type-2')?.value;
-    const v2 = document.getElementById('m-compare-target-2')?.value;
+  function _matchesCompareTarget(ev, type, val) {
+    if (!val) return false;
+    if (type === 'person') return (ev.people || []).includes(val);
+    if (type === 'location') return ev.location_name === val || ev.end_location_name === val;
+    if (type === 'timeline') return (ev.timelines || []).includes(val);
+    if (type === 'story') return (ev.stories || []).some(s => String(s.id) === String(val));
+    return false;
+  }
 
+  function getCompareContext() {
+    const active = Boolean(window.TW.state.compareMode);
+    const t1 = document.getElementById('m-compare-type-1')?.value || 'person';
+    const v1 = document.getElementById('m-compare-target-1')?.value || '';
+    const l1 = document.getElementById('m-compare-target-1')?.selectedOptions[0]?.text || v1 || '';
+    const t2 = document.getElementById('m-compare-type-2')?.value || 'person';
+    const v2 = document.getElementById('m-compare-target-2')?.value || '';
+    const l2 = document.getElementById('m-compare-target-2')?.selectedOptions[0]?.text || v2 || '';
+    return {
+      active,
+      lane1: { type: t1, value: v1, label: l1 },
+      lane2: { type: t2, value: v2, label: l2 },
+      matchesLane: (ev, laneNum) => laneNum === 1
+        ? _matchesCompareTarget(ev, t1, v1)
+        : _matchesCompareTarget(ev, t2, v2),
+    };
+  }
+
+  function _getTimelineMetaByName(name) {
+    const metaList = (window.TIMEWRIT_CONFIG && window.TIMEWRIT_CONFIG.timelinesMeta) || [];
+    return metaList.find(t => t.name === name) || null;
+  }
+
+  function _calendarsDiffer(calA, calB) {
+    const aOn = Boolean(calA && calA.enabled);
+    const bOn = Boolean(calB && calB.enabled);
+    if (!aOn && !bOn) return false;
+    if (aOn !== bOn) return true;
+    return JSON.stringify(calA) !== JSON.stringify(calB);
+  }
+
+  function _getDualCalendarPair() {
+    const ctx = getCompareContext();
+    if (!ctx.active) return null;
+    if (ctx.lane1.type === 'timeline' && ctx.lane2.type === 'timeline' && ctx.lane1.value && ctx.lane2.value) {
+      const tlA = _getTimelineMetaByName(ctx.lane1.value);
+      const tlB = _getTimelineMetaByName(ctx.lane2.value);
+      const calA = (tlA && tlA.calendar_config) || {};
+      const calB = (tlB && tlB.calendar_config) || {};
+      if (_calendarsDiffer(calA, calB)) {
+        return {
+          labelA: tlA ? tlA.name : ctx.lane1.label,
+          calA,
+          labelB: tlB ? tlB.name : ctx.lane2.label,
+          calB,
+        };
+      }
+    }
+    return null;
+  }
+
+  function _updateDualCalReadout(clientX, clientY) {
+    const el = document.getElementById('m-dual-cal-readout');
+    if (!el) return;
+    const pair = _getDualCalendarPair();
+    if (!pair || !timelineInstance) {
+      el.classList.add('hidden');
+      return;
+    }
+    const props = timelineInstance.getEventProperties({ clientX, clientY });
+    if (!props || !props.time) {
+      el.classList.add('hidden');
+      return;
+    }
+    const { jsDateToIso, formatDate, escapeHtml } = window.TW.utils;
+    const iso = jsDateToIso(props.time);
+    if (!iso) {
+      el.classList.add('hidden');
+      return;
+    }
+    const strA = formatDate(iso, 'exact', 'day', pair.calA);
+    const strB = formatDate(iso, 'exact', 'day', pair.calB);
+    el.innerHTML = `<span>${escapeHtml(pair.labelA)}: <strong>${escapeHtml(strA)}</strong></span><span style="opacity:.5;">|</span><span>${escapeHtml(pair.labelB)}: <strong>${escapeHtml(strB)}</strong></span>`;
+    el.classList.remove('hidden');
+  }
+
+  function _buildCompareData(events, style, effectiveMode, timelinePaletteMap) {
+    const ctx = getCompareContext();
     const groups = [
-      { id: 'lane1', content: `Lane 1: ${document.getElementById('m-compare-target-1')?.selectedOptions[0]?.text || 'Select...'}` },
-      { id: 'lane2', content: `Lane 2: ${document.getElementById('m-compare-target-2')?.selectedOptions[0]?.text || 'Select...'}` },
+      { id: 'lane1', content: `Lane 1: ${ctx.lane1.label || 'Select...'}` },
+      { id: 'lane2', content: `Lane 2: ${ctx.lane2.label || 'Select...'}` },
     ];
 
-    function matches(ev, type, val) {
-      if (!val) return false;
-      if (type === 'person') return (ev.people || []).includes(val);
-      if (type === 'location') return ev.location_name === val || ev.end_location_name === val;
-      if (type === 'timeline') return (ev.timelines || []).includes(val);
-      if (type === 'story') return (ev.stories || []).some(s => String(s.id) === String(val));
-      return false;
-    }
-
     const items = [];
-    const { formatDate, isoToJsDate } = window.TW.utils;
+    const { formatDate, isoToJsDate, isoToJdn, formatTimeRange } = window.TW.utils;
     events.forEach(ev => {
-      const m1 = matches(ev, t1, v1);
-      const m2 = matches(ev, t2, v2);
-      const startDt = isoToJsDate(ev.start);
-      if (!startDt) return;
-      const endDt = ev.end ? isoToJsDate(ev.end) : null;
+      const m1 = ctx.matchesLane(ev, 1);
+      const m2 = ctx.matchesLane(ev, 2);
+      if (!m1 && !m2) return;
+      const isShared = m1 && m2;
+      const startBase = isoToJsDate(ev.start);
+      if (!startBase) return;
+      const startDt = _applySubDayTime(startBase, ev.start_time, ev.day_order, false);
+      const endBase = ev.end ? isoToJsDate(ev.end) : null;
+      const endDt = endBase ? _applySubDayTime(endBase, ev.end_time, ev.day_order, true) : null;
+
       const thumbUrl = (ev.images && ev.images.length) ? ev.images[0].url : null;
       const thumbCount = (ev.images && ev.images.length) || 0;
       const dateLabel = formatDate(ev.start_date || ev.start, ev.start_date_precision, ev.start_date_granularity);
+      const timeLabel = formatTimeRange(ev.start_time, ev.end_time);
+      const locDisplay = ev.location ? (ev.location.display_name || ev.location.name) : '';
+      const tooltipText = _buildEventTooltip(ev, dateLabel);
+
+      if (ev.is_era_band && endDt) {
+        const eraFields = {
+          eventId: ev.id,
+          type: 'background',
+          isEraBand: true,
+          content: ev.event_title || ev.content,
+          labelText: ev.event_title || ev.content,
+          tooltipText,
+          start: startDt,
+          end: endDt,
+          className: 'tw-era-band',
+        };
+        if (m1) items.push({ id: `l1_era_${ev.id}`, group: 'lane1', ...eraFields });
+        if (m2) items.push({ id: `l2_era_${ev.id}`, group: 'lane2', ...eraFields });
+        return;
+      }
+
+      const sortJdn = ev.start_date_jdn ?? isoToJdn(ev.start_date || ev.start) ?? 0;
       const baseFields = {
         eventId: ev.id,
         type: _itemType(ev, style),
         content: ev.event_title || ev.content,
         labelText: ev.event_title || ev.content,
         uncertaintyPrefix: _dateUncertaintyPrefix(ev),
+        timeLabel,
         thumbUrl,
         thumbCount,
         dateLabel,
-        locationName: ev.location_name || '',
+        locationName: locDisplay,
+        isShared,
+        sortJdn,
+        sortTime: ev.start_time || '',
+        sortDayOrder: ev.day_order ?? null,
         start: startDt,
         end: endDt || undefined,
-        title: thumbUrl ? undefined : ev.title,
-        className: _eventClassName(ev),
+        title: thumbUrl ? undefined : tooltipText,
       };
       if (m1) {
-        items.push({ id: `l1_${ev.id}`, group: 'lane1', ...baseFields });
+        const c1 = _resolveEventColorMeta(ev, effectiveMode, timelinePaletteMap, isShared, effectiveMode === 'timeline' ? TIMELINE_PALETTE[0] : null);
+        items.push({ id: `l1_${ev.id}`, group: 'lane1', ...baseFields, className: _eventClassName(ev, false, c1.classes), style: c1.styleStr || undefined });
       }
       if (m2) {
-        items.push({ id: `l2_${ev.id}`, group: 'lane2', ...baseFields });
+        const c2 = _resolveEventColorMeta(ev, effectiveMode, timelinePaletteMap, isShared, effectiveMode === 'timeline' ? TIMELINE_PALETTE[1] : null);
+        items.push({ id: `l2_${ev.id}`, group: 'lane2', ...baseFields, className: _eventClassName(ev, false, c2.classes), style: c2.styleStr || undefined });
       }
     });
 
     return { items, groups };
   }
 
-  function _buildGroupedData(events, groupBy, style) {
+  function _buildGroupedData(events, groupBy, style, effectiveMode, timelinePaletteMap) {
     const groupMap = new Map();
     const items = [];
     const { presentIds, childrenByParent, visibleEvents } = _computeNesting(events);
+    const { formatDate, isoToJsDate, isoToJdn, formatTimeRange } = window.TW.utils;
 
     visibleEvents.forEach(ev => {
       const isSub = Boolean(ev.parent_id && presentIds.has(ev.parent_id));
@@ -353,9 +699,13 @@
       if (groupBy === 'timeline') {
         keys = (ev.timelines && ev.timelines.length) ? ev.timelines : ['Unassigned'];
       } else if (groupBy === 'location') {
-        keys = ev.location_name ? [ev.location_name] : ['Unknown Location'];
+        const locName = ev.location ? (ev.location.display_name || ev.location.name) : null;
+        keys = locName ? [locName] : ['Unknown Location'];
       } else if (groupBy === 'person') {
-        keys = (ev.people && ev.people.length) ? ev.people : ['No People Linked'];
+        const pNames = (ev.participants && ev.participants.length)
+          ? ev.participants.map(p => p.display_name || p.person_name || p.name)
+          : (ev.people || []);
+        keys = pNames.length ? pNames : ['No People Linked'];
       } else if (groupBy === 'story') {
         keys = (ev.stories && ev.stories.length) ? ev.stories.map(s => s.title) : ['Standalone Events'];
       } else {
@@ -369,11 +719,39 @@
         const children = childrenByParent.get(ev.id) || [];
         const thumbUrl = (ev.images && ev.images.length) ? ev.images[0].url : null;
         const thumbCount = (ev.images && ev.images.length) || 0;
-        const { formatDate, isoToJsDate } = window.TW.utils;
-        const startDt = isoToJsDate(ev.start);
-        if (!startDt) return;
-        const endDt = ev.end ? isoToJsDate(ev.end) : null;
+        const startBase = isoToJsDate(ev.start);
+        if (!startBase) return;
+        const startDt = _applySubDayTime(startBase, ev.start_time, ev.day_order, false);
+        const endBase = ev.end ? isoToJsDate(ev.end) : null;
+        const endDt = endBase ? _applySubDayTime(endBase, ev.end_time, ev.day_order, true) : null;
         const dateLabel = formatDate(ev.start_date || ev.start, ev.start_date_precision, ev.start_date_granularity);
+        const timeLabel = formatTimeRange(ev.start_time, ev.end_time);
+        const locDisplay = ev.location ? (ev.location.display_name || ev.location.name) : '';
+        const tooltipText = _buildEventTooltip(ev, dateLabel);
+
+        if (ev.is_era_band && endDt) {
+          const firstTagColor = (ev.tags && ev.tags.length && /^#[0-9a-fA-F]{6}$/.test(String(ev.tags[0].color || ''))) ? ev.tags[0].color : '#7c3aed';
+          const eraStyle = `--tw-era-tint:${_hexToRgba(firstTagColor, 0.1)};--tw-era-border:${_hexToRgba(firstTagColor, 0.45)};`;
+          items.push({
+            id: groupBy === 'none' ? `era_${ev.id}` : `era_${ev.id}_${idx}`,
+            eventId: ev.id,
+            group: key !== null ? key : undefined,
+            type: 'background',
+            isEraBand: true,
+            content: ev.event_title || ev.content,
+            labelText: ev.event_title || ev.content,
+            tooltipText,
+            start: startDt,
+            end: endDt,
+            className: 'tw-era-band',
+            style: eraStyle,
+          });
+          return;
+        }
+
+        const colorMeta = _resolveEventColorMeta(ev, effectiveMode, timelinePaletteMap, false);
+        const sortJdn = ev.start_date_jdn ?? isoToJdn(ev.start_date || ev.start) ?? 0;
+
         items.push({
           id: groupBy === 'none' ? ev.id : `${ev.id}_${idx}`,
           eventId: ev.id,
@@ -382,17 +760,22 @@
           content: ev.event_title || ev.content,
           labelText: ev.event_title || ev.content,
           uncertaintyPrefix: _dateUncertaintyPrefix(ev),
+          timeLabel,
           thumbUrl,
           thumbCount,
           dateLabel,
-          locationName: ev.location_name || '',
+          locationName: locDisplay,
           isSubEvent: isSub,
           childCount: children.length,
           isExpanded: window.TW.state.expandedParents.has(ev.id),
+          sortJdn,
+          sortTime: ev.start_time || '',
+          sortDayOrder: ev.day_order ?? null,
           start: startDt,
           end: endDt || undefined,
-          title: thumbUrl ? undefined : ev.title,
-          className: _eventClassName(ev, isSub),
+          title: thumbUrl ? undefined : tooltipText,
+          className: _eventClassName(ev, isSub, colorMeta.classes),
+          style: colorMeta.styleStr || undefined,
         });
       });
     });
@@ -427,6 +810,27 @@
 
   let nestClickWired = false;
   let suppressNextSelect = false;
+  let windowSyncDebounce = null;
+
+  function _syncTimelineWindowState() {
+    if (!timelineInstance) return;
+    const win = timelineInstance.getWindow();
+    if (!win || !win.start || !win.end) return;
+    const { jsDateToJdn, jsDateToIso } = window.TW.utils;
+    const startJdn = jsDateToJdn(win.start);
+    const endJdn = jsDateToJdn(win.end);
+    if (startJdn !== null && endJdn !== null) {
+      window.TW.state.timelineWindowJdn = {
+        startJdn: Math.min(startJdn, endJdn),
+        endJdn: Math.max(startJdn, endJdn),
+        startIso: jsDateToIso(win.start),
+        endIso: jsDateToIso(win.end),
+      };
+      if (window.TW.state.syncMapToTimeline) {
+        window.TW.views?.syncMapToWindow?.();
+      }
+    }
+  }
 
   function render(opts = {}) {
     const container = document.getElementById('m-timeline-canvas');
@@ -437,13 +841,21 @@
       // Block Vis.js/Hammer.js pointerdown/mousedown selection before it fires `select`
       ['pointerdown', 'mousedown', 'touchstart'].forEach(evtName => {
         container.addEventListener(evtName, (e) => {
-          if (e.target.closest('[data-toggle-parent]')) {
+          if (e.target.closest('[data-toggle-parent]') || e.target.closest('[data-open-era-event]')) {
             suppressNextSelect = true;
             e.stopPropagation();
           }
         }, true);
       });
       container.addEventListener('click', (e) => {
+        const eraBtn = e.target.closest('[data-open-era-event]');
+        if (eraBtn) {
+          e.preventDefault();
+          e.stopPropagation();
+          const eid = Number(eraBtn.dataset.openEraEvent);
+          if (eid) window.TW.inspector.openEvent(eid);
+          return;
+        }
         const btn = e.target.closest('[data-toggle-parent]');
         if (!btn) return;
         e.preventDefault();
@@ -458,15 +870,30 @@
         }
         render({ preserveWindow: true });
       }, true);
+      container.addEventListener('mousemove', (e) => {
+        _updateDualCalReadout(e.clientX, e.clientY);
+      });
+      container.addEventListener('mouseleave', () => {
+        _hideHoverPreview();
+        document.getElementById('m-dual-cal-readout')?.classList.add('hidden');
+      });
     }
 
     const events = window.TW.state.events || [];
     const style = document.getElementById('m-layout-select')?.value || 'default';
     const groupBy = document.getElementById('m-group-select')?.value || 'none';
+    const effectiveMode = _getEffectiveColorMode();
+    const timelinePaletteMap = _buildTimelinePaletteMap();
+    const compareCtx = getCompareContext();
 
     const { items, groups, bdCount = 0 } = window.TW.state.compareMode
-      ? _buildCompareData(events, style)
-      : _buildGroupedData(events, groupBy, style);
+      ? _buildCompareData(events, style, effectiveMode, timelinePaletteMap)
+      : _buildGroupedData(events, groupBy, style, effectiveMode, timelinePaletteMap);
+
+    _renderStatusLegend(effectiveMode, timelinePaletteMap, compareCtx);
+    if (!compareCtx.active) {
+      document.getElementById('m-dual-cal-readout')?.classList.add('hidden');
+    }
 
     itemsDataSet = new vis.DataSet(items);
     groupsDataSet = groups ? new vis.DataSet(groups) : null;
@@ -483,7 +910,10 @@
       });
       timelineInstance.on('itemout', _hideHoverPreview);
       timelineInstance.on('rangechange', _hideHoverPreview);
-      container.addEventListener('mouseleave', _hideHoverPreview);
+      timelineInstance.on('rangechanged', () => {
+        clearTimeout(windowSyncDebounce);
+        windowSyncDebounce = setTimeout(_syncTimelineWindowState, 90);
+      });
       timelineInstance.on('select', (props) => {
         _hideHoverPreview();
         const srcTarget = props.event && props.event.target;
@@ -508,7 +938,12 @@
     }
 
     if (!opts.preserveWindow) {
-      setTimeout(() => fitOrDefault({ animation: false }), 30);
+      setTimeout(() => {
+        fitOrDefault({ animation: false });
+        _syncTimelineWindowState();
+      }, 30);
+    } else {
+      _syncTimelineWindowState();
     }
 
     const countEl = document.getElementById('m-status-count');
@@ -700,6 +1135,7 @@
     fit,
     fitOrDefault,
     getWindowIso,
+    getCompareContext,
     populateCompareTargets,
     initPlaybackBounds,
     applyPlaybackAt,

@@ -342,6 +342,14 @@
     return computeDefaultViewportCorners(mainMap, 1200, 900);
   }
 
+  function _overlayInTimelineWindow(ov) {
+    if (!window.TW.state.syncMapToTimeline || !window.TW.state.timelineWindowJdn) return true;
+    if (ov.map_date_jdn === null || ov.map_date_jdn === undefined) return true;
+    const win = window.TW.state.timelineWindowJdn;
+    const jdn = Number(ov.map_date_jdn);
+    return jdn >= win.startJdn && jdn <= win.endJdn;
+  }
+
   function _syncMapLayers(elementId) {
     const map = registeredMaps[elementId];
     const layerMap = mapLayers[elementId];
@@ -350,9 +358,10 @@
 
     const byId = new Map(overlays.map(o => [Number(o.id), o]));
 
-    // Remove deactivated or deleted layers
+    // Remove deactivated, deleted, or out-of-window layers
     Array.from(layerMap.entries()).forEach(([id, layer]) => {
-      if (!activeIds.has(id) || !byId.has(id)) {
+      const ov = byId.get(id);
+      if (!activeIds.has(id) || !ov || !_overlayInTimelineWindow(ov)) {
         map.removeLayer(layer);
         layerMap.delete(id);
       }
@@ -361,7 +370,7 @@
     // Add or update active layers
     activeIds.forEach(id => {
       const ov = byId.get(id);
-      if (!ov || !ov.image_url) return;
+      if (!ov || !ov.image_url || !_overlayInTimelineWindow(ov)) return;
       const corners = _getEffectiveCorners(ov);
       const op = opacities[id] ?? ov.default_opacity ?? 0.75;
       const z = zOrders[id] ?? ov.z_order ?? 0;
@@ -502,7 +511,8 @@
   function _renderCompareStrip() {
     const strip = document.getElementById('m-overlays-strip');
     if (!strip) return;
-    if (overlays.length < 2 || calState) {
+    const windowOverlays = overlays.filter(_overlayInTimelineWindow);
+    if (windowOverlays.length < 2 || calState) {
       strip.classList.add('hidden');
       strip.innerHTML = '';
       return;
@@ -512,7 +522,7 @@
     const allOff = activeIds.size === 0;
     const pills = [
       `<button type="button" class="tw-strip-btn ${allOff ? 'active' : ''}" data-strip-id="none">Base Only</button>`,
-      ...overlays.map(ov => {
+      ...windowOverlays.map(ov => {
         const oid = Number(ov.id);
         const dateStr = ov.map_date ? formatDate(ov.map_date, 'exact', ov.map_date_granularity || 'year') : (ov.map_date_label || '');
         const label = dateStr
@@ -567,13 +577,14 @@
 
     const { escapeHtml, formatDate } = window.TW.utils;
     const q = overlayFilterText.trim().toLowerCase();
+    const inWinOverlays = overlays.filter(_overlayInTimelineWindow);
     const visibleOverlays = q
-      ? overlays.filter(ov => {
+      ? inWinOverlays.filter(ov => {
           const dateStr = ov.map_date ? formatDate(ov.map_date, 'exact', ov.map_date_granularity || 'year') : (ov.map_date_label || '');
           const hay = `${ov.title || ''} ${dateStr} ${ov.map_date || ''}`.toLowerCase();
           return hay.includes(q);
         })
-      : overlays;
+      : inWinOverlays;
 
     if (!visibleOverlays.length) {
       listEl.innerHTML = `<div style="padding:14px;font-size:12px;color:var(--text-muted);font-style:italic;">No maps matching "${escapeHtml(overlayFilterText.trim())}".</div>`;
@@ -2073,9 +2084,16 @@
     return L.latLngBounds([tl, tr, bl, br]);
   }
 
+  function syncToTimelineWindow() {
+    _renderPanel();
+    _renderCompareStrip();
+    syncAllMaps();
+  }
+
   window.TW.mapOverlays = {
     loadForActiveTimelines,
     onMapRendered,
+    syncToTimelineWindow,
     openCreateModal,
     openEditModal,
     closeModal,

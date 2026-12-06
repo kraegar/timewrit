@@ -1,3 +1,4 @@
+from .dates import compute_age_jdn
 from .models import Tag, Source, Location, Person, PersonRelationship, Timeline, TimelineEvent, Story, StoryEvent, Attachment, format_date_with_precision
 
 
@@ -98,6 +99,31 @@ def serialize_entity_citations(citations_manager, sources_cache=None, include_pr
     return items
 
 
+def _compute_age_at_event(person, event_jdn):
+    """
+    Computes whole-year age at ``event_jdn`` when ``birth_date_jdn <= event_jdn``,
+    honoring ``birth_date_precision``. Returns ``(age, precision, label)``.
+    """
+    if not person or event_jdn is None:
+        return None, None, None
+    birth_jdn = person.get_historical_jdn('birth_date')
+    if birth_jdn is None or birth_jdn > event_jdn:
+        return None, None, None
+    age = compute_age_jdn(birth_jdn, event_jdn)
+    if age is None:
+        return None, None, None
+    precision = person.birth_date_precision or 'exact'
+    if precision in ('circa', 'decade'):
+        label = f"c. age {age}"
+    elif precision == 'before':
+        label = f"age ≥{age}"
+    elif precision == 'after':
+        label = f"age ≤{age}"
+    else:
+        label = f"age {age}"
+    return age, precision, label
+
+
 def serialize_event_participants(participants_manager, sources_cache=None, include_private=False, request_user=None, event_jdn=None):
     is_public = (not include_private) and not (request_user and getattr(request_user, 'is_authenticated', False))
     items = []
@@ -108,10 +134,19 @@ def serialize_event_participants(participants_manager, sources_cache=None, inclu
         src = ep.source
         if src and is_public and getattr(src, 'is_private', False):
             src = None
+        alias = p.resolve_alias_at_jdn(event_jdn) if event_jdn is not None else None
+        display_name = alias.name if alias is not None else p.name
+        age_at_event, birth_prec, age_label = _compute_age_at_event(p, event_jdn)
         items.append({
             'person_id': p.id,
+            'name': p.name,
             'person_name': p.name,
-            'display_name': p.name_at_jdn(event_jdn) if event_jdn is not None else p.name,
+            'display_name': display_name,
+            'alias_valid_from': alias.get_historical_iso('valid_from') if alias is not None else None,
+            'alias_valid_to': alias.get_historical_iso('valid_to') if alias is not None else None,
+            'age_at_event': age_at_event,
+            'birth_date_precision': birth_prec,
+            'age_at_event_label': age_label,
             'role': ep.role or '',
             'source_id': src.id if src else None,
             'source': serialize_source(src, sources_cache, include_private=include_private, request_user=request_user) if src else None,
@@ -524,6 +559,9 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
     end_iso = event.get_historical_iso('end_date')
     start_jdn = event.get_historical_jdn('start_date')
     end_jdn = event.get_historical_jdn('end_date') or start_jdn
+    loc_alias = event.location.resolve_alias_at_jdn(start_jdn) if event.location else None
+    end_loc_alias = event.end_location.resolve_alias_at_jdn(end_jdn) if event.end_location else None
+    timelines_list = list(event.timelines.all())
     data = {
         'id': event.id,
         # Legacy UI Compatibility (Vis.js requires 'content' and 'start')
@@ -539,10 +577,12 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
         'parent_title': event.parent.title if event.parent else None,
         'description': event.description,
         'start_date': start_iso,
+        'start_date_jdn': start_jdn,
         'start_date_precision': event.start_date_precision,
         'start_date_granularity': event.start_date_granularity,
         'start_time': event.start_time.strftime('%H:%M:%S') if event.start_time else None,
         'end_date': end_iso,
+        'end_date_jdn': event.get_historical_jdn('end_date'),
         'end_date_precision': event.end_date_precision,
         'end_date_granularity': event.end_date_granularity,
         'end_time': event.end_time.strftime('%H:%M:%S') if event.end_time else None,
@@ -552,19 +592,25 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
         'location': {
             'id': event.location.id,
             'name': event.location.name,
-            'display_name': event.location.name_at_jdn(start_jdn),
+            'display_name': loc_alias.name if loc_alias is not None else event.location.name,
+            'alias_valid_from': loc_alias.get_historical_iso('valid_from') if loc_alias is not None else None,
+            'alias_valid_to': loc_alias.get_historical_iso('valid_to') if loc_alias is not None else None,
             'coordinates': event.location.coordinates
         } if event.location else None,
         'end_location_name': event.end_location.name if event.end_location else None,
         'end_location': {
             'id': event.end_location.id,
             'name': event.end_location.name,
-            'display_name': event.end_location.name_at_jdn(end_jdn),
+            'display_name': end_loc_alias.name if end_loc_alias is not None else event.end_location.name,
+            'alias_valid_from': end_loc_alias.get_historical_iso('valid_from') if end_loc_alias is not None else None,
+            'alias_valid_to': end_loc_alias.get_historical_iso('valid_to') if end_loc_alias is not None else None,
             'coordinates': event.end_location.coordinates
         } if event.end_location else None,
+        'is_approximate_route': bool(event.is_approximate_route),
         'owner': event.owner.username if event.owner else None,
         'is_private': event.is_private,
-        'timelines': [tl.name for tl in event.timelines.all()],
+        'timelines': [tl.name for tl in timelines_list],
+        'timeline_ids': [tl.id for tl in timelines_list],
         'people': [p.name for p in event.people.all()],
         'participants': serialize_event_participants(event.participants, sources_cache, include_private=include_private, request_user=request_user, event_jdn=start_jdn),
         'tags': serialize_tags(event.tags),

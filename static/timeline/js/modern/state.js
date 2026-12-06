@@ -3,6 +3,9 @@
 
   window.TW = window.TW || {};
 
+  const _savedColorBy = localStorage.getItem('tw_color_cards_by') || 'tag';
+  const _validColorBy = new Set(['tag', 'evidence', 'timeline', 'none']);
+
   const state = {
     activeView: 'timeline',
     searchScope: 'events', // 'events' | 'all'
@@ -19,6 +22,9 @@
     compareMode: false,
     playbackMode: false,
     splitMap: false,
+    colorBy: _validColorBy.has(_savedColorBy) ? _savedColorBy : 'tag',
+    syncMapToTimeline: localStorage.getItem('tw_sync_map_window') === '1',
+    timelineWindowJdn: null,
     expandedParents: new Set(),
     selectedFilters: {
       locations: new Set(),
