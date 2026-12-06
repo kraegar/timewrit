@@ -13,7 +13,7 @@ from django.utils.dateparse import parse_time
 from .models import (
     TimelineEvent, EventParticipant, Location, LocationAlias, Person, PersonAlias, PERSON_ALIAS_TYPE_CHOICES, Timeline, TimelineCollaborator, COLLABORATOR_ROLE_CHOICES,
     PersonRelationship, Source, Tag, Story, StoryEvent, format_date_with_precision,
-    Attachment, HelpCategory, HelpTopic, UserPreference, DisputedFact, ResearchQuestion, SourcedNote, EntityCitation, MapOverlay, MapAnnotation,
+    Attachment, HelpCategory, HelpTopic, UserPreference, DisputedFact, ResearchQuestion, SourcedNote, EntityCitation, MapOverlay, MapAnnotation, MergeAuditLog,
     ANNOTATION_KIND_CHOICES, MAP_BASEMAP_CHOICES, MAP_TYPE_CHOICES, SOURCE_TIER_CHOICES,
     DATE_PRECISION_CHOICES, DATE_GRANULARITY_CHOICES,
 )
@@ -4730,7 +4730,7 @@ def backup_all_json(request):
     from .serializers import (
         serialize_event, serialize_location, serialize_person, 
         serialize_story, serialize_source, serialize_timeline,
-        serialize_person_relationship, serialize_tags
+        serialize_person_relationship, serialize_tags, serialize_merge_audit_log
     )
     
     sources_cache = {}
@@ -4792,6 +4792,10 @@ def backup_all_json(request):
             'timelines': timelines,
             'stories': stories,
             'events': events,
+            'merge_audit_logs': [
+                serialize_merge_audit_log(m)
+                for m in MergeAuditLog.objects.select_related('merged_by').all()
+            ],
         }
     }
     
@@ -5758,4 +5762,112 @@ def timeslice_json(request):
         'people': alive_people,
         'locations': active_locations,
         'events': nearby_events,
+    })
+
+
+def _parse_merge_request(request):
+    """Parses and validates {entity_type, survivor_id, absorbed_id} for merge endpoints."""
+    from .merge import ENTITY_MODEL_MAP
+
+    if request.method != 'POST':
+        return None, JsonResponse({'error': 'POST required'}, status=405)
+    if not request.user or not request.user.is_authenticated:
+        return None, JsonResponse({'error': 'Authentication required'}, status=403)
+
+    try:
+        payload = json.loads(request.body.decode('utf-8'))
+    except Exception:
+        return None, JsonResponse({'error': 'Invalid JSON payload'}, status=400)
+
+    entity_type = (payload.get('entity_type') or '').strip().lower()
+    if entity_type not in ENTITY_MODEL_MAP:
+        return None, JsonResponse({'error': 'Invalid entity_type. Must be person, location, source, or tag.'}, status=400)
+
+    try:
+        survivor_id = int(payload.get('survivor_id'))
+        absorbed_id = int(payload.get('absorbed_id'))
+    except (TypeError, ValueError):
+        return None, JsonResponse({'error': 'Valid survivor_id and absorbed_id are required.'}, status=400)
+
+    if survivor_id <= 0 or absorbed_id <= 0:
+        return None, JsonResponse({'error': 'survivor_id and absorbed_id must be positive integers.'}, status=400)
+
+    model_cls = ENTITY_MODEL_MAP[entity_type]
+    survivor = get_object_or_404(model_cls, pk=survivor_id)
+    absorbed = get_object_or_404(model_cls, pk=absorbed_id)
+    return (entity_type, survivor, absorbed), None
+
+
+def merge_preview_json(request):
+    """Dry-run impact preview for merging two duplicate entities."""
+    from .merge import preview_merge
+
+    parsed, err_resp = _parse_merge_request(request)
+    if err_resp:
+        return err_resp
+    entity_type, survivor, absorbed = parsed
+    try:
+        preview = preview_merge(entity_type, survivor, absorbed, user=request.user)
+    except PermissionError as exc:
+        return JsonResponse({'error': str(exc)}, status=403)
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=400)
+    return JsonResponse({'status': 'ok', 'preview': preview})
+
+
+def merge_execute_json(request):
+    """Atomically merges `absorbed` into `survivor`, returning updated entity data and audit log."""
+    from .merge import execute_merge
+    from .serializers import serialize_merge_audit_log, serialize_source
+
+    parsed, err_resp = _parse_merge_request(request)
+    if err_resp:
+        return err_resp
+    entity_type, survivor, absorbed = parsed
+    try:
+        survivor, audit_log = execute_merge(entity_type, survivor, absorbed, user=request.user)
+    except PermissionError as exc:
+        return JsonResponse({'error': str(exc)}, status=403)
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=400)
+
+    if entity_type == 'person':
+        survivor = Person.objects.prefetch_related(
+            'aliases', 'tags', 'attachments', 'disputed_facts__source', 'disputed_facts__disputed_note',
+            'research_questions', 'sourced_notes__source', 'sourced_notes__disputes__source', 'citations__source',
+        ).get(pk=survivor.pk)
+        serialized_entity = serialize_person(
+            survivor,
+            sources_cache={},
+            request_user=request.user,
+            include_private=True,
+            include_family_tree=True,
+        )
+    elif entity_type == 'location':
+        survivor = Location.objects.select_related('parent').prefetch_related(
+            'aliases', 'tags', 'attachments', 'disputed_facts__source', 'disputed_facts__disputed_note',
+            'research_questions', 'sourced_notes__source', 'sourced_notes__disputes__source', 'citations__source',
+        ).get(pk=survivor.pk)
+        serialized_entity = serialize_location(
+            survivor,
+            sources_cache={},
+            request_user=request.user,
+            include_private=True,
+        )
+    elif entity_type == 'source':
+        survivor = Source.objects.select_related('parent').prefetch_related(
+            'tags', 'attachments', 'sourced_notes__source', 'sourced_notes__disputes__source',
+        ).get(pk=survivor.pk)
+        sources_cache = {}
+        serialize_source(survivor, sources_cache=sources_cache, include_private=True, request_user=request.user)
+        serialized_entity = sources_cache.get(survivor.id)
+    else:
+        serialized_entity = {'id': survivor.id, 'name': survivor.name, 'color': survivor.color}
+
+    return JsonResponse({
+        'status': 'ok',
+        'entity_type': entity_type,
+        'survivor_id': survivor.id,
+        'entity': serialized_entity,
+        'audit_log': serialize_merge_audit_log(audit_log),
     })

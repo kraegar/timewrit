@@ -11,17 +11,19 @@
     const bodyEl = document.getElementById('m-inspector-body');
     const adminLink = document.getElementById('m-inspector-admin-link');
     const editBtn = document.getElementById('m-inspector-edit-btn');
+    const mergeBtn = document.getElementById('m-inspector-merge-btn');
 
     eyebrowEl.textContent = eyebrow;
     titleEl.textContent = title;
     bodyEl.innerHTML = bodyHtml;
 
+    const allowEdit = editTarget && (
+      typeof editTarget.canEdit === 'boolean'
+        ? editTarget.canEdit
+        : Boolean(window.TIMEWRIT_CONFIG.canEditWorkspace || window.TIMEWRIT_CONFIG.isStaff)
+    );
+
     if (editBtn) {
-      const allowEdit = editTarget && (
-        typeof editTarget.canEdit === 'boolean'
-          ? editTarget.canEdit
-          : Boolean(window.TIMEWRIT_CONFIG.canEditWorkspace || window.TIMEWRIT_CONFIG.isStaff)
-      );
       if (allowEdit) {
         editBtn.classList.remove('hidden');
         editBtn.onclick = () => {
@@ -32,6 +34,16 @@
       } else {
         editBtn.classList.add('hidden');
         editBtn.onclick = null;
+      }
+    }
+
+    if (mergeBtn) {
+      if (allowEdit && (editTarget.type === 'person' || editTarget.type === 'location') && window.TW.editor?.openMergeModal) {
+        mergeBtn.classList.remove('hidden');
+        mergeBtn.onclick = () => window.TW.editor.openMergeModal(editTarget.type, editTarget.id);
+      } else {
+        mergeBtn.classList.add('hidden');
+        mergeBtn.onclick = null;
       }
     }
 

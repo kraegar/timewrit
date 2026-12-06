@@ -352,7 +352,14 @@
       </div>
 
       <div class="tw-filter-card">
-        <h4>Tags</h4>
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <h4 style="margin:0;">Tags</h4>
+          {% if user.is_authenticated and user.is_staff or can_edit_workspace %}
+          <button type="button" id="m-merge-tags-btn" class="tw-btn tw-btn-ghost" style="padding:1px 6px;font-size:10.5px;color:var(--accent-text);" title="Merge duplicate tags">
+            <i class="fa-solid fa-code-merge"></i> Merge…
+          </button>
+          {% endif %}
+        </div>
         <div id="m-filter-tags" class="tw-filter-scroll"></div>
       </div>
     </div>
@@ -602,6 +609,9 @@
         <h2 id="m-inspector-title" class="tw-inspector-title"></h2>
       </div>
       <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
+        <button type="button" id="m-inspector-merge-btn" class="tw-btn tw-btn-soft hidden" style="padding:5px 10px;" title="Merge Duplicate Record">
+          <i class="fa-solid fa-code-merge"></i><span>Merge Duplicate…</span>
+        </button>
         <button type="button" id="m-inspector-edit-btn" class="tw-btn tw-btn-soft hidden" style="padding:5px 10px;" title="Edit Inline">
           <i class="fa-solid fa-pen"></i><span>Edit</span>
         </button>
@@ -1173,6 +1183,8 @@
   <!-- Toast Notification -->
   <div id="m-toast" class="tw-toast hidden" role="status" aria-live="polite"></div>
 
+  {% include 'timeline/modern/_merge_modal.html' %}
+
   <script>
     window.TIMEWRIT_CONFIG = {
       isAuthenticated: {{ user.is_authenticated|yesno:"true,false" }},
@@ -1191,6 +1203,8 @@
         saveLocation: "{% url 'save_location_json' %}",
         saveSource: "{% url 'save_source_json' %}",
         saveTag: "{% url 'save_tag_json' %}",
+        mergePreview: "{% url 'merge_preview_json' %}",
+        mergeExecute: "{% url 'merge_execute_json' %}",
         saveStory: "{% url 'save_story_json' %}",
         saveRelationship: "{% url 'save_relationship_json' %}",
         saveDisputedFact: "{% url 'save_disputed_fact_json' %}",

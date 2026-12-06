@@ -1746,3 +1746,42 @@ class UserPreference(models.Model):
 
     def __str__(self):
         return f"Preferences for {self.user.username}"
+
+
+MERGE_ENTITY_TYPE_CHOICES = [
+    ('person', 'Person'),
+    ('location', 'Location'),
+    ('source', 'Source'),
+    ('tag', 'Tag'),
+]
+
+
+class MergeAuditLog(models.Model):
+    """
+    Immutable provenance record written whenever two duplicate entities
+    (Person, Location, Source, or Tag) are merged into a single survivor.
+    """
+    entity_type = models.CharField(max_length=20, choices=MERGE_ENTITY_TYPE_CHOICES, db_index=True)
+    survivor_id = models.PositiveIntegerField(db_index=True)
+    survivor_label = models.CharField(max_length=255)
+    absorbed_id = models.PositiveIntegerField()
+    absorbed_label = models.CharField(max_length=255)
+    snapshot_json = models.JSONField(default=dict, blank=True)
+    summary = models.JSONField(default=dict, blank=True)
+    merged_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='merge_audit_logs',
+    )
+    merged_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-merged_at', '-id']
+
+    def __str__(self):
+        return (
+            f"Merged {self.entity_type} '{self.absorbed_label}' (#{self.absorbed_id}) "
+            f"-> '{self.survivor_label}' (#{self.survivor_id})"
+        )

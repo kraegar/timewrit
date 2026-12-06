@@ -3,7 +3,7 @@ from django.db.models import Q
 from django.utils.translation import gettext_lazy as _
 from simple_history.admin import SimpleHistoryAdmin
 from django.contrib.contenttypes.admin import GenericTabularInline
-from .models import Location, LocationAlias, MapAnnotation, MapOverlay, Person, PersonAlias, TimelineEvent, EventParticipant, Timeline, TimelineCollaborator, EventImage, PersonRelationship, Source, Tag, Attachment, Story, StoryEvent, DisputedFact, SourcedNote, EntityCitation, ResearchQuestion, HelpCategory, HelpTopic, HelpImage
+from .models import Location, LocationAlias, MapAnnotation, MapOverlay, MergeAuditLog, Person, PersonAlias, TimelineEvent, EventParticipant, Timeline, TimelineCollaborator, EventImage, PersonRelationship, Source, Tag, Attachment, Story, StoryEvent, DisputedFact, SourcedNote, EntityCitation, ResearchQuestion, HelpCategory, HelpTopic, HelpImage
 from .permissions import can_delete_entity, can_edit_entity, can_manage_timeline, get_editable_timeline_ids
 
 
@@ -618,3 +618,24 @@ class MapAnnotationAdmin(OwnedAdmin):
     list_filter = ('kind', 'is_private', 'timeline', 'overlay')
     search_fields = ('label', 'notes')
     filter_horizontal = ('people',)
+
+
+@admin.register(MergeAuditLog)
+class MergeAuditLogAdmin(admin.ModelAdmin):
+    list_display = ('entity_type', 'absorbed_label', 'survivor_label', 'merged_by', 'merged_at')
+    list_filter = ('entity_type',)
+    search_fields = ('survivor_label', 'absorbed_label')
+    readonly_fields = (
+        'entity_type',
+        'survivor_id',
+        'survivor_label',
+        'absorbed_id',
+        'absorbed_label',
+        'snapshot_json',
+        'summary',
+        'merged_by',
+        'merged_at',
+    )
+
+    def has_add_permission(self, request):
+        return False

@@ -1,0 +1,235 @@
+<div id="m-merge-modal" class="tw-modal-overlay hidden" style="z-index:130;">
+  <div class="tw-modal" style="max-width:580px;">
+    <div class="tw-modal-header">
+      <strong id="m-merge-modal-title" style="font-size:15px;">
+        <i class="fa-solid fa-code-merge" style="color:var(--accent);margin-right:8px;"></i>Merge Duplicate Record
+      </strong>
+      <button type="button" id="m-merge-close" class="tw-btn tw-btn-ghost tw-btn-icon" title="Close">
+        <i class="fa-solid fa-xmark"></i>
+      </button>
+    </div>
+    <div class="tw-modal-body" style="display:flex;flex-direction:column;gap:14px;">
+      <div id="m-merge-error" class="hidden" style="padding:8px 12px;border-radius:8px;background:var(--rose-soft);color:var(--rose);font-size:12px;font-weight:600;"></div>
+
+      <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.45;">
+        Combine two duplicate records into one <strong>Survivor</strong>. All aliases, events, relationships, citations, notes, and disputes from the <strong>Absorbed</strong> record will be transferred atomically before the absorbed record is deleted.
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr auto 1fr;gap:10px;align-items:end;">
+        <div class="tw-form-field" style="margin:0;">
+          <label style="color:var(--emerald);font-weight:700;">
+            <i class="fa-solid fa-shield-halved" style="margin-right:4px;"></i>Survivor (Keep)
+          </label>
+          <select id="m-merge-survivor-select" class="tw-select" style="width:100%;"></select>
+        </div>
+
+        <button type="button" id="m-merge-swap-btn" class="tw-btn tw-btn-soft" title="Swap Survivor and Absorbed direction" style="padding:7px 10px;margin-bottom:1px;">
+          <i class="fa-solid fa-right-left"></i>
+        </button>
+
+        <div class="tw-form-field" style="margin:0;">
+          <label style="color:var(--rose);font-weight:700;">
+            <i class="fa-solid fa-compress" style="margin-right:4px;"></i>Absorbed (Merge &amp; Delete)
+          </label>
+          <select id="m-merge-absorbed-select" class="tw-select" style="width:100%;"></select>
+        </div>
+      </div>
+
+      <div class="tw-form-field" style="margin:0;">
+        <input type="text" id="m-merge-search" class="tw-input" placeholder="Search duplicate record by name or title..." style="padding:6px 10px;font-size:12.5px;">
+      </div>
+
+      <div id="m-merge-preview-box" style="padding:12px;background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:8px;font-size:12.5px;min-height:84px;">
+        <div style="color:var(--text-muted);font-style:italic;">Select a duplicate record to preview the merge impact.</div>
+      </div>
+    </div>
+    <div class="tw-modal-footer">
+      <button type="button" id="m-merge-cancel" class="tw-btn">Cancel</button>
+      <button type="button" id="m-merge-confirm-btn" class="tw-btn tw-btn-primary" disabled>
+        <i class="fa-solid fa-code-merge"></i> Confirm &amp; Merge
+      </button>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  if (window.TW && window.TW.editor && window.TW.editor.openMergeModal) return;
+
+  function _csrf() {
+    const m = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/);
+    return m ? decodeURIComponent(m[1]) : "{{ csrf_token }}";
+  }
+
+  function _esc(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function _renderPreview(preview) {
+    const s = preview.summary || {};
+    const badges = [
+      ['Aliases', s.aliases],
+      ['Events', s.events],
+      ['Relationships', s.relationships],
+      ['Citations', s.citations],
+      ['Sourced Notes', s.notes],
+      ['Disputes', s.disputes],
+      ['Research Qs', s.research_questions],
+      ['Child Items', s.children],
+      ['Map Overlays', s.map_overlays],
+      ['Map Markup', s.map_annotations],
+      ['Attachments', s.attachments],
+    ].filter(([, val]) => Number(val) > 0);
+
+    const badgesHtml = badges.length
+      ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;">
+          ${badges.map(([label, val]) => `<span class="tw-chip"><strong>${val}</strong>&nbsp;${_esc(label)}</span>`).join('')}
+        </div>`
+      : `<div style="margin-top:6px;font-size:12px;color:var(--text-muted);">No linked records to transfer (scalar fields/tags will still be merged).</div>`;
+
+    const fillHtml = (preview.fields_to_fill && preview.fields_to_fill.length)
+      ? `<div style="margin-top:8px;font-size:12px;color:var(--text-secondary);"><strong>Blank fields to fill:</strong> ${preview.fields_to_fill.map(f => `<code>${_esc(f)}</code>`).join(', ')}</div>`
+      : '';
+
+    const warnHtml = (preview.warnings && preview.warnings.length)
+      ? `<div style="margin-top:8px;padding:7px 9px;border-radius:6px;background:var(--amber-soft);color:var(--amber);font-size:11.5px;">
+          ${preview.warnings.map(w => `<div><i class="fa-solid fa-triangle-exclamation" style="margin-right:5px;"></i>${_esc(w)}</div>`).join('')}
+        </div>`
+      : '';
+
+    return `
+      <div style="font-weight:700;color:var(--text-primary);">
+        Merge <span style="color:var(--rose);">${_esc(preview.absorbed.label)}</span>
+        <i class="fa-solid fa-arrow-right" style="margin:0 6px;color:var(--text-muted);"></i>
+        <span style="color:var(--emerald);">${_esc(preview.survivor.label)}</span>
+      </div>
+      ${badgesHtml}
+      ${fillHtml}
+      ${warnHtml}
+    `;
+  }
+
+  window.openSourceMergeModal = async function (sourceId) {
+    if (window.TW && window.TW.editor && window.TW.editor.openMergeModal) {
+      return window.TW.editor.openMergeModal('source', sourceId);
+    }
+    const modal = document.getElementById('m-merge-modal');
+    if (!modal) return;
+    const titleEl = document.getElementById('m-merge-modal-title');
+    const errEl = document.getElementById('m-merge-error');
+    const survSel = document.getElementById('m-merge-survivor-select');
+    const absSel = document.getElementById('m-merge-absorbed-select');
+    const searchInp = document.getElementById('m-merge-search');
+    const swapBtn = document.getElementById('m-merge-swap-btn');
+    const previewBox = document.getElementById('m-merge-preview-box');
+    const confirmBtn = document.getElementById('m-merge-confirm-btn');
+
+    titleEl.innerHTML = '<i class="fa-solid fa-code-merge" style="color:var(--accent);margin-right:8px;"></i>Merge Duplicate Source';
+    errEl.classList.add('hidden');
+    confirmBtn.disabled = true;
+    searchInp.value = '';
+    previewBox.innerHTML = '<div style="color:var(--text-muted);"><i class="fa-solid fa-spinner fa-spin"></i> Loading sources...</div>';
+    modal.classList.remove('hidden');
+
+    let items = [];
+    try {
+      const resp = await fetch("{% url 'editor_options_json' %}");
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Could not load sources');
+      items = data.sources || [];
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+      return;
+    }
+
+    function _populate(filterText = '') {
+      const q = filterText.trim().toLowerCase();
+      const curSurv = survSel.value || (sourceId ? String(sourceId) : '');
+      const curAbs = absSel.value || '';
+      survSel.innerHTML = items.map(it => `<option value="${it.id}" ${String(it.id) === curSurv ? 'selected' : ''}>${_esc(it.name)}</option>`).join('');
+      const absOpts = ['<option value="">— Select duplicate to absorb —</option>'];
+      items.forEach(it => {
+        if (String(it.id) === String(survSel.value)) return;
+        if (q && !it.name.toLowerCase().includes(q)) return;
+        absOpts.push(`<option value="${it.id}" ${String(it.id) === curAbs ? 'selected' : ''}>${_esc(it.name)}</option>`);
+      });
+      absSel.innerHTML = absOpts.join('');
+    }
+
+    async function _refreshPreview() {
+      errEl.classList.add('hidden');
+      const sid = Number(survSel.value);
+      const aid = Number(absSel.value);
+      confirmBtn.disabled = true;
+      if (!sid || !aid || sid === aid) {
+        previewBox.innerHTML = '<div style="color:var(--text-muted);font-style:italic;">Select a duplicate source to preview the merge impact.</div>';
+        return;
+      }
+      previewBox.innerHTML = '<div style="color:var(--text-muted);"><i class="fa-solid fa-spinner fa-spin"></i> Calculating impact...</div>';
+      try {
+        const resp = await fetch("{% url 'merge_preview_json' %}", {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-CSRFToken': _csrf() },
+          body: JSON.stringify({ entity_type: 'source', survivor_id: sid, absorbed_id: aid }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || 'Preview failed');
+        previewBox.innerHTML = _renderPreview(data.preview);
+        confirmBtn.disabled = false;
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.classList.remove('hidden');
+        previewBox.innerHTML = '';
+      }
+    }
+
+    _populate('');
+    _refreshPreview();
+
+    searchInp.oninput = () => _populate(searchInp.value);
+    survSel.onchange = () => { _populate(searchInp.value); _refreshPreview(); };
+    absSel.onchange = _refreshPreview;
+    swapBtn.onclick = () => {
+      const s = survSel.value;
+      const a = absSel.value;
+      if (!a) return;
+      survSel.value = a;
+      _populate(searchInp.value);
+      absSel.value = s;
+      _refreshPreview();
+    };
+    const closeFn = () => modal.classList.add('hidden');
+    document.getElementById('m-merge-close').onclick = closeFn;
+    document.getElementById('m-merge-cancel').onclick = closeFn;
+    confirmBtn.onclick = async () => {
+      const sid = Number(survSel.value);
+      const aid = Number(absSel.value);
+      if (!sid || !aid || sid === aid) return;
+      confirmBtn.disabled = true;
+      errEl.classList.add('hidden');
+      try {
+        const resp = await fetch("{% url 'merge_execute_json' %}", {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-CSRFToken': _csrf() },
+          body: JSON.stringify({ entity_type: 'source', survivor_id: sid, absorbed_id: aid }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || 'Merge failed');
+        closeFn();
+        if (window.location.pathname.startsWith('/sources/') && window.location.pathname !== '/sources/') {
+          window.location.href = `/sources/${data.survivor_id}/`;
+        } else {
+          window.location.reload();
+        }
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.classList.remove('hidden');
+        confirmBtn.disabled = false;
+      }
+    };
+  };
+})();
+</script>
