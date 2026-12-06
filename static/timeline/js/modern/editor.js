@@ -19,13 +19,6 @@
     ['year', 'Year'],
   ];
 
-  const STATUSES = [
-    ['verified', 'Verified'],
-    ['unverified', 'Unverified'],
-    ['estimate', 'Rough Estimate'],
-    ['disputed', 'Disputed'],
-  ];
-
   const GENDERS = [
     ['unknown', 'Unknown'],
     ['male', 'Male'],
@@ -173,12 +166,13 @@
     });
   }
 
-  function _sourcesFieldHtml(sourcesList, selectedIds, citationsList = []) {
+  function _sourcesFieldHtml(sourcesList, citationsList = []) {
     const { escapeHtml } = window.TW.utils;
-    const selSet = new Set((selectedIds || []).map(Number));
+    const descCits = (citationsList || []).filter(c => c && (c.field_name === 'description' || !c.field_name));
+    const selSet = new Set(descCits.map(c => Number(c.source_id)).filter(Boolean));
     const detailBySrc = new Map();
-    (citationsList || []).forEach(c => {
-      if (c && c.source_id && (c.field_name === 'description' || !c.field_name) && c.citation_detail) {
+    descCits.forEach(c => {
+      if (c.source_id && c.citation_detail) {
         detailBySrc.set(Number(c.source_id), c.citation_detail);
       }
     });
@@ -227,15 +221,33 @@
 
   function _collectCitationsPayload(form) {
     const out = [];
-    form.querySelectorAll('.m-src-pinpoint').forEach(inp => {
-      const detail = inp.value.trim();
-      if (!detail) return;
-      const cb = inp.closest('.m-cl-row')?.querySelector('input[name="description_source_ids"]');
-      if (cb && cb.checked && inp.dataset.sourceId) {
+    const seenKeys = new Set();
+    form.querySelectorAll('input[name="description_source_ids"]:checked').forEach(cb => {
+      const sid = Number(cb.value);
+      if (!sid) return;
+      const row = cb.closest('.m-cl-row');
+      const detail = row?.querySelector('.m-src-pinpoint')?.value.trim() || '';
+      const key = `description:${sid}`;
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
         out.push({
           field_name: 'description',
-          source_id: Number(inp.dataset.sourceId),
+          source_id: sid,
           citation_detail: detail,
+        });
+      }
+    });
+    form.querySelectorAll('select[data-citation-field]').forEach(sel => {
+      const fieldName = sel.dataset.citationField;
+      const sid = sel.value ? Number(sel.value) : null;
+      if (!fieldName || !sid) return;
+      const key = `${fieldName}:${sid}`;
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        out.push({
+          field_name: fieldName,
+          source_id: sid,
+          citation_detail: sel.dataset.citationDetail || '',
         });
       }
     });
@@ -425,17 +437,31 @@
       </div>`;
   }
 
-  function _fieldCitationsHtml(fields, sourcesList) {
+  function _fieldCitationsHtml(fields, citationsList, sourcesList) {
     const { escapeHtml } = window.TW.utils;
-    const linkedCount = (fields || []).filter(f => Boolean(f.value)).length;
+    const citByField = new Map();
+    (citationsList || []).forEach(c => {
+      if (c && c.field_name && c.source_id && !citByField.has(c.field_name)) {
+        citByField.set(c.field_name, c);
+      }
+    });
+    const enriched = (fields || []).map(f => {
+      const existing = citByField.get(f.field);
+      return {
+        ...f,
+        value: existing ? existing.source_id : null,
+        detail: existing ? (existing.citation_detail || '') : '',
+      };
+    });
+    const linkedCount = enriched.filter(f => Boolean(f.value)).length;
     return `
       <details class="tw-sb-media-details" ${linkedCount > 0 ? 'open' : ''}>
         <summary><i class="fa-solid fa-book-bookmark" style="margin-right:5px;color:var(--purple);"></i>Field Citations (${linkedCount} linked)</summary>
         <div class="tw-field-cite-grid">
-          ${(fields || []).map(f => `
+          ${enriched.map(f => `
             <div class="tw-form-field">
               <label>${escapeHtml(f.label)}</label>
-              <select name="${escapeHtml(f.name)}" data-qc-kind="source" class="tw-select" style="width:100%;font-size:12px;">
+              <select data-citation-field="${escapeHtml(f.field)}" data-citation-detail="${escapeHtml(f.detail)}" data-qc-kind="source" class="tw-select" style="width:100%;font-size:12px;">
                 ${_entitySelect(sourcesList, f.value, '— None —', '+ Add New Source…')}
               </select>
             </div>`).join('')}
@@ -853,11 +879,9 @@
         end_date_granularity: 'day',
         location_id: '',
         end_location_id: '',
-        status: 'unverified',
         is_private: false,
         needs_research: false,
         link: '',
-        researcher_notes: '',
         timeline_ids: window.TW.api.getSelectedTimelines().map(Number),
         person_ids: [],
         tag_ids: [],
@@ -877,15 +901,9 @@
             <select name="parent_id" data-qc-kind="event" class="tw-select" style="width:100%;">${_entitySelect(parentEventChoices, ev.parent_id, '— Top-Level Event —', '+ Add New Event…')}</select>
           </div>
 
-          <div class="tw-form-row">
-            <div class="tw-form-field">
-              <label>Status</label>
-              <select name="status" class="tw-select" style="width:100%;">${_selectOpts(STATUSES, ev.status)}</select>
-            </div>
-            <div class="tw-form-field" style="justify-content:flex-end;gap:12px;flex-direction:row;align-items:center;padding-top:16px;">
-              <label class="tw-check-row" style="padding:0;"><input type="checkbox" name="is_private" ${ev.is_private ? 'checked' : ''}> Private</label>
-              <label class="tw-check-row" style="padding:0;"><input type="checkbox" name="needs_research" ${ev.needs_research ? 'checked' : ''}> Needs Research</label>
-            </div>
+          <div class="tw-form-field" style="display:flex;gap:14px;flex-direction:row;align-items:center;">
+            <label class="tw-check-row" style="padding:0;"><input type="checkbox" name="is_private" ${ev.is_private ? 'checked' : ''}> Private</label>
+            <label class="tw-check-row" style="padding:0;"><input type="checkbox" name="needs_research" ${ev.needs_research ? 'checked' : ''}> Needs Research</label>
           </div>
 
           <div class="tw-form-row-3">
@@ -977,11 +995,11 @@
           ${_sourcedNotesEditorHtml(ev.sourced_notes, opts.sources, 'event')}
 
           ${_fieldCitationsHtml([
-            { name: 'start_date_source_id', label: 'Start Date Source', value: ev.start_date_source_id || (ev.start_date_source && ev.start_date_source.id) },
-            { name: 'end_date_source_id', label: 'End Date Source', value: ev.end_date_source_id || (ev.end_date_source && ev.end_date_source.id) },
-            { name: 'location_source_id', label: 'Location Source', value: ev.location_source_id || (ev.location_source && ev.location_source.id) },
-            { name: 'end_location_source_id', label: 'Destination Source', value: ev.end_location_source_id || (ev.end_location_source && ev.end_location_source.id) },
-          ], opts.sources)}
+            { field: 'start_date', label: 'Start Date Source' },
+            { field: 'end_date', label: 'End Date Source' },
+            { field: 'location', label: 'Location Source' },
+            { field: 'end_location', label: 'Destination Source' },
+          ], ev.citations, opts.sources)}
 
           <div class="tw-form-row">
             <div class="tw-form-field">
@@ -1003,7 +1021,7 @@
 
           ${_tagsFieldHtml(opts.tags, ev.tag_ids)}
 
-          ${_sourcesFieldHtml(opts.sources, ev.description_source_ids, ev.citations)}
+          ${_sourcesFieldHtml(opts.sources, ev.citations)}
 
           <div class="tw-form-row">
             <div class="tw-form-field">
@@ -1014,11 +1032,6 @@
               <label>External Reference URL</label>
               <input type="url" name="link" class="tw-input" value="${escapeHtml(ev.link || '')}" placeholder="https://...">
             </div>
-          </div>
-
-          <div class="tw-form-field">
-            <label>Private Researcher Notes</label>
-            <textarea name="researcher_notes" rows="2" class="tw-textarea">${escapeHtml(ev.researcher_notes || '')}</textarea>
           </div>
 
           <div id="m-edit-error" style="color:var(--rose);font-size:12px;display:none;"></div>
@@ -1162,7 +1175,6 @@
           id: eventId || undefined,
           title: form.title.value,
           parent_id: form.parent_id.value ? Number(form.parent_id.value) : null,
-          status: form.status.value,
           is_private: form.is_private.checked,
           needs_research: form.needs_research.checked,
           start_date: _normDateVal(form.start_date.value),
@@ -1177,15 +1189,10 @@
           is_era_band: Boolean(form.is_era_band && form.is_era_band.checked),
           location_id: form.location_id.value ? Number(form.location_id.value) : null,
           end_location_id: form.end_location_id.value ? Number(form.end_location_id.value) : null,
-          start_date_source_id: form.start_date_source_id?.value ? Number(form.start_date_source_id.value) : null,
-          end_date_source_id: form.end_date_source_id?.value ? Number(form.end_date_source_id.value) : null,
-          location_source_id: form.location_source_id?.value ? Number(form.location_source_id.value) : null,
-          end_location_source_id: form.end_location_source_id?.value ? Number(form.end_location_source_id.value) : null,
           description: form.description.value,
           sourced_notes: _collectSourcedNotesPayload(form),
           link: form.link.value,
           wikipedia_url: form.wikipedia_url.value,
-          researcher_notes: form.researcher_notes.value,
           timeline_ids: Array.from(form.querySelectorAll('input[name="timeline_ids"]:checked')).map(c => Number(c.value)),
           person_ids: Array.from(form.querySelectorAll('input[name="person_ids"]:checked')).map(c => Number(c.value)),
           participants: Array.from(form.querySelectorAll('#m-ev-participants-roles .m-ep-row')).map(r => ({
@@ -1194,7 +1201,6 @@
             source_id: r.querySelector('.m-ep-source')?.value ? Number(r.querySelector('.m-ep-source').value) : null,
           })),
           tag_ids: Array.from(form.querySelectorAll('input[name="tag_ids"]:checked')).map(c => Number(c.value)),
-          description_source_ids: Array.from(form.querySelectorAll('input[name="description_source_ids"]:checked')).map(c => Number(c.value)),
           citations: _collectCitationsPayload(form),
         };
 
@@ -1249,16 +1255,12 @@
             </div>
           </div>
 
-          <div class="tw-form-row-3">
+          <div class="tw-form-row">
             <div class="tw-form-field">
               <label>Gender</label>
               <select name="gender" class="tw-select" style="width:100%;">${_selectOpts(GENDERS, p.gender || 'unknown')}</select>
             </div>
-            <div class="tw-form-field">
-              <label>Status</label>
-              <select name="status" class="tw-select" style="width:100%;">${_selectOpts(STATUSES, p.status || 'unverified')}</select>
-            </div>
-            <div class="tw-form-field" style="justify-content:flex-end;gap:8px;flex-direction:row;align-items:center;padding-top:16px;">
+            <div class="tw-form-field" style="justify-content:flex-end;gap:12px;flex-direction:row;align-items:center;padding-top:16px;">
               <label class="tw-check-row" style="padding:0;"><input type="checkbox" name="is_private" ${p.is_private ? 'checked' : ''}> Private</label>
               <label class="tw-check-row" style="padding:0;"><input type="checkbox" name="needs_research" ${p.needs_research ? 'checked' : ''}> Research</label>
             </div>
@@ -1329,16 +1331,16 @@
           ${_sourcedNotesEditorHtml(p.sourced_notes, opts.sources, 'person')}
 
           ${_fieldCitationsHtml([
-            { name: 'birth_date_source_id', label: 'Birth Date Source', value: p.birth_date_source_id || (p.birth_date_source && p.birth_date_source.id) },
-            { name: 'birth_location_source_id', label: 'Birth Location Source', value: p.birth_location_source_id || (p.birth_location_source && p.birth_location_source.id) },
-            { name: 'death_date_source_id', label: 'Death Date Source', value: p.death_date_source_id || (p.death_date_source && p.death_date_source.id) },
-            { name: 'death_location_source_id', label: 'Death Location Source', value: p.death_location_source_id || (p.death_location_source && p.death_location_source.id) },
-            { name: 'burial_location_source_id', label: 'Burial Site Source', value: p.burial_location_source_id || (p.burial_location_source && p.burial_location_source.id) },
-          ], opts.sources)}
+            { field: 'birth_date', label: 'Birth Date Source' },
+            { field: 'birth_location', label: 'Birth Location Source' },
+            { field: 'death_date', label: 'Death Date Source' },
+            { field: 'death_location', label: 'Death Location Source' },
+            { field: 'burial_location', label: 'Burial Site Source' },
+          ], p.citations, opts.sources)}
 
           ${_tagsFieldHtml(opts.tags, p.tag_ids)}
 
-          ${_sourcesFieldHtml(opts.sources, p.description_source_ids, p.citations)}
+          ${_sourcesFieldHtml(opts.sources, p.citations)}
 
           <div class="tw-form-row">
             <div class="tw-form-field">
@@ -1349,11 +1351,6 @@
               <label>External Reference URL</label>
               <input type="url" name="link" class="tw-input" value="${escapeHtml(p.link || '')}" placeholder="https://...">
             </div>
-          </div>
-
-          <div class="tw-form-field">
-            <label>Private Researcher Notes</label>
-            <textarea name="researcher_notes" rows="2" class="tw-textarea">${escapeHtml(p.researcher_notes || '')}</textarea>
           </div>
 
           <div id="m-edit-error" style="color:var(--rose);font-size:12px;display:none;"></div>
@@ -1400,31 +1397,23 @@
           disambiguation: form.disambiguation.value,
           gender: form.gender.value,
           gender_custom: form.gender.value === 'other' && form.gender_custom ? form.gender_custom.value : '',
-          status: form.status.value,
           is_private: form.is_private.checked,
           needs_research: form.needs_research.checked,
           birth_date: _normDateVal(form.birth_date.value),
           birth_date_precision: form.birth_date_precision.value,
           birth_date_granularity: form.birth_date_granularity.value,
-          birth_date_source_id: form.birth_date_source_id?.value ? Number(form.birth_date_source_id.value) : null,
           birth_location_id: form.birth_location_id.value ? Number(form.birth_location_id.value) : null,
-          birth_location_source_id: form.birth_location_source_id?.value ? Number(form.birth_location_source_id.value) : null,
           death_date: _normDateVal(form.death_date.value),
           death_date_precision: form.death_date_precision.value,
           death_date_granularity: form.death_date_granularity.value,
-          death_date_source_id: form.death_date_source_id?.value ? Number(form.death_date_source_id.value) : null,
           death_location_id: form.death_location_id.value ? Number(form.death_location_id.value) : null,
-          death_location_source_id: form.death_location_source_id?.value ? Number(form.death_location_source_id.value) : null,
           burial_location: form.burial_location.value,
-          burial_location_source_id: form.burial_location_source_id?.value ? Number(form.burial_location_source_id.value) : null,
           description: form.description.value,
           aliases: _collectPersonAliasesPayload(form),
           sourced_notes: _collectSourcedNotesPayload(form),
           link: form.link.value,
           wikipedia_url: form.wikipedia_url.value,
-          researcher_notes: form.researcher_notes.value,
           tag_ids: Array.from(form.querySelectorAll('input[name="tag_ids"]:checked')).map(c => Number(c.value)),
-          description_source_ids: Array.from(form.querySelectorAll('input[name="description_source_ids"]:checked')).map(c => Number(c.value)),
           citations: _collectCitationsPayload(form),
         };
 
@@ -1480,19 +1469,13 @@
             </div>
           </div>
 
-          <div class="tw-form-row">
-            <div class="tw-form-field">
-              <label>Coordinates (lat, lng)</label>
-              <div style="display:flex;gap:6px;align-items:center;">
-                <input type="text" name="coordinates" class="tw-input" style="flex:1;min-width:0;" value="${escapeHtml(loc.coordinates || '')}" placeholder="e.g. 31.7126, -110.0676">
-                <button type="button" id="m-loc-pick-map-btn" class="tw-btn tw-btn-soft" style="padding:6px 10px;font-size:11.5px;white-space:nowrap;" title="Click a building or point on the Map (including aligned Historical Map Overlays) to capture coordinates">
-                  <i class="fa-solid fa-crosshairs"></i> Pick on Map
-                </button>
-              </div>
-            </div>
-            <div class="tw-form-field">
-              <label>Status</label>
-              <select name="status" class="tw-select" style="width:100%;">${_selectOpts(STATUSES, loc.status || 'unverified')}</select>
+          <div class="tw-form-field">
+            <label>Coordinates (lat, lng)</label>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <input type="text" name="coordinates" class="tw-input" style="flex:1;min-width:0;" value="${escapeHtml(loc.coordinates || '')}" placeholder="e.g. 31.7126, -110.0676">
+              <button type="button" id="m-loc-pick-map-btn" class="tw-btn tw-btn-soft" style="padding:6px 10px;font-size:11.5px;white-space:nowrap;" title="Click a building or point on the Map (including aligned Historical Map Overlays) to capture coordinates">
+                <i class="fa-solid fa-crosshairs"></i> Pick on Map
+              </button>
             </div>
           </div>
 
@@ -1545,14 +1528,14 @@
           ${_locationAliasesEditorHtml(loc.aliases)}
 
           ${_fieldCitationsHtml([
-            { name: 'coordinates_source_id', label: 'Coordinates Source', value: loc.coordinates_source_id || (loc.coordinates_source && loc.coordinates_source.id) },
-            { name: 'established_date_source_id', label: 'Established Date Source', value: loc.established_date_source_id || (loc.established_date_source && loc.established_date_source.id) },
-            { name: 'ceased_date_source_id', label: 'Ceased Date Source', value: loc.ceased_date_source_id || (loc.ceased_date_source && loc.ceased_date_source.id) },
-          ], opts.sources)}
+            { field: 'coordinates', label: 'Coordinates Source' },
+            { field: 'established_date', label: 'Established Date Source' },
+            { field: 'ceased_date', label: 'Ceased Date Source' },
+          ], loc.citations, opts.sources)}
 
           ${_tagsFieldHtml(opts.tags, loc.tag_ids)}
 
-          ${_sourcesFieldHtml(opts.sources, loc.description_source_ids, loc.citations)}
+          ${_sourcesFieldHtml(opts.sources, loc.citations)}
 
           <div class="tw-form-row">
             <div class="tw-form-field">
@@ -1563,11 +1546,6 @@
               <label>External Reference URL</label>
               <input type="url" name="link" class="tw-input" value="${escapeHtml(loc.link || '')}" placeholder="https://...">
             </div>
-          </div>
-
-          <div class="tw-form-field">
-            <label>Private Researcher Notes</label>
-            <textarea name="researcher_notes" rows="2" class="tw-textarea">${escapeHtml(loc.researcher_notes || '')}</textarea>
           </div>
 
           <div id="m-edit-error" style="color:var(--rose);font-size:12px;display:none;"></div>
@@ -1619,26 +1597,20 @@
           name: form.name.value,
           parent_id: form.parent_id.value ? Number(form.parent_id.value) : null,
           coordinates: form.coordinates.value,
-          coordinates_source_id: form.coordinates_source_id?.value ? Number(form.coordinates_source_id.value) : null,
-          status: form.status.value,
           is_private: form.is_private.checked,
           needs_research: form.needs_research.checked,
           established_date: _normDateVal(form.established_date.value),
           established_date_precision: form.established_date_precision.value,
           established_date_granularity: form.established_date_granularity.value,
-          established_date_source_id: form.established_date_source_id?.value ? Number(form.established_date_source_id.value) : null,
           ceased_date: _normDateVal(form.ceased_date.value),
           ceased_date_precision: form.ceased_date_precision.value,
           ceased_date_granularity: form.ceased_date_granularity.value,
-          ceased_date_source_id: form.ceased_date_source_id?.value ? Number(form.ceased_date_source_id.value) : null,
           description: form.description.value,
           sourced_notes: _collectSourcedNotesPayload(form),
           aliases: _collectLocationAliasesPayload(form),
           link: form.link.value,
           wikipedia_url: form.wikipedia_url.value,
-          researcher_notes: form.researcher_notes.value,
           tag_ids: Array.from(form.querySelectorAll('input[name="tag_ids"]:checked')).map(c => Number(c.value)),
-          description_source_ids: Array.from(form.querySelectorAll('input[name="description_source_ids"]:checked')).map(c => Number(c.value)),
           citations: _collectCitationsPayload(form),
         };
 
@@ -1759,7 +1731,7 @@
           default_window_end: rawTl.default_window_end || '',
           is_private: Boolean(rawTl.is_private),
           needs_research: Boolean(rawTl.needs_research),
-          researcher_notes: rawTl.researcher_notes || '',
+          sourced_notes: rawTl.sourced_notes || [],
           owner: rawTl.owner || '',
           role: rawTl.role || 'owner',
           can_edit: true,
@@ -2175,7 +2147,6 @@
         </div>
       </td>
       <td style="padding:4px;"><select class="tw-select m-bk-src" data-qc-kind="source" style="width:100%;font-size:11.5px;">${_entitySelect(bulkOptions.sources, seed.source_id, '— Default —', '+ Add New Source…')}</select></td>
-      <td style="padding:4px;"><select class="tw-select m-bk-status" style="width:100%;font-size:11.5px;">${_selectOpts(STATUSES, seed.status || 'unverified')}</select></td>
       <td style="padding:4px;"><input type="text" class="tw-input m-bk-desc" value="${escapeHtml(seed.description || '')}" placeholder="Short account..." style="padding:5px 7px;font-size:12px;"></td>
       <td style="padding:4px;white-space:nowrap;text-align:right;">
         <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon m-bk-dup" title="Duplicate row" style="width:24px;height:24px;"><i class="fa-regular fa-copy" style="font-size:11px;"></i></button>
@@ -2237,7 +2208,6 @@
         end_date: tr.querySelector('.m-bk-end').value,
         location_id: tr.querySelector('.m-bk-loc').value,
         source_id: tr.querySelector('.m-bk-src').value,
-        status: tr.querySelector('.m-bk-status').value,
         description: tr.querySelector('.m-bk-desc').value,
         person_ids: Array.from(tr.querySelectorAll('.m-bk-p-cb:checked')).map(c => Number(c.value)),
       });
@@ -2304,7 +2274,6 @@
           location_id: tr.querySelector('.m-bk-loc').value ? Number(tr.querySelector('.m-bk-loc').value) : null,
           person_ids: Array.from(tr.querySelectorAll('.m-bk-p-cb:checked')).map(c => Number(c.value)),
           source_id: tr.querySelector('.m-bk-src').value ? Number(tr.querySelector('.m-bk-src').value) : null,
-          status: tr.querySelector('.m-bk-status').value,
           description: tr.querySelector('.m-bk-desc').value,
         }));
 

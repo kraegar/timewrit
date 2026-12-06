@@ -7,10 +7,11 @@ from django.db import transaction
 def run_full_deep_copy(timeline_id, user_id):
     """
     Synchronously deep-copies a Timeline, its Events, related Stories,
-    M2M relations (people, tags, description_sources, attachments),
+    M2M relations (people, tags, citations, attachments),
     and additional images inside a single atomic transaction.
     """
-    from timeline.models import EventParticipant, MapAnnotation, MapOverlay, Story, StoryEvent, Timeline, TimelineEvent
+    from django.contrib.contenttypes.models import ContentType
+    from timeline.models import EntityCitation, EventParticipant, MapAnnotation, MapOverlay, Story, StoryEvent, Timeline, TimelineEvent
 
     User = get_user_model()
     try:
@@ -25,7 +26,6 @@ def run_full_deep_copy(timeline_id, user_id):
     new_timeline.owner = user
     new_timeline.cloned_from = original_timeline
     new_timeline.is_default = False
-    new_timeline.researcher_notes = ""
     new_timeline.needs_research = False
     new_timeline.name = f"{original_timeline.name} (Copy)"
     new_timeline.save()
@@ -33,7 +33,7 @@ def run_full_deep_copy(timeline_id, user_id):
     # Pre-collect stories to clone them only once per timeline
     events_to_copy = list(
         TimelineEvent.objects.filter(timelines__id=timeline_id).prefetch_related(
-            'participants__person', 'participants__source', 'tags', 'description_sources', 'attachments', 'additional_images'
+            'participants__person', 'participants__source', 'tags', 'citations', 'attachments', 'additional_images'
         )
     )
     story_map = {}  # old_story_id -> new_story
@@ -47,7 +47,6 @@ def run_full_deep_copy(timeline_id, user_id):
                 new_story.owner = user
                 new_story.cloned_from = old_story
                 new_story.timeline = new_timeline if old_story.timeline_id == timeline_id else None
-                new_story.researcher_notes = ""
                 new_story.needs_research = False
                 new_story.save()
                 new_story.tags.set(old_story.tags.all())
@@ -60,19 +59,19 @@ def run_full_deep_copy(timeline_id, user_id):
             new_story.owner = user
             new_story.cloned_from = old_story
             new_story.timeline = new_timeline
-            new_story.researcher_notes = ""
             new_story.needs_research = False
             new_story.save()
             new_story.tags.set(old_story.tags.all())
             story_map[old_story.id] = new_story
 
     # 2. Copy all events in this timeline
+    event_ct = ContentType.objects.get_for_model(TimelineEvent)
     event_map = {}  # old_event_id -> new_event
     for original_event in events_to_copy:
         old_event_pk = original_event.pk
         participants_list = list(original_event.participants.all())
         tags_list = list(original_event.tags.all())
-        desc_sources_list = list(original_event.description_sources.all())
+        citations_list = list(original_event.citations.all())
         attachments_list = list(original_event.attachments.all())
         additional_imgs = list(original_event.additional_images.all())
 
@@ -80,7 +79,6 @@ def run_full_deep_copy(timeline_id, user_id):
         new_event.pk = None
         new_event.owner = user
         new_event.cloned_from = original_event
-        new_event.researcher_notes = ""
         new_event.needs_research = False
         new_event.save()
         event_map[old_event_pk] = new_event
@@ -88,7 +86,7 @@ def run_full_deep_copy(timeline_id, user_id):
         # Link to the NEW timeline ONLY
         new_event.timelines.set([new_timeline])
 
-        # Copy M2M relationships
+        # Copy M2M relationships & citations
         if participants_list:
             EventParticipant.objects.bulk_create([
                 EventParticipant(
@@ -101,8 +99,17 @@ def run_full_deep_copy(timeline_id, user_id):
             ])
         if tags_list:
             new_event.tags.set(tags_list)
-        if desc_sources_list:
-            new_event.description_sources.set(desc_sources_list)
+        if citations_list:
+            EntityCitation.objects.bulk_create([
+                EntityCitation(
+                    content_type=event_ct,
+                    object_id=new_event.pk,
+                    field_name=cit.field_name,
+                    source_id=cit.source_id,
+                    citation_detail=cit.citation_detail,
+                )
+                for cit in citations_list
+            ])
         if attachments_list:
             new_event.attachments.set(attachments_list)
 

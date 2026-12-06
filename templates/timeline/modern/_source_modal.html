@@ -206,7 +206,9 @@
       document.getElementById('m-src-url').value = s.url || '';
       document.getElementById('m-src-private').checked = Boolean(s.is_private);
       document.getElementById('m-src-research').checked = Boolean(s.needs_research);
-      document.getElementById('m-src-notes').value = s.researcher_notes || '';
+      form._sourcedNotes = s.sourced_notes || [];
+      const privNote = (s.sourced_notes || []).find(n => n && n.is_private && n.note_type === 'note');
+      document.getElementById('m-src-notes').value = privNote ? (privNote.text || '') : '';
       _renderParentOpts(s.id, s.parent_id);
       _renderTags(s.tag_ids || []);
       if (deleteBtn && s.can_delete) {
@@ -256,6 +258,29 @@
     submitBtn.disabled = true;
     try {
       const tagIds = Array.from(tagsBox.querySelectorAll('input[name="src-tag"]:checked')).map(c => Number(c.value));
+      const privateText = document.getElementById('m-src-notes').value.trim();
+      const existingNotes = (form._sourcedNotes || []).filter(n => !(n && n.is_private && n.note_type === 'note'));
+      const existingPrivate = (form._sourcedNotes || []).find(n => n && n.is_private && n.note_type === 'note');
+      const nextNotes = existingNotes.map(n => ({
+        id: n.id,
+        note_type: n.note_type || 'fact',
+        label: n.label || '',
+        date_context: n.date_context || '',
+        text: n.text || '',
+        source_id: n.source_id || null,
+        citation_detail: n.citation_detail || '',
+        dispute_group: n.dispute_group || '',
+        is_private: Boolean(n.is_private),
+      }));
+      if (privateText) {
+        nextNotes.push({
+          id: existingPrivate ? existingPrivate.id : undefined,
+          note_type: 'note',
+          label: 'Researcher Note',
+          text: privateText,
+          is_private: true,
+        });
+      }
       const payload = {
         id: editingSourceId || undefined,
         title: document.getElementById('m-src-title').value.trim(),
@@ -270,7 +295,7 @@
         url: document.getElementById('m-src-url').value.trim(),
         is_private: document.getElementById('m-src-private').checked,
         needs_research: document.getElementById('m-src-research').checked,
-        researcher_notes: document.getElementById('m-src-notes').value,
+        sourced_notes: nextNotes,
         tag_ids: tagIds,
       };
       const resp = await fetch("{% url 'save_source_json' %}", {

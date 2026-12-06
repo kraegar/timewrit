@@ -79,11 +79,10 @@ class OwnedAdmin(admin.ModelAdmin):
             try:
                 obj = self.model.objects.get(pk=clone_id)
                 for field in obj._meta.fields:
-                    if field.name not in ['id', 'pk', 'owner', 'created_at', 'updated_at', 'researcher_notes', 'needs_research']:
+                    if field.name not in ['id', 'pk', 'owner', 'created_at', 'updated_at', 'needs_research']:
                         initial[field.name] = getattr(obj, field.name)
                 
                 # Explicitly clear research fields for clones
-                initial['researcher_notes'] = ""
                 initial['needs_research'] = False
                 
                 # Special handling for M2M if needed (though initial doesn't support list of IDs easily for all widgets)
@@ -162,8 +161,6 @@ class OwnedAdmin(admin.ModelAdmin):
                 obj.cloned_from = orig_obj
             if 'is_default' in field_names:
                 obj.is_default = False
-            if 'researcher_notes' in field_names:
-                obj.researcher_notes = ""
             if 'needs_research' in field_names:
                 obj.needs_research = False
             obj.save()
@@ -184,8 +181,17 @@ class OwnedAdmin(admin.ModelAdmin):
                 new_obj.timelines.set(orig_obj.timelines.filter(owner=request.user))
             if hasattr(orig_obj, 'tags'):
                 new_obj.tags.set(orig_obj.tags.all())
-            if hasattr(orig_obj, 'description_sources'):
-                new_obj.description_sources.set(orig_obj.description_sources.all())
+            if hasattr(orig_obj, 'citations'):
+                from django.contrib.contenttypes.models import ContentType
+                ct = ContentType.objects.get_for_model(self.model)
+                for cit in orig_obj.citations.all():
+                    EntityCitation.objects.get_or_create(
+                        content_type=ct,
+                        object_id=new_obj.pk,
+                        field_name=cit.field_name,
+                        source=cit.source,
+                        defaults={'citation_detail': cit.citation_detail},
+                    )
             if hasattr(orig_obj, 'sourced_notes'):
                 from django.contrib.contenttypes.models import ContentType
                 ct = ContentType.objects.get_for_model(self.model)
@@ -228,15 +234,31 @@ class SuperuserOnlyMixin:
     def has_delete_permission(self, request, obj=None):
         return request.user.is_superuser
 
+class SourcedNoteInline(GenericTabularInline):
+    model = SourcedNote
+    extra = 1
+    fields = ('sequence', 'note_type', 'label', 'date_context', 'text', 'source', 'citation_detail', 'dispute_group', 'is_private')
+    autocomplete_fields = ('source',)
+
+
 @admin.register(Source)
 class SourceAdmin(OwnedAdmin):
     list_select_related = ('owner', 'parent')
+    inlines = [SourcedNoteInline]
     list_display = ('title', 'source_tier', 'parent', 'author', 'publication_date', 'needs_research', 'is_private', 'owner_display')
     search_fields = ('title', 'author', 'archive_reference', 'url', 'owner__username')
     list_filter = (DiscoveryFilter, 'source_tier', 'owner', 'needs_research', 'is_private', 'tags')
     autocomplete_fields = ('parent',)
     filter_horizontal = ('tags',)
     actions = ['clone_to_my_collection']
+    fieldsets = (
+        ('Source Details', {
+            'fields': ('title', 'parent', 'source_tier', 'author', 'publication_date', 'archive_reference', 'original_date', 'original_date_precision', 'original_date_granularity', 'url', 'is_private', 'tags')
+        }),
+        ('Research Flag', {
+            'fields': ('needs_research',)
+        }),
+    )
 
 class TimelineCollaboratorInline(admin.TabularInline):
     model = TimelineCollaborator
@@ -258,7 +280,7 @@ class TimelineCollaboratorInline(admin.TabularInline):
 @admin.register(Timeline)
 class TimelineAdmin(OwnedAdmin):
     list_select_related = ('owner', 'parent')
-    inlines = [TimelineCollaboratorInline]
+    inlines = [TimelineCollaboratorInline, SourcedNoteInline]
     @admin.action(description="🚀 Full Deep Copy (including events and stories)")
     def full_deep_copy(self, request, queryset):
         from .tasks import run_full_deep_copy
@@ -277,8 +299,8 @@ class TimelineAdmin(OwnedAdmin):
         ('Timeline Configuration', {
             'fields': ('name', 'parent', 'description', 'map_basemap', 'calendar_config', 'default_window_start', 'default_window_end', 'is_default', 'is_private')
         }),
-        ('Research & Internal Notes', {
-            'fields': ('needs_research', 'researcher_notes')
+        ('Research Flag', {
+            'fields': ('needs_research',)
         }),
     )
 
@@ -310,12 +332,6 @@ class DisputedFactInline(GenericTabularInline):
     fields = ('field_name', 'claim_label', 'alternative_value', 'source', 'citation_detail', 'disputed_note', 'notes', 'is_resolved')
     autocomplete_fields = ('source',)
 
-class SourcedNoteInline(GenericTabularInline):
-    model = SourcedNote
-    extra = 1
-    fields = ('sequence', 'note_type', 'label', 'date_context', 'text', 'source', 'citation_detail', 'dispute_group', 'is_private')
-    autocomplete_fields = ('source',)
-
 class EntityCitationInline(GenericTabularInline):
     model = EntityCitation
     extra = 1
@@ -337,35 +353,32 @@ class ResearchQuestionInline(GenericTabularInline):
 class LocationAdmin(SimpleHistoryAdmin, OwnedAdmin):
     list_select_related = ('owner', 'parent')
     inlines = [SourcedNoteInline, EntityCitationInline, ResearchQuestionInline, LocationAliasInline, LocationAttachmentInline, DisputedFactInline]
-    list_display = ('name', 'owner_display', 'parent', 'status', 'is_private', 'needs_research', 'coordinates', 'has_image', 'clone_link')
+    list_display = ('name', 'owner_display', 'parent', 'is_private', 'needs_research', 'coordinates', 'has_image', 'clone_link')
 
     @admin.display(description='Image', boolean=True)
     def has_image(self, obj):
         return bool(obj.image)
     search_fields = ('name', 'parent__name', 'owner__username', 'aliases__name')
-    list_filter = (DiscoveryFilter, 'owner', 'needs_research', 'is_private', 'status', 'parent', 'tags')
-    autocomplete_fields = ('parent', 'coordinates_source', 'established_date_source', 'ceased_date_source')
-    filter_horizontal = ('description_sources', 'tags')
+    list_filter = (DiscoveryFilter, 'owner', 'needs_research', 'is_private', 'parent', 'tags')
+    autocomplete_fields = ('parent',)
+    filter_horizontal = ('tags',)
     actions = ['clone_to_my_collection']
 
     fieldsets = (
         ('Basic Information', {
-            'fields': ('name', 'parent', 'status', 'is_private', 'image', 'link', 'wikipedia_url', 'description', 'description_sources', 'tags')
+            'fields': ('name', 'parent', 'is_private', 'image', 'link', 'wikipedia_url', 'description', 'tags')
         }),
         ('Geography', {
-            'fields': (
-                'coordinates',
-                'coordinates_source'
-            )
+            'fields': ('coordinates',)
         }),
         ('Timeline Dates', {
             'fields': (
-                ('established_date', 'established_date_precision', 'established_date_granularity', 'established_date_source'),
-                ('ceased_date', 'ceased_date_precision', 'ceased_date_granularity', 'ceased_date_source')
+                ('established_date', 'established_date_precision', 'established_date_granularity'),
+                ('ceased_date', 'ceased_date_precision', 'ceased_date_granularity')
             )
         }),
-        ('Research & Internal Notes', {
-            'fields': ('needs_research', 'researcher_notes')
+        ('Research Flag', {
+            'fields': ('needs_research',)
         }),
     )
 
@@ -391,33 +404,33 @@ class PersonAttachmentInline(admin.TabularInline):
 @admin.register(Person)
 class PersonAdmin(SimpleHistoryAdmin, OwnedAdmin):
     list_select_related = ('owner',)
-    list_display = ('name', 'owner_display', 'disambiguation', 'status', 'is_private', 'needs_research', 'birth_date', 'death_date', 'clone_link')
+    list_display = ('name', 'owner_display', 'disambiguation', 'is_private', 'needs_research', 'birth_date', 'death_date', 'clone_link')
     search_fields = ('name', 'disambiguation', 'owner__username', 'aliases__name', 'birth_location__aliases__name', 'death_location__aliases__name')
-    list_filter = (DiscoveryFilter, 'owner', 'needs_research', 'is_private', 'status', 'tags')
+    list_filter = (DiscoveryFilter, 'owner', 'needs_research', 'is_private', 'tags')
     inlines = [SourcedNoteInline, EntityCitationInline, ResearchQuestionInline, PersonAliasInline, PersonRelationshipInline, PersonAttachmentInline, DisputedFactInline]
-    autocomplete_fields = ('birth_location', 'death_location', 'birth_date_source', 'birth_location_source', 'death_date_source', 'death_location_source', 'burial_location_source')
-    filter_horizontal = ('description_sources', 'tags')
+    autocomplete_fields = ('birth_location', 'death_location')
+    filter_horizontal = ('tags',)
     actions = ['clone_to_my_collection']
 
     fieldsets = (
         ('Basic Information', {
-            'fields': (('name', 'gender', 'gender_custom'), 'status', 'is_private', 'disambiguation', 'image', 'link', 'wikipedia_url', 'description', 'description_sources', 'tags')
+            'fields': (('name', 'gender', 'gender_custom'), 'is_private', 'disambiguation', 'image', 'link', 'wikipedia_url', 'description', 'tags')
         }),
         ('Birth', {
             'fields': (
-                ('birth_date', 'birth_date_precision', 'birth_date_granularity', 'birth_date_source'),
-                ('birth_location', 'birth_location_source')
+                ('birth_date', 'birth_date_precision', 'birth_date_granularity'),
+                'birth_location'
             )
         }),
         ('Death', {
             'fields': (
-                ('death_date', 'death_date_precision', 'death_date_granularity', 'death_date_source'),
-                ('death_location', 'death_location_source'),
-                ('burial_location', 'burial_location_source')
+                ('death_date', 'death_date_precision', 'death_date_granularity'),
+                'death_location',
+                'burial_location'
             )
         }),
-        ('Research & Internal Notes', {
-            'fields': ('needs_research', 'researcher_notes')
+        ('Research Flag', {
+            'fields': ('needs_research',)
         }),
     )
 
@@ -469,8 +482,8 @@ class TimelineEventAdmin(SimpleHistoryAdmin, OwnedAdmin):
         if view == 'rels':
             return base + ['display_people', 'display_timelines', 'location', 'is_private', 'clone_link']
         elif view == 'research':
-            return base + ['status', 'needs_research', 'is_private', 'researcher_notes_summary', 'clone_link']
-        return ['title', 'owner_display', 'status', 'needs_research', 'is_private', 'start_date', 'end_date', 'location', 'clone_link']
+            return base + ['needs_research', 'is_private', 'clone_link']
+        return ['title', 'owner_display', 'needs_research', 'is_private', 'start_date', 'end_date', 'location', 'clone_link']
 
     @admin.display(description='People')
     def display_people(self, obj):
@@ -480,39 +493,30 @@ class TimelineEventAdmin(SimpleHistoryAdmin, OwnedAdmin):
     def display_timelines(self, obj):
         return ", ".join([t.name for t in obj.timelines.all()])
 
-    @admin.display(description='Notes Summary')
-    def researcher_notes_summary(self, obj):
-        if not obj.researcher_notes:
-            return ""
-        return (obj.researcher_notes[:75] + '...') if len(obj.researcher_notes) > 75 else obj.researcher_notes
-
-    list_filter = (ViewModeFilter, DiscoveryFilter, 'owner', 'is_private', 'needs_research', 'status', 'timelines', 'people', 'location', 'start_date', 'tags')
+    list_filter = (ViewModeFilter, DiscoveryFilter, 'owner', 'is_private', 'needs_research', 'timelines', 'people', 'location', 'start_date', 'tags')
     search_fields = ('title', 'description', 'people__name', 'people__birth_location__aliases__name', 'people__death_location__aliases__name', 'timelines__name', 'owner__username', 'location__aliases__name', 'end_location__aliases__name')
-    autocomplete_fields = ('parent', 'location', 'end_location', 'timelines', 'start_date_source', 'end_date_source', 'location_source', 'end_location_source')
-    filter_horizontal = ('description_sources', 'tags')
+    autocomplete_fields = ('parent', 'location', 'end_location', 'timelines')
+    filter_horizontal = ('tags',)
     actions = ['clone_to_my_collection']
 
     fieldsets = (
         ('Core Event details', {
-            'fields': ('title', 'status', 'is_private', 'image', 'link', 'wikipedia_url', 'description', 'description_sources', 'tags')
+            'fields': ('title', 'is_private', 'image', 'link', 'wikipedia_url', 'description', 'tags')
         }),
         ('Start Date', {
             'fields': (
-                ('start_date', 'start_date_precision', 'start_date_granularity', 'start_date_source'),
+                ('start_date', 'start_date_precision', 'start_date_granularity'),
                 ('start_time', 'day_order'),
             )
         }),
         ('End Date', {
             'fields': (
-                ('end_date', 'end_date_precision', 'end_date_granularity', 'end_date_source'),
+                ('end_date', 'end_date_precision', 'end_date_granularity'),
                 'end_time',
             )
         }),
         ('Location', {
-            'fields': (
-                ('location', 'location_source'),
-                ('end_location', 'end_location_source'),
-            )
+            'fields': ('location', 'end_location')
         }),
         ('Relationships', {
             'fields': ('parent', 'timelines')
@@ -521,8 +525,8 @@ class TimelineEventAdmin(SimpleHistoryAdmin, OwnedAdmin):
             'classes': ('collapse',),
             'fields': ('is_era_band',)
         }),
-        ('Research & Internal Notes', {
-            'fields': ('needs_research', 'researcher_notes')
+        ('Research Flag', {
+            'fields': ('needs_research',)
         }),
     )
 
@@ -553,8 +557,8 @@ class StoryAdmin(OwnedAdmin):
         ('Story Details', {
             'fields': ('title', 'subtitle', 'timeline', 'description', 'cover_image', 'conclusion', 'color', 'is_private', 'tags')
         }),
-        ('Research & Internal Notes', {
-            'fields': ('needs_research', 'researcher_notes')
+        ('Research Flag', {
+            'fields': ('needs_research',)
         }),
     )
 

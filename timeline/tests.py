@@ -1,8 +1,10 @@
 from django.test import TestCase, Client
 from django.urls import reverse
-from .models import TimelineEvent, Location, Person, Timeline
+from django.contrib.contenttypes.models import ContentType
+from .models import TimelineEvent, Location, Person, Timeline, EntityCitation
 from .importers.csv_importer import EventImporter
 import io
+import json
 from datetime import date
 from django.core.cache import cache
 
@@ -117,13 +119,20 @@ class SecurityPrivacyAndRegressionTests(TestCase):
             name="Wyatt Earp",
             birth_date=date(1848, 3, 19),
             birth_location=loc_b,
-            birth_date_source=src_b,
             death_date=date(1929, 1, 13),
             death_location=loc_d,
             owner=self.staff_user,
         )
+        person_ct = ContentType.objects.get_for_model(Person)
         EntityCitation.objects.create(
-            content_type=ContentType.objects.get_for_model(Person),
+            content_type=person_ct,
+            object_id=p.id,
+            field_name='birth_date',
+            source=src_b,
+            citation_detail='',
+        )
+        EntityCitation.objects.create(
+            content_type=person_ct,
             object_id=p.id,
             field_name='death_date',
             source=src_d,
@@ -151,11 +160,11 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         self.assertEqual(pdata['death_date_jdn'], p.death_date_jdn)
         self.assertEqual(pdata['birth_location_name'], 'Tombstone')
         self.assertEqual(pdata['death_location_name'], 'Denver')
-        self.assertEqual(pdata['birth_date_source']['title'], 'Parish Register')
-        self.assertEqual(pdata['citations'][0]['field_name'], 'death_date')
-        self.assertEqual(pdata['citations'][0]['source_title'], 'Denver Obituary')
+        cit_by_field = {c['field_name']: c for c in pdata['citations']}
+        self.assertEqual(cit_by_field['birth_date']['source_title'], 'Parish Register')
+        self.assertEqual(cit_by_field['death_date']['source_title'], 'Denver Obituary')
 
-    def test_get_history_blocks_private_and_redacts_researcher_notes(self):
+    def test_get_history_blocks_private_events(self):
         priv_ev = TimelineEvent.objects.create(
             title="Classified Event",
             description="Secret",
@@ -171,16 +180,15 @@ class SecurityPrivacyAndRegressionTests(TestCase):
             description="Initial",
             start_date=date(1900, 1, 1),
             is_private=False,
-            researcher_notes="Secret note 1",
             owner=self.staff_user,
         )
-        pub_ev.researcher_notes = "Secret note 2"
+        pub_ev.description = "Updated"
         pub_ev.save()
 
         resp = self.client.get(reverse('get_history', args=['TimelineEvent', pub_ev.id]))
         self.assertEqual(resp.status_code, 200)
         all_fields = [c['field'] for entry in resp.json()['history'] for c in entry['changes']]
-        self.assertNotIn('researcher_notes', all_fields)
+        self.assertIn('description', all_fields)
 
     def test_privacy_across_search_sources_graph_and_events(self):
         from .models import Source, Story, StoryEvent, PersonRelationship
@@ -197,9 +205,15 @@ class SecurityPrivacyAndRegressionTests(TestCase):
             title="Public Event",
             description="Details",
             start_date=date(1880, 1, 1),
-            start_date_source=priv_src,
             is_private=False,
             owner=self.staff_user,
+        )
+        EntityCitation.objects.create(
+            content_type=ContentType.objects.get_for_model(TimelineEvent),
+            object_id=ev.id,
+            field_name='start_date',
+            source=priv_src,
+            citation_detail='',
         )
         ev.timelines.add(tl)
         ev.people.add(pub_person)
@@ -434,7 +448,7 @@ class SecurityPrivacyAndRegressionTests(TestCase):
 
         resp_loc = self.client.post(
             reverse('save_location_json'),
-            data=json.dumps({'name': 'Inline Town', 'coordinates': '31.71,-110.06', 'status': 'verified'}),
+            data=json.dumps({'name': 'Inline Town', 'coordinates': '31.71,-110.06'}),
             content_type='application/json',
         )
         self.assertEqual(resp_loc.status_code, 200)
@@ -456,7 +470,6 @@ class SecurityPrivacyAndRegressionTests(TestCase):
                 'location_id': loc_id,
                 'timeline_ids': [tl.id],
                 'person_ids': [person_id],
-                'status': 'verified',
             }),
             content_type='application/json',
         )
@@ -694,14 +707,14 @@ class SecurityPrivacyAndRegressionTests(TestCase):
                 'title': 'Cited Event',
                 'start_date': '1881-10-26',
                 'timeline_ids': [tl.id],
-                'description_source_ids': [src_id],
+                'citations': [{'field_name': 'description', 'source_id': src_id, 'citation_detail': ''}],
             }),
             content_type='application/json',
         )
         self.assertEqual(resp_ev.status_code, 200)
         ev_id = resp_ev.json()['id']
         ev_detail = self.client.get(reverse('event_detail_json', args=[ev_id])).json()['event']
-        self.assertEqual(ev_detail['description_source_ids'], [src_id])
+        self.assertEqual([c['source_id'] for c in ev_detail['citations']], [src_id])
 
         # Inline PersonRelationship create + self-relation guard + delete
         p1 = Person.objects.create(name="Virgil Earp", owner=self.staff_user)
@@ -899,20 +912,20 @@ class SecurityPrivacyAndRegressionTests(TestCase):
                     start_date=date(1881, 10, 26),
                     start_date_precision="circa",
                     description="Thirty-second confrontation.",
-                    start_date_source=page_src,
                     location=pub_loc,
                     end_location=priv_loc,
-                    end_location_source=priv_src,
                     owner=self.staff_user,
                     is_private=False,
                 )
                 ev.timelines.add(tl)
                 ev.people.add(pub_person, priv_person)
-                ev.description_sources.add(priv_src)
 
                 ev_ct = ContentType.objects.get_for_model(TimelineEvent)
                 person_ct = ContentType.objects.get_for_model(Person)
                 loc_ct = ContentType.objects.get_for_model(Location)
+                EntityCitation.objects.create(content_type=ev_ct, object_id=ev.id, field_name='start_date', source=page_src, citation_detail='')
+                EntityCitation.objects.create(content_type=ev_ct, object_id=ev.id, field_name='end_location', source=priv_src, citation_detail='')
+                EntityCitation.objects.create(content_type=ev_ct, object_id=ev.id, field_name='description', source=priv_src, citation_detail='')
 
                 # Event dispute (public child source) + private-source event dispute
                 DisputedFact.objects.create(
@@ -1361,14 +1374,15 @@ class SecurityPrivacyAndRegressionTests(TestCase):
                     title=" confrontation on Fremont Street",
                     start_date=date(1881, 10, 26),
                     description="Public research event summary.",
-                    start_date_source=pub_src,
                     location=pub_loc,
                     owner=self.staff_user,
                     is_private=False,
                 )
                 pub_ev.timelines.add(tl)
                 pub_ev.people.add(pub_person, priv_person)
-                pub_ev.description_sources.add(priv_src)
+                ev_ct = ContentType.objects.get_for_model(TimelineEvent)
+                EntityCitation.objects.create(content_type=ev_ct, object_id=pub_ev.id, field_name='start_date', source=pub_src, citation_detail='')
+                EntityCitation.objects.create(content_type=ev_ct, object_id=pub_ev.id, field_name='description', source=priv_src, citation_detail='')
 
                 DisputedFact.objects.create(
                     content_type=ContentType.objects.get_for_model(TimelineEvent),
@@ -1702,7 +1716,6 @@ class SecurityPrivacyAndRegressionTests(TestCase):
                         'start_date': '1881-04-01',
                         'location_id': loc.id,
                         'person_ids': [person.id],
-                        'status': 'verified',
                         'description': 'First bulk event.',
                     },
                     {
@@ -1718,9 +1731,10 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         self.assertEqual(resp_ok.json()['created_count'], 2)
         ev1 = TimelineEvent.objects.get(title='Bulk Event 1')
         ev2 = TimelineEvent.objects.get(title='Bulk Event 2')
-        self.assertIn(src_default, ev1.description_sources.all())
+        ev_ct = ContentType.objects.get_for_model(TimelineEvent)
+        self.assertTrue(EntityCitation.objects.filter(content_type=ev_ct, object_id=ev1.id, field_name='description', source=src_default).exists())
         self.assertIn(person, ev1.people.all())
-        self.assertIn(src_override, ev2.description_sources.all())
+        self.assertTrue(EntityCitation.objects.filter(content_type=ev_ct, object_id=ev2.id, field_name='description', source=src_override).exists())
 
         # Inline EventImage gallery upload + event_detail_json + delete
         buf = io.BytesIO()
@@ -1782,10 +1796,12 @@ class SecurityPrivacyAndRegressionTests(TestCase):
 
         ev_uncited = TimelineEvent.objects.create(title="Uncited Event", start_date=date(1881, 1, 1), owner=self.staff_user)
         ev_single_memoir = TimelineEvent.objects.create(title="Memoir Only Event", start_date=date(1881, 2, 1), owner=self.staff_user)
-        ev_single_memoir.description_sources.add(src_memoir)
+        ev_ct = ContentType.objects.get_for_model(TimelineEvent)
+        EntityCitation.objects.create(content_type=ev_ct, object_id=ev_single_memoir.id, field_name='description', source=src_memoir, citation_detail='')
 
         ev_multi_primary = TimelineEvent.objects.create(title="Corroborated Event", start_date=date(1881, 3, 1), owner=self.staff_user)
-        ev_multi_primary.description_sources.add(src_primary, src_memoir)
+        EntityCitation.objects.create(content_type=ev_ct, object_id=ev_multi_primary.id, field_name='description', source=src_primary, citation_detail='')
+        EntityCitation.objects.create(content_type=ev_ct, object_id=ev_multi_primary.id, field_name='description', source=src_memoir, citation_detail='')
 
         for ev in (ev_uncited, ev_single_memoir, ev_multi_primary):
             ev.timelines.add(tl)
@@ -2801,9 +2817,15 @@ class SecurityPrivacyAndRegressionTests(TestCase):
                     description='Event on parent TL.',
                     start_date=date(1881, 10, 26),
                     location=loc_team,
-                    start_date_source=src_team,
                     owner=owner_user,
                     is_private=True,
+                )
+                EntityCitation.objects.create(
+                    content_type=ContentType.objects.get_for_model(TimelineEvent),
+                    object_id=ev_parent.id,
+                    field_name='start_date',
+                    source=src_team,
+                    citation_detail='',
                 )
                 ev_parent.timelines.add(tl_parent)
                 ev_parent.people.add(p_team, p_outsider)
@@ -3487,18 +3509,20 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         )
         self.assertEqual(dup_resp.status_code, 400)
 
-        # 2. Per-field sources + tags + gender_custom + aliases across Person, Location, Event
+        # 2. Per-field EntityCitation + tags + gender_custom + aliases across Person, Location, Event
         self.client.force_login(self.staff_user)
         loc_save = self.client.post(
             reverse('save_location_json'),
             data=json.dumps({
                 'name': 'Tombstone',
                 'coordinates': '31.7126, -110.0676',
-                'coordinates_source_id': src2.id,
                 'established_date': '1879-03-05',
-                'established_date_source_id': src1.id,
                 'ceased_date': '1882-05-25',
-                'ceased_date_source_id': src2.id,
+                'citations': [
+                    {'field_name': 'coordinates', 'source_id': src2.id, 'citation_detail': ''},
+                    {'field_name': 'established_date', 'source_id': src1.id, 'citation_detail': ''},
+                    {'field_name': 'ceased_date', 'source_id': src2.id, 'citation_detail': 'p. 9'},
+                ],
                 'tag_ids': [tag_id],
                 'aliases': [
                     {'name': 'Goose Flats', 'valid_from': '1877-01-01', 'valid_to': '1879-03-04'},
@@ -3512,13 +3536,15 @@ class SecurityPrivacyAndRegressionTests(TestCase):
 
         loc_detail = self.client.get(reverse('location_detail_json', args=[loc_id])).json()['location']
         self.assertEqual(loc_detail['tag_ids'], [tag_id])
-        self.assertEqual(loc_detail['coordinates_source_id'], src2.id)
-        self.assertEqual(loc_detail['established_date_source_id'], src1.id)
-        self.assertEqual(loc_detail['ceased_date_source_id'], src2.id)
+        loc_cits = {c['field_name']: c for c in loc_detail['citations']}
+        self.assertEqual(loc_cits['coordinates']['source_id'], src2.id)
+        self.assertEqual(loc_cits['established_date']['source_id'], src1.id)
+        self.assertEqual(loc_cits['ceased_date']['source_id'], src2.id)
+        self.assertEqual(loc_cits['ceased_date']['citation_detail'], 'p. 9')
         self.assertEqual(len(loc_detail['aliases']), 2)
         first_alias_id = loc_detail['aliases'][0]['id']
 
-        # Update aliases (keep 1 edited, remove 2nd), verify omitting field sources/aliases preserves them
+        # Update aliases (keep 1 edited, remove 2nd), verify omitting citations/aliases preserves them
         loc_alias_update = self.client.post(
             reverse('save_location_json'),
             data=json.dumps({
@@ -3535,8 +3561,8 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         self.assertEqual(len(loc_after['aliases']), 1)
         self.assertEqual(loc_after['aliases'][0]['id'], first_alias_id)
         self.assertEqual(loc_after['aliases'][0]['name'], 'Goose Flats Mining Camp')
-        # Omitted source IDs preserved
-        self.assertEqual(loc_after['coordinates_source_id'], src2.id)
+        # Omitted citations preserved
+        self.assertEqual({c['field_name']: c['source_id'] for c in loc_after['citations']}['coordinates'], src2.id)
 
         # Quick-save without 'aliases' key preserves aliases
         self.assertEqual(
@@ -3549,7 +3575,7 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         )
         self.assertEqual(LocationAlias.objects.filter(location_id=loc_id).count(), 1)
 
-        # Person: gender_custom + all 5 per-field source citations + tag_ids
+        # Person: gender_custom + all 5 per-field EntityCitation citations + tag_ids
         p_save = self.client.post(
             reverse('save_person_json'),
             data=json.dumps({
@@ -3557,15 +3583,17 @@ class SecurityPrivacyAndRegressionTests(TestCase):
                 'gender': 'other',
                 'gender_custom': 'Two-Spirit',
                 'birth_date': '1850-01-02',
-                'birth_date_source_id': src1.id,
                 'birth_location_id': loc_id,
-                'birth_location_source_id': src1.id,
                 'death_date': '1890-06-07',
-                'death_date_source_id': src2.id,
                 'death_location_id': loc_id,
-                'death_location_source_id': src2.id,
                 'burial_location': 'Boot Hill',
-                'burial_location_source_id': src1.id,
+                'citations': [
+                    {'field_name': 'birth_date', 'source_id': src1.id, 'citation_detail': ''},
+                    {'field_name': 'birth_location', 'source_id': src1.id, 'citation_detail': ''},
+                    {'field_name': 'death_date', 'source_id': src2.id, 'citation_detail': ''},
+                    {'field_name': 'death_location', 'source_id': src2.id, 'citation_detail': ''},
+                    {'field_name': 'burial_location', 'source_id': src1.id, 'citation_detail': ''},
+                ],
                 'tag_ids': [tag_id],
             }),
             content_type='application/json',
@@ -3575,14 +3603,15 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         p_detail = self.client.get(reverse('person_detail_json', args=[p_id])).json()['person']
         self.assertEqual(p_detail['gender'], 'other')
         self.assertEqual(p_detail['gender_custom'], 'Two-Spirit')
-        self.assertEqual(p_detail['birth_date_source_id'], src1.id)
-        self.assertEqual(p_detail['birth_location_source_id'], src1.id)
-        self.assertEqual(p_detail['death_date_source_id'], src2.id)
-        self.assertEqual(p_detail['death_location_source_id'], src2.id)
-        self.assertEqual(p_detail['burial_location_source_id'], src1.id)
+        p_cits = {c['field_name']: c['source_id'] for c in p_detail['citations']}
+        self.assertEqual(p_cits['birth_date'], src1.id)
+        self.assertEqual(p_cits['birth_location'], src1.id)
+        self.assertEqual(p_cits['death_date'], src2.id)
+        self.assertEqual(p_cits['death_location'], src2.id)
+        self.assertEqual(p_cits['burial_location'], src1.id)
         self.assertEqual(p_detail['tag_ids'], [tag_id])
 
-        # Event: tag_ids + all 4 per-field source citations
+        # Event: tag_ids + all 4 per-field EntityCitation citations
         ev_save = self.client.post(
             reverse('save_event_json'),
             data=json.dumps({
@@ -3591,10 +3620,12 @@ class SecurityPrivacyAndRegressionTests(TestCase):
                 'end_date': '1881-04-03',
                 'location_id': loc_id,
                 'end_location_id': loc_id,
-                'start_date_source_id': src1.id,
-                'end_date_source_id': src2.id,
-                'location_source_id': src1.id,
-                'end_location_source_id': src2.id,
+                'citations': [
+                    {'field_name': 'start_date', 'source_id': src1.id, 'citation_detail': ''},
+                    {'field_name': 'end_date', 'source_id': src2.id, 'citation_detail': ''},
+                    {'field_name': 'location', 'source_id': src1.id, 'citation_detail': ''},
+                    {'field_name': 'end_location', 'source_id': src2.id, 'citation_detail': ''},
+                ],
                 'timeline_ids': [tl_parent.id],
                 'tag_ids': [tag_id],
             }),
@@ -3604,10 +3635,11 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         ev_id = ev_save.json()['id']
         ev_detail = self.client.get(reverse('event_detail_json', args=[ev_id])).json()['event']
         self.assertEqual(ev_detail['tag_ids'], [tag_id])
-        self.assertEqual(ev_detail['start_date_source_id'], src1.id)
-        self.assertEqual(ev_detail['end_date_source_id'], src2.id)
-        self.assertEqual(ev_detail['location_source_id'], src1.id)
-        self.assertEqual(ev_detail['end_location_source_id'], src2.id)
+        ev_cits = {c['field_name']: c['source_id'] for c in ev_detail['citations']}
+        self.assertEqual(ev_cits['start_date'], src1.id)
+        self.assertEqual(ev_cits['end_date'], src2.id)
+        self.assertEqual(ev_cits['location'], src1.id)
+        self.assertEqual(ev_cits['end_location'], src2.id)
 
         # 3. Timeline Settings Parity: create_timeline_json + save_timeline_json + index metadata privacy
         tl_create = self.client.post(
@@ -3661,19 +3693,21 @@ class SecurityPrivacyAndRegressionTests(TestCase):
             data=json.dumps({
                 'name': 'Frontier Archive Updated',
                 'needs_research': True,
-                'researcher_notes': 'Verify county plat folio',
+                'sourced_notes': [
+                    {'note_type': 'note', 'label': 'Researcher Note', 'text': 'Verify county plat folio', 'is_private': True},
+                ],
             }),
             content_type='application/json',
         )
         self.assertEqual(ed_tl_save.status_code, 200)
         self.assertTrue(ed_tl_save.json()['timeline']['needs_research'])
-        self.assertEqual(ed_tl_save.json()['timeline']['researcher_notes'], 'Verify county plat folio')
+        self.assertEqual(ed_tl_save.json()['timeline']['sourced_notes'][0]['text'], 'Verify county plat folio')
 
-        # Public visitor does NOT receive researcher_notes in index timelines_meta_json
+        # Public visitor does NOT receive private sourced_notes in index timelines_meta_json
         self.client.logout()
         pub_idx = self.client.get(reverse('index'))
         pub_tls = {t['id']: t for t in json.loads(pub_idx.context['timelines_meta_json'])}
-        self.assertEqual(pub_tls[tl_parent.id]['researcher_notes'], '')
+        self.assertEqual(pub_tls[tl_parent.id]['sourced_notes'], [])
         self.assertFalse(pub_tls[tl_parent.id]['needs_research'])
 
     def test_tier2_sources_attachments_research_questions_disputes_and_relationships(self):
@@ -3721,15 +3755,24 @@ class SecurityPrivacyAndRegressionTests(TestCase):
                 'source_tier': 'contemporary',
                 'is_private': True,
                 'needs_research': True,
-                'researcher_notes': 'Check page 2 microfilm',
+                'sourced_notes': [
+                    {'note_type': 'note', 'label': 'Researcher Note', 'text': 'Check page 2 microfilm', 'is_private': True},
+                ],
                 'tag_ids': [tag.id],
             }),
             content_type='application/json',
         )
         self.assertEqual(child_src_resp.status_code, 200)
         child_src_id = child_src_resp.json()['source']['id']
-        ev.start_date_source_id = child_src_id
-        ev.save()
+        from django.contrib.contenttypes.models import ContentType
+        from .models import EntityCitation
+        EntityCitation.objects.create(
+            content_type=ContentType.objects.get_for_model(TimelineEvent),
+            object_id=ev.id,
+            field_name='start_date',
+            source_id=child_src_id,
+            citation_detail='',
+        )
 
         # Cycle check: cannot make parent_src a child of child_src
         self.assertEqual(
@@ -3752,7 +3795,9 @@ class SecurityPrivacyAndRegressionTests(TestCase):
                 'author': 'J. Clum',
                 'is_private': True,
                 'needs_research': False,
-                'researcher_notes': 'Verified scan',
+                'sourced_notes': [
+                    {'note_type': 'note', 'label': 'Researcher Note', 'text': 'Verified scan', 'is_private': True},
+                ],
                 'tag_ids': [tag.id],
             }),
             content_type='application/json',
@@ -3763,6 +3808,7 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         self.assertEqual(s_det['parent_id'], parent_src_id)
         self.assertEqual(s_det['tag_ids'], [tag.id])
         self.assertFalse(s_det['needs_research'])
+        self.assertEqual(s_det['sourced_notes'][0]['text'], 'Verified scan')
 
         # Editor collaborator on linked timeline can edit metadata, CANNOT flip owner's is_private (403)
         self.client.force_login(editor_user)
@@ -4033,14 +4079,16 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         self.assertEqual(qc_ev_data['name'], 'Stagecoach Ambush (1881)')
         ev_id = qc_ev_data['id']
 
-        # 2. Story Builder parity: needs_research + researcher_notes + tag + timeline
+        # 2. Story Builder parity: needs_research + private SourcedNote + tag + timeline
         story_resp = self.client.post(
             reverse('save_story_json'),
             data=json.dumps({
                 'title': 'Fremont Street Leadup',
                 'timeline_id': tl_owned.id,
                 'needs_research': True,
-                'researcher_notes': 'Confirm telegraph dispatch time.',
+                'sourced_notes': [
+                    {'note_type': 'note', 'label': 'Researcher Note', 'text': 'Confirm telegraph dispatch time.', 'is_private': True},
+                ],
                 'tag_ids': [tag.id],
                 'steps': [{'event_id': ev_id, 'heading': 'Opening', 'narrative': 'First stop.'}],
             }),
@@ -4049,12 +4097,12 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         self.assertEqual(story_resp.status_code, 200)
         story_json = story_resp.json()['story']
         self.assertTrue(story_json['needs_research'])
-        self.assertEqual(story_json['researcher_notes'], 'Confirm telegraph dispatch time.')
+        self.assertEqual(story_json['sourced_notes'][0]['text'], 'Confirm telegraph dispatch time.')
         story_id = story_json['id']
 
         story_det = self.client.get(reverse('story_edit_detail_json', args=[story_id])).json()['story']
         self.assertTrue(story_det['needs_research'])
-        self.assertEqual(story_det['researcher_notes'], 'Confirm telegraph dispatch time.')
+        self.assertEqual(story_det['sourced_notes'][0]['text'], 'Confirm telegraph dispatch time.')
         self.assertEqual(story_det['tag_ids'], [tag.id])
 
         upd_story = self.client.post(
@@ -4064,7 +4112,9 @@ class SecurityPrivacyAndRegressionTests(TestCase):
                 'title': 'Fremont Street Leadup',
                 'timeline_id': tl_owned.id,
                 'needs_research': False,
-                'researcher_notes': 'Dispatch verified.',
+                'sourced_notes': [
+                    {'note_type': 'note', 'label': 'Researcher Note', 'text': 'Dispatch verified.', 'is_private': True},
+                ],
                 'tag_ids': [tag.id],
                 'steps': [{'event_id': ev_id, 'heading': 'Opening', 'narrative': 'Verified stop.'}],
             }),
@@ -4072,7 +4122,7 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         )
         self.assertEqual(upd_story.status_code, 200)
         self.assertFalse(upd_story.json()['story']['needs_research'])
-        self.assertEqual(upd_story.json()['story']['researcher_notes'], 'Dispatch verified.')
+        self.assertEqual(upd_story.json()['story']['sourced_notes'][0]['text'], 'Dispatch verified.')
         Story.objects.get(pk=story_id).delete()
 
         # 3. Detail JSON exposes can_delete accurately & delete endpoints enforce can_delete_entity
@@ -4309,7 +4359,6 @@ class SecurityPrivacyAndRegressionTests(TestCase):
                 'timeline_ids': [tl_id],
                 'location_id': loc_id,
                 'person_ids': [caesar_id, brutus_id],
-                'status': 'verified',
             }),
             content_type='application/json',
         )
@@ -5229,6 +5278,165 @@ class Batch1SchemaCompletenessTests(TestCase):
         notes_by_text = {n.text: n for n in restored_ev.sourced_notes.all()}
         self.assertFalse(notes_by_text['Publicly visible attendance record.'].is_private)
         self.assertTrue(notes_by_text['Private researcher hypothesis.'].is_private)
+
+
+class CitationsNotesAndStatusConsolidationTests(TestCase):
+    """Verifies Cleanup PR B: EntityCitation-only field citations, private SourcedNote replacement, and JSON backup parity."""
+
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        User = get_user_model()
+        self.user = User.objects.create_user(username='prb_staff', password='pw', is_staff=True)
+        self.super_user = User.objects.create_superuser(username='prb_admin', password='pw', email='prb@example.com')
+
+    def test_entity_citations_without_pinpoint_and_private_source_filtering(self):
+        from .models import EntityCitation, Source
+        self.client.force_login(self.user)
+        pub_src = Source.objects.create(title='Public Gazette', source_tier='contemporary', owner=self.user)
+        priv_src = Source.objects.create(title='Private Ledger', source_tier='primary', is_private=True, owner=self.user)
+
+        loc_resp = self.client.post(
+            reverse('save_location_json'),
+            data=json.dumps({
+                'name': 'Tombstone Depot',
+                'citations': [
+                    {'field_name': 'coordinates', 'source_id': pub_src.id, 'citation_detail': ''},
+                    {'field_name': 'description', 'source_id': priv_src.id, 'citation_detail': ''},
+                ],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(loc_resp.status_code, 200)
+        loc_id = loc_resp.json()['id']
+
+        p_resp = self.client.post(
+            reverse('save_person_json'),
+            data=json.dumps({
+                'name': 'Morgan Earp',
+                'birth_date': '1851-04-24',
+                'citations': [
+                    {'field_name': 'birth_date', 'source_id': pub_src.id, 'citation_detail': ''},
+                    {'field_name': 'description', 'source_id': priv_src.id, 'citation_detail': 'fol. 2'},
+                ],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(p_resp.status_code, 200)
+        person_id = p_resp.json()['id']
+
+        tl = Timeline.objects.create(name='PR B TL', owner=self.user)
+        ev_resp = self.client.post(
+            reverse('save_event_json'),
+            data=json.dumps({
+                'title': 'Depot Arrival',
+                'start_date': '1881-05-01',
+                'location_id': loc_id,
+                'timeline_ids': [tl.id],
+                'person_ids': [person_id],
+                'citations': [
+                    {'field_name': 'start_date', 'source_id': pub_src.id, 'citation_detail': ''},
+                    {'field_name': 'location', 'source_id': priv_src.id, 'citation_detail': ''},
+                ],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(ev_resp.status_code, 200)
+        ev_id = ev_resp.json()['id']
+
+        # Authenticated editor sees all citations (including empty citation_detail and private sources)
+        ev_detail = self.client.get(reverse('event_detail_json', args=[ev_id])).json()['event']
+        self.assertEqual(len(ev_detail['citations']), 2)
+        self.assertNotIn('status', ev_detail)
+        self.assertNotIn('researcher_notes', ev_detail)
+
+        # Public visitor sees only public-source citations
+        self.client.logout()
+        pub_ev = self.client.get(reverse('event_detail_json', args=[ev_id])).json()['event']
+        self.assertEqual([c['source_id'] for c in pub_ev['citations']], [pub_src.id])
+        pub_person = self.client.get(reverse('person_detail_json', args=[person_id])).json()['person']
+        self.assertEqual([c['source_id'] for c in pub_person['citations']], [pub_src.id])
+        pub_loc = self.client.get(reverse('location_detail_json', args=[loc_id])).json()['location']
+        self.assertEqual([c['source_id'] for c in pub_loc['citations']], [pub_src.id])
+
+    def test_private_sourced_notes_and_json_backup_restore_across_all_entities(self):
+        from django.contrib.contenttypes.models import ContentType
+        from .importers.json_importer import JsonEventImporter
+        from .models import EntityCitation, Source, SourcedNote, Story
+
+        self.client.force_login(self.super_user)
+        src = Source.objects.create(title='County Register', source_tier='primary', owner=self.super_user)
+        tl = Timeline.objects.create(name='Archive TL', owner=self.super_user)
+        loc = Location.objects.create(name='Courthouse', owner=self.super_user)
+        person = Person.objects.create(name='Judge Wells', owner=self.super_user)
+        story = Story.objects.create(title='Courthouse Story', timeline=tl, owner=self.super_user)
+        ev = TimelineEvent.objects.create(title='Hearing', start_date=date(1881, 11, 1), location=loc, owner=self.super_user)
+        ev.timelines.add(tl)
+
+        for model_cls, obj, txt in (
+            (TimelineEvent, ev, 'Event private note'),
+            (Person, person, 'Person private note'),
+            (Location, loc, 'Location private note'),
+            (Source, src, 'Source private note'),
+            (Timeline, tl, 'Timeline private note'),
+            (Story, story, 'Story private note'),
+        ):
+            ct = ContentType.objects.get_for_model(model_cls)
+            SourcedNote.objects.create(
+                content_type=ct,
+                object_id=obj.pk,
+                note_type='note',
+                label='Researcher Note',
+                text=txt,
+                is_private=True,
+                owner=self.super_user,
+            )
+
+        EntityCitation.objects.create(
+            content_type=ContentType.objects.get_for_model(TimelineEvent),
+            object_id=ev.pk,
+            field_name='start_date',
+            source=src,
+            citation_detail='p. 12',
+        )
+
+        # Verify public visitor cannot see private SourcedNote on Source or Timeline
+        self.client.logout()
+        src_pub = self.client.get(reverse('source_detail_json', args=[src.id])).json()['source']
+        self.assertEqual(src_pub['sourced_notes'], [])
+        idx_pub = self.client.get(reverse('index'))
+        pub_tls = {t['id']: t for t in json.loads(idx_pub.context['timelines_meta_json'])}
+        self.assertEqual(pub_tls[tl.id]['sourced_notes'], [])
+
+        # Backup -> wipe -> restore round-trip
+        self.client.force_login(self.super_user)
+        backup_resp = self.client.get(reverse('backup_json'))
+        self.assertEqual(backup_resp.status_code, 200)
+        archive_payload = backup_resp.content.decode('utf-8')
+
+        SourcedNote.objects.all().delete()
+        EntityCitation.objects.all().delete()
+        TimelineEvent.objects.all().delete()
+        Story.objects.all().delete()
+        Person.objects.all().delete()
+        Location.objects.all().delete()
+        Timeline.objects.all().delete()
+        Source.objects.all().delete()
+
+        importer = JsonEventImporter(user=self.super_user)
+        created_count, _ = importer.import_data(archive_payload)
+        self.assertEqual(created_count, 1)
+
+        r_ev = TimelineEvent.objects.get(title='Hearing', owner=self.super_user)
+        r_src = Source.objects.get(title='County Register', owner=self.super_user)
+        r_tl = Timeline.objects.get(name='Archive TL', owner=self.super_user)
+        r_story = Story.objects.get(title='Courthouse Story', owner=self.super_user)
+
+        self.assertTrue(r_ev.citations.filter(field_name='start_date', source=r_src, citation_detail='p. 12').exists())
+        self.assertTrue(r_ev.sourced_notes.filter(text='Event private note', is_private=True).exists())
+        self.assertTrue(r_src.sourced_notes.filter(text='Source private note', is_private=True).exists())
+        self.assertTrue(r_tl.sourced_notes.filter(text='Timeline private note', is_private=True).exists())
+        self.assertTrue(r_story.sourced_notes.filter(text='Story private note', is_private=True).exists())
+
 
 
 

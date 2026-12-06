@@ -146,21 +146,18 @@
   }
 
   function _eventClassName(ev, isSubEvent = false) {
-    const classes = [`status-${ev.status || 'unverified'}`];
+    const classes = ['tw-event-item'];
+    if (ev.disputed_facts && Object.keys(ev.disputed_facts).length > 0) {
+      classes.push('tw-event-disputed');
+    }
     if (isSubEvent) classes.push('tw-sub-event');
     if (_isDateUncertain(ev)) classes.push('tw-date-uncertain');
     return classes.join(' ');
   }
 
-  function _resolveBirthDeathCitations(person, fieldName, fallbackSource) {
+  function _resolveBirthDeathCitations(person, fieldName) {
     const entityCits = (person.citations || []).filter(c => c && c.field_name === fieldName && c.source_title);
-    if (entityCits.length) {
-      return entityCits.map(c => c.citation_detail ? `${c.source_title} (${c.citation_detail})` : c.source_title);
-    }
-    if (fallbackSource && fallbackSource.title) {
-      return [fallbackSource.title];
-    }
-    return [];
+    return entityCits.map(c => c.citation_detail ? `${c.source_title} (${c.citation_detail})` : c.source_title);
   }
 
   function _bdMarkerUncertaintyPrefix(precision) {
@@ -184,7 +181,6 @@
         precField: 'birth_date_precision',
         granField: 'birth_date_granularity',
         locField: 'birth_location_name',
-        srcField: 'birth_date_source',
       },
       {
         kind: 'death',
@@ -194,7 +190,6 @@
         precField: 'death_date_precision',
         granField: 'death_date_granularity',
         locField: 'death_location_name',
-        srcField: 'death_date_source',
       },
     ];
 
@@ -212,7 +207,7 @@
         const gran = p[spec.granField] || 'day';
         const dateLabel = formatDate(iso, prec, gran);
         const locName = p[spec.locField] || '';
-        const cites = _resolveBirthDeathCitations(p, spec.dateField, p[spec.srcField]);
+        const cites = _resolveBirthDeathCitations(p, spec.dateField);
         const titleParts = [`${spec.prefix}${p.name} (${dateLabel})`];
         if (locName) titleParts.push(`Location: ${locName}`);
         if (cites.length) titleParts.push(`Source${cites.length > 1 ? 's' : ''}: ${cites.join('; ')}`);
