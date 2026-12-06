@@ -148,10 +148,10 @@
         if (window.TW.editor?.showToast) {
           window.TW.editor.showToast('Full JSON import committed.');
         }
-        if (window.TW.api?.reloadWorkspace) {
-          window.TW.api.reloadWorkspace();
+        if (window.TW.app?.refresh) {
+          window.TW.app.refresh();
         } else {
-          setTimeout(() => window.location.reload(), 600);
+          window.location.reload();
         }
       }
     } catch (e) {

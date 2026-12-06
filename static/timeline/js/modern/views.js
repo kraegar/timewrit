@@ -1443,14 +1443,14 @@
       const ageText = p.age_label || (p.age !== null ? `age ${p.age}` : null);
       const agePill = ageText
         ? `<span class="tw-chip" style="font-size:11px;font-weight:700;color:var(--emerald);background:var(--emerald-soft);border-color:rgba(16,185,129,.3);">${escapeHtml(ageText)}</span>`
-        : `<span class="tw-chip" style="font-size:10.5px;color:var(--text-muted);">Age ?</span>`;
+        : `<span class="tw-chip" style="font-size:10.5px;color:var(--text-muted);" title="Birth date unknown — included from recorded events">Age ?</span>`;
       const locLine = p.last_known
         ? `<div style="font-size:11.5px;color:var(--text-secondary);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${escapeHtml(p.last_known.event_title || '')}">
              <i class="fa-solid fa-location-dot" style="color:var(--amber);font-size:10px;margin-right:3px;"></i>
-             <strong>${escapeHtml(p.last_known.location_name)}</strong>
+             ${!ageText ? '<span style="color:var(--text-muted);">Last recorded: </span>' : ''}<strong>${escapeHtml(p.last_known.location_name)}</strong>
              ${p.last_known.event_date ? `<span style="color:var(--text-muted);"> · ${escapeHtml(formatDate(p.last_known.event_date))}</span>` : ''}
            </div>`
-        : `<div style="font-size:11px;color:var(--text-muted);font-style:italic;margin-top:3px;">Last location unknown</div>`;
+        : `<div style="font-size:11px;color:var(--text-muted);font-style:italic;margin-top:3px;">${!ageText ? 'Birth date &amp; last location unknown' : 'Last location unknown'}</div>`;
       return `
         <button type="button" class="tw-card" data-snap-person="${p.id}" title="${escapeHtml(pTip)}" style="padding:10px 12px;display:flex;align-items:center;gap:10px;text-align:left;cursor:pointer;width:100%;border:1px solid var(--border-subtle);background:var(--bg-surface);">
           ${avatar}

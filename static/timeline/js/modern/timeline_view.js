@@ -613,14 +613,14 @@
 
   function _buildCompareData(events, style, effectiveMode, timelinePaletteMap) {
     const ctx = getCompareContext();
+    const { formatDate, isoToJsDate, isoToJdn, formatTimeRange, escapeHtml } = window.TW.utils;
     const groups = [
-      { id: 'lane1', content: `Lane 1: ${ctx.lane1.label || 'Select...'}` },
-      { id: 'lane2', content: `Lane 2: ${ctx.lane2.label || 'Select...'}` },
+      { id: 'lane1', content: `Lane 1: ${escapeHtml(ctx.lane1.label || 'Select...')}` },
+      { id: 'lane2', content: `Lane 2: ${escapeHtml(ctx.lane2.label || 'Select...')}` },
     ];
 
     const items = [];
     let hasShared = false;
-    const { formatDate, isoToJsDate, isoToJdn, formatTimeRange } = window.TW.utils;
     events.forEach(ev => {
       const m1 = ctx.matchesLane(ev, 1);
       const m2 = ctx.matchesLane(ev, 2);

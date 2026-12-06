@@ -202,7 +202,7 @@ def normalize_hex_color(raw_color, default="#3B82F6"):
 
 class Tag(models.Model):
     name = models.CharField(max_length=50, unique=True)
-    color = models.CharField(max_length=50, default="#3B82F6", help_text="Hex color code (e.g. #3B82F6) or Tailwind color class")
+    color = models.CharField(max_length=50, default="#3B82F6", help_text="Hex color code (e.g. #3B82F6)")
     researcher_notes = models.TextField(blank=True, null=True, help_text="Private notes for research follow-up")
     needs_research = models.BooleanField(default=False, help_text="Flag for researcher follow-up")
     created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True)
@@ -1212,7 +1212,7 @@ class Story(models.Model):
         null=True,
         help_text=MARKDOWN_HELP_TEXT,
     )
-    color = models.CharField(max_length=50, default="#8B5CF6", help_text="Hex color code (e.g. #8B5CF6) or Tailwind color class")
+    color = models.CharField(max_length=50, default="#8B5CF6", help_text="Hex color code (e.g. #8B5CF6)")
     needs_research = models.BooleanField(default=False, help_text="Flag for researcher follow-up")
     owner = models.ForeignKey(User, on_delete=models.CASCADE, related_name='stories', null=True, blank=True)
     cloned_from = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='clones')
