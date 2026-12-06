@@ -4843,6 +4843,145 @@ def export_json(request):
     response['Content-Disposition'] = 'attachment; filename="timeline_portable.json"'
     return response
 
+
+def export_full_json(request):
+    """
+    Authoritative Full-Fidelity JSON Export (schema_version "2.0").
+    Supports ?timeline_ids=1,2 (or repeated ?timeline_ids=1 / ?timeline=1)
+    or exports the full accessible workspace if omitted.
+    """
+    from .interchange import export_workspace_bundle
+
+    raw_ids = request.GET.getlist('timeline_ids') or request.GET.getlist('timeline')
+    bundle = export_workspace_bundle(user=request.user, timeline_ids=raw_ids)
+    response = HttpResponse(json.dumps(bundle, indent=2), content_type='application/json')
+    response['Content-Disposition'] = (
+        f'attachment; filename="timewrit_export_v2_{datetime.now().strftime("%Y%m%d_%H%M")}.json"'
+    )
+    return response
+
+
+def import_full_json(request):
+    """
+    Dry-run validation and atomic commit endpoint for schema_version "2.0" JSON bundles.
+    """
+    from .importers.json_importer import JsonEventImporter
+
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not can_use_workspace_editor(request.user):
+        return JsonResponse({'error': 'Editor access required'}, status=403)
+
+    mode = (request.GET.get('mode') or request.POST.get('mode') or '').strip().lower()
+    raw_bundle = None
+
+    uploaded = request.FILES.get('file')
+    if uploaded is not None:
+        try:
+            raw_bundle = json.loads(uploaded.read().decode('utf-8'))
+        except Exception as exc:
+            return JsonResponse({'ok': False, 'errors': [f'Invalid JSON file: {exc}'], 'warnings': [], 'summary': {}}, status=400)
+    else:
+        try:
+            body = json.loads(request.body.decode('utf-8') or '{}')
+        except Exception as exc:
+            return JsonResponse({'ok': False, 'errors': [f'Invalid JSON body: {exc}'], 'warnings': [], 'summary': {}}, status=400)
+        if isinstance(body, dict) and 'bundle' in body and 'schema_version' not in body:
+            if not mode:
+                mode = str(body.get('mode') or '').strip().lower()
+            raw_bundle = body.get('bundle')
+        else:
+            raw_bundle = body
+
+    if not mode:
+        mode = 'dry_run'
+
+    importer = JsonEventImporter(user=request.user)
+    result = importer.import_bundle(raw_bundle, mode=mode)
+    status_code = 200 if result.get('ok') else 400
+    return JsonResponse(result, status=status_code)
+
+
+def export_csv(request):
+    """
+    Flat tabular CSV export for filtered events with Batch 1 parity
+    (start_time, end_time, day_order, is_era_band, end_location, participant_roles,
+    and BCE ISO dates like '-0043-03-15').
+    """
+    import csv
+    import io
+
+    events = _get_filtered_events(request)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        'title',
+        'description',
+        'start_date',
+        'start_time',
+        'end_date',
+        'end_time',
+        'day_order',
+        'is_era_band',
+        'location',
+        'end_location',
+        'people',
+        'participant_roles',
+        'timelines',
+        'link',
+        'sources',
+    ])
+
+    for ev in events:
+        vis_people = []
+        role_parts = []
+        for ep in ev.participants.all():
+            if not _can_view_private_record(ep.person, request.user):
+                continue
+            vis_people.append(ep.person.name)
+            if ep.role:
+                role_parts.append(f"{ep.person.name}:{ep.role}")
+            else:
+                role_parts.append(ep.person.name)
+
+        vis_sources = []
+        seen_src_ids = set()
+        for cit in ev.citations.all():
+            if cit.source_id in seen_src_ids:
+                continue
+            if not _can_view_private_record(cit.source, request.user):
+                continue
+            seen_src_ids.add(cit.source_id)
+            vis_sources.append(cit.source.title)
+
+        loc_name = ev.location.name if (ev.location and _can_view_private_record(ev.location, request.user)) else ''
+        end_loc_name = ev.end_location.name if (ev.end_location and _can_view_private_record(ev.end_location, request.user)) else ''
+        tl_names = [tl.name for tl in ev.timelines.all() if _can_view_private_record(tl, request.user)]
+
+        writer.writerow([
+            ev.title,
+            ev.description or '',
+            ev.get_historical_iso('start_date') or '',
+            ev.start_time.strftime('%H:%M:%S') if ev.start_time else '',
+            ev.get_historical_iso('end_date') or '',
+            ev.end_time.strftime('%H:%M:%S') if ev.end_time else '',
+            '' if ev.day_order is None else str(ev.day_order),
+            'true' if ev.is_era_band else 'false',
+            loc_name,
+            end_loc_name,
+            ', '.join(vis_people),
+            '; '.join(role_parts),
+            ', '.join(tl_names),
+            ev.link or '',
+            ', '.join(vis_sources),
+        ])
+
+    response = HttpResponse(buf.getvalue(), content_type='text/csv; charset=utf-8')
+    response['Content-Disposition'] = (
+        f'attachment; filename="timewrit_events_{datetime.now().strftime("%Y%m%d_%H%M")}.csv"'
+    )
+    return response
+
 @login_required
 def export_gedcom(request):
     """

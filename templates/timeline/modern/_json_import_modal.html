@@ -1,0 +1,65 @@
+<div id="m-json-import-modal" class="tw-modal-overlay hidden" style="z-index:135;">
+  <div class="tw-modal" style="max-width:760px;width:94vw;max-height:88vh;display:flex;flex-direction:column;">
+    <div class="tw-modal-header">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <strong style="font-size:15px;">
+          <i class="fa-solid fa-file-arrow-up" style="color:var(--accent);margin-right:8px;"></i>Import Full JSON (with Preview)
+        </strong>
+        <span style="font-size:11.5px;color:var(--text-muted);">Schema v2.0 dry-run validation &amp; atomic commit</span>
+      </div>
+      <button type="button" id="m-ji-close" class="tw-btn tw-btn-ghost tw-btn-icon" title="Close">
+        <i class="fa-solid fa-xmark"></i>
+      </button>
+    </div>
+
+    <div id="m-ji-error" class="hidden" style="margin:10px 18px 0;padding:8px 12px;border-radius:8px;background:var(--rose-soft);color:var(--rose);font-size:12px;font-weight:600;white-space:pre-wrap;"></div>
+    <div id="m-ji-success" class="hidden" style="margin:10px 18px 0;padding:8px 12px;border-radius:8px;background:var(--emerald-soft);color:var(--emerald);font-size:12px;font-weight:600;"></div>
+
+    <div class="tw-modal-body" style="flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:12px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+        <span style="font-size:12px;color:var(--text-muted);">
+          Upload a TimeWrit <code>schema_version: "2.0"</code> JSON export or paste it below. Run a dry-run preview before committing.
+        </span>
+        <label class="tw-btn tw-btn-soft" style="cursor:pointer;">
+          <i class="fa-solid fa-upload"></i><span>Upload .json</span>
+          <input type="file" id="m-ji-file-input" accept=".json,application/json" class="hidden">
+        </label>
+      </div>
+
+      <textarea id="m-ji-json-input" class="tw-input" rows="8" style="width:100%;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;" placeholder='{"schema_version": "2.0", "timelines": [...], "events": [...]}'></textarea>
+
+      <div id="m-ji-preview-wrap" class="hidden" style="border:1px solid var(--border-subtle);border-radius:8px;padding:12px;background:var(--bg-subtle);display:flex;flex-direction:column;gap:10px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;">
+          <strong style="font-size:12.5px;color:var(--text-primary);">Dry-Run Summary</strong>
+          <span id="m-ji-preview-badge" style="font-size:11px;font-weight:600;color:var(--emerald);">Ready to commit (0 DB writes made)</span>
+        </div>
+        <div style="overflow-x:auto;">
+          <table style="width:100%;border-collapse:collapse;font-size:12px;">
+            <thead>
+              <tr style="text-align:left;border-bottom:1px solid var(--border-subtle);color:var(--text-muted);">
+                <th style="padding:5px 8px;">Entity Type</th>
+                <th style="padding:5px 8px;text-align:right;">Created</th>
+                <th style="padding:5px 8px;text-align:right;">Updated</th>
+                <th style="padding:5px 8px;text-align:right;">Skipped</th>
+              </tr>
+            </thead>
+            <tbody id="m-ji-summary-body"></tbody>
+          </table>
+        </div>
+        <div id="m-ji-warnings" class="hidden" style="padding:8px 10px;border-radius:6px;background:var(--amber-soft);color:var(--amber);font-size:11.5px;white-space:pre-wrap;"></div>
+      </div>
+    </div>
+
+    <div class="tw-modal-footer" style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+      <button type="button" id="m-ji-cancel" class="tw-btn tw-btn-ghost">Cancel</button>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <button type="button" id="m-ji-preview-btn" class="tw-btn tw-btn-soft">
+          <i class="fa-solid fa-magnifying-glass"></i><span>Preview Import (Dry Run)</span>
+        </button>
+        <button type="button" id="m-ji-commit-btn" class="tw-btn tw-btn-primary" disabled>
+          <i class="fa-solid fa-check"></i><span>Commit Import</span>
+        </button>
+      </div>
+    </div>
+  </div>
+</div>

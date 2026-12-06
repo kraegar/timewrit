@@ -5,8 +5,10 @@ from ..models import (
     TimelineEvent, EventParticipant, Location, Person, PersonAlias, Tag, Story, StoryEvent, 
     Timeline, Source, PersonRelationship, LocationAlias, 
     Attachment, EventImage, DisputedFact, SourcedNote, EntityCitation,
-    ResearchQuestion, MergeAuditLog
+    ResearchQuestion, MergeAuditLog, MapOverlay, MapAnnotation,
+    normalize_default_window_bounds,
 )
+from django.db.models import Q
 from ..dates import parse_historical_date
 from django.db import transaction
 from django.utils.dateparse import parse_date, parse_time
@@ -40,6 +42,19 @@ class JsonEventImporter:
         created_count = 0
 
         # Detection logic
+        if isinstance(parsed_data, dict) and parsed_data.get('schema_version') is not None:
+            result = self.import_bundle(parsed_data, mode='commit')
+            if not result.get('ok'):
+                return 0, result.get('errors') or ['Invalid JSON bundle.']
+            summary_parts = [
+                f"{counts['created'] + counts['updated']} {key.capitalize()}"
+                for key, counts in result.get('summary', {}).items()
+                if (counts['created'] + counts['updated']) > 0
+            ]
+            ev_counts = result.get('summary', {}).get('events', {})
+            ev_total = ev_counts.get('created', 0) + ev_counts.get('updated', 0)
+            return ev_total, [f"Imported: {', '.join(summary_parts)}"] if summary_parts else ["Imported: 0 records"]
+
         is_deep_archive = False
         if isinstance(parsed_data, dict):
             if parsed_data.get('type') == 'deep-archive' or parsed_data.get('version') == '4.0':
@@ -647,3 +662,771 @@ class JsonEventImporter:
 
         summary = ", ".join([f"{count} {key.capitalize()}" for key, count in self.stats.items()])
         return created_count, errors if errors else [f"Imported: {summary}"]
+
+    # ------------------------------------------------------------------
+    # Schema v2.0 Authoritative Interchange (Dry-Run + Atomic Commit)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _v2_resolve_jdn(item: Dict[str, Any], field_name: str):
+        jdn_val = item.get(f"{field_name}_jdn")
+        if jdn_val is not None:
+            if isinstance(jdn_val, bool) or not isinstance(jdn_val, int):
+                raise ValueError(f"Invalid integer JDN for '{field_name}_jdn': {jdn_val!r}")
+            return jdn_val
+        iso_val = item.get(field_name)
+        if iso_val:
+            jdn, _ = parse_historical_date(iso_val)
+            if jdn is None:
+                raise ValueError(f"Unparseable historical date for '{field_name}': {iso_val!r}")
+            return jdn
+        return None
+
+    @staticmethod
+    def _v2_detect_parent_cycles(items: List[Dict[str, Any]], kind: str, name_key: str) -> List[str]:
+        errors = []
+        by_key = {}
+        parent_of = {}
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                continue
+            key = item.get("export_uid") or item.get(name_key) or f"#{idx}"
+            by_key[key] = item
+            p_key = item.get("parent_export_uid") or item.get(f"parent_{name_key}")
+            if p_key:
+                parent_of[key] = p_key
+
+        for start_key in list(parent_of.keys()):
+            seen = set()
+            curr = start_key
+            while curr in parent_of:
+                if curr in seen:
+                    errors.append(f"Circular parent hierarchy detected in {kind} at '{start_key}'.")
+                    break
+                seen.add(curr)
+                nxt = parent_of[curr]
+                if nxt == curr:
+                    errors.append(f"Self-parenting cycle detected in {kind} at '{curr}'.")
+                    break
+                curr = nxt
+        return errors
+
+    @staticmethod
+    def _v2_toposort_parents(items: List[Dict[str, Any]], name_key: str) -> List[Dict[str, Any]]:
+        """Orders hierarchical items so parents are processed before children."""
+        ordered = []
+        visited = set()
+        by_uid = {}
+        by_name = {}
+        for idx, item in enumerate(items):
+            uid = item.get("export_uid") or f"__idx_{idx}"
+            by_uid[uid] = (idx, item)
+            if item.get(name_key):
+                by_name[item[name_key]] = (idx, item)
+
+        def visit(idx, item):
+            uid = item.get("export_uid") or f"__idx_{idx}"
+            if uid in visited:
+                return
+            visited.add(uid)
+            p_uid = item.get("parent_export_uid")
+            p_name = item.get(f"parent_{name_key}")
+            parent_entry = by_uid.get(p_uid) if p_uid else (by_name.get(p_name) if p_name else None)
+            if parent_entry:
+                visit(parent_entry[0], parent_entry[1])
+            ordered.append(item)
+
+        for idx, item in enumerate(items):
+            visit(idx, item)
+        return ordered
+
+    def _validate_v2_bundle(self, data: Any) -> Tuple[List[str], List[str]]:
+        errors = []
+        warnings = []
+        if not isinstance(data, dict):
+            return ["JSON payload must be an object."], warnings
+
+        sv = data.get("schema_version")
+        if str(sv) != "2.0":
+            errors.append(f"Unsupported schema_version '{sv}'. Expected '2.0'.")
+            return errors, warnings
+
+        required_name_fields = [
+            ("tags", "name"),
+            ("timelines", "name"),
+            ("sources", "title"),
+            ("locations", "name"),
+            ("people", "name"),
+            ("events", "title"),
+            ("stories", "title"),
+        ]
+        for section, key in required_name_fields:
+            items = data.get(section) or []
+            if not isinstance(items, list):
+                errors.append(f"Section '{section}' must be a list.")
+                continue
+            for idx, item in enumerate(items):
+                if not isinstance(item, dict):
+                    errors.append(f"{section}[{idx}] must be an object.")
+                    continue
+                val = item.get(key) or (item.get("event_title") if section == "events" else None)
+                if not val or not str(val).strip():
+                    errors.append(f"{section}[{idx}] is missing required '{key}'.")
+
+        for section, key in [("timelines", "name"), ("sources", "title"), ("locations", "name"), ("events", "title")]:
+            items = data.get(section) or []
+            if isinstance(items, list):
+                errors.extend(self._v2_detect_parent_cycles(items, section, key))
+
+        # Validate historical dates & JDN fields
+        date_checks = [
+            ("sources", ["original_date"]),
+            ("locations", ["established_date", "ceased_date"]),
+            ("people", ["birth_date", "death_date"]),
+            ("events", ["start_date", "end_date"]),
+            ("map_overlays", ["map_date"]),
+        ]
+        for section, fields in date_checks:
+            for idx, item in enumerate(data.get(section) or []):
+                if not isinstance(item, dict):
+                    continue
+                for f in fields:
+                    try:
+                        self._v2_resolve_jdn(item, f)
+                    except ValueError as exc:
+                        errors.append(f"{section}[{idx}]: {exc}")
+
+        # Validate Story stops
+        for idx, st in enumerate(data.get("stories") or []):
+            if not isinstance(st, dict):
+                continue
+            for s_idx, stop in enumerate(st.get("stops") or []):
+                if not isinstance(stop, dict):
+                    errors.append(f"stories[{idx}].stops[{s_idx}] must be an object.")
+                    continue
+                has_ev = bool(stop.get("event_export_uid") or stop.get("event_title"))
+                has_text = bool((stop.get("heading") or "").strip() or (stop.get("narrative") or "").strip())
+                if not has_ev and not has_text:
+                    errors.append(f"stories[{idx}].stops[{s_idx}] must link an event or provide heading/narrative.")
+                mz = stop.get("map_zoom")
+                if mz is not None:
+                    try:
+                        mz_int = int(mz)
+                        if not (1 <= mz_int <= 21):
+                            errors.append(f"stories[{idx}].stops[{s_idx}].map_zoom must be between 1 and 21.")
+                    except (TypeError, ValueError):
+                        errors.append(f"stories[{idx}].stops[{s_idx}].map_zoom is invalid: {mz!r}.")
+
+        return errors, warnings
+
+    def import_bundle(self, data: Any, mode: str = "dry_run") -> Dict[str, Any]:
+        """
+        Validates and imports a schema_version '2.0' bundle inside an atomic transaction.
+        When `mode == 'dry_run'`, rolls back all writes at the end while returning
+        exact created/updated/skipped counts and warnings/errors.
+        """
+        if mode not in ("dry_run", "commit"):
+            return {"ok": False, "mode": mode, "errors": [f"Invalid mode '{mode}'."], "warnings": [], "summary": {}}
+
+        errors, warnings = self._validate_v2_bundle(data)
+        entity_keys = [
+            "tags", "timelines", "sources", "locations", "people",
+            "relationships", "map_overlays", "events", "stories",
+            "map_annotations", "sourced_notes", "citations",
+            "disputed_facts", "research_questions", "merge_audit_logs",
+        ]
+        summary = {k: {"created": 0, "updated": 0, "skipped": 0} for k in entity_keys}
+
+        if errors:
+            return {"ok": False, "mode": mode, "errors": errors, "warnings": warnings, "summary": summary}
+
+        def _bump(kind: str, created: bool):
+            summary[kind]["created" if created else "updated"] += 1
+
+        uid_map = {
+            "tag": {}, "timeline": {}, "source": {}, "location": {},
+            "person": {}, "event": {}, "story": {}, "map_overlay": {},
+            "map_annotation": {},
+        }
+
+        def _reg(kind: str, item: Dict[str, Any], obj):
+            if item.get("export_uid"):
+                uid_map[kind][item["export_uid"]] = obj
+
+        def _resolve_tags(tag_list):
+            objs = []
+            for t in tag_list or []:
+                t_uid = t.get("export_uid") if isinstance(t, dict) else None
+                t_name = t.get("name") if isinstance(t, dict) else t
+                if t_uid and t_uid in uid_map["tag"]:
+                    objs.append(uid_map["tag"][t_uid])
+                elif t_name:
+                    obj = Tag.objects.filter(name=t_name).first()
+                    if obj:
+                        objs.append(obj)
+            return objs
+
+        try:
+            with transaction.atomic():
+                # 1. Tags
+                for t in data.get("tags") or []:
+                    defaults = {"color": t.get("color") or "#3B82F6"}
+                    if "researcher_notes" in t:
+                        defaults["researcher_notes"] = t.get("researcher_notes") or ""
+                    if "needs_research" in t:
+                        defaults["needs_research"] = bool(t.get("needs_research", False))
+                    obj, created = Tag.objects.update_or_create(name=t["name"], defaults=defaults)
+                    _reg("tag", t, obj)
+                    _bump("tags", created)
+
+                # 2. Timelines (parent-first)
+                for tl in self._v2_toposort_parents(data.get("timelines") or [], "name"):
+                    parent_obj = uid_map["timeline"].get(tl.get("parent_export_uid"))
+                    if not parent_obj and tl.get("parent_name"):
+                        parent_obj = Timeline.objects.filter(name=tl["parent_name"], owner=self.user).first()
+                    win_start, win_end = normalize_default_window_bounds(
+                        tl.get("default_window_start", ""),
+                        tl.get("default_window_end", ""),
+                        calendar_config=tl.get("calendar_config") or None,
+                    )
+                    obj, created = Timeline.objects.update_or_create(
+                        name=tl["name"],
+                        owner=self.user,
+                        defaults={
+                            "parent": parent_obj,
+                            "description": tl.get("description") or "",
+                            "map_basemap": tl.get("map_basemap") or "default",
+                            "calendar_config": tl.get("calendar_config") or {},
+                            "default_window_start": win_start,
+                            "default_window_end": win_end,
+                            "is_default": bool(tl.get("is_default", False)),
+                            "needs_research": bool(tl.get("needs_research", False)),
+                            "is_private": bool(tl.get("is_private", False)),
+                        },
+                    )
+                    _reg("timeline", tl, obj)
+                    _bump("timelines", created)
+
+                # 3. Sources (parent-first)
+                for s in self._v2_toposort_parents(data.get("sources") or [], "title"):
+                    parent_obj = uid_map["source"].get(s.get("parent_export_uid"))
+                    if not parent_obj and s.get("parent_title"):
+                        parent_obj = Source.objects.filter(title=s["parent_title"], owner=self.user).first()
+                    obj, created = Source.objects.update_or_create(
+                        title=s["title"],
+                        owner=self.user,
+                        defaults={
+                            "parent": parent_obj,
+                            "source_tier": s.get("source_tier") or "unspecified",
+                            "author": s.get("author") or "",
+                            "url": s.get("url") or None,
+                            "publication_date": s.get("publication_date") or "",
+                            "archive_reference": s.get("archive_reference") or "",
+                            "original_date_precision": s.get("original_date_precision") or "exact",
+                            "original_date_granularity": s.get("original_date_granularity") or "day",
+                            "needs_research": bool(s.get("needs_research", False)),
+                            "is_private": bool(s.get("is_private", False)),
+                        },
+                    )
+                    orig_jdn = self._v2_resolve_jdn(s, "original_date")
+                    if orig_jdn is not None:
+                        obj.set_historical_date("original_date", orig_jdn)
+                        obj.save(update_fields=["original_date", "original_date_jdn"])
+                    if s.get("tags"):
+                        obj.tags.set(_resolve_tags(s.get("tags")))
+                    _reg("source", s, obj)
+                    _bump("sources", created)
+
+                # 4. Locations (parent-first)
+                for loc in self._v2_toposort_parents(data.get("locations") or [], "name"):
+                    parent_obj = uid_map["location"].get(loc.get("parent_export_uid"))
+                    if not parent_obj and loc.get("parent_name"):
+                        parent_obj = Location.objects.filter(name=loc["parent_name"], owner=self.user).first()
+                    obj, created = Location.objects.update_or_create(
+                        name=loc["name"],
+                        parent=parent_obj,
+                        owner=self.user,
+                        defaults={
+                            "coordinates": loc.get("coordinates") or "",
+                            "description": loc.get("description") or "",
+                            "image": self._safe_relative_image(loc),
+                            "link": loc.get("link") or None,
+                            "wikipedia_url": loc.get("wikipedia_url") or None,
+                            "established_date_precision": loc.get("established_date_precision") or "exact",
+                            "established_date_granularity": loc.get("established_date_granularity") or "day",
+                            "ceased_date_precision": loc.get("ceased_date_precision") or "exact",
+                            "ceased_date_granularity": loc.get("ceased_date_granularity") or "day",
+                            "needs_research": bool(loc.get("needs_research", False)),
+                            "is_private": bool(loc.get("is_private", False)),
+                        },
+                    )
+                    est_jdn = self._v2_resolve_jdn(loc, "established_date")
+                    ceased_jdn = self._v2_resolve_jdn(loc, "ceased_date")
+                    obj.set_historical_date("established_date", est_jdn)
+                    obj.set_historical_date("ceased_date", ceased_jdn)
+                    obj.save(update_fields=["established_date", "established_date_jdn", "ceased_date", "ceased_date_jdn"])
+                    if loc.get("tags"):
+                        obj.tags.set(_resolve_tags(loc.get("tags")))
+                    for al in loc.get("aliases") or []:
+                        if not isinstance(al, dict) or not al.get("name"):
+                            continue
+                        al_obj, _ = LocationAlias.objects.get_or_create(location=obj, name=al["name"])
+                        al_obj.set_historical_date("valid_from", self._v2_resolve_jdn(al, "valid_from"))
+                        al_obj.set_historical_date("valid_to", self._v2_resolve_jdn(al, "valid_to"))
+                        al_obj.save()
+                    _reg("location", loc, obj)
+                    _bump("locations", created)
+
+                # 5. People
+                for p in data.get("people") or []:
+                    disambig = (p.get("disambiguation") or "").strip()
+                    if disambig:
+                        existing = Person.objects.filter(name=p["name"], disambiguation=disambig, owner=self.user).first()
+                    else:
+                        existing = Person.objects.filter(
+                            Q(disambiguation="") | Q(disambiguation__isnull=True),
+                            name=p["name"],
+                            owner=self.user,
+                        ).first()
+
+                    b_loc = uid_map["location"].get(p.get("birth_location_export_uid"))
+                    if not b_loc and p.get("birth_location_name"):
+                        b_loc = Location.objects.filter(name=p["birth_location_name"], owner=self.user).first()
+                    d_loc = uid_map["location"].get(p.get("death_location_export_uid"))
+                    if not d_loc and p.get("death_location_name"):
+                        d_loc = Location.objects.filter(name=p["death_location_name"], owner=self.user).first()
+
+                    created = existing is None
+                    obj = existing or Person(name=p["name"], owner=self.user)
+                    obj.disambiguation = disambig or None
+                    obj.gender = p.get("gender") or "unknown"
+                    obj.gender_custom = p.get("gender_custom") or None
+                    obj.description = p.get("description") or ""
+                    if self._safe_relative_image(p):
+                        obj.image = self._safe_relative_image(p)
+                    obj.link = p.get("link") or None
+                    obj.wikipedia_url = p.get("wikipedia_url") or None
+                    obj.birth_location = b_loc
+                    obj.death_location = d_loc
+                    obj.burial_location = p.get("burial_location") or None
+                    obj.birth_date_precision = p.get("birth_date_precision") or "exact"
+                    obj.birth_date_granularity = p.get("birth_date_granularity") or "day"
+                    obj.death_date_precision = p.get("death_date_precision") or "exact"
+                    obj.death_date_granularity = p.get("death_date_granularity") or "day"
+                    obj.needs_research = bool(p.get("needs_research", False))
+                    obj.is_private = bool(p.get("is_private", False))
+                    obj.set_historical_date("birth_date", self._v2_resolve_jdn(p, "birth_date"))
+                    obj.set_historical_date("death_date", self._v2_resolve_jdn(p, "death_date"))
+                    obj.save()
+
+                    if p.get("tags"):
+                        obj.tags.set(_resolve_tags(p.get("tags")))
+
+                    for al in p.get("aliases") or []:
+                        if not isinstance(al, dict) or not al.get("name"):
+                            continue
+                        al_obj, _ = PersonAlias.objects.get_or_create(
+                            person=obj,
+                            name=al["name"],
+                            defaults={"alias_type": al.get("alias_type") or "other"},
+                        )
+                        al_obj.alias_type = al.get("alias_type") or al_obj.alias_type or "other"
+                        al_obj.valid_from_precision = al.get("valid_from_precision") or "exact"
+                        al_obj.valid_from_granularity = al.get("valid_from_granularity") or "day"
+                        al_obj.valid_to_precision = al.get("valid_to_precision") or "exact"
+                        al_obj.valid_to_granularity = al.get("valid_to_granularity") or "day"
+                        al_obj.set_historical_date("valid_from", self._v2_resolve_jdn(al, "valid_from"))
+                        al_obj.set_historical_date("valid_to", self._v2_resolve_jdn(al, "valid_to"))
+                        al_obj.save()
+
+                    _reg("person", p, obj)
+                    _bump("people", created)
+
+                # 6. Relationships (nested on people)
+                for p in data.get("people") or []:
+                    from_p = uid_map["person"].get(p.get("export_uid")) or Person.objects.filter(name=p["name"], owner=self.user).first()
+                    if not from_p:
+                        continue
+                    for r in p.get("relationships") or []:
+                        to_p = uid_map["person"].get(r.get("to_person_export_uid"))
+                        if not to_p and r.get("to_person_name"):
+                            to_p = Person.objects.filter(name=r["to_person_name"], owner=self.user).first()
+                        if not to_p:
+                            summary["relationships"]["skipped"] += 1
+                            warnings.append(f"Skipped relationship for '{from_p.name}': target person not found.")
+                            continue
+                        rel_src = uid_map["source"].get(r.get("source_export_uid"))
+                        if not rel_src and r.get("source_title"):
+                            rel_src = Source.objects.filter(title=r["source_title"], owner=self.user).first()
+                        r_type = r.get("relationship_type") or r.get("type")
+                        rel_obj, created = PersonRelationship.objects.update_or_create(
+                            from_person=from_p,
+                            to_person=to_p,
+                            relationship_type=r_type,
+                            defaults={
+                                "start_date_precision": r.get("start_date_precision") or "exact",
+                                "start_date_granularity": r.get("start_date_granularity") or "day",
+                                "end_date_precision": r.get("end_date_precision") or "exact",
+                                "end_date_granularity": r.get("end_date_granularity") or "day",
+                                "notes": r.get("notes") or "",
+                                "source": rel_src,
+                                "citation_detail": r.get("citation_detail") or None,
+                            },
+                        )
+                        rel_obj.set_historical_date("start_date", self._v2_resolve_jdn(r, "start_date"))
+                        rel_obj.set_historical_date("end_date", self._v2_resolve_jdn(r, "end_date"))
+                        rel_obj.save()
+                        _bump("relationships", created)
+
+                # 7. MapOverlays
+                for ov in data.get("map_overlays") or []:
+                    tl_obj = uid_map["timeline"].get(ov.get("timeline_export_uid"))
+                    if not tl_obj and ov.get("timeline_name"):
+                        tl_obj = Timeline.objects.filter(name=ov["timeline_name"], owner=self.user).first()
+                    src_obj = uid_map["source"].get(ov.get("source_export_uid"))
+                    if not src_obj and ov.get("source_title"):
+                        src_obj = Source.objects.filter(title=ov["source_title"], owner=self.user).first()
+                    img_path = self._safe_relative_image(ov)
+                    existing_ov = MapOverlay.objects.filter(title=ov["title"], timeline=tl_obj, owner=self.user).first()
+                    created = existing_ov is None
+                    ov_obj = existing_ov or MapOverlay(title=ov["title"], timeline=tl_obj, owner=self.user)
+                    ov_obj.description = ov.get("description") or ""
+                    ov_obj.map_type = ov.get("map_type") or "survey"
+                    ov_obj.source = src_obj
+                    ov_obj.map_date_granularity = ov.get("map_date_granularity") or "year"
+                    if img_path:
+                        ov_obj.image = img_path
+                    ov_obj.corners = ov.get("corners") or {}
+                    ov_obj.default_opacity = ov.get("default_opacity") if ov.get("default_opacity") is not None else 0.75
+                    ov_obj.z_order = ov.get("z_order") if ov.get("z_order") is not None else 0
+                    ov_obj.is_private = bool(ov.get("is_private", False))
+                    ov_obj.set_historical_date("map_date", self._v2_resolve_jdn(ov, "map_date"))
+                    ov_obj.save()
+                    _reg("map_overlay", ov, ov_obj)
+                    _bump("map_overlays", created)
+
+                # 8. Events
+                events_list = data.get("events") or []
+                for e in events_list:
+                    title = e.get("title") or e.get("event_title")
+                    start_jdn = self._v2_resolve_jdn(e, "start_date")
+                    end_jdn = self._v2_resolve_jdn(e, "end_date")
+                    loc_obj = uid_map["location"].get(e.get("location_export_uid"))
+                    if not loc_obj and e.get("location_name"):
+                        loc_obj = Location.objects.filter(name=e["location_name"], owner=self.user).first()
+                    end_loc_obj = uid_map["location"].get(e.get("end_location_export_uid"))
+                    if not end_loc_obj and e.get("end_location_name"):
+                        end_loc_obj = Location.objects.filter(name=e["end_location_name"], owner=self.user).first()
+
+                    existing_ev = TimelineEvent.objects.filter(
+                        title=title, start_date_jdn=start_jdn, owner=self.user
+                    ).first()
+                    created = existing_ev is None
+                    ev_obj = existing_ev or TimelineEvent(title=title, owner=self.user)
+                    ev_obj.description = e.get("description") or ""
+                    ev_obj.start_date_precision = e.get("start_date_precision") or "exact"
+                    ev_obj.start_date_granularity = e.get("start_date_granularity") or "day"
+                    ev_obj.start_time = parse_time(e["start_time"]) if e.get("start_time") else None
+                    ev_obj.end_date_precision = e.get("end_date_precision") or "exact"
+                    ev_obj.end_date_granularity = e.get("end_date_granularity") or "day"
+                    ev_obj.end_time = parse_time(e["end_time"]) if e.get("end_time") else None
+                    ev_obj.day_order = e.get("day_order")
+                    ev_obj.is_era_band = bool(e.get("is_era_band", False))
+                    ev_obj.location = loc_obj
+                    ev_obj.end_location = end_loc_obj
+                    ev_obj.link = e.get("link") or None
+                    ev_obj.wikipedia_url = e.get("wikipedia_url") or None
+                    if self._safe_relative_image(e):
+                        ev_obj.image = self._safe_relative_image(e)
+                    ev_obj.needs_research = bool(e.get("needs_research", False))
+                    ev_obj.is_private = bool(e.get("is_private", False))
+                    ev_obj.set_historical_date("start_date", start_jdn)
+                    ev_obj.set_historical_date("end_date", end_jdn)
+                    ev_obj.save()
+
+                    # Timelines
+                    tl_objs = []
+                    for t_uid in e.get("timeline_export_uids") or []:
+                        if t_uid in uid_map["timeline"]:
+                            tl_objs.append(uid_map["timeline"][t_uid])
+                    if not tl_objs and e.get("timelines"):
+                        tl_objs = list(Timeline.objects.filter(name__in=e["timelines"], owner=self.user))
+                    if tl_objs:
+                        ev_obj.timelines.set(tl_objs)
+
+                    # Tags
+                    if e.get("tags"):
+                        ev_obj.tags.set(_resolve_tags(e.get("tags")))
+
+                    # Participants
+                    for part in e.get("participants") or []:
+                        p_obj = uid_map["person"].get(part.get("person_export_uid"))
+                        if not p_obj and part.get("person_name"):
+                            p_obj = Person.objects.filter(name=part["person_name"], owner=self.user).first()
+                        if not p_obj:
+                            continue
+                        ep_src = uid_map["source"].get(part.get("source_export_uid"))
+                        if not ep_src and part.get("source_title"):
+                            ep_src = Source.objects.filter(title=part["source_title"], owner=self.user).first()
+                        EventParticipant.objects.update_or_create(
+                            event=ev_obj,
+                            person=p_obj,
+                            defaults={"role": part.get("role") or "", "source": ep_src},
+                        )
+
+                    # Attachments & gallery
+                    self._import_attachments(ev_obj, e.get("attachments") or [], "event")
+                    for img in e.get("images") or []:
+                        img_p = self._safe_relative_image({"image_path": img.get("path")})
+                        if img_p:
+                            EventImage.objects.get_or_create(
+                                event=ev_obj, image=img_p, defaults={"caption": img.get("caption") or ""}
+                            )
+
+                    _reg("event", e, ev_obj)
+                    _bump("events", created)
+
+                # Second pass: parent event hierarchy
+                for e in events_list:
+                    child_ev = uid_map["event"].get(e.get("export_uid"))
+                    if not child_ev:
+                        continue
+                    parent_ev = uid_map["event"].get(e.get("parent_export_uid"))
+                    if not parent_ev and e.get("parent_title"):
+                        parent_ev = TimelineEvent.objects.filter(title=e["parent_title"], owner=self.user).first()
+                    if parent_ev and parent_ev.pk != child_ev.pk:
+                        TimelineEvent.objects.filter(pk=child_ev.pk).update(parent=parent_ev)
+
+                # 9. Stories & StoryEvents (stops + interludes)
+                for st in data.get("stories") or []:
+                    tl_obj = uid_map["timeline"].get(st.get("timeline_export_uid"))
+                    if not tl_obj and st.get("timeline_name"):
+                        tl_obj = Timeline.objects.filter(name=st["timeline_name"], owner=self.user).first()
+                    story_obj, created = Story.objects.update_or_create(
+                        title=st["title"],
+                        owner=self.user,
+                        defaults={
+                            "subtitle": st.get("subtitle") or None,
+                            "timeline": tl_obj,
+                            "description": st.get("description") or "",
+                            "conclusion": st.get("conclusion") or None,
+                            "color": st.get("color") or "#8B5CF6",
+                            "needs_research": bool(st.get("needs_research", False)),
+                            "is_private": bool(st.get("is_private", False)),
+                        },
+                    )
+                    if st.get("cover_image_path") and not str(st["cover_image_path"]).startswith(("http://", "https://")):
+                        story_obj.cover_image = st["cover_image_path"]
+                        story_obj.save(update_fields=["cover_image"])
+                    if st.get("tags"):
+                        story_obj.tags.set(_resolve_tags(st.get("tags")))
+
+                    for stop in st.get("stops") or []:
+                        ev_obj = uid_map["event"].get(stop.get("event_export_uid"))
+                        if not ev_obj and stop.get("event_title"):
+                            ev_obj = TimelineEvent.objects.filter(title=stop["event_title"], owner=self.user).first()
+                        ov_obj = uid_map["map_overlay"].get(stop.get("map_overlay_export_uid"))
+                        if not ov_obj and stop.get("map_overlay_title"):
+                            ov_obj = MapOverlay.objects.filter(title=stop["map_overlay_title"], owner=self.user).first()
+                        stop_img = self._safe_relative_image(stop)
+                        defaults = {
+                            "sequence": stop.get("sequence", 0),
+                            "heading": stop.get("heading") or None,
+                            "narrative": stop.get("narrative") or None,
+                            "replace_event_description": bool(stop.get("replace_event_description", False)),
+                            "image_caption": stop.get("image_caption") or None,
+                            "map_overlay": ov_obj,
+                            "map_zoom": stop.get("map_zoom"),
+                        }
+                        if stop_img:
+                            defaults["image"] = stop_img
+                        if ev_obj:
+                            StoryEvent.objects.update_or_create(story=story_obj, event=ev_obj, defaults=defaults)
+                        else:
+                            interlude = StoryEvent.objects.filter(
+                                story=story_obj,
+                                event__isnull=True,
+                                sequence=defaults["sequence"],
+                                heading=defaults["heading"],
+                            ).first()
+                            if interlude:
+                                for k, v in defaults.items():
+                                    setattr(interlude, k, v)
+                                interlude.save()
+                            else:
+                                StoryEvent.objects.create(story=story_obj, event=None, **defaults)
+
+                    _reg("story", st, story_obj)
+                    _bump("stories", created)
+
+                # 10. MapAnnotations
+                for ann in data.get("map_annotations") or []:
+                    tl_obj = uid_map["timeline"].get(ann.get("timeline_export_uid"))
+                    ov_obj = uid_map["map_overlay"].get(ann.get("overlay_export_uid"))
+                    ev_obj = uid_map["event"].get(ann.get("event_export_uid"))
+                    loc_obj = uid_map["location"].get(ann.get("location_export_uid"))
+                    src_obj = uid_map["source"].get(ann.get("source_export_uid"))
+                    ann_obj, created = MapAnnotation.objects.update_or_create(
+                        label=ann.get("label") or "Annotation",
+                        kind=ann.get("kind") or "pin",
+                        timeline=tl_obj,
+                        owner=self.user,
+                        defaults={
+                            "overlay": ov_obj,
+                            "notes": ann.get("notes") or "",
+                            "color": ann.get("color") or "#2563eb",
+                            "style": ann.get("style") or {},
+                            "geometry": ann.get("geometry") or {},
+                            "event": ev_obj,
+                            "location": loc_obj,
+                            "source": src_obj,
+                            "is_private": bool(ann.get("is_private", False)),
+                        },
+                    )
+                    if self._safe_relative_image(ann):
+                        ann_obj.image = self._safe_relative_image(ann)
+                        ann_obj.save(update_fields=["image"])
+                    p_objs = [uid_map["person"][u] for u in (ann.get("people_export_uids") or []) if u in uid_map["person"]]
+                    if p_objs:
+                        ann_obj.people.set(p_objs)
+                    _reg("map_annotation", ann, ann_obj)
+                    _bump("map_annotations", created)
+
+                # 11. Generic Relations across all entity types
+                generic_specs = [
+                    ("timeline", "timelines", Timeline),
+                    ("source", "sources", Source),
+                    ("location", "locations", Location),
+                    ("person", "people", Person),
+                    ("event", "events", TimelineEvent),
+                    ("story", "stories", Story),
+                ]
+                for kind, plural, model_cls in generic_specs:
+                    ct = ContentType.objects.get_for_model(model_cls)
+                    for item in data.get(plural) or []:
+                        obj = uid_map[kind].get(item.get("export_uid"))
+                        if not obj:
+                            continue
+
+                        note_uid_map = {}
+                        note_text_map = {}
+                        for sn in item.get("sourced_notes") or []:
+                            sn_src = uid_map["source"].get(sn.get("source_export_uid"))
+                            if not sn_src and sn.get("source_title"):
+                                sn_src = Source.objects.filter(title=sn["source_title"], owner=self.user).first()
+                            note_obj, n_created = SourcedNote.objects.update_or_create(
+                                content_type=ct,
+                                object_id=obj.id,
+                                text=sn.get("text") or "",
+                                owner=self.user,
+                                defaults={
+                                    "note_type": sn.get("note_type") or "fact",
+                                    "label": sn.get("label") or "",
+                                    "date_context": sn.get("date_context") or "",
+                                    "source": sn_src,
+                                    "citation_detail": sn.get("citation_detail") or "",
+                                    "dispute_group": sn.get("dispute_group") or None,
+                                    "sequence": sn.get("sequence", 0),
+                                    "is_private": bool(sn.get("is_private", False)),
+                                },
+                            )
+                            if sn.get("export_uid"):
+                                note_uid_map[sn["export_uid"]] = note_obj
+                            if note_obj.text:
+                                note_text_map[note_obj.text] = note_obj
+                            _bump("sourced_notes", n_created)
+
+                        for df in item.get("disputed_facts") or []:
+                            df_src = uid_map["source"].get(df.get("source_export_uid"))
+                            if not df_src and df.get("source_title"):
+                                df_src = Source.objects.filter(title=df["source_title"], owner=self.user).first()
+                            d_note = note_uid_map.get(df.get("disputed_note_export_uid")) or note_text_map.get(df.get("disputed_note_text") or "")
+                            _, df_created = DisputedFact.objects.update_or_create(
+                                content_type=ct,
+                                object_id=obj.id,
+                                field_name=df["field_name"],
+                                alternative_value=df["alternative_value"],
+                                owner=self.user,
+                                defaults={
+                                    "claim_label": df.get("claim_label") or None,
+                                    "disputed_note": d_note,
+                                    "source": df_src,
+                                    "citation_detail": df.get("citation_detail") or None,
+                                    "notes": df.get("notes") or "",
+                                    "is_resolved": bool(df.get("is_resolved", False)),
+                                },
+                            )
+                            _bump("disputed_facts", df_created)
+
+                        for cit in item.get("citations") or []:
+                            cit_src = uid_map["source"].get(cit.get("source_export_uid"))
+                            if not cit_src and cit.get("source_title"):
+                                cit_src = Source.objects.filter(title=cit["source_title"], owner=self.user).first()
+                            if not cit_src:
+                                continue
+                            _, c_created = EntityCitation.objects.update_or_create(
+                                content_type=ct,
+                                object_id=obj.id,
+                                field_name=cit.get("field_name") or "description",
+                                source=cit_src,
+                                defaults={"citation_detail": cit.get("citation_detail") or ""},
+                            )
+                            _bump("citations", c_created)
+
+                        for rq in item.get("research_questions") or []:
+                            _, rq_created = ResearchQuestion.objects.update_or_create(
+                                content_type=ct,
+                                object_id=obj.id,
+                                question=rq["question"],
+                                owner=self.user,
+                                defaults={
+                                    "answer": rq.get("answer") or "",
+                                    "status": rq.get("status") or "open",
+                                    "priority": rq.get("priority") or "medium",
+                                },
+                            )
+                            _bump("research_questions", rq_created)
+
+                # 12. Merge Audit Logs
+                from django.contrib.auth.models import User
+                for entry in data.get("merge_audit_logs") or []:
+                    entity_type = entry.get("entity_type")
+                    survivor_id = entry.get("survivor_id")
+                    absorbed_id = entry.get("absorbed_id")
+                    if not entity_type or survivor_id is None or absorbed_id is None:
+                        continue
+                    merged_by = User.objects.filter(username=entry.get("merged_by")).first() if entry.get("merged_by") else None
+                    _, m_created = MergeAuditLog.objects.get_or_create(
+                        entity_type=entity_type,
+                        survivor_id=survivor_id,
+                        absorbed_id=absorbed_id,
+                        survivor_label=(entry.get("survivor_label") or "")[:255],
+                        absorbed_label=(entry.get("absorbed_label") or "")[:255],
+                        defaults={
+                            "snapshot_json": entry.get("snapshot_json") or {},
+                            "summary": entry.get("summary") or {},
+                            "merged_by": merged_by,
+                        },
+                    )
+                    if m_created:
+                        summary["merge_audit_logs"]["created"] += 1
+
+                if mode == "dry_run":
+                    transaction.set_rollback(True)
+
+        except Exception as exc:
+            return {
+                "ok": False,
+                "mode": mode,
+                "errors": [f"Import failed: {str(exc)}"],
+                "warnings": warnings,
+                "summary": summary,
+            }
+
+        return {
+            "ok": True,
+            "mode": mode,
+            "errors": [],
+            "warnings": warnings,
+            "summary": summary,
+        }

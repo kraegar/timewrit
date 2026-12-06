@@ -6304,6 +6304,461 @@ class StagingWorkflowTests(TestCase):
         self.assertNotIn('updatePromptTemplate', html)
 
 
+class Batch3BInterchangeTests(TestCase):
+    def setUp(self):
+        import datetime
+        from django.contrib.auth.models import User
+        from .models import (
+            DisputedFact,
+            EventParticipant,
+            LocationAlias,
+            MapAnnotation,
+            MapOverlay,
+            PersonAlias,
+            PersonRelationship,
+            ResearchQuestion,
+            Source,
+            SourcedNote,
+            Story,
+            StoryEvent,
+            Tag,
+        )
+        self.editor = User.objects.create_user(username='b3b_editor', password='pw', is_staff=True)
+        self.viewer = User.objects.create_user(username='b3b_viewer', password='pw', is_staff=False)
+        self.tag = Tag.objects.create(name='Roman Republic', color='#DC2626')
+
+        self.parent_tl = Timeline.objects.create(
+            name='Ancient World',
+            owner=self.editor,
+            map_basemap='parchment',
+            calendar_config={'enabled': True, 'preset': 'bc_ad'},
+            default_window_start='-0050-01-01',
+            default_window_end='0014-08-19',
+        )
+        self.child_tl = Timeline.objects.create(
+            name='Fall of the Republic',
+            parent=self.parent_tl,
+            owner=self.editor,
+            map_basemap='terrain',
+        )
+
+        self.parent_src = Source.objects.create(
+            title='Roman Archives',
+            source_tier='primary',
+            archive_reference='Arch. Rom. Box 1',
+            owner=self.editor,
+        )
+        self.src = Source.objects.create(
+            title='Plutarch Life of Caesar',
+            parent=self.parent_src,
+            source_tier='secondary',
+            author='Plutarch',
+            archive_reference='Codex Parisinus 1671',
+            original_date_precision='circa',
+            original_date_granularity='year',
+            owner=self.editor,
+        )
+        from .dates import parse_historical_date
+        src_jdn, _ = parse_historical_date('0110-01-01')
+        self.src.set_historical_date('original_date', src_jdn)
+        self.src.save()
+
+        self.rome = Location.objects.create(
+            name='Rome',
+            coordinates='41.9028,12.4964',
+            owner=self.editor,
+        )
+        est_jdn, _ = parse_historical_date('-0752-04-21')
+        self.rome.set_historical_date('established_date', est_jdn)
+        self.rome.save()
+        loc_alias = LocationAlias(location=self.rome, name='Roma')
+        loc_alias.set_historical_date('valid_from', est_jdn)
+        loc_alias.save()
+
+        self.curia = Location.objects.create(
+            name='Theatre of Pompey',
+            parent=self.rome,
+            coordinates='41.8954,12.4741',
+            owner=self.editor,
+        )
+
+        self.caesar = Person(name='Julius Caesar', disambiguation='Dictator', owner=self.editor)
+        b_jdn, _ = parse_historical_date('-0099-07-12')
+        d_jdn, _ = parse_historical_date('-0043-03-15')
+        self.caesar.set_historical_date('birth_date', b_jdn)
+        self.caesar.set_historical_date('death_date', d_jdn)
+        self.caesar.birth_location = self.rome
+        self.caesar.save()
+        p_alias = PersonAlias(person=self.caesar, name='Gaius Julius Caesar', alias_type='birth_name')
+        p_alias.set_historical_date('valid_from', b_jdn)
+        p_alias.set_historical_date('valid_to', d_jdn)
+        p_alias.save()
+
+        self.brutus = Person.objects.create(name='Marcus Junius Brutus', owner=self.editor)
+        rel = PersonRelationship(
+            from_person=self.brutus,
+            to_person=self.caesar,
+            relationship_type='ally',
+            source=self.src,
+            citation_detail='ch. 62',
+            notes='Former ally turned conspirator',
+        )
+        rel.set_historical_date('start_date', parse_historical_date('-0048-08-09')[0])
+        rel.save()
+
+        self.event = TimelineEvent(
+            title='Assassination of Julius Caesar',
+            description='Ides of March in the Curia of Pompey.',
+            start_time=datetime.time(11, 30, 0),
+            end_time=datetime.time(12, 15, 0),
+            day_order=2,
+            is_era_band=False,
+            location=self.rome,
+            end_location=self.curia,
+            owner=self.editor,
+        )
+        self.event.set_historical_date('start_date', d_jdn)
+        self.event.set_historical_date('end_date', d_jdn)
+        self.event.save()
+        self.event.timelines.add(self.child_tl)
+        self.event.tags.add(self.tag)
+        EventParticipant.objects.create(
+            event=self.event,
+            person=self.caesar,
+            role='Victim',
+            source=self.src,
+        )
+        EventParticipant.objects.create(
+            event=self.event,
+            person=self.brutus,
+            role='Conspirator',
+            source=self.src,
+        )
+
+        # Generic relations: EntityCitation, SourcedNote (with dispute_group & is_private), DisputedFact, ResearchQuestion
+        ev_ct = ContentType.objects.get_for_model(TimelineEvent)
+        EntityCitation.objects.create(
+            content_type=ev_ct,
+            object_id=self.event.id,
+            field_name='start_date',
+            source=self.src,
+            citation_detail='ch. 66, sec. 4',
+        )
+        self.pub_note = SourcedNote.objects.create(
+            content_type=ev_ct,
+            object_id=self.event.id,
+            note_type='quote',
+            label='Last Words',
+            text='Kai su, teknon?',
+            source=self.src,
+            citation_detail='ch. 66',
+            dispute_group='last-words',
+            sequence=1,
+            is_private=False,
+            owner=self.editor,
+        )
+        self.priv_note = SourcedNote.objects.create(
+            content_type=ev_ct,
+            object_id=self.event.id,
+            note_type='note',
+            label='Private Hypothesis',
+            text='Secret researcher note.',
+            is_private=True,
+            sequence=2,
+            owner=self.editor,
+        )
+        DisputedFact.objects.create(
+            content_type=ev_ct,
+            object_id=self.event.id,
+            field_name='claim',
+            claim_label='Last words spoken',
+            disputed_note=self.pub_note,
+            alternative_value='Spoke nothing at all',
+            source=self.src,
+            citation_detail='ch. 66.5',
+            notes='Plutarch reports silence.',
+            is_resolved=False,
+            owner=self.editor,
+        )
+        ResearchQuestion.objects.create(
+            content_type=ev_ct,
+            object_id=self.event.id,
+            question='Verify exact hour of Senate convening',
+            status='open',
+            priority='high',
+            owner=self.editor,
+        )
+
+        # Private entity to verify privacy filtering
+        self.private_person = Person.objects.create(
+            name='Secret Informant',
+            is_private=True,
+            owner=self.editor,
+        )
+        EventParticipant.objects.create(event=self.event, person=self.private_person, role='Hidden')
+
+        # MapOverlay, MapAnnotation, Story + Interlude
+        self.overlay = MapOverlay.objects.create(
+            title='Forma Urbis Romae',
+            timeline=self.child_tl,
+            source=self.src,
+            map_type='survey',
+            corners={'tl': [41.91, 12.46], 'tr': [41.91, 12.51], 'bl': [41.88, 12.46]},
+            owner=self.editor,
+        )
+        self.annotation = MapAnnotation.objects.create(
+            timeline=self.child_tl,
+            overlay=self.overlay,
+            kind='pin',
+            label='Curia Entrance',
+            geometry={'point': [41.8954, 12.4741]},
+            event=self.event,
+            location=self.curia,
+            source=self.src,
+            owner=self.editor,
+        )
+        self.annotation.people.add(self.caesar)
+
+        self.story = Story.objects.create(
+            title='Ides of March Tour',
+            subtitle='Final Hours of the Republic',
+            timeline=self.child_tl,
+            conclusion='The Republic fell.',
+            owner=self.editor,
+        )
+        StoryEvent.objects.create(
+            story=self.story,
+            event=None,
+            sequence=0,
+            heading='Prologue: The Morning',
+            narrative='Omens were ignored.',
+            map_overlay=self.overlay,
+            map_zoom=16,
+        )
+        StoryEvent.objects.create(
+            story=self.story,
+            event=self.event,
+            sequence=1,
+            heading='The Deed',
+            narrative='Twenty-three wounds.',
+            replace_event_description=True,
+        )
+
+    def test_full_json_export_dry_run_and_clean_round_trip(self):
+        import datetime
+        from .models import (
+            DisputedFact,
+            EventParticipant,
+            LocationAlias,
+            MapAnnotation,
+            MapOverlay,
+            PersonAlias,
+            PersonRelationship,
+            ResearchQuestion,
+            Source,
+            SourcedNote,
+            Story,
+            StoryEvent,
+            Tag,
+        )
+        self.client.force_login(self.editor)
+        export_resp = self.client.get(reverse('export_full_json'), {'timeline_ids': str(self.child_tl.id)})
+        self.assertEqual(export_resp.status_code, 200)
+        bundle = json.loads(export_resp.content.decode('utf-8'))
+
+        self.assertEqual(bundle['schema_version'], '2.0')
+        self.assertEqual(len(bundle['timelines']), 2)  # child + parent
+        self.assertEqual(len(bundle['events']), 1)
+        self.assertEqual(bundle['events'][0]['start_date'], '-0043-03-15')
+        self.assertIsNotNone(bundle['events'][0]['start_date_jdn'])
+        self.assertEqual(bundle['events'][0]['start_time'], '11:30:00')
+        self.assertEqual(bundle['events'][0]['day_order'], 2)
+        self.assertEqual(bundle['events'][0]['end_location_name'], 'Theatre of Pompey')
+        self.assertEqual(len(bundle['stories'][0]['stops']), 2)
+        self.assertIsNone(bundle['stories'][0]['stops'][0]['event_export_uid'])
+        self.assertEqual(bundle['stories'][0]['stops'][0]['map_zoom'], 16)
+
+        # Wipe workspace completely
+        MapAnnotation.objects.all().delete()
+        StoryEvent.objects.all().delete()
+        Story.objects.all().delete()
+        MapOverlay.objects.all().delete()
+        DisputedFact.objects.all().delete()
+        SourcedNote.objects.all().delete()
+        EntityCitation.objects.all().delete()
+        ResearchQuestion.objects.all().delete()
+        EventParticipant.objects.all().delete()
+        TimelineEvent.objects.all().delete()
+        PersonRelationship.objects.all().delete()
+        PersonAlias.objects.all().delete()
+        Person.objects.all().delete()
+        LocationAlias.objects.all().delete()
+        Location.objects.all().delete()
+        Source.objects.all().delete()
+        Timeline.objects.all().delete()
+        Tag.objects.all().delete()
+
+        # Dry-run preview must make 0 DB writes
+        dry_resp = self.client.post(
+            reverse('import_full_json'),
+            data=json.dumps({'mode': 'dry_run', 'bundle': bundle}),
+            content_type='application/json',
+        )
+        self.assertEqual(dry_resp.status_code, 200)
+        dry_data = dry_resp.json()
+        self.assertTrue(dry_data['ok'])
+        self.assertEqual(dry_data['summary']['events']['created'], 1)
+        self.assertEqual(TimelineEvent.objects.count(), 0)
+        self.assertEqual(Person.objects.count(), 0)
+
+        # Commit import into clean workspace
+        commit_resp = self.client.post(
+            reverse('import_full_json'),
+            data=json.dumps({'mode': 'commit', 'bundle': bundle}),
+            content_type='application/json',
+        )
+        self.assertEqual(commit_resp.status_code, 200)
+        self.assertTrue(commit_resp.json()['ok'])
+
+        # Verify full-fidelity restoration
+        restored_tl = Timeline.objects.get(name='Fall of the Republic')
+        self.assertEqual(restored_tl.parent.name, 'Ancient World')
+        self.assertEqual(restored_tl.parent.default_window_start, '-0050-01-01')
+
+        restored_caesar = Person.objects.get(name='Julius Caesar')
+        self.assertIsNone(restored_caesar.birth_date)
+        self.assertEqual(restored_caesar.get_historical_iso('birth_date'), '-0099-07-12')
+        self.assertEqual(restored_caesar.get_historical_iso('death_date'), '-0043-03-15')
+        self.assertEqual(restored_caesar.aliases.count(), 1)
+        self.assertEqual(restored_caesar.aliases.first().alias_type, 'birth_name')
+
+        restored_ev = TimelineEvent.objects.get(title='Assassination of Julius Caesar')
+        self.assertIsNone(restored_ev.start_date)
+        self.assertEqual(restored_ev.get_historical_iso('start_date'), '-0043-03-15')
+        self.assertEqual(restored_ev.start_time, datetime.time(11, 30, 0))
+        self.assertEqual(restored_ev.day_order, 2)
+        self.assertEqual(restored_ev.end_location.name, 'Theatre of Pompey')
+
+        parts = {ep.person.name: ep for ep in restored_ev.participants.all()}
+        self.assertEqual(parts['Julius Caesar'].role, 'Victim')
+        self.assertEqual(parts['Julius Caesar'].source.title, 'Plutarch Life of Caesar')
+
+        self.assertEqual(restored_ev.citations.count(), 1)
+        self.assertEqual(restored_ev.citations.first().citation_detail, 'ch. 66, sec. 4')
+        self.assertEqual(restored_ev.sourced_notes.count(), 2)
+        self.assertEqual(restored_ev.sourced_notes.get(is_private=False).dispute_group, 'last-words')
+        self.assertEqual(restored_ev.disputed_facts.count(), 1)
+        self.assertIsNotNone(restored_ev.disputed_facts.first().disputed_note)
+        self.assertEqual(restored_ev.research_questions.count(), 1)
+
+        restored_story = Story.objects.get(title='Ides of March Tour')
+        stops = list(StoryEvent.objects.filter(story=restored_story).order_by('sequence'))
+        self.assertEqual(len(stops), 2)
+        self.assertIsNone(stops[0].event)
+        self.assertEqual(stops[0].heading, 'Prologue: The Morning')
+        self.assertEqual(stops[0].map_zoom, 16)
+        self.assertEqual(stops[1].event, restored_ev)
+        self.assertTrue(stops[1].replace_event_description)
+
+    def test_non_editor_export_excludes_private_records(self):
+        self.client.force_login(self.viewer)
+        resp = self.client.get(reverse('export_full_json'))
+        self.assertEqual(resp.status_code, 200)
+        bundle = json.loads(resp.content.decode('utf-8'))
+
+        person_names = [p['name'] for p in bundle['people']]
+        self.assertIn('Julius Caesar', person_names)
+        self.assertNotIn('Secret Informant', person_names)
+
+        ev_notes = bundle['events'][0]['sourced_notes']
+        self.assertEqual(len(ev_notes), 1)
+        self.assertFalse(ev_notes[0]['is_private'])
+        self.assertEqual(bundle['research_questions'], [])
+        self.assertEqual(bundle['merge_audit_logs'], [])
+
+    def test_import_rejects_cycles_and_bad_schema_version(self):
+        import datetime
+        from .models import (
+            DisputedFact,
+            EventParticipant,
+            LocationAlias,
+            MapAnnotation,
+            MapOverlay,
+            PersonAlias,
+            PersonRelationship,
+            ResearchQuestion,
+            Source,
+            SourcedNote,
+            Story,
+            StoryEvent,
+            Tag,
+        )
+        self.client.force_login(self.editor)
+        bad_ver = self.client.post(
+            reverse('import_full_json'),
+            data=json.dumps({'mode': 'dry_run', 'bundle': {'schema_version': '99.0'}}),
+            content_type='application/json',
+        )
+        self.assertEqual(bad_ver.status_code, 400)
+
+        cyclic_bundle = {
+            'schema_version': '2.0',
+            'timelines': [
+                {'export_uid': 'tl:1', 'name': 'A', 'parent_export_uid': 'tl:2'},
+                {'export_uid': 'tl:2', 'name': 'B', 'parent_export_uid': 'tl:1'},
+            ],
+        }
+        cyc_resp = self.client.post(
+            reverse('import_full_json'),
+            data=json.dumps({'mode': 'commit', 'bundle': cyclic_bundle}),
+            content_type='application/json',
+        )
+        self.assertEqual(cyc_resp.status_code, 400)
+        self.assertFalse(Timeline.objects.filter(name='A').exists())
+
+    def test_csv_export_and_import_batch1_parity(self):
+        import datetime
+        from .models import (
+            DisputedFact,
+            EventParticipant,
+            LocationAlias,
+            MapAnnotation,
+            MapOverlay,
+            PersonAlias,
+            PersonRelationship,
+            ResearchQuestion,
+            Source,
+            SourcedNote,
+            Story,
+            StoryEvent,
+            Tag,
+        )
+        self.client.force_login(self.editor)
+        csv_resp = self.client.get(reverse('export_csv'), {'timeline': str(self.child_tl.id)})
+        self.assertEqual(csv_resp.status_code, 200)
+        csv_text = csv_resp.content.decode('utf-8')
+        self.assertIn('-0043-03-15', csv_text)
+        self.assertIn('11:30:00', csv_text)
+        self.assertIn('Theatre of Pompey', csv_text)
+        self.assertIn('Julius Caesar:Victim', csv_text)
+
+        TimelineEvent.objects.all().delete()
+        importer = EventImporter(user=self.editor)
+        count, errors = importer.import_data(io.BytesIO(csv_text.encode('utf-8')))
+        self.assertEqual(count, 1)
+        self.assertEqual(errors, [])
+
+        reimported = TimelineEvent.objects.get(title='Assassination of Julius Caesar')
+        self.assertEqual(reimported.get_historical_iso('start_date'), '-0043-03-15')
+        self.assertEqual(reimported.start_time, datetime.time(11, 30, 0))
+        self.assertEqual(reimported.day_order, 2)
+        self.assertEqual(reimported.end_location.name, 'Theatre of Pompey')
+        roles = {ep.person.name: ep.role for ep in reimported.participants.all()}
+        self.assertEqual(roles.get('Julius Caesar'), 'Victim')
+        self.assertEqual(roles.get('Marcus Junius Brutus'), 'Conspirator')
+
+
+
 
 
 
