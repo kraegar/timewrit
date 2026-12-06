@@ -19,20 +19,21 @@ TimeWrit is a historical research, historiography, worldbuilding, and 4-dimensio
 * **Time-Slice Snapshot**: Pick any date within your selected timelines (with `-1y`, `-30d`, `+30d`, `+1y` steppers and configurable `±30d` / `±90d` / `±1y` windows) to inspect everyone alive on that date (with exact age and last known location), active locations resolved to their period-accurate `LocationAlias`, and nearby or ongoing events.
 
 ### 2. Inline Researcher Studio & Bulk Entry
-* **Onboarding & Context Clarity**: First-visit Welcome modal, clickable **Active Timeline** pill displaying timeline descriptions with inline owner rename/edit, per-user saved default timelines (`UserPreference`), and automatic browser cookie memory for anonymous visitors.
-* **Non-Blocking Slide-Over Inspector & Inline Editors**: Create, edit, and delete **Events**, **People**, **Locations**, **Tags**, and **Timelines** directly from the workspace (`+ Add ▾` or **Edit**) with primary image upload/clear, Markdown prose, private `researcher_notes`, file **Attachments**, **Research Questions**, and inline **Multi-Photo Gallery (`EventImage`)** uploads.
-* **Bulk Spreadsheet Event Entry**: Rapid multi-row entry sheet (`+ Add ▾ → Bulk Entry Sheet`) scoped to a target Timeline and optional Default Source, with keyboard Tab flow, row duplication, searchable People selection, and atomic validation/saving.
+* **Onboarding, Workflow Guide & Context Clarity**: First-visit Welcome modal, in-app **Workflow Guide (`?`)** with **Historical Research**, **Creative Writing & World-Building**, and **Quick Reference** tabs (`/?open_guide=1`), clickable **Active Timeline** pill displaying timeline descriptions with inline owner rename/edit, per-user saved default timelines (`UserPreference`), and automatic browser cookie memory for anonymous visitors.
+* **Non-Blocking Slide-Over Inspector & Inline Editors**: Create, edit, and delete **Events**, **People**, **Locations**, **Tags**, and **Timelines** directly from the workspace (`+ Add ▾` or **Edit**) with primary image upload/clear, Markdown prose, collapsible **`+ Add Citation / Note / Dispute / Question`** inspector pills, file **Attachments**, and inline **Multi-Photo Gallery (`EventImage`)** uploads.
+* **Bulk Spreadsheet Event Entry & AI-Assisted JSON Staging**: Rapid multi-row entry sheet (`+ Add ▾ → Bulk Entry Sheet`) for tabular entry, plus **Tools ▾ → Import JSON Staging…** for zero-cost copy/paste extraction prompts (`gemini.google.com`) or optional BYOK Google AI Studio extraction with `verbatim_quote` and `is_inferred` review before committing.
+* **Duplicate Detection & Atomic Merge**: Run **Tools ▾ → Find Duplicates…** and consolidate duplicate People, Locations, or Events via **Merge Duplicate…** (`MergeAuditLog`), preserving aliases, citations, and relationships.
 * **Inline Relational & Dated Relationship Linking**: Quick-create and attach **Primary Sources** right inside editors, and add/remove **Family & Dated Non-Familial Relationships** directly from any Person Inspector.
 * **Wikipedia Integration**: Optional `wikipedia_url` fields on Events, People, and Locations keep background reading cleanly separated from primary/historical citations.
 
 ### 3. Historiography, Rigor & Collaboration
 * **Source Reliability Tiers**: Categorize sources as `Primary / Eyewitness`, `Contemporary Press`, `Late Memoir / Retrospective`, `Secondary Book / Study`, or `Folklore / Legend`, displayed as color-coded badges on citations and filterable in `/sources/`.
-* **Sourced Notes & Quotes (`SourcedNote`)**: Capture verbatim quotes, transcription excerpts, and dated primary-source notes linked across Events, People, Locations, and Sources.
-* **Inline Competing Accounts (`DisputedFact`)**: Record conflicting claims directly inside Event, Person, and Location Inspectors — crediting each competing source, its reliability tier, and historiography notes alongside the primary narrative.
+* **Canonical Field Citations (`EntityCitation`) & Sourced Notes (`SourcedNote`)**: Attach field-level citations to specific dates, places, or names, and capture verbatim quotes, transcription excerpts, and private researcher/author notes (`is_private=True`) linked across Events, People, Locations, and Sources.
+* **Inline Competing Accounts (`DisputedFact`)**: Record conflicting claims directly inside Event, Person, and Location Inspectors (`claim_label` + `dispute_group`) — crediting each competing source, its reliability tier, and historiography notes alongside the primary narrative.
 * **Source Cross-Examination Chronology (`/sources/<id>/`)**: Inspect every event and disputed claim attributed to a given source in date order, side-by-side with **Corroborated by** and **Disputed by** sources.
 * **Opt-In Evidence Strength Lens**: Filter visible history by citation rigor (`Multi-Source Corroborated`, `Primary / Contemporary Cited`, `Single-Source Only`, or `Uncited / Needs Source`).
 * **Contextual Intelligence**: Automatic **Age-at-Event** calculation on person chips and a collapsible **Also Happening Nearby (±30 days)** list inside every Event Inspector.
-* **Provenance, Collaboration & Exports**: `django-simple-history` field revision diffs, **Per-Timeline Collaborators (Editor / Viewer)**, synchronous atomic cloning with **Upstream Clone Sync / Diff UI**, public comment moderation with topbar notification badge, shareable deep-link URLs (`Share`), and filtered exports to **PDF**, **Markdown**, **Portable JSON**, and **GEDCOM**.
+* **Provenance, Collaboration & Interchange**: `django-simple-history` revision diffs (`HistoricalRecords` on `Person`, `Location`, `TimelineEvent`, `Source`, and `SourcedNote`, plus `MergeAuditLog` via `GET /api/history/<entity_type>/<id>/`), **Per-Timeline Collaborators (Editor / Viewer)**, shareable deep-link URLs (`Share`), consolidated **`Tools ▾`** exports (**PDF**, **Markdown**, **CSV** for flat tabular bulk entry with BCE ISO dates, `start_time`/`end_time`, `day_order`, `is_era_band`, `end_location`, and `participant_roles`, **GEDCOM**, and lossless **`schema_version: "2.0"` JSON** export/import including `TimelineCollaborator` and `is_approximate_route`, excluding transient `IngestionBatch`/`StagedRecord` queues until committed).
 
 ---
 
@@ -182,15 +183,16 @@ TimeWrit uses a **"Hybrid-Cloud"** architecture: it runs locally out-of-the-box 
 ### CI/CD & Production Hardening
 * **GitHub Actions Pipeline (`.github/workflows/deploy.yml`)**: Runs `manage.py check` and the full Django test suite on Python 3.12 before building and deploying to Cloud Run (`workflow_dispatch` also supported for on-demand deploys).
 * **Container Startup (`Dockerfile`)**: Non-root `appuser` executes `python manage.py migrate --noinput` automatically on boot before launching Gunicorn.
-* **Privacy & Transport Security**: Strict `is_private` and `researcher_notes` filtering across public APIs/exports, HTTPS redirection, HSTS, and `X-Forwarded-Proto` proxy handling when `DEBUG=False`.
+* **Privacy & Transport Security**: Strict `is_private=False` filtering across public APIs, search (`/api/search/`), `/embed/`, and exports (on both top-level entities and `SourcedNote` records), HTTPS redirection, HSTS, and `X-Forwarded-Proto` proxy handling when `DEBUG=False`.
 
 ---
 
 ## 📖 Usage
-1. **Explore & Configure Scope (`/`)**: Open the workspace, review the Welcome summary, select active **Timelines** or **Stories**, and click the top context pill to view timeline descriptions (or save your default timelines).
-2. **Add & Edit Inline (`+ Add ▾`)**: Use `+ Add ▾` in the top bar for **New Event**, **Bulk Entry Sheet**, **New Person**, **New Location**, or **New Historical Map** — or click any existing event, person, or place to inspect citations, ages, nearby events, and edit inline (with quick-create pickers for Sources, Locations, People, Tags, and Timelines).
-3. **Cross-Examine Sources (`/sources/`)**: Browse the Citation Library by reliability tier and click **Cross-Examine** on any source to inspect its full chronological record.
-4. **Power Tools (`/admin/`)**: Jump to Django Admin anytime for bulk **CSV / JSON / GEDCOM** imports, the Kanban **Research Dashboard**, and pending **Public Comment** moderation.
+1. **Explore & Configure Scope (`/`)**: Open the workspace, review the Welcome summary or **Guide (`?`)**, select active **Timelines** or **Stories**, and click the top context pill to view timeline descriptions (or save your default timelines).
+2. **Add & Edit Inline (`+ Add ▾`)**: Use `+ Add ▾` in the top bar for **New Event**, **Bulk Entry Sheet**, **Import JSON Staging**, **New Person**, **New Location**, or **New Historical Map** — or click any existing event, person, or place to inspect citations, ages, nearby events, and edit inline (with collapsible `+ Add Citation / Note / Dispute / Question` pills).
+3. **Tools & Interchange (`Tools ▾`)**: Run **Find Duplicates…**, **Import JSON Staging…**, **Import JSON (with Preview)…**, or export filtered views (**PDF**, **Markdown**, **CSV**, **Full JSON `v2.0`**, **Portable JSON**, **GEDCOM**).
+4. **Cross-Examine Sources (`/sources/`)**: Browse the Citation Library by reliability tier and click **Cross-Examine** on any source to inspect its full chronological record.
+5. **Power Tools (`/admin/`)**: Jump to Django Admin anytime for bulk **CSV / JSON / GEDCOM** imports and the **Research Dashboard**.
 
 ---
 

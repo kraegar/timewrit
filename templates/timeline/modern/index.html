@@ -47,6 +47,12 @@
   </nav>
 {% endblock %}
 
+{% block topbar_guide %}
+  <button type="button" id="m-guide-btn" class="tw-nav-link" title="Researcher &amp; Author Workflow Guide">
+    <i class="fa-regular fa-circle-question"></i><span>Guide</span>
+  </button>
+{% endblock %}
+
 {% block content %}
   <!-- Secondary Control Strip: Scope, Search, Timeline Controls & Export -->
   <div class="tw-subbar">
@@ -1215,6 +1221,7 @@
   {% include 'timeline/modern/_duplicates_modal.html' %}
   {% include 'timeline/modern/_staging_modal.html' %}
   {% include 'timeline/modern/_json_import_modal.html' %}
+  {% include 'timeline/modern/_guide_modal.html' %}
 
   <script>
     window.TIMEWRIT_CONFIG = {
@@ -1281,5 +1288,6 @@
   <script src="{% static 'timeline/js/modern/staging.js' %}"></script>
   <script src="{% static 'timeline/js/modern/json_import.js' %}"></script>
   <script src="{% static 'timeline/js/modern/story_builder.js' %}"></script>
+  <script src="{% static 'timeline/js/modern/guide.js' %}"></script>
   <script src="{% static 'timeline/js/modern/app.js' %}"></script>
 {% endblock %}

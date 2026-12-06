@@ -835,7 +835,7 @@
           welcomeModal.classList.add('hidden');
         }
         document.querySelectorAll('[data-dropdown-menu]').forEach(m => m.classList.add('hidden'));
-        ['m-tree-modal', 'm-history-modal', 'm-pdf-modal', 'm-bulk-modal', 'm-duplicates-modal', 'm-staging-modal', 'm-json-import-modal', 'm-lightbox'].forEach(id => {
+        ['m-tree-modal', 'm-history-modal', 'm-pdf-modal', 'm-bulk-modal', 'm-duplicates-modal', 'm-staging-modal', 'm-json-import-modal', 'm-guide-modal', 'm-lightbox'].forEach(id => {
           document.getElementById(id)?.classList.add('hidden');
         });
         gsBox?.classList.add('hidden');
@@ -906,7 +906,10 @@
       if (urlParams.get('open_staging') === '1') {
         window.TW.staging?.open();
       }
-      _maybeShowWelcomeModal(Boolean(openParam || tourParam || urlParams.get('open_staging') === '1'));
+      if (urlParams.get('open_guide') === '1') {
+        window.TW.guide?.open(urlParams.get('guide_tab') || undefined);
+      }
+      _maybeShowWelcomeModal(Boolean(openParam || tourParam || urlParams.get('open_staging') === '1' || urlParams.get('open_guide') === '1'));
     });
   }
 
