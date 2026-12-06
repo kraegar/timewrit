@@ -1,0 +1,157 @@
+<div id="m-staging-modal" class="tw-modal-overlay hidden" style="z-index:135;">
+  <div class="tw-modal" style="max-width:1040px;width:96vw;max-height:90vh;display:flex;flex-direction:column;">
+    <div class="tw-modal-header">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <strong style="font-size:15px;">
+          <i class="fa-solid fa-file-import" style="color:var(--accent);margin-right:8px;"></i>Import JSON Staging
+        </strong>
+        <span id="m-stg-subtitle" style="font-size:11.5px;color:var(--text-muted);">Extract, fact-check &amp; link before committing</span>
+      </div>
+      <button type="button" id="m-stg-close" class="tw-btn tw-btn-ghost tw-btn-icon" title="Close">
+        <i class="fa-solid fa-xmark"></i>
+      </button>
+    </div>
+
+    <div id="m-stg-error" class="hidden" style="margin:10px 18px 0;padding:8px 12px;border-radius:8px;background:var(--rose-soft);color:var(--rose);font-size:12px;font-weight:600;"></div>
+    <div id="m-stg-success" class="hidden" style="margin:10px 18px 0;padding:8px 12px;border-radius:8px;background:var(--emerald-soft);color:var(--emerald);font-size:12px;font-weight:600;"></div>
+
+    <!-- Setup View: Paste/Upload JSON or Extract with Gemini BYOK + Resume Draft -->
+    <div id="m-stg-setup-view" class="tw-modal-body" style="flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:14px;">
+      <!-- Resume Existing Draft Bar -->
+      <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border:1px solid var(--border-subtle);border-radius:8px;background:var(--bg-subtle);">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;min-width:220px;">
+          <span style="font-size:12px;font-weight:600;color:var(--text-secondary);">Resume Draft Batch:</span>
+          <select id="m-stg-draft-select" class="tw-select" style="min-width:220px;max-width:360px;">
+            <option value="">— Select a draft batch —</option>
+          </select>
+          <button type="button" id="m-stg-resume-btn" class="tw-btn tw-btn-soft">
+            <i class="fa-solid fa-folder-open"></i><span>Resume Review</span>
+          </button>
+        </div>
+        <button type="button" id="m-stg-copy-prompt-btn" class="tw-btn tw-btn-soft" title="Copy LLM Extraction Prompt &amp; Schema">
+          <i class="fa-regular fa-copy"></i><span>Copy LLM Extraction Prompt &amp; Schema</span>
+        </button>
+      </div>
+
+      <!-- Input Mode Tabs -->
+      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
+        <div class="tw-scope-switch" role="tablist" aria-label="Staging Input Mode">
+          <button type="button" class="tw-scope-btn active" data-stg-tab="json">Paste / Upload JSON</button>
+          <button type="button" class="tw-scope-btn" data-stg-tab="gemini">Extract with Gemini API Key (Optional)</button>
+        </div>
+      </div>
+
+      <!-- Shared Batch Context Fields -->
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;">
+        <div>
+          <label style="display:block;font-size:11.5px;font-weight:600;color:var(--text-secondary);margin-bottom:4px;">Batch Title (Optional)</label>
+          <input type="text" id="m-stg-title" class="tw-input" style="width:100%;" placeholder="e.g. Epitaph Oct 27, 1881">
+        </div>
+        <div>
+          <label style="display:block;font-size:11.5px;font-weight:600;color:var(--text-secondary);margin-bottom:4px;">Target Timeline (Optional)</label>
+          <select id="m-stg-timeline" class="tw-select" style="width:100%;">
+            <option value="">— None —</option>
+          </select>
+        </div>
+        <div>
+          <label style="display:block;font-size:11.5px;font-weight:600;color:var(--text-secondary);margin-bottom:4px;">Target Source (Optional)</label>
+          <select id="m-stg-source" class="tw-select" style="width:100%;">
+            <option value="">— None —</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- Tab 1: Paste / Upload JSON -->
+      <div id="m-stg-panel-json" style="display:flex;flex-direction:column;gap:10px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+          <span style="font-size:12px;color:var(--text-muted);">
+            Paste JSON generated using the TimeWrit Extraction Prompt, or upload a <code>.json</code> file.
+          </span>
+          <label class="tw-btn tw-btn-soft" style="cursor:pointer;">
+            <i class="fa-solid fa-upload"></i><span>Upload .json</span>
+            <input type="file" id="m-stg-file-input" accept=".json,application/json" class="hidden">
+          </label>
+        </div>
+        <textarea id="m-stg-json-input" class="tw-input" rows="11" style="width:100%;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;" placeholder='{"title": "...", "records": [{"record_type": "event", "verbatim_quote": "...", "citation_detail": "p. 12", "is_inferred": false, "payload": {"title": "...", "start_date": "1881-10-26"}}]}'></textarea>
+        <div style="display:flex;justify-content:flex-end;">
+          <button type="button" id="m-stg-stage-json-btn" class="tw-btn tw-btn-primary">
+            <i class="fa-solid fa-list-check"></i><span>Stage Records for Review</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Tab 2: Extract with Gemini API Key (Optional BYOK) -->
+      <div id="m-stg-panel-gemini" class="hidden" style="display:flex;flex-direction:column;gap:10px;">
+        <div style="padding:10px 12px;border:1px solid var(--border-subtle);border-radius:8px;background:var(--bg-subtle);display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
+            <span style="font-size:12px;color:var(--text-secondary);">
+              <i class="fa-solid fa-key" style="color:var(--amber);margin-right:5px;"></i>
+              Your Google AI Studio key stays in browser storage and is never saved or logged by TimeWrit.
+            </span>
+            <button type="button" id="m-stg-clear-key-btn" class="tw-btn tw-btn-ghost" style="font-size:11px;padding:3px 8px;color:var(--rose);">
+              Clear Saved Key
+            </button>
+          </div>
+          <div style="display:grid;grid-template-columns:2fr 1fr;gap:10px;">
+            <div>
+              <label style="display:block;font-size:11.5px;font-weight:600;color:var(--text-secondary);margin-bottom:4px;">Google AI Studio API Key</label>
+              <input type="password" id="m-stg-api-key" class="tw-input" style="width:100%;" placeholder="AIza..." autocomplete="off">
+            </div>
+            <div>
+              <label style="display:block;font-size:11.5px;font-weight:600;color:var(--text-secondary);margin-bottom:4px;">Gemini Model</label>
+              <select id="m-stg-gemini-model" class="tw-select" style="width:100%;">
+                <option value="gemini-2.5-flash">gemini-2.5-flash (Fast)</option>
+                <option value="gemini-2.5-pro">gemini-2.5-pro (Thorough)</option>
+              </select>
+            </div>
+          </div>
+          <label style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-muted);cursor:pointer;">
+            <input type="checkbox" id="m-stg-remember-local" style="accent-color:var(--accent);">
+            <span>Remember key in browser <code>localStorage</code> across sessions (otherwise cleared when tab closes)</span>
+          </label>
+        </div>
+
+        <div>
+          <label style="display:block;font-size:11.5px;font-weight:600;color:var(--text-secondary);margin-bottom:4px;">Source Passage / Transcript</label>
+          <textarea id="m-stg-source-text" class="tw-input" rows="9" style="width:100%;font-size:12.5px;" placeholder="Paste primary source text, newspaper transcription, or archival excerpt here..."></textarea>
+        </div>
+        <div style="display:flex;justify-content:flex-end;">
+          <button type="button" id="m-stg-extract-btn" class="tw-btn tw-btn-primary">
+            <i class="fa-solid fa-wand-magic-sparkles"></i><span>Extract &amp; Stage for Review</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Review Stage View -->
+    <div id="m-stg-review-view" class="hidden" style="flex:1;display:flex;flex-direction:column;min-height:0;">
+      <div style="padding:10px 18px;border-bottom:1px solid var(--border-subtle);background:var(--bg-subtle);display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <button type="button" id="m-stg-back-btn" class="tw-btn tw-btn-soft">
+            <i class="fa-solid fa-arrow-left"></i><span>Back</span>
+          </button>
+          <strong id="m-stg-batch-title" style="font-size:13.5px;color:var(--text-primary);"></strong>
+          <span id="m-stg-counts-bar" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;"></span>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <button type="button" id="m-stg-approve-non-inferred-btn" class="tw-btn tw-btn-soft" title="Approve all pending records where is_inferred is false">
+            <i class="fa-solid fa-check-double" style="color:var(--emerald);"></i><span>Approve All Non-Inferred</span>
+          </button>
+          <button type="button" id="m-stg-commit-btn" class="tw-btn tw-btn-primary">
+            <i class="fa-solid fa-database"></i><span id="m-stg-commit-label">Commit Approved Records (0)</span>
+          </button>
+        </div>
+      </div>
+
+      <div id="m-stg-records-list" class="tw-modal-body" style="flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:12px;"></div>
+    </div>
+
+    <div class="tw-modal-footer" style="justify-content:space-between;">
+      <span style="font-size:11.5px;color:var(--text-muted);">
+        <i class="fa-solid fa-shield-halved" style="color:var(--emerald);margin-right:4px;"></i>
+        Nothing is written to the database until approved and committed. Verbatim quotes are preserved as Sourced Notes.
+      </span>
+      <button type="button" id="m-stg-footer-close" class="tw-btn">Close</button>
+    </div>
+  </div>
+</div>

@@ -623,9 +623,12 @@
       });
     });
 
-    // 10. Share Link + Unified Exports + Find Duplicates
+    // 10. Share Link + Unified Exports + Find Duplicates + Import Staging
     document.getElementById('m-find-duplicates-btn')?.addEventListener('click', () => {
       window.TW.duplicates?.open();
+    });
+    document.getElementById('m-staging-btn')?.addEventListener('click', () => {
+      window.TW.staging?.open();
     });
 
     document.getElementById('m-share-btn')?.addEventListener('click', async () => {
@@ -710,7 +713,7 @@
           welcomeModal.classList.add('hidden');
         }
         document.querySelectorAll('[data-dropdown-menu]').forEach(m => m.classList.add('hidden'));
-        ['m-tree-modal', 'm-history-modal', 'm-pdf-modal', 'm-bulk-modal', 'm-duplicates-modal', 'm-lightbox'].forEach(id => {
+        ['m-tree-modal', 'm-history-modal', 'm-pdf-modal', 'm-bulk-modal', 'm-duplicates-modal', 'm-staging-modal', 'm-lightbox'].forEach(id => {
           document.getElementById(id)?.classList.add('hidden');
         });
         gsBox?.classList.add('hidden');
@@ -726,6 +729,7 @@
         const kind = link.dataset.quickAdd;
         if (kind === 'event') window.TW.editor.openEventEditor(null);
         else if (kind === 'bulk') window.TW.editor.openBulkEntryModal();
+        else if (kind === 'staging') window.TW.staging?.open();
         else if (kind === 'person') window.TW.editor.openPersonEditor(null);
         else if (kind === 'location') window.TW.editor.openLocationEditor(null);
         else if (kind === 'source') window.TW.editor.openQuickCreateModal('source');
@@ -777,7 +781,10 @@
           window.TW.views.openStoryTour(null);
         }
       }
-      _maybeShowWelcomeModal(Boolean(openParam || tourParam));
+      if (urlParams.get('open_staging') === '1') {
+        window.TW.staging?.open();
+      }
+      _maybeShowWelcomeModal(Boolean(openParam || tourParam || urlParams.get('open_staging') === '1'));
     });
   }
 

@@ -1,0 +1,1205 @@
+import json
+import re
+
+import requests
+from django.contrib.contenttypes.models import ContentType
+from django.db import transaction
+from django.db.models import Q
+
+from .dates import jdn_to_date_or_none, parse_historical_date
+from .duplicates import (
+    _classify_tier,
+    _haversine_km,
+    _is_initial_surname_match,
+    _jdn_to_year,
+    _load_scoped_entities,
+    _name_similarity,
+    _normalize_location_name,
+    _normalize_person_name,
+    _parse_coordinates,
+    _person_tokens,
+    _strip_accents_and_punct,
+)
+from .models import (
+    DATE_PRECISION_CHOICES,
+    DisputedFact,
+    EntityCitation,
+    EventParticipant,
+    GENDER_CHOICES,
+    IngestionBatch,
+    Location,
+    LocationAlias,
+    PERSON_ALIAS_TYPE_CHOICES,
+    Person,
+    PersonAlias,
+    PersonRelationship,
+    SOURCED_NOTE_TYPE_CHOICES,
+    Source,
+    SourcedNote,
+    StagedRecord,
+    Timeline,
+    TimelineEvent,
+)
+from .permissions import (
+    can_edit_entity,
+    can_edit_timeline,
+    can_use_workspace_editor,
+    can_view_private_record,
+    get_editable_timeline_ids,
+    is_global_researcher,
+)
+
+VALID_RECORD_TYPES = (
+    'person',
+    'location',
+    'event',
+    'sourced_note',
+    'relationship',
+    'dispute',
+)
+
+VALID_REVIEW_STATUSES = ('pending', 'approved', 'rejected', 'committed')
+VALID_PRECISIONS = {c[0] for c in DATE_PRECISION_CHOICES}
+VALID_GENDERS = {c[0] for c in GENDER_CHOICES}
+VALID_ALIAS_TYPES = {c[0] for c in PERSON_ALIAS_TYPE_CHOICES}
+VALID_RELATIONSHIP_TYPES = {c[0] for c in PersonRelationship.RELATIONSHIP_CHOICES}
+VALID_NOTE_TYPES = {c[0] for c in SOURCED_NOTE_TYPE_CHOICES}
+VALID_DISPUTE_FIELDS = {c[0] for c in DisputedFact.DISPUTED_FIELD_CHOICES}
+
+_RECORD_ORDER = {
+    'location': 0,
+    'person': 1,
+    'event': 2,
+    'relationship': 3,
+    'sourced_note': 4,
+    'dispute': 5,
+}
+
+_GEMINI_MODEL_RE = re.compile(r'^[a-zA-Z0-9._-]{1,80}$')
+_CODE_FENCE_RE = re.compile(r'^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$', re.DOTALL | re.IGNORECASE)
+
+STAGING_JSON_SCHEMA = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "TimeWritStagingBatch",
+    "type": "object",
+    "required": ["records"],
+    "properties": {
+        "title": {
+            "type": ["string", "null"],
+            "description": "Short descriptive title for this extraction batch.",
+        },
+        "records": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "required": ["record_type", "payload", "verbatim_quote", "citation_detail", "is_inferred"],
+                "properties": {
+                    "record_type": {
+                        "type": "string",
+                        "enum": list(VALID_RECORD_TYPES),
+                    },
+                    "verbatim_quote": {
+                        "type": "string",
+                        "description": "Exact verbatim passage copied from the supplied source text supporting this record.",
+                    },
+                    "citation_detail": {
+                        "type": "string",
+                        "description": "Pinpoint locator such as page, column, sheet, or date (or empty string if none).",
+                    },
+                    "is_inferred": {
+                        "type": "boolean",
+                        "description": "true if any attribute or link is inferred rather than explicitly stated; otherwise false.",
+                    },
+                    "payload": {
+                        "type": "object",
+                        "description": "Normalized fields for the target record_type. Use null for unknown dates/locations.",
+                    },
+                },
+            },
+        },
+    },
+}
+
+STAGING_EXTRACTION_PROMPT = """You are a rigorous historical data extraction assistant for TimeWrit.
+Read ONLY the supplied source text and extract structured historical records into a single JSON object.
+
+STRICT EPISTEMIC RULES:
+1. Extract ONLY facts explicitly stated in the supplied text. Do NOT bring in outside knowledge or hallucinate missing details.
+2. NEVER guess unknown dates, month/day values, coordinates, or locations. Use `null` for any field not explicitly stated (never fabricate `YYYY-01-01`).
+3. Every item in `records` MUST include:
+   - `verbatim_quote`: the exact, unmodified quote/passage from the supplied text backing that record.
+   - `citation_detail`: pinpoint locator if present in the text (e.g. `"p. 42"`, `"col. 3"`, `"Oct. 27, 1881"`), or `""` if none.
+   - `is_inferred`: `false` when directly stated; `true` if ANY attribute, date, or entity link is inferred from context.
+4. Return ONLY valid JSON matching the schema below — no markdown fences, no commentary.
+
+OUTPUT JSON STRUCTURE:
+{
+  "title": "Short batch title",
+  "records": [
+    {
+      "record_type": "person | location | event | sourced_note | relationship | dispute",
+      "verbatim_quote": "Exact quote from source text",
+      "citation_detail": "p. 12",
+      "is_inferred": false,
+      "payload": { ... }
+    }
+  ]
+}
+
+PAYLOAD FIELDS BY `record_type`:
+- "person": {"name": str (required), "disambiguation": str|null, "description": str|null, "birth_date": "YYYY-MM-DD"|"YYYY"|"-0043"|null, "birth_date_precision": "exact|circa|before|after|decade"|null, "death_date": str|null, "death_date_precision": str|null, "gender": "male|female|non-binary|intersex|other|unknown"|null, "aliases": [str]}
+- "location": {"name": str (required), "description": str|null, "coordinates": "lat,lng"|null, "established_date": str|null, "ceased_date": str|null, "aliases": [str]}
+- "event": {"title": str (required), "description": str|null, "start_date": "YYYY-MM-DD"|"YYYY"|"44 BCE"|null, "start_date_precision": "exact|circa|before|after|decade"|null, "end_date": str|null, "end_date_precision": str|null, "location": str|null, "end_location": str|null, "participants": [{"name": str, "role": str|null}]}
+- "sourced_note": {"target_type": "person|location|event", "target_name": str, "note_type": "fact|quote|note", "label": str|null, "date_context": str|null, "text": str (required)}
+- "relationship": {"from_person": str (required), "to_person": str (required), "relationship_type": "parent|child|spouse|sibling|relative|guardian|ward|romantic_partner|friend|ally|rival|business_partner|colleague|associate|employer|employee|commanding_officer|subordinate|mentor|student|attorney|client|witness|other", "start_date": str|null, "end_date": str|null, "notes": str|null}
+- "dispute": {"target_type": "person|location|event", "target_name": str (required), "field_name": "start_date|end_date|established_date|ceased_date|birth_date|death_date|description|location|end_location|name|title|claim", "claim_label": str|null, "alternative_value": str (required), "notes": str|null}
+"""
+
+
+def get_staging_schema_payload():
+    """Returns the documented extraction prompt, JSON schema, and supported choices."""
+    return {
+        'prompt': STAGING_EXTRACTION_PROMPT,
+        'schema': STAGING_JSON_SCHEMA,
+        'record_types': list(VALID_RECORD_TYPES),
+        'relationship_types': [c[0] for c in PersonRelationship.RELATIONSHIP_CHOICES],
+        'dispute_fields': [c[0] for c in DisputedFact.DISPUTED_FIELD_CHOICES],
+    }
+
+
+def _clean_str(val, max_len=None):
+    if val is None:
+        return ''
+    text = str(val).strip()
+    if max_len is not None and len(text) > max_len:
+        return text[:max_len]
+    return text
+
+
+def validate_and_normalize_staging_payload(raw_data, default_title=None):
+    """
+    Validates and normalizes an extracted staging JSON payload (either a dict with
+    `records` or a bare list of record dicts). Raises `ValueError` on invalid input.
+    """
+    if isinstance(raw_data, list):
+        title = _clean_str(default_title, 255) or 'Staged JSON Import'
+        raw_records = raw_data
+    elif isinstance(raw_data, dict):
+        title = _clean_str(raw_data.get('title') or default_title, 255) or 'Staged JSON Import'
+        raw_records = raw_data.get('records')
+    else:
+        raise ValueError("Staging JSON must be an object with a 'records' array or a JSON array of records.")
+
+    if not isinstance(raw_records, list) or not raw_records:
+        raise ValueError("'records' must be a non-empty list of staged record objects.")
+
+    normalized = []
+    for idx, item in enumerate(raw_records, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"Record #{idx} must be a JSON object.")
+        rtype = _clean_str(item.get('record_type')).lower()
+        if rtype not in VALID_RECORD_TYPES:
+            raise ValueError(
+                f"Record #{idx} has invalid record_type {rtype!r}. "
+                f"Must be one of: {', '.join(VALID_RECORD_TYPES)}."
+            )
+        payload = item.get('payload')
+        if not isinstance(payload, dict):
+            raise ValueError(f"Record #{idx} ({rtype}) must have a JSON object 'payload'.")
+
+        verbatim_quote = _clean_str(item.get('verbatim_quote'))
+        citation_detail = _clean_str(item.get('citation_detail'), 255)
+        is_inferred = bool(item.get('is_inferred', False))
+
+        _validate_record_payload(rtype, payload, verbatim_quote, idx)
+
+        normalized.append({
+            'record_type': rtype,
+            'payload': dict(payload),
+            'verbatim_quote': verbatim_quote,
+            'citation_detail': citation_detail,
+            'is_inferred': is_inferred,
+        })
+
+    return {'title': title, 'records': normalized}
+
+
+def _validate_record_payload(rtype, payload, verbatim_quote, idx):
+    if rtype == 'person':
+        if not _clean_str(payload.get('name')):
+            raise ValueError(f"Record #{idx} (person) requires a non-empty payload.name.")
+    elif rtype == 'location':
+        if not _clean_str(payload.get('name')):
+            raise ValueError(f"Record #{idx} (location) requires a non-empty payload.name.")
+    elif rtype == 'event':
+        if not _clean_str(payload.get('title')):
+            raise ValueError(f"Record #{idx} (event) requires a non-empty payload.title.")
+    elif rtype == 'sourced_note':
+        if not (_clean_str(payload.get('text')) or verbatim_quote):
+            raise ValueError(f"Record #{idx} (sourced_note) requires payload.text or verbatim_quote.")
+    elif rtype == 'relationship':
+        if not _clean_str(payload.get('from_person')) or not _clean_str(payload.get('to_person')):
+            raise ValueError(f"Record #{idx} (relationship) requires payload.from_person and payload.to_person.")
+    elif rtype == 'dispute':
+        if not _clean_str(payload.get('alternative_value')):
+            raise ValueError(f"Record #{idx} (dispute) requires payload.alternative_value.")
+
+
+def _parse_date_year(raw_val):
+    if not raw_val:
+        return None
+    jdn, _ = parse_historical_date(raw_val)
+    return _jdn_to_year(jdn)
+
+
+def _score_staged_person(payload, person):
+    name = _clean_str(payload.get('name'))
+    if not name:
+        return None
+    toks_a, no_mid_a = _person_tokens(name)
+    toks_b, no_mid_b = _person_tokens(person.name)
+    norm_a = ' '.join(no_mid_a)
+    norm_b = ' '.join(no_mid_b)
+    if not norm_a or not norm_b:
+        return None
+
+    b_yr_a = _parse_date_year(payload.get('birth_date'))
+    b_yr_b = _jdn_to_year(person.get_historical_jdn('birth_date'))
+    b_exact_a = (payload.get('birth_date_precision') or 'exact') == 'exact'
+    b_exact_b = (person.birth_date_precision or 'exact') == 'exact'
+    if b_yr_a is not None and b_yr_b is not None and b_exact_a and b_exact_b and abs(b_yr_a - b_yr_b) > 2:
+        return None
+
+    d_yr_a = _parse_date_year(payload.get('death_date'))
+    d_yr_b = _jdn_to_year(person.get_historical_jdn('death_date'))
+    d_exact_a = (payload.get('death_date_precision') or 'exact') == 'exact'
+    d_exact_b = (person.death_date_precision or 'exact') == 'exact'
+    if d_yr_a is not None and d_yr_b is not None and d_exact_a and d_exact_b and abs(d_yr_a - d_yr_b) > 2:
+        return None
+
+    aliases_a = {_normalize_person_name(al): al for al in (payload.get('aliases') or []) if _normalize_person_name(al)}
+    aliases_b = {_normalize_person_name(al.name): al.name for al in person.aliases.all() if _normalize_person_name(al.name)}
+
+    reasons = []
+    base_score = 0.0
+    exact_or_alias = False
+
+    if norm_a == norm_b:
+        base_score = 0.84
+        exact_or_alias = True
+        reasons.append("Exact normalized name match")
+    elif norm_a in aliases_b:
+        base_score = 0.84
+        exact_or_alias = True
+        reasons.append(f"Matches alias '{aliases_b[norm_a]}'")
+    elif norm_b in aliases_a:
+        base_score = 0.84
+        exact_or_alias = True
+        reasons.append(f"Staged alias matches '{person.name}'")
+    else:
+        sim = _name_similarity(norm_a, norm_b)
+        if _is_initial_surname_match(toks_a, toks_b):
+            base_score = 0.74
+            reasons.append("Shared surname and matching first initial")
+        if sim >= 0.82:
+            cand = 0.72 + (sim - 0.82) * 0.5
+            if cand > base_score:
+                base_score = cand
+            reasons.append(f"High name similarity ({int(round(sim * 100))}%)")
+        shared_aliases = set(aliases_a.keys()) & set(aliases_b.keys())
+        if shared_aliases and base_score < 0.62:
+            shared_key = sorted(shared_aliases)[0]
+            base_score = 0.62
+            reasons.append(f"Shared alias '{aliases_a[shared_key]}'")
+        if base_score == 0.0 and 0.68 <= sim < 0.82:
+            base_score = 0.52 + (sim - 0.68) * 1.0
+            reasons.append(f"Similar name ({int(round(sim * 100))}%)")
+
+    if base_score == 0.0:
+        return None
+
+    score = base_score
+    corroborated = False
+    if b_yr_a is not None and b_yr_b is not None and abs(b_yr_a - b_yr_b) <= 2:
+        score += 0.08
+        corroborated = True
+        reasons.append(f"Compatible birth year ({b_yr_a} vs {b_yr_b})")
+    if d_yr_a is not None and d_yr_b is not None and abs(d_yr_a - d_yr_b) <= 2:
+        score += 0.06
+        corroborated = True
+        reasons.append(f"Compatible death year ({d_yr_a} vs {d_yr_b})")
+
+    if exact_or_alias and corroborated:
+        score = max(score, 0.92)
+    elif not exact_or_alias:
+        score = min(score, 0.89)
+
+    score = round(min(score, 0.99), 2)
+    tier = _classify_tier(score)
+    if not tier:
+        return None
+    return score, tier, reasons
+
+
+def _score_staged_location(payload, location):
+    name = _clean_str(payload.get('name'))
+    if not name:
+        return None
+
+    coords_a = _parse_coordinates(payload.get('coordinates'))
+    coords_b = _parse_coordinates(location.coordinates)
+    dist_km = None
+    if coords_a and coords_b:
+        dist_km = _haversine_km(coords_a[0], coords_a[1], coords_b[0], coords_b[1])
+        if dist_km > 5.0:
+            return None
+
+    norm_a = _normalize_location_name(name)
+    norm_b = _normalize_location_name(location.name)
+    if not norm_a or not norm_b:
+        return None
+
+    aliases_a = {_normalize_location_name(al): al for al in (payload.get('aliases') or []) if _normalize_location_name(al)}
+    aliases_b = {_normalize_location_name(al.name): al.name for al in location.aliases.all() if _normalize_location_name(al.name)}
+
+    reasons = []
+    base_score = 0.0
+    exact_or_alias = False
+
+    if norm_a == norm_b:
+        base_score = 0.84
+        exact_or_alias = True
+        reasons.append("Exact normalized location name match")
+    elif norm_a in aliases_b:
+        base_score = 0.84
+        exact_or_alias = True
+        reasons.append(f"Matches alias '{aliases_b[norm_a]}'")
+    elif norm_b in aliases_a:
+        base_score = 0.84
+        exact_or_alias = True
+        reasons.append(f"Staged alias matches '{location.name}'")
+    else:
+        sim = _name_similarity(norm_a, norm_b)
+        if sim >= 0.82:
+            base_score = 0.72 + (sim - 0.82) * 0.5
+            reasons.append(f"High name similarity ({int(round(sim * 100))}%)")
+        shared_aliases = set(aliases_a.keys()) & set(aliases_b.keys())
+        if shared_aliases and base_score < 0.62:
+            shared_key = sorted(shared_aliases)[0]
+            base_score = 0.62
+            reasons.append(f"Shared alias '{aliases_a[shared_key]}'")
+        if base_score == 0.0 and 0.68 <= sim < 0.82:
+            base_score = 0.52 + (sim - 0.68) * 1.0
+            reasons.append(f"Similar name ({int(round(sim * 100))}%)")
+
+    if base_score == 0.0:
+        return None
+
+    score = base_score
+    corroborated = False
+    if dist_km is not None and dist_km <= 5.0:
+        score += 0.10
+        corroborated = True
+        reasons.append(f"Coordinates within {dist_km:.1f} km")
+
+    est_a = _parse_date_year(payload.get('established_date'))
+    est_b = _jdn_to_year(location.get_historical_jdn('established_date'))
+    if est_a is not None and est_b is not None and abs(est_a - est_b) <= 2:
+        score += 0.05
+        corroborated = True
+        reasons.append(f"Compatible established year ({est_a} vs {est_b})")
+
+    if exact_or_alias and corroborated:
+        score = max(score, 0.92)
+    elif not exact_or_alias:
+        score = min(score, 0.89)
+
+    score = round(min(score, 0.99), 2)
+    tier = _classify_tier(score)
+    if not tier:
+        return None
+    return score, tier, reasons
+
+
+def _score_staged_event(payload, event):
+    title = _clean_str(payload.get('title'))
+    if not title:
+        return None
+    norm_a = _strip_accents_and_punct(title)
+    norm_b = _strip_accents_and_punct(event.title)
+    if not norm_a or not norm_b:
+        return None
+
+    yr_a = _parse_date_year(payload.get('start_date'))
+    yr_b = _jdn_to_year(event.get_historical_jdn('start_date'))
+    if yr_a is not None and yr_b is not None and abs(yr_a - yr_b) > 5:
+        return None
+
+    reasons = []
+    base_score = 0.0
+    exact_title = False
+
+    if norm_a == norm_b:
+        base_score = 0.84
+        exact_title = True
+        reasons.append("Exact normalized title match")
+    else:
+        sim = _name_similarity(norm_a, norm_b)
+        if sim >= 0.82:
+            base_score = 0.72 + (sim - 0.82) * 0.5
+            reasons.append(f"High title similarity ({int(round(sim * 100))}%)")
+        elif 0.65 <= sim < 0.82:
+            base_score = 0.50 + (sim - 0.65) * 1.1
+            reasons.append(f"Similar title ({int(round(sim * 100))}%)")
+
+    if base_score == 0.0:
+        return None
+
+    score = base_score
+    corroborated = False
+    if yr_a is not None and yr_b is not None and abs(yr_a - yr_b) <= 1:
+        score += 0.10
+        corroborated = True
+        reasons.append(f"Matching start year ({yr_a})")
+
+    loc_a = _normalize_location_name(payload.get('location') or '')
+    loc_b = _normalize_location_name(event.location.name) if event.location_id and event.location else ''
+    if loc_a and loc_b and _name_similarity(loc_a, loc_b) >= 0.85:
+        score += 0.06
+        corroborated = True
+        reasons.append(f"Matching location ({event.location.name})")
+
+    if exact_title and corroborated:
+        score = max(score, 0.93)
+    elif not exact_title:
+        score = min(score, 0.89)
+
+    score = round(min(score, 0.99), 2)
+    tier = _classify_tier(score)
+    if not tier:
+        return None
+    return score, tier, reasons
+
+
+def _load_editable_events(user):
+    qs = TimelineEvent.objects.select_related('location', 'end_location').prefetch_related('timelines').order_by('id')
+    if is_global_researcher(user):
+        return list(qs)
+    editable_tl_ids = get_editable_timeline_ids(user)
+    return list(qs.filter(Q(owner=user) | Q(timelines__id__in=editable_tl_ids)).distinct())
+
+
+def _build_entity_pool(user):
+    return {
+        'person': _load_scoped_entities('person', user, timeline_id=None),
+        'location': _load_scoped_entities('location', user, timeline_id=None),
+        'event': _load_editable_events(user),
+    }
+
+
+def _entity_label(record_type, obj):
+    if record_type == 'event':
+        yr = _jdn_to_year(obj.get_historical_jdn('start_date'))
+        return f"{obj.title} ({yr})" if yr is not None else obj.title
+    if record_type == 'person' and obj.disambiguation:
+        return f"{obj.name} ({obj.disambiguation})"
+    return obj.name
+
+
+def find_match_candidates(record_type, payload, entity_pool, limit=5):
+    """Returns top matching existing entities for a staged person, location, or event."""
+    if record_type not in ('person', 'location', 'event'):
+        return []
+    candidates = []
+    pool = entity_pool.get(record_type, [])
+    for obj in pool:
+        if record_type == 'person':
+            res = _score_staged_person(payload, obj)
+        elif record_type == 'location':
+            res = _score_staged_location(payload, obj)
+        else:
+            res = _score_staged_event(payload, obj)
+        if res is None:
+            continue
+        score, tier, reasons = res
+        candidates.append({
+            'id': obj.id,
+            'label': _entity_label(record_type, obj),
+            'score': score,
+            'tier': tier,
+            'reasons': reasons,
+        })
+    candidates.sort(key=lambda c: (-c['score'], c['id']))
+    return candidates[:limit] if limit else candidates
+
+
+def _resolve_batch_relations(user, timeline_id=None, source_id=None):
+    timeline = None
+    if timeline_id not in (None, ''):
+        try:
+            tid = int(timeline_id)
+        except (TypeError, ValueError):
+            raise ValueError("Invalid timeline_id.")
+        timeline = Timeline.objects.filter(pk=tid).first()
+        if not timeline:
+            raise LookupError("Timeline not found.")
+        if not can_edit_timeline(user, timeline):
+            raise PermissionError("You do not have permission to stage records for this timeline.")
+
+    source = None
+    if source_id not in (None, ''):
+        try:
+            sid = int(source_id)
+        except (TypeError, ValueError):
+            raise ValueError("Invalid source_id.")
+        source = Source.objects.filter(pk=sid).first()
+        if not source:
+            raise LookupError("Source not found.")
+        if not can_view_private_record(source, user):
+            raise PermissionError("You do not have permission to use this source.")
+
+    return timeline, source
+
+
+def create_staging_batch(user, raw_data, title=None, timeline_id=None, source_id=None):
+    """
+    Validates extracted JSON, creates an IngestionBatch + StagedRecord rows, and
+    auto-suggests matched_entity_id values using duplicate-detection scoring.
+    """
+    if not can_use_workspace_editor(user):
+        raise PermissionError("Editor access required.")
+
+    timeline, source = _resolve_batch_relations(user, timeline_id=timeline_id, source_id=source_id)
+    normalized = validate_and_normalize_staging_payload(raw_data, default_title=title)
+    batch_title = _clean_str(title, 255) or normalized['title']
+    entity_pool = _build_entity_pool(user)
+
+    with transaction.atomic():
+        batch = IngestionBatch.objects.create(
+            title=batch_title,
+            source=source,
+            raw_json=raw_data if isinstance(raw_data, (dict, list)) else {},
+            status='draft',
+            timeline=timeline,
+            owner=user,
+        )
+        staged_rows = []
+        for item in normalized['records']:
+            cands = find_match_candidates(item['record_type'], item['payload'], entity_pool, limit=1)
+            matched_id = cands[0]['id'] if cands and cands[0]['score'] >= 0.70 else None
+            staged_rows.append(
+                StagedRecord(
+                    batch=batch,
+                    record_type=item['record_type'],
+                    payload=item['payload'],
+                    verbatim_quote=item['verbatim_quote'],
+                    citation_detail=item['citation_detail'],
+                    is_inferred=item['is_inferred'],
+                    matched_entity_id=matched_id,
+                    review_status='pending',
+                )
+            )
+        StagedRecord.objects.bulk_create(staged_rows)
+
+    return batch
+
+
+def _can_access_batch(user, batch):
+    if not can_use_workspace_editor(user):
+        return False
+    return bool(is_global_researcher(user) or batch.owner_id == user.id)
+
+
+def serialize_batch_summary(batch):
+    records = list(batch.records.all())
+    counts = {'pending': 0, 'approved': 0, 'rejected': 0, 'committed': 0, 'inferred': 0, 'total': len(records)}
+    for rec in records:
+        if rec.review_status in counts:
+            counts[rec.review_status] += 1
+        if rec.is_inferred:
+            counts['inferred'] += 1
+    return {
+        'id': batch.id,
+        'title': batch.title,
+        'status': batch.status,
+        'timeline_id': batch.timeline_id,
+        'timeline_name': str(batch.timeline) if batch.timeline_id and batch.timeline else '',
+        'source_id': batch.source_id,
+        'source_title': str(batch.source) if batch.source_id and batch.source else '',
+        'owner_id': batch.owner_id,
+        'created_at': batch.created_at.isoformat() if batch.created_at else None,
+        'updated_at': batch.updated_at.isoformat() if batch.updated_at else None,
+        'counts': counts,
+    }
+
+
+def serialize_batch(batch, user, include_candidates=True):
+    summary = serialize_batch_summary(batch)
+    entity_pool = _build_entity_pool(user) if include_candidates else {'person': [], 'location': [], 'event': []}
+    label_index = {
+        etype: {obj.id: _entity_label(etype, obj) for obj in objs}
+        for etype, objs in entity_pool.items()
+    }
+
+    records_out = []
+    for rec in batch.records.all():
+        cands = find_match_candidates(rec.record_type, rec.payload, entity_pool, limit=5) if include_candidates else []
+        matched_label = None
+        if rec.matched_entity_id and rec.record_type in label_index:
+            matched_label = label_index[rec.record_type].get(rec.matched_entity_id)
+        records_out.append({
+            'id': rec.id,
+            'batch_id': rec.batch_id,
+            'record_type': rec.record_type,
+            'payload': rec.payload,
+            'verbatim_quote': rec.verbatim_quote,
+            'citation_detail': rec.citation_detail,
+            'is_inferred': rec.is_inferred,
+            'matched_entity_id': rec.matched_entity_id,
+            'matched_entity_label': matched_label,
+            'match_candidates': cands,
+            'review_status': rec.review_status,
+            'reviewer_notes': rec.reviewer_notes,
+        })
+
+    summary['records'] = records_out
+    if include_candidates:
+        summary['existing_options'] = {
+            etype: [{'id': obj.id, 'label': _entity_label(etype, obj)} for obj in objs]
+            for etype, objs in entity_pool.items()
+        }
+    return summary
+
+
+def update_staged_record(record, user, data):
+    """Incrementally updates review_status, payload, matched_entity_id, or notes on a StagedRecord."""
+    if not _can_access_batch(user, record.batch):
+        raise PermissionError("You do not have permission to edit this staged record.")
+    if record.review_status == 'committed':
+        raise ValueError("Committed records cannot be modified.")
+    if not isinstance(data, dict):
+        raise ValueError("Invalid JSON object.")
+
+    updated_fields = []
+
+    if 'review_status' in data:
+        status = _clean_str(data.get('review_status')).lower()
+        if status not in ('pending', 'approved', 'rejected'):
+            raise ValueError("review_status must be 'pending', 'approved', or 'rejected'.")
+        record.review_status = status
+        updated_fields.append('review_status')
+
+    if 'payload' in data:
+        payload = data.get('payload')
+        if not isinstance(payload, dict):
+            raise ValueError("payload must be a JSON object.")
+        _validate_record_payload(record.record_type, payload, record.verbatim_quote, record.id)
+        record.payload = payload
+        updated_fields.append('payload')
+
+    if 'matched_entity_id' in data:
+        raw_mid = data.get('matched_entity_id')
+        if raw_mid in (None, '', 0, '0'):
+            record.matched_entity_id = None
+        else:
+            if record.record_type not in ('person', 'location', 'event'):
+                raise ValueError("matched_entity_id is only supported for person, location, and event records.")
+            try:
+                mid = int(raw_mid)
+            except (TypeError, ValueError):
+                raise ValueError("matched_entity_id must be a positive integer or null.")
+            model_cls = {'person': Person, 'location': Location, 'event': TimelineEvent}[record.record_type]
+            target = model_cls.objects.filter(pk=mid).first()
+            if not target:
+                raise LookupError(f"Matched {record.record_type} #{mid} not found.")
+            if not can_edit_entity(user, target):
+                raise PermissionError(f"You do not have permission to link to {record.record_type} #{mid}.")
+            record.matched_entity_id = mid
+        updated_fields.append('matched_entity_id')
+
+    if 'reviewer_notes' in data:
+        record.reviewer_notes = _clean_str(data.get('reviewer_notes'))
+        updated_fields.append('reviewer_notes')
+
+    if 'verbatim_quote' in data:
+        record.verbatim_quote = _clean_str(data.get('verbatim_quote'))
+        updated_fields.append('verbatim_quote')
+
+    if 'citation_detail' in data:
+        record.citation_detail = _clean_str(data.get('citation_detail'), 255)
+        updated_fields.append('citation_detail')
+
+    if 'is_inferred' in data:
+        record.is_inferred = bool(data.get('is_inferred'))
+        updated_fields.append('is_inferred')
+
+    if updated_fields:
+        record.save(update_fields=updated_fields)
+    return record
+
+
+def _apply_parsed_date(obj, field_name, raw_date, raw_precision=None, calendar_config=None):
+    """Parses a historical date string and sets DateField + *_jdn + *_precision + *_granularity."""
+    if not raw_date:
+        return
+    jdn, gran = parse_historical_date(raw_date, calendar_config=calendar_config)
+    if jdn is None:
+        return
+    setattr(obj, f'{field_name}_jdn', jdn)
+    setattr(obj, field_name, jdn_to_date_or_none(jdn))
+    setattr(obj, f'{field_name}_granularity', gran or 'day')
+    prec = _clean_str(raw_precision).lower()
+    if prec in VALID_PRECISIONS:
+        setattr(obj, f'{field_name}_precision', prec)
+
+
+def _attach_citation(obj, field_name, source, citation_detail):
+    if not source or not obj or not obj.pk:
+        return
+    ct = ContentType.objects.get_for_model(obj.__class__)
+    detail = _clean_str(citation_detail, 255)
+    cit, created = EntityCitation.objects.get_or_create(
+        content_type=ct,
+        object_id=obj.pk,
+        field_name=field_name[:50] or 'description',
+        source=source,
+        defaults={'citation_detail': detail},
+    )
+    if not created and detail and not cit.citation_detail:
+        cit.citation_detail = detail
+        cit.save(update_fields=['citation_detail'])
+
+
+def _attach_verbatim_quote_note(obj, rec, batch, user):
+    quote = (rec.verbatim_quote or '').strip()
+    if not quote or not obj or not obj.pk:
+        return None
+    ct = ContentType.objects.get_for_model(obj.__class__)
+    return SourcedNote.objects.create(
+        content_type=ct,
+        object_id=obj.pk,
+        note_type='quote',
+        label=f"Staged {rec.get_record_type_display()}",
+        text=quote,
+        source=batch.source,
+        citation_detail=_clean_str(rec.citation_detail, 255) or None,
+        owner=user,
+    )
+
+
+def _resolve_named_entity(model_cls, name, resolved_map, etype):
+    key = _strip_accents_and_punct(name)
+    if not key:
+        return None
+    if key in resolved_map.get(etype, {}):
+        return resolved_map[etype][key]
+    lookup_field = 'title__iexact' if model_cls is TimelineEvent else 'name__iexact'
+    obj = model_cls.objects.filter(**{lookup_field: name.strip()}).first()
+    if obj:
+        resolved_map.setdefault(etype, {})[key] = obj
+    return obj
+
+
+def _commit_location(rec, batch, user, resolved_map, cal_cfg):
+    p = rec.payload or {}
+    name = _clean_str(p.get('name'), 255)
+    created_new = False
+    if rec.matched_entity_id:
+        loc = Location.objects.filter(pk=rec.matched_entity_id).first()
+        if not loc:
+            raise LookupError(f"Matched location #{rec.matched_entity_id} no longer exists.")
+        if not can_edit_entity(user, loc):
+            raise PermissionError(f"No permission to edit matched location #{loc.id}.")
+    else:
+        loc = Location(
+            name=name,
+            description=_clean_str(p.get('description')) or None,
+            coordinates=_clean_str(p.get('coordinates'), 255) or None,
+            owner=user,
+        )
+        _apply_parsed_date(loc, 'established_date', p.get('established_date'), p.get('established_date_precision'), cal_cfg)
+        _apply_parsed_date(loc, 'ceased_date', p.get('ceased_date'), p.get('ceased_date_precision'), cal_cfg)
+        loc.save()
+        created_new = True
+
+    for alias_name in (p.get('aliases') or []):
+        clean_al = _clean_str(alias_name, 255)
+        if clean_al and clean_al.lower() != loc.name.lower():
+            LocationAlias.objects.get_or_create(location=loc, name=clean_al)
+
+    _attach_citation(loc, 'description', batch.source, rec.citation_detail)
+    resolved_map['location'][_strip_accents_and_punct(name)] = loc
+    resolved_map['location'][_strip_accents_and_punct(loc.name)] = loc
+    return loc, created_new
+
+
+def _commit_person(rec, batch, user, resolved_map, cal_cfg):
+    p = rec.payload or {}
+    name = _clean_str(p.get('name'), 255)
+    created_new = False
+    if rec.matched_entity_id:
+        person = Person.objects.filter(pk=rec.matched_entity_id).first()
+        if not person:
+            raise LookupError(f"Matched person #{rec.matched_entity_id} no longer exists.")
+        if not can_edit_entity(user, person):
+            raise PermissionError(f"No permission to edit matched person #{person.id}.")
+    else:
+        gender = _clean_str(p.get('gender')).lower()
+        if gender not in VALID_GENDERS:
+            gender = 'unknown'
+        person = Person(
+            name=name,
+            disambiguation=_clean_str(p.get('disambiguation'), 255) or None,
+            description=_clean_str(p.get('description')) or None,
+            gender=gender,
+            owner=user,
+        )
+        _apply_parsed_date(person, 'birth_date', p.get('birth_date'), p.get('birth_date_precision'), cal_cfg)
+        _apply_parsed_date(person, 'death_date', p.get('death_date'), p.get('death_date_precision'), cal_cfg)
+        person.save()
+        created_new = True
+
+    for alias_name in (p.get('aliases') or []):
+        clean_al = _clean_str(alias_name, 255)
+        if clean_al and clean_al.lower() != person.name.lower():
+            PersonAlias.objects.get_or_create(person=person, name=clean_al, defaults={'alias_type': 'other'})
+
+    _attach_citation(person, 'description', batch.source, rec.citation_detail)
+    resolved_map['person'][_strip_accents_and_punct(name)] = person
+    resolved_map['person'][_strip_accents_and_punct(person.name)] = person
+    return person, created_new
+
+
+def _commit_event(rec, batch, user, resolved_map, cal_cfg):
+    p = rec.payload or {}
+    title = _clean_str(p.get('title'), 255)
+    created_new = False
+    if rec.matched_entity_id:
+        ev = TimelineEvent.objects.filter(pk=rec.matched_entity_id).first()
+        if not ev:
+            raise LookupError(f"Matched event #{rec.matched_entity_id} no longer exists.")
+        if not can_edit_entity(user, ev):
+            raise PermissionError(f"No permission to edit matched event #{ev.id}.")
+    else:
+        loc_obj = None
+        loc_name = _clean_str(p.get('location'), 255)
+        if loc_name:
+            loc_obj = _resolve_named_entity(Location, loc_name, resolved_map, 'location')
+            if not loc_obj:
+                loc_obj = Location.objects.create(name=loc_name, owner=user)
+                resolved_map['location'][_strip_accents_and_punct(loc_name)] = loc_obj
+        end_loc_obj = None
+        end_loc_name = _clean_str(p.get('end_location'), 255)
+        if end_loc_name:
+            end_loc_obj = _resolve_named_entity(Location, end_loc_name, resolved_map, 'location')
+            if not end_loc_obj:
+                end_loc_obj = Location.objects.create(name=end_loc_name, owner=user)
+                resolved_map['location'][_strip_accents_and_punct(end_loc_name)] = end_loc_obj
+
+        ev = TimelineEvent(
+            title=title,
+            description=_clean_str(p.get('description')) or '',
+            location=loc_obj,
+            end_location=end_loc_obj,
+            owner=user,
+        )
+        _apply_parsed_date(ev, 'start_date', p.get('start_date'), p.get('start_date_precision'), cal_cfg)
+        _apply_parsed_date(ev, 'end_date', p.get('end_date'), p.get('end_date_precision'), cal_cfg)
+        ev.save()
+        created_new = True
+
+    if batch.timeline_id:
+        ev.timelines.add(batch.timeline)
+
+    for part in (p.get('participants') or []):
+        if isinstance(part, dict):
+            pname = _clean_str(part.get('name'), 255)
+            prole = _clean_str(part.get('role'), 100)
+        else:
+            pname = _clean_str(part, 255)
+            prole = ''
+        if not pname:
+            continue
+        p_obj = _resolve_named_entity(Person, pname, resolved_map, 'person')
+        if not p_obj:
+            p_obj = Person.objects.create(name=pname, owner=user)
+            resolved_map['person'][_strip_accents_and_punct(pname)] = p_obj
+        EventParticipant.objects.get_or_create(
+            event=ev,
+            person=p_obj,
+            defaults={'role': prole, 'source': batch.source},
+        )
+
+    _attach_citation(ev, 'description', batch.source, rec.citation_detail)
+    resolved_map['event'][_strip_accents_and_punct(title)] = ev
+    resolved_map['event'][_strip_accents_and_punct(ev.title)] = ev
+    return ev, created_new
+
+
+def _commit_relationship(rec, batch, user, resolved_map, cal_cfg):
+    p = rec.payload or {}
+    from_name = _clean_str(p.get('from_person'), 255)
+    to_name = _clean_str(p.get('to_person'), 255)
+    rel_type = _clean_str(p.get('relationship_type')).lower() or 'associate'
+    if rel_type not in VALID_RELATIONSHIP_TYPES:
+        rel_type = 'other'
+
+    from_p = _resolve_named_entity(Person, from_name, resolved_map, 'person')
+    if not from_p:
+        from_p = Person.objects.create(name=from_name, owner=user)
+        resolved_map['person'][_strip_accents_and_punct(from_name)] = from_p
+    to_p = _resolve_named_entity(Person, to_name, resolved_map, 'person')
+    if not to_p:
+        to_p = Person.objects.create(name=to_name, owner=user)
+        resolved_map['person'][_strip_accents_and_punct(to_name)] = to_p
+
+    rel = PersonRelationship(
+        from_person=from_p,
+        to_person=to_p,
+        relationship_type=rel_type,
+        notes=_clean_str(p.get('notes')) or None,
+        source=batch.source,
+        citation_detail=_clean_str(rec.citation_detail, 255) or None,
+    )
+    _apply_parsed_date(rel, 'start_date', p.get('start_date'), None, cal_cfg)
+    _apply_parsed_date(rel, 'end_date', p.get('end_date'), None, cal_cfg)
+    rel.save()
+    return from_p, True
+
+
+def _resolve_target_entity(p, resolved_map, batch, user):
+    ttype = _clean_str(p.get('target_type')).lower() or 'event'
+    tname = _clean_str(p.get('target_name'), 255)
+    if ttype == 'person':
+        obj = _resolve_named_entity(Person, tname, resolved_map, 'person')
+        if not obj and tname:
+            obj = Person.objects.create(name=tname, owner=user)
+            resolved_map['person'][_strip_accents_and_punct(tname)] = obj
+        return obj
+    if ttype == 'location':
+        obj = _resolve_named_entity(Location, tname, resolved_map, 'location')
+        if not obj and tname:
+            obj = Location.objects.create(name=tname, owner=user)
+            resolved_map['location'][_strip_accents_and_punct(tname)] = obj
+        return obj
+    obj = _resolve_named_entity(TimelineEvent, tname, resolved_map, 'event')
+    if not obj and tname:
+        obj = TimelineEvent.objects.create(title=tname, owner=user)
+        if batch.timeline_id:
+            obj.timelines.add(batch.timeline)
+        resolved_map['event'][_strip_accents_and_punct(tname)] = obj
+    return obj
+
+
+def _commit_sourced_note(rec, batch, user, resolved_map):
+    p = rec.payload or {}
+    target = _resolve_target_entity(p, resolved_map, batch, user)
+    if not target:
+        raise ValueError(f"Could not resolve target entity for staged sourced_note #{rec.id}.")
+    note_type = _clean_str(p.get('note_type')).lower() or 'fact'
+    if note_type not in VALID_NOTE_TYPES:
+        note_type = 'fact'
+    text = _clean_str(p.get('text')) or (rec.verbatim_quote or '').strip()
+    ct = ContentType.objects.get_for_model(target.__class__)
+    note = SourcedNote.objects.create(
+        content_type=ct,
+        object_id=target.pk,
+        note_type=note_type,
+        label=_clean_str(p.get('label'), 100) or None,
+        date_context=_clean_str(p.get('date_context'), 100) or None,
+        text=text,
+        source=batch.source,
+        citation_detail=_clean_str(rec.citation_detail, 255) or None,
+        owner=user,
+    )
+    return note, True
+
+
+def _commit_dispute(rec, batch, user, resolved_map):
+    p = rec.payload or {}
+    target = _resolve_target_entity(p, resolved_map, batch, user)
+    if not target:
+        raise ValueError(f"Could not resolve target entity for staged dispute #{rec.id}.")
+    field_name = _clean_str(p.get('field_name')).lower() or 'claim'
+    if field_name not in VALID_DISPUTE_FIELDS:
+        field_name = 'claim'
+    ct = ContentType.objects.get_for_model(target.__class__)
+    DisputedFact.objects.create(
+        content_type=ct,
+        object_id=target.pk,
+        field_name=field_name,
+        claim_label=_clean_str(p.get('claim_label'), 120) or None,
+        alternative_value=_clean_str(p.get('alternative_value')),
+        source=batch.source,
+        citation_detail=_clean_str(rec.citation_detail, 255) or None,
+        notes=_clean_str(p.get('notes')) or None,
+        owner=user,
+    )
+    return target, True
+
+
+def commit_batch(batch, user):
+    """
+    Atomically commits all `approved` StagedRecord rows in `batch`, creating or
+    enriching entities, attaching verbatim_quote SourcedNotes for provenance, and
+    skipping pending/rejected rows.
+    """
+    if not _can_access_batch(user, batch):
+        raise PermissionError("You do not have permission to commit this staging batch.")
+    if batch.timeline_id and not can_edit_timeline(user, batch.timeline):
+        raise PermissionError("You do not have permission to commit into this timeline.")
+
+    cal_cfg = (batch.timeline.calendar_config or None) if batch.timeline_id and batch.timeline else None
+
+    with transaction.atomic():
+        approved_records = sorted(
+            batch.records.filter(review_status='approved'),
+            key=lambda r: (_RECORD_ORDER.get(r.record_type, 99), r.id),
+        )
+        resolved_map = {'person': {}, 'location': {}, 'event': {}}
+        created_count = 0
+        enriched_count = 0
+        notes_attached = 0
+
+        for rec in approved_records:
+            if rec.record_type == 'location':
+                target, is_new = _commit_location(rec, batch, user, resolved_map, cal_cfg)
+                rec.matched_entity_id = target.pk
+            elif rec.record_type == 'person':
+                target, is_new = _commit_person(rec, batch, user, resolved_map, cal_cfg)
+                rec.matched_entity_id = target.pk
+            elif rec.record_type == 'event':
+                target, is_new = _commit_event(rec, batch, user, resolved_map, cal_cfg)
+                rec.matched_entity_id = target.pk
+            elif rec.record_type == 'relationship':
+                target, is_new = _commit_relationship(rec, batch, user, resolved_map, cal_cfg)
+            elif rec.record_type == 'sourced_note':
+                target, is_new = _commit_sourced_note(rec, batch, user, resolved_map)
+            else:  # dispute
+                target, is_new = _commit_dispute(rec, batch, user, resolved_map)
+
+            if is_new:
+                created_count += 1
+            else:
+                enriched_count += 1
+
+            if rec.record_type != 'sourced_note' and (rec.verbatim_quote or '').strip():
+                if _attach_verbatim_quote_note(target, rec, batch, user) is not None:
+                    notes_attached += 1
+
+            rec.review_status = 'committed'
+            rec.save(update_fields=['review_status', 'matched_entity_id'])
+
+        remaining_open = batch.records.filter(review_status__in=['pending', 'approved']).count()
+        batch.status = 'committed' if remaining_open == 0 else 'draft'
+        batch.save(update_fields=['status', 'updated_at'])
+
+        skipped_count = batch.records.filter(review_status__in=['pending', 'rejected']).count()
+
+    return {
+        'committed_count': len(approved_records),
+        'created': created_count,
+        'enriched': enriched_count,
+        'sourced_notes_attached': notes_attached,
+        'skipped_count': skipped_count,
+        'batch_status': batch.status,
+    }
+
+
+def _strip_json_fences(raw_text):
+    text = (raw_text or '').strip()
+    m = _CODE_FENCE_RE.match(text)
+    if m:
+        return m.group(1).strip()
+    return text
+
+
+def extract_with_gemini_byok(user, source_text, api_key, title=None, timeline_id=None, source_id=None, model='gemini-2.5-flash'):
+    """
+    Calls the Gemini REST API using a transient user-supplied API key (BYOK),
+    validates the structured JSON response, and stages an IngestionBatch.
+    The API key is never persisted or logged.
+    """
+    if not can_use_workspace_editor(user):
+        raise PermissionError("Editor access required.")
+
+    clean_text = (source_text or '').strip()
+    if not clean_text:
+        raise ValueError("source_text is required.")
+
+    clean_key = (api_key or '').strip()
+    if not clean_key:
+        raise ValueError("A Google AI Studio API key is required.")
+
+    clean_model = (model or 'gemini-2.5-flash').strip()
+    if not _GEMINI_MODEL_RE.fullmatch(clean_model):
+        raise ValueError("Invalid Gemini model identifier.")
+
+    # Validate permissions/relations before making external API call
+    _resolve_batch_relations(user, timeline_id=timeline_id, source_id=source_id)
+
+    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:generateContent"
+    body = {
+        "systemInstruction": {
+            "parts": [{"text": STAGING_EXTRACTION_PROMPT}],
+        },
+        "contents": [
+            {
+                "role": "user",
+                "parts": [{"text": clean_text}],
+            }
+        ],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "temperature": 0.1,
+        },
+    }
+
+    try:
+        resp = requests.post(
+            endpoint,
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": clean_key,
+            },
+            json=body,
+            timeout=60,
+        )
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Failed to reach Gemini API: {exc.__class__.__name__}") from exc
+
+    if resp.status_code != 200:
+        err_msg = f"Gemini API returned HTTP {resp.status_code}"
+        try:
+            err_json = resp.json()
+            api_err = (err_json.get('error') or {}).get('message')
+            if api_err:
+                err_msg = f"{err_msg}: {api_err}"
+        except Exception:
+            pass
+        raise RuntimeError(err_msg)
+
+    try:
+        resp_data = resp.json()
+        candidates = resp_data.get('candidates') or []
+        parts = ((candidates[0].get('content') or {}).get('parts') or []) if candidates else []
+        raw_text = ''.join(part.get('text', '') for part in parts if isinstance(part, dict))
+    except Exception as exc:
+        raise RuntimeError("Unexpected response structure from Gemini API.") from exc
+
+    if not raw_text.strip():
+        raise RuntimeError("Gemini API returned an empty response.")
+
+    try:
+        parsed_json = json.loads(_strip_json_fences(raw_text))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Gemini returned invalid JSON: {exc.msg}") from exc
+
+    return create_staging_batch(
+        user=user,
+        raw_data=parsed_json,
+        title=title,
+        timeline_id=timeline_id,
+        source_id=source_id,
+    )

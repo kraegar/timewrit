@@ -239,6 +239,9 @@
       <button type="button" id="m-find-duplicates-btn" class="tw-btn tw-btn-ghost" title="Scan for Duplicate People, Locations &amp; Sources">
         <i class="fa-solid fa-clone" style="color:var(--accent);"></i><span>Find Duplicates</span>
       </button>
+      <button type="button" id="m-staging-btn" class="tw-btn tw-btn-ghost" title="Import JSON Staging &amp; Fact-Check">
+        <i class="fa-solid fa-file-import" style="color:var(--accent);"></i><span>Import Staging</span>
+      </button>
       {% endif %}
 
       <!-- Share Deep-Link Button -->
@@ -1191,6 +1194,7 @@
 
   {% include 'timeline/modern/_merge_modal.html' %}
   {% include 'timeline/modern/_duplicates_modal.html' %}
+  {% include 'timeline/modern/_staging_modal.html' %}
 
   <script>
     window.TIMEWRIT_CONFIG = {
@@ -1214,6 +1218,10 @@
         mergeExecute: "{% url 'merge_execute_json' %}",
         duplicates: "{% url 'duplicates_json' %}",
         dismissDuplicate: "{% url 'dismiss_duplicate_json' %}",
+        stagingSchema: "{% url 'staging_schema_json' %}",
+        stagingBatches: "{% url 'staging_batches_json' %}",
+        stagingRecordsBase: "/api/staging/records/",
+        stagingExtract: "{% url 'staging_extract_gemini_json' %}",
         saveStory: "{% url 'save_story_json' %}",
         saveRelationship: "{% url 'save_relationship_json' %}",
         saveDisputedFact: "{% url 'save_disputed_fact_json' %}",
@@ -1247,6 +1255,7 @@
   <script src="{% static 'timeline/js/modern/inspector.js' %}"></script>
   <script src="{% static 'timeline/js/modern/editor.js' %}"></script>
   <script src="{% static 'timeline/js/modern/duplicates.js' %}"></script>
+  <script src="{% static 'timeline/js/modern/staging.js' %}"></script>
   <script src="{% static 'timeline/js/modern/story_builder.js' %}"></script>
   <script src="{% static 'timeline/js/modern/app.js' %}"></script>
 {% endblock %}

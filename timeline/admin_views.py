@@ -104,7 +104,10 @@ def import_data(request):
         except Exception as e:
             messages.error(request, f'Import failed: {str(e)}')
             
-    return render(request, 'timeline/import.html')
+    from .staging import STAGING_EXTRACTION_PROMPT
+    return render(request, 'timeline/import.html', {
+        'staging_prompt': STAGING_EXTRACTION_PROMPT,
+    })
 
 @staff_member_required
 def cloning_guide(request):
