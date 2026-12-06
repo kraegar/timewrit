@@ -661,7 +661,7 @@
     const ev = (window.TW.state.events || []).find(e => Number(e.id) === Number(eventId));
     if (!ev) return;
 
-    const { escapeHtml, formatDate, computeAgeAtDate, renderMarkdown, renderStatusBadge, renderDisputedFacts, renderSourcesList } = window.TW.utils;
+    const { escapeHtml, formatDate, computeAgeAtDate, renderMarkdown, renderDisputedFacts, renderSourcesList } = window.TW.utils;
     const evIsoDate = ev.start_date || ev.start;
     const startStr = formatDate(evIsoDate, ev.start_date_precision, ev.start_date_granularity);
     const endStr = ev.end_date ? ` — ${formatDate(ev.end_date, ev.end_date_precision, ev.end_date_granularity)}` : '';
@@ -673,12 +673,9 @@
       });
     }
     const noteSources = (ev.sourced_notes || []).map(n => n.source).filter(Boolean);
+    const citSources = (ev.citations || []).map(c => c && c.source_id).filter(Boolean);
     const sourceRefs = [
-      ev.start_date_source,
-      ev.end_date_source,
-      ev.location_source,
-      ev.end_location_source,
-      ...(ev.description_sources || []),
+      ...citSources,
       ...noteSources,
       ...disputedSources,
     ].filter(Boolean);
@@ -819,7 +816,6 @@
       ${parentBanner}
       <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
         <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
-          ${renderStatusBadge(ev.status)}
           ${ev.is_era_band ? '<span class="tw-chip" style="font-size:10.5px;color:var(--purple);"><i class="fa-solid fa-layer-group"></i> Era Band</span>' : ''}
           <span style="font-size:13px;font-weight:700;color:var(--text-primary);"><i class="fa-regular fa-calendar" style="margin-right:5px;color:var(--accent);"></i>${escapeHtml(startStr + endStr)}${ev.start_time ? ` · ${escapeHtml(String(ev.start_time).slice(0, 5))}` : ''}</span>
         </div>
@@ -900,16 +896,15 @@
     try {
       const p = await window.TW.api.fetchPersonDetail(personId);
       if (!p) return;
-      const { escapeHtml, formatDate, renderMarkdown, renderStatusBadge, renderDisputedFacts, renderSourcesList, renderSourceTierBadge } = window.TW.utils;
+      const { escapeHtml, formatDate, renderMarkdown, renderDisputedFacts, renderSourcesList, renderSourceTierBadge } = window.TW.utils;
 
       const birthStr = p.birth_date ? formatDate(p.birth_date, p.birth_date_precision, p.birth_date_granularity) : 'Unknown';
       const deathStr = p.death_date ? formatDate(p.death_date, p.death_date_precision, p.death_date_granularity) : '—';
       const relSources = (p.relationships || []).map(r => r.source).filter(Boolean);
       const noteSources = (p.sourced_notes || []).map(n => n.source).filter(Boolean);
+      const citSources = (p.citations || []).map(c => c && c.source_id).filter(Boolean);
       const sourceRefs = [
-        p.birth_date_source, p.birth_location_source,
-        p.death_date_source, p.death_location_source,
-        p.burial_location_source, ...(p.description_sources || []),
+        ...citSources,
         ...noteSources,
         ...relSources,
       ].filter(Boolean);
@@ -1109,7 +1104,6 @@
           ${portrait}
           <div style="flex:1;display:flex;flex-direction:column;gap:6px;font-size:13px;">
             <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-              ${renderStatusBadge(p.status)}
               ${p.disambiguation ? `<span class="tw-chip">${escapeHtml(p.disambiguation)}</span>` : ''}
             </div>
             <div><strong>Born:</strong> ${escapeHtml(birthStr)}${p.birth_location_name ? ` — ${escapeHtml(p.birth_location_name)}` : ''}</div>
@@ -1324,12 +1318,12 @@
     try {
       const loc = await window.TW.api.fetchLocationDetail(locationId);
       if (!loc) return;
-      const { escapeHtml, formatDate, renderMarkdown, renderStatusBadge, renderDisputedFacts, renderSourcesList } = window.TW.utils;
+      const { escapeHtml, formatDate, renderMarkdown, renderDisputedFacts, renderSourcesList } = window.TW.utils;
 
       const noteSources = (loc.sourced_notes || []).map(n => n.source).filter(Boolean);
+      const citSources = (loc.citations || []).map(c => c && c.source_id).filter(Boolean);
       const sourceRefs = [
-        loc.coordinates_source, loc.established_date_source, loc.ceased_date_source,
-        ...(loc.description_sources || []),
+        ...citSources,
         ...noteSources,
       ].filter(Boolean);
 
@@ -1363,7 +1357,6 @@
       const bodyHtml = `
         ${photo}
         <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
-          ${renderStatusBadge(loc.status)}
           ${loc.parent_name ? `<span class="tw-chip"><i class="fa-solid fa-layer-group" style="font-size:10px;"></i> ${escapeHtml(loc.display_name || loc.parent_name)}</span>` : ''}
           ${loc.coordinates ? `<span class="tw-chip" style="font-family:var(--font-mono);font-size:11px;"><i class="fa-solid fa-map-pin" style="color:var(--emerald);"></i> ${escapeHtml(loc.coordinates)}</span>` : ''}
         </div>
@@ -1734,7 +1727,7 @@
             </div>
             <div class="tw-form-field">
               <label>Private Researcher Notes</label>
-              <textarea name="researcher_notes" rows="2" class="tw-textarea">${escapeHtml(tl.researcher_notes || '')}</textarea>
+              <textarea name="private_note_text" rows="2" class="tw-textarea">${escapeHtml(((tl.sourced_notes || []).find(n => n && n.is_private && n.note_type === 'note') || {}).text || '')}</textarea>
             </div>
             <details class="tw-cal-skin-box" style="border:1px solid var(--border-subtle);border-radius:8px;padding:8px 10px;background:var(--bg-subtle);" ${cc.enabled ? 'open' : ''}>
               <summary style="cursor:pointer;font-size:12px;font-weight:700;color:var(--text-primary);display:flex;align-items:center;gap:6px;">
@@ -1990,6 +1983,29 @@
         const saveBtn = form.querySelector('button[type="submit"]');
         saveBtn.disabled = true;
         try {
+          const privateText = (form.private_note_text ? form.private_note_text.value : '').trim();
+          const existingNotes = (tl.sourced_notes || []).filter(n => !(n && n.is_private && n.note_type === 'note'));
+          const existingPrivate = (tl.sourced_notes || []).find(n => n && n.is_private && n.note_type === 'note');
+          const nextNotes = existingNotes.map(n => ({
+            id: n.id,
+            note_type: n.note_type || 'fact',
+            label: n.label || '',
+            date_context: n.date_context || '',
+            text: n.text || '',
+            source_id: n.source_id || null,
+            citation_detail: n.citation_detail || '',
+            dispute_group: n.dispute_group || '',
+            is_private: Boolean(n.is_private),
+          }));
+          if (privateText) {
+            nextNotes.push({
+              id: existingPrivate ? existingPrivate.id : undefined,
+              note_type: 'note',
+              label: 'Researcher Note',
+              text: privateText,
+              is_private: true,
+            });
+          }
           const bodyPayload = {
             name: form.name.value,
             parent_id: form.parent_id && form.parent_id.value ? Number(form.parent_id.value) : null,
@@ -1999,7 +2015,7 @@
             default_window_end: (form.default_window_end?.value || '').trim(),
             description: form.description.value,
             needs_research: Boolean(form.needs_research && form.needs_research.checked),
-            researcher_notes: form.researcher_notes ? form.researcher_notes.value : '',
+            sourced_notes: nextNotes,
           };
           if (form.dataset.canManage === '1' && form.is_private) {
             bodyPayload.is_private = Boolean(form.is_private.checked);
@@ -2027,7 +2043,7 @@
             meta.default_window_end = data.timeline.default_window_end || '';
             meta.is_private = Boolean(data.timeline.is_private);
             meta.needs_research = Boolean(data.timeline.needs_research);
-            meta.researcher_notes = data.timeline.researcher_notes || '';
+            meta.sourced_notes = data.timeline.sourced_notes || [];
           }
           const windowChanged = meta
             ? (prevStart !== meta.default_window_start || prevEnd !== meta.default_window_end)

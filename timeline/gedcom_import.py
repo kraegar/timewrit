@@ -2,9 +2,10 @@ import logging
 from datetime import datetime
 from django.db import transaction
 from django.contrib.auth.models import User
+from django.contrib.contenttypes.models import ContentType
 from ged4py import GedcomReader
 from ged4py.model import Individual, Record
-from .models import Person, PersonRelationship, Location, Source, Tag
+from .models import Person, PersonRelationship, Location, Source, Tag, EntityCitation
 
 logger = logging.getLogger(__name__)
 
@@ -161,7 +162,6 @@ class GedcomImporter:
         loc, _ = Location.objects.get_or_create(
             name=place_name,
             owner=self.owner,
-            defaults={'status': 'unverified'}
         )
         if _: # if created
             loc.tags.add(self.tag_gedcom)
@@ -211,16 +211,22 @@ class GedcomImporter:
                 death_date_granularity=d_gran,
                 death_location=d_loc,
                 gender=gender,
-                status='unverified'
             )
             person.tags.add(self.tag_gedcom)
             
             # Link SOURces
+            person_ct = ContentType.objects.get_for_model(Person)
             for s_ref in rec.sub_tags("SOUR"):
                 s_xref = self._safe_value(s_ref.value)
                 source_id = self.sour_map.get(s_xref)
                 if source_id:
-                    person.description_sources.add(source_id)
+                    EntityCitation.objects.get_or_create(
+                        content_type=person_ct,
+                        object_id=person.pk,
+                        field_name='description',
+                        source_id=source_id,
+                        defaults={'citation_detail': ''},
+                    )
 
             self.indi_map[rec.xref_id] = person.id
 

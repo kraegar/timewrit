@@ -224,12 +224,17 @@ def serialize_source(source, sources_cache=None, include_private=False, request_
         }
         if include_private:
             data.update({
-                'researcher_notes': source.researcher_notes,
                 'needs_research': source.needs_research,
                 'owner': source.owner.username if source.owner else None,
                 'created_at': source.created_at.isoformat() if source.created_at else None,
             })
         sources_cache[source.id] = data
+        data['sourced_notes'] = serialize_sourced_notes(
+            source.sourced_notes,
+            sources_cache,
+            include_private=include_private,
+            request_user=request_user,
+        )
     
     return {
         'id': source.id,
@@ -292,21 +297,16 @@ def serialize_location(location, sources_cache=None, event_date=None, request_us
         'display_name': resolved_full_name,
         'parent_name': location.parent.name if location.parent else None,
         'coordinates': location.coordinates,
-        'coordinates_source': serialize_source(location.coordinates_source, sources_cache, include_private),
         'description': location.description,
-        'description_sources': [serialize_source(s, sources_cache, include_private)['id'] for s in location.description_sources.all()],
         'image': image_url,
         'link': location.link,
         'wikipedia_url': location.wikipedia_url,
         'established_date': location.get_historical_iso('established_date'),
         'established_date_precision': location.established_date_precision,
         'established_date_granularity': location.established_date_granularity,
-        'established_date_source': serialize_source(location.established_date_source, sources_cache, include_private),
         'ceased_date': location.get_historical_iso('ceased_date'),
         'ceased_date_precision': location.ceased_date_precision,
         'ceased_date_granularity': location.ceased_date_granularity,
-        'ceased_date_source': serialize_source(location.ceased_date_source, sources_cache, include_private),
-        'status': location.status,
         'owner': location.owner.username if location.owner else None,
         'tags': serialize_tags(location.tags),
         'attachments': serialize_attachments(location.attachments, include_private),
@@ -321,7 +321,6 @@ def serialize_location(location, sources_cache=None, event_date=None, request_us
     if include_private:
         data.update({
             'image_path': image_path,
-            'researcher_notes': location.researcher_notes,
             'needs_research': location.needs_research,
             'resolved_disputed_facts': serialize_resolved_disputed_facts(location.disputed_facts, sources_cache),
             'created_at': location.created_at.isoformat() if location.created_at else None,
@@ -400,10 +399,8 @@ def serialize_person(person, sources_cache=None, include_details=True, relations
         data.update({
             'gender': person.gender,
             'gender_custom': person.gender_custom,
-            'status': person.status,
             'disambiguation': person.disambiguation,
             'description': person.description,
-            'description_sources': [serialize_source(s, sources_cache, include_private)['id'] for s in person.description_sources.all()],
             'image': _safe_image_url(person.image),
             'link': person.link,
             'wikipedia_url': person.wikipedia_url,
@@ -411,18 +408,13 @@ def serialize_person(person, sources_cache=None, include_details=True, relations
             'birth_date_jdn': person.get_historical_jdn('birth_date'),
             'birth_date_precision': person.birth_date_precision,
             'birth_date_granularity': person.birth_date_granularity,
-            'birth_date_source': serialize_source(person.birth_date_source, sources_cache, include_private),
             'birth_location_name': person.birth_location.name if person.birth_location else None,
-            'birth_location_source': serialize_source(person.birth_location_source, sources_cache, include_private),
             'death_date': person.get_historical_iso('death_date'),
             'death_date_jdn': person.get_historical_jdn('death_date'),
             'death_date_precision': person.death_date_precision,
             'death_date_granularity': person.death_date_granularity,
-            'death_date_source': serialize_source(person.death_date_source, sources_cache, include_private),
             'death_location_name': person.death_location.name if person.death_location else None,
-            'death_location_source': serialize_source(person.death_location_source, sources_cache, include_private),
             'burial_location': person.burial_location,
-            'burial_location_source': serialize_source(person.burial_location_source, sources_cache, include_private),
             'relationships': relationships_data,
             'aliases': [serialize_person_alias(a) for a in person.aliases.all()],
             'family_tree': person.get_family_tree_data(relationship_cache=relationship_cache) if include_family_tree else None,
@@ -437,7 +429,6 @@ def serialize_person(person, sources_cache=None, include_details=True, relations
         if include_private:
             data.update({
                 'image_path': _safe_image_url(person.image, relative=True),
-                'researcher_notes': person.researcher_notes,
                 'needs_research': person.needs_research,
                 'resolved_disputed_facts': serialize_resolved_disputed_facts(person.disputed_facts, sources_cache),
                 'owner': person.owner.username if person.owner else None,
@@ -446,7 +437,7 @@ def serialize_person(person, sources_cache=None, include_details=True, relations
     
     return data
 
-def serialize_timeline(timeline, include_private=False):
+def serialize_timeline(timeline, include_private=False, request_user=None):
     data = {
         'id': timeline.id,
         'name': timeline.name,
@@ -458,11 +449,11 @@ def serialize_timeline(timeline, include_private=False):
         'default_window_end': getattr(timeline, 'default_window_end', '') or '',
         'is_default': timeline.is_default,
         'is_private': timeline.is_private,
+        'sourced_notes': serialize_sourced_notes(timeline.sourced_notes, None, include_private=include_private, request_user=request_user),
         'owner': timeline.owner.username if timeline.owner else None,
     }
     if include_private:
         data.update({
-            'researcher_notes': timeline.researcher_notes,
             'needs_research': timeline.needs_research,
             'created_at': timeline.created_at.isoformat() if timeline.created_at else None,
         })
@@ -506,7 +497,6 @@ def serialize_story(story, request_user=None, include_private=False, sources_cac
 
     if include_private:
         data.update({
-            'researcher_notes': story.researcher_notes,
             'needs_research': story.needs_research,
             'is_private': story.is_private,
         })
@@ -551,12 +541,10 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
         'start_date': start_iso,
         'start_date_precision': event.start_date_precision,
         'start_date_granularity': event.start_date_granularity,
-        'start_date_source': serialize_source(event.start_date_source, sources_cache, include_private),
         'start_time': event.start_time.strftime('%H:%M:%S') if event.start_time else None,
         'end_date': end_iso,
         'end_date_precision': event.end_date_precision,
         'end_date_granularity': event.end_date_granularity,
-        'end_date_source': serialize_source(event.end_date_source, sources_cache, include_private),
         'end_time': event.end_time.strftime('%H:%M:%S') if event.end_time else None,
         'day_order': event.day_order,
         'is_era_band': bool(event.is_era_band),
@@ -567,7 +555,6 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
             'display_name': event.location.name_at_jdn(start_jdn),
             'coordinates': event.location.coordinates
         } if event.location else None,
-        'location_source': serialize_source(event.location_source, sources_cache, include_private),
         'end_location_name': event.end_location.name if event.end_location else None,
         'end_location': {
             'id': event.end_location.id,
@@ -575,15 +562,12 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
             'display_name': event.end_location.name_at_jdn(end_jdn),
             'coordinates': event.end_location.coordinates
         } if event.end_location else None,
-        'end_location_source': serialize_source(event.end_location_source, sources_cache, include_private),
         'owner': event.owner.username if event.owner else None,
-        'status': event.status,
         'is_private': event.is_private,
         'timelines': [tl.name for tl in event.timelines.all()],
         'people': [p.name for p in event.people.all()],
         'participants': serialize_event_participants(event.participants, sources_cache, include_private=include_private, request_user=request_user, event_jdn=start_jdn),
         'tags': serialize_tags(event.tags),
-        'description_sources': [serialize_source(s, sources_cache, include_private)['id'] for s in event.description_sources.all()],
         'attachments': serialize_attachments(event.attachments, include_private),
         'disputed_facts': serialize_disputed_facts(event.disputed_facts, sources_cache),
         'sourced_notes': serialize_sourced_notes(event.sourced_notes, sources_cache, include_private=include_private, request_user=request_user),
@@ -598,7 +582,6 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
     if include_private:
         data.update({
             'image_path': main_path,
-            'researcher_notes': event.researcher_notes,
             'needs_research': event.needs_research,
             'resolved_disputed_facts': serialize_resolved_disputed_facts(event.disputed_facts, sources_cache),
             'created_at': event.created_at.isoformat() if event.created_at else None,

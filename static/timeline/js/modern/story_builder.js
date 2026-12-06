@@ -397,6 +397,30 @@
     const form = document.getElementById('m-sb-form');
     const tagIds = Array.from(form.querySelectorAll('input[name="sb-tag"]:checked')).map(el => Number(el.value));
 
+    const privateNoteText = (document.getElementById('m-sb-notes')?.value || '').trim();
+    const existingNotes = (form._sourcedNotes || []).filter(n => !(n && n.is_private && n.note_type === 'note'));
+    const existingPrivate = (form._sourcedNotes || []).find(n => n && n.is_private && n.note_type === 'note');
+    const nextNotes = existingNotes.map(n => ({
+      id: n.id,
+      note_type: n.note_type || 'fact',
+      label: n.label || '',
+      date_context: n.date_context || '',
+      text: n.text || '',
+      source_id: n.source_id || null,
+      citation_detail: n.citation_detail || '',
+      dispute_group: n.dispute_group || '',
+      is_private: Boolean(n.is_private),
+    }));
+    if (privateNoteText) {
+      nextNotes.push({
+        id: existingPrivate ? existingPrivate.id : undefined,
+        note_type: 'note',
+        label: 'Researcher Note',
+        text: privateNoteText,
+        is_private: true,
+      });
+    }
+
     const tlVal = document.getElementById('m-sb-timeline')?.value;
     const payload = {
       id: editingId,
@@ -407,7 +431,7 @@
       color: document.getElementById('m-sb-color')?.value || '#8B5CF6',
       is_private: Boolean(document.getElementById('m-sb-private')?.checked),
       needs_research: Boolean(document.getElementById('m-sb-research')?.checked),
-      researcher_notes: document.getElementById('m-sb-notes')?.value || '',
+      sourced_notes: nextNotes,
       clear_cover_image: clearCover,
       tag_ids: tagIds,
       steps: steps.map(st => ({
@@ -708,8 +732,11 @@
       document.getElementById('m-sb-private').checked = Boolean(s.is_private);
       const researchEl = document.getElementById('m-sb-research');
       if (researchEl) researchEl.checked = Boolean(s.needs_research);
+      const sbForm = document.getElementById('m-sb-form');
+      if (sbForm) sbForm._sourcedNotes = s.sourced_notes || [];
       const notesEl = document.getElementById('m-sb-notes');
-      if (notesEl) notesEl.value = s.researcher_notes || '';
+      const privNote = (s.sourced_notes || []).find(n => n && n.is_private && n.note_type === 'note');
+      if (notesEl) notesEl.value = privNote ? (privNote.text || '') : '';
       document.getElementById('m-sb-cover-file').value = '';
       document.getElementById('m-sb-description').value = s.description || '';
       document.getElementById('m-sb-conclusion').value = s.conclusion || '';

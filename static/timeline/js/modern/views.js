@@ -308,7 +308,7 @@
   function renderReading() {
     const feed = document.getElementById('m-reading-feed');
     if (!feed) return;
-    const { escapeHtml, formatDate, renderMarkdown, renderStatusBadge } = window.TW.utils;
+    const { escapeHtml, formatDate, renderMarkdown } = window.TW.utils;
     const events = window.TW.state.events || [];
 
     if (!events.length) {
@@ -346,7 +346,6 @@
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
                 ${isSub ? '<span style="color:var(--accent-text);font-weight:700;font-size:12px;">↳</span>' : ''}
                 <span class="tw-reading-date" style="margin:0;">${escapeHtml(startLabel + endLabel)}</span>
-                ${renderStatusBadge(ev.status)}
               </div>
               <h3 class="tw-reading-title" style="${isSub ? 'font-size:16.5px;' : ''}">${escapeHtml(ev.event_title || ev.content)}</h3>
               <div style="display:flex;flex-wrap:wrap;gap:14px;font-size:12px;color:var(--text-secondary);margin-bottom:10px;">
@@ -423,7 +422,7 @@
   function renderPeople(filterText = '') {
     const grid = document.getElementById('m-people-grid');
     if (!grid) return;
-    const { escapeHtml, formatDate, renderStatusBadge } = window.TW.utils;
+    const { escapeHtml, formatDate } = window.TW.utils;
     const q = filterText.trim().toLowerCase();
     const people = (window.TW.state.entities.people || []).filter(p =>
       !q || p.name.toLowerCase().includes(q) || (p.disambiguation || '').toLowerCase().includes(q)
@@ -448,7 +447,6 @@
             <div style="font-weight:700;font-size:14px;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(p.name)}</div>
             ${p.disambiguation ? `<div style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(p.disambiguation)}</div>` : ''}
             <div style="font-size:12px;color:var(--text-secondary);margin:4px 0 6px;">${escapeHtml(dates)}</div>
-            ${renderStatusBadge(p.status)}
           </div>
         </div>`;
     }).join('');
@@ -465,7 +463,7 @@
   function renderPlaces(filterText = '') {
     const grid = document.getElementById('m-places-grid');
     if (!grid) return;
-    const { escapeHtml, renderStatusBadge } = window.TW.utils;
+    const { escapeHtml } = window.TW.utils;
     const q = filterText.trim().toLowerCase();
     const places = (window.TW.state.entities.locations || []).filter(l =>
       !q || l.name.toLowerCase().includes(q) || (l.display_name || '').toLowerCase().includes(q)
@@ -487,7 +485,6 @@
             <div style="font-weight:700;font-size:14px;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(l.name)}</div>
             ${l.parent_name ? `<div style="font-size:11.5px;color:var(--text-muted);"><i class="fa-solid fa-turn-up fa-rotate-90" style="margin-right:4px;"></i>${escapeHtml(l.parent_name)}</div>` : ''}
             <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-              ${renderStatusBadge(l.status)}
               ${l.coordinates ? `<span class="tw-chip" style="font-size:10px;"><i class="fa-solid fa-map-pin" style="color:var(--emerald);"></i> Mapped</span>` : ''}
             </div>
           </div>
@@ -532,13 +529,7 @@
     if (!ev) return [];
     const seen = new Set();
     const out = [];
-    const raw = [
-      ev.start_date_source,
-      ev.end_date_source,
-      ev.location_source,
-      ev.end_location_source,
-      ...(ev.description_sources || []),
-    ];
+    const raw = (ev.citations || []).map(c => c && c.source_id).filter(Boolean);
     raw.forEach(item => {
       const s = _resolveTourSource(item);
       if (s && s.id && !seen.has(s.id)) {
@@ -822,7 +813,7 @@
     if (!slideEl || !tourDeck.length) return;
 
     const slide = tourDeck[tourIndex];
-    const { escapeHtml, formatDate, renderMarkdown, renderStatusBadge, renderSourceTierBadge } = window.TW.utils;
+    const { escapeHtml, formatDate, renderMarkdown, renderSourceTierBadge } = window.TW.utils;
 
     progEl.textContent = `Slide ${tourIndex + 1} of ${tourDeck.length}`;
     if (prevBtn) prevBtn.disabled = tourIndex === 0;
@@ -901,7 +892,6 @@
       dateRowHtml = `
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           <span class="tw-reading-date" style="margin:0;">${escapeHtml(startStr + endStr)}</span>
-          ${renderStatusBadge(ev.status)}
         </div>`;
     }
 

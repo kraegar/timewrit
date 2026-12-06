@@ -3,7 +3,8 @@ import io
 from abc import ABC, abstractmethod
 from typing import List, Dict, Any, Tuple
 from datetime import datetime
-from ..models import TimelineEvent, Location, Person, Timeline, Source
+from ..models import TimelineEvent, Location, Person, Timeline, Source, EntityCitation
+from django.contrib.contenttypes.models import ContentType
 from django.utils.dateparse import parse_date
 from dateutil import parser as dateutil_parser
 
@@ -155,7 +156,15 @@ class EventImporter(BaseImporter):
         if timelines:
             event.timelines.set(timelines)
         if sources:
-            event.description_sources.set(sources)
+            ct = ContentType.objects.get_for_model(TimelineEvent)
+            for src in sources:
+                EntityCitation.objects.get_or_create(
+                    content_type=ct,
+                    object_id=event.pk,
+                    field_name='description',
+                    source=src,
+                    defaults={'citation_detail': ''},
+                )
         
         return event
 
@@ -221,7 +230,15 @@ class PersonImporter(BaseImporter):
         # For now we'll ignore timelines for people unless we create dummy events. We'll skip timelines for Person.
         
         if sources:
-            person.description_sources.set(sources)
+            ct = ContentType.objects.get_for_model(Person)
+            for src in sources:
+                EntityCitation.objects.get_or_create(
+                    content_type=ct,
+                    object_id=person.pk,
+                    field_name='description',
+                    source=src,
+                    defaults={'citation_detail': ''},
+                )
             
         return person
 
@@ -261,6 +278,14 @@ class LocationImporter(BaseImporter):
         location.save()
 
         if sources:
-            location.description_sources.set(sources)
+            ct = ContentType.objects.get_for_model(Location)
+            for src in sources:
+                EntityCitation.objects.get_or_create(
+                    content_type=ct,
+                    object_id=location.pk,
+                    field_name='description',
+                    source=src,
+                    defaults={'citation_detail': ''},
+                )
             
         return location

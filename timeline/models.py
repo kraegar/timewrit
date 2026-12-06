@@ -252,12 +252,12 @@ class Source(HistoricalDateSyncMixin, models.Model):
         blank=True,
         null=True,
     )
-    researcher_notes = models.TextField(blank=True, null=True, help_text="Private notes for research follow-up")
     needs_research = models.BooleanField(default=False, help_text="Flag for researcher follow-up")
     owner = models.ForeignKey(User, on_delete=models.CASCADE, related_name='sources', null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
     tags = models.ManyToManyField(Tag, blank=True, related_name='sources')
+    sourced_notes = GenericRelation('SourcedNote')
     is_private = models.BooleanField(default=False, help_text="Check to hide this item from public view")
 
     def clean(self):
@@ -274,22 +274,13 @@ class Source(HistoricalDateSyncMixin, models.Model):
     class Meta:
         ordering = ['title']
 
-STATUS_CHOICES = [
-    ('verified', 'Verified'),
-    ('unverified', 'Unverified'),
-    ('estimate', 'Rough Estimate'),
-    ('disputed', 'Disputed'),
-]
-
 class Location(HistoricalDateSyncMixin, models.Model):
     HISTORICAL_DATE_FIELDS = ('established_date', 'ceased_date')
     name = models.CharField(max_length=255)
     parent = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='children')
     # Storing coordinates as a simple string "lat,long" for now, or JSON if we want more structure.
     coordinates = models.CharField(max_length=255, blank=True, null=True, help_text="e.g. '31.7126,-110.0676'")
-    coordinates_source = models.ForeignKey('Source', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     description = models.TextField(blank=True, null=True, help_text=MARKDOWN_HELP_TEXT)
-    description_sources = models.ManyToManyField('Source', blank=True, related_name='+')
     image = models.ImageField(upload_to='location_images/', blank=True, null=True)
     link = models.URLField(blank=True, null=True, help_text="Optional external link")
     wikipedia_url = models.URLField(blank=True, null=True, help_text="Optional Wikipedia article URL for background reading")
@@ -297,14 +288,10 @@ class Location(HistoricalDateSyncMixin, models.Model):
     established_date_jdn = models.BigIntegerField(blank=True, null=True, db_index=True, help_text="Astronomical JDN sort key (supports BCE)")
     established_date_precision = models.CharField(max_length=10, choices=DATE_PRECISION_CHOICES, default='exact', blank=True, null=True)
     established_date_granularity = models.CharField(max_length=10, choices=DATE_GRANULARITY_CHOICES, default='day', blank=True, null=True)
-    established_date_source = models.ForeignKey('Source', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     ceased_date = models.DateField(blank=True, null=True, help_text="When this location ceased to exist or was destroyed")
     ceased_date_jdn = models.BigIntegerField(blank=True, null=True, db_index=True, help_text="Astronomical JDN sort key (supports BCE)")
     ceased_date_precision = models.CharField(max_length=10, choices=DATE_PRECISION_CHOICES, default='exact', blank=True, null=True)
     ceased_date_granularity = models.CharField(max_length=10, choices=DATE_GRANULARITY_CHOICES, default='day', blank=True, null=True)
-    ceased_date_source = models.ForeignKey('Source', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
-    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='unverified', db_index=True)
-    researcher_notes = models.TextField(blank=True, null=True, help_text="Private notes for research follow-up")
     needs_research = models.BooleanField(default=False, help_text="Flag for researcher follow-up")
     owner = models.ForeignKey(User, on_delete=models.CASCADE, related_name='locations', null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True)
@@ -381,7 +368,6 @@ class Person(HistoricalDateSyncMixin, models.Model):
     name = models.CharField(max_length=255)
     disambiguation = models.CharField(max_length=255, blank=True, null=True, help_text="e.g. 'The Younger' or 'Farmer' to distinguish from others with the same name")
     description = models.TextField(blank=True, null=True, help_text=MARKDOWN_HELP_TEXT)
-    description_sources = models.ManyToManyField('Source', blank=True, related_name='+')
     image = models.ImageField(upload_to='person_images/', blank=True, null=True)
     link = models.URLField(blank=True, null=True, help_text="Optional external link")
     wikipedia_url = models.URLField(blank=True, null=True, help_text="Optional Wikipedia article URL for background reading")
@@ -389,24 +375,17 @@ class Person(HistoricalDateSyncMixin, models.Model):
     birth_date_jdn = models.BigIntegerField(blank=True, null=True, db_index=True)
     birth_date_precision = models.CharField(max_length=10, choices=DATE_PRECISION_CHOICES, default='exact', blank=True, null=True)
     birth_date_granularity = models.CharField(max_length=10, choices=DATE_GRANULARITY_CHOICES, default='day', blank=True, null=True)
-    birth_date_source = models.ForeignKey('Source', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     birth_location = models.ForeignKey(Location, on_delete=models.SET_NULL, null=True, blank=True, related_name='births')
-    birth_location_source = models.ForeignKey('Source', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     death_date = models.DateField(blank=True, null=True)
     death_date_jdn = models.BigIntegerField(blank=True, null=True, db_index=True)
     death_date_precision = models.CharField(max_length=10, choices=DATE_PRECISION_CHOICES, default='exact', blank=True, null=True)
     death_date_granularity = models.CharField(max_length=10, choices=DATE_GRANULARITY_CHOICES, default='day', blank=True, null=True)
-    death_date_source = models.ForeignKey('Source', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     death_location = models.ForeignKey(Location, on_delete=models.SET_NULL, null=True, blank=True, related_name='deaths')
-    death_location_source = models.ForeignKey('Source', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     burial_location = models.CharField(max_length=255, blank=True, null=True, help_text="Free-form text for burial site (e.g. 'Boot Hill Cemetery, Tombstone, AZ')")
-    burial_location_source = models.ForeignKey('Source', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     
     gender = models.CharField(max_length=20, choices=GENDER_CHOICES, default='unknown', blank=True, null=True)
     gender_custom = models.CharField(max_length=100, blank=True, null=True, help_text="Specific gender identity if 'Other' is selected")
     
-    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='unverified', db_index=True)
-    researcher_notes = models.TextField(blank=True, null=True, help_text="Private notes for research follow-up")
     needs_research = models.BooleanField(default=False, help_text="Flag for researcher follow-up")
     owner = models.ForeignKey(User, on_delete=models.CASCADE, related_name='people', null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True)
@@ -1000,12 +979,12 @@ class Timeline(models.Model):
         help_text="Optional default opening timeline end date (e.g. 1881-12-31). Leave blank to auto-fit all events.",
     )
     is_default = models.BooleanField(default=False, help_text="If true, this timeline will automatically load for new visitors.")
-    researcher_notes = models.TextField(blank=True, null=True, help_text="Private notes for research follow-up")
     needs_research = models.BooleanField(default=False, help_text="Flag for researcher follow-up")
     owner = models.ForeignKey(User, on_delete=models.CASCADE, related_name='timelines', null=True, blank=True)
     cloned_from = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='clones')
     created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
+    sourced_notes = GenericRelation('SourcedNote')
     is_private = models.BooleanField(default=False, help_text="Check to hide this item from public view")
 
     def clean(self):
@@ -1075,33 +1054,26 @@ class TimelineEvent(HistoricalDateSyncMixin, models.Model):
         help_text="Optional parent event (e.g. a battle or expedition containing this event)",
     )
     description = models.TextField(blank=True, default='', help_text=MARKDOWN_HELP_TEXT)
-    description_sources = models.ManyToManyField('Source', blank=True, related_name='+')
     start_date = models.DateField(blank=True, null=True, help_text="Requires at least a start date (leave blank for BCE when start_date_jdn is set)", db_index=True)
     start_date_jdn = models.BigIntegerField(blank=True, null=True, db_index=True, help_text="Astronomical JDN sort key (supports BCE)")
     start_date_precision = models.CharField(max_length=10, choices=DATE_PRECISION_CHOICES, default='exact', blank=True, null=True)
     start_date_granularity = models.CharField(max_length=10, choices=DATE_GRANULARITY_CHOICES, default='day', blank=True, null=True)
-    start_date_source = models.ForeignKey('Source', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     start_time = models.TimeField(blank=True, null=True, help_text="Optional time of day for sub-day reconstructions (HH:MM)")
     end_date = models.DateField(blank=True, null=True, help_text="Leave empty for a point event")
     end_date_jdn = models.BigIntegerField(blank=True, null=True, db_index=True)
     end_date_precision = models.CharField(max_length=10, choices=DATE_PRECISION_CHOICES, default='exact', blank=True, null=True)
     end_date_granularity = models.CharField(max_length=10, choices=DATE_GRANULARITY_CHOICES, default='day', blank=True, null=True)
-    end_date_source = models.ForeignKey('Source', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     end_time = models.TimeField(blank=True, null=True, help_text="Optional end time of day (HH:MM)")
     day_order = models.IntegerField(blank=True, null=True, help_text="Optional sequence order when multiple events occur on the same date without exact times")
     is_era_band = models.BooleanField(default=False, help_text="Render duration event as a shaded background era band on the timeline")
     location = models.ForeignKey(Location, on_delete=models.SET_NULL, blank=True, null=True, related_name='events')
-    location_source = models.ForeignKey('Source', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     end_location = models.ForeignKey(Location, on_delete=models.SET_NULL, blank=True, null=True, related_name='events_ending_here', help_text="Optional destination for travel/journeys")
-    end_location_source = models.ForeignKey('Source', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     people = models.ManyToManyField(Person, through='EventParticipant', blank=True, related_name='events')
     timelines = models.ManyToManyField(Timeline, blank=True, related_name='events')
     image = models.ImageField(upload_to='event_images/', blank=True, null=True)
     link = models.URLField(blank=True, null=True, help_text="Primary external link")
     wikipedia_url = models.URLField(blank=True, null=True, help_text="Optional Wikipedia article URL for background reading")
-    researcher_notes = models.TextField(blank=True, null=True, help_text="Private notes for research follow-up")
     needs_research = models.BooleanField(default=False, help_text="Flag for researcher follow-up")
-    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='unverified', db_index=True)
     owner = models.ForeignKey(User, on_delete=models.CASCADE, related_name='events', null=True, blank=True)
     cloned_from = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='clones')
     created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True)
@@ -1187,7 +1159,6 @@ class Story(models.Model):
         help_text=MARKDOWN_HELP_TEXT,
     )
     color = models.CharField(max_length=50, default="#8B5CF6", help_text="Hex color code (e.g. #8B5CF6) or Tailwind color class")
-    researcher_notes = models.TextField(blank=True, null=True, help_text="Private notes for research follow-up")
     needs_research = models.BooleanField(default=False, help_text="Flag for researcher follow-up")
     owner = models.ForeignKey(User, on_delete=models.CASCADE, related_name='stories', null=True, blank=True)
     cloned_from = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='clones')
@@ -1467,7 +1438,7 @@ class SourcedNote(models.Model):
         on_delete=models.SET_NULL,
         null=True,
         blank=True,
-        related_name='sourced_notes',
+        related_name='cited_in_notes',
     )
     citation_detail = models.CharField(
         max_length=255,

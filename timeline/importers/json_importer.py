@@ -115,7 +115,6 @@ class JsonEventImporter:
                     'original_date_precision': s_data.get('original_date_precision') or 'exact',
                     'original_date_granularity': s_data.get('original_date_granularity') or 'day',
                     'url': s_data.get('url'),
-                    'researcher_notes': s_data.get('researcher_notes', ''),
                     'needs_research': s_data.get('needs_research', False),
                     'is_private': s_data.get('is_private', False),
                 }
@@ -168,8 +167,6 @@ class JsonEventImporter:
                     'ceased_date': parse_date(loc_data['ceased_date']) if loc_data.get('ceased_date') else None,
                     'ceased_date_precision': loc_data.get('ceased_date_precision', 'exact'),
                     'ceased_date_granularity': loc_data.get('ceased_date_granularity', 'day'),
-                    'status': loc_data.get('status', 'unverified'),
-                    'researcher_notes': loc_data.get('researcher_notes', ''),
                     'needs_research': loc_data.get('needs_research', False),
                     'is_private': loc_data.get('is_private', False),
                 }
@@ -214,7 +211,6 @@ class JsonEventImporter:
                     'default_window_start': tl_data.get('default_window_start', '') or '',
                     'default_window_end': tl_data.get('default_window_end', '') or '',
                     'is_default': tl_data.get('is_default', False),
-                    'researcher_notes': tl_data.get('researcher_notes', ''),
                     'needs_research': tl_data.get('needs_research', False),
                     'is_private': tl_data.get('is_private', False),
                 }
@@ -233,7 +229,6 @@ class JsonEventImporter:
                 defaults={
                     'gender': p.get('gender', 'unknown'),
                     'gender_custom': p.get('gender_custom'),
-                    'status': p.get('status', 'unverified'),
                     'description': p.get('description', ''),
                     'image': self._safe_relative_image(p),
                     'link': p.get('link'),
@@ -245,7 +240,6 @@ class JsonEventImporter:
                     'death_date_precision': p.get('death_date_precision', 'exact'),
                     'death_date_granularity': p.get('death_date_granularity', 'day'),
                     'burial_location': p.get('burial_location'),
-                    'researcher_notes': p.get('researcher_notes', ''),
                     'needs_research': p.get('needs_research', False),
                     'is_private': p.get('is_private', False),
                 }
@@ -278,7 +272,6 @@ class JsonEventImporter:
                     'description': s.get('description', ''),
                     'conclusion': s.get('conclusion'),
                     'color': s.get('color', '#8B5CF6'),
-                    'researcher_notes': s.get('researcher_notes', ''),
                     'needs_research': s.get('needs_research', False),
                     'is_private': s.get('is_private', False),
                 }
@@ -342,9 +335,7 @@ class JsonEventImporter:
                         'is_era_band': bool(e.get('is_era_band', False)),
                         'location': location,
                         'end_location': end_loc,
-                        'status': e.get('status', 'unverified'),
                         'is_private': e.get('is_private', False),
-                        'researcher_notes': e.get('researcher_notes', ''),
                         'needs_research': e.get('needs_research', False),
                         'link': e.get('link'),
                         'wikipedia_url': e.get('wikipedia_url'),
@@ -432,21 +423,23 @@ class JsonEventImporter:
         Processes Disputed Facts, Research Questions, and Public Comments 
         nested within their parent entities.
         """
-        model_map = {
-            'location': Location,
-            'person': Person,
-            'event': TimelineEvent,
-            'story': Story,
-        }
+        entity_specs = (
+            ('location', 'locations', Location),
+            ('person', 'people', Person),
+            ('event', 'events', TimelineEvent),
+            ('story', 'stories', Story),
+            ('source', 'sources', Source),
+            ('timeline', 'timelines', Timeline),
+        )
 
-        for type_key, model_class in model_map.items():
-            entity_list = entities.get(f"{type_key}s", [])
+        for type_key, plural_key, model_class in entity_specs:
+            entity_list = entities.get(plural_key, [])
             for e_data in entity_list:
                 # Find the existing object by natural key (scoped to current user)
                 if type_key == 'event':
                     lookup_val = e_data.get('event_title') or e_data.get('content') or e_data.get('title')
                     obj = model_class.objects.filter(title=lookup_val, owner=self.user).first()
-                elif type_key == 'story':
+                elif type_key in ('story', 'source'):
                     lookup_val = e_data.get('title') or e_data.get('story_title')
                     obj = model_class.objects.filter(title=lookup_val, owner=self.user).first()
                 else:
@@ -455,6 +448,20 @@ class JsonEventImporter:
                     continue
 
                 ct = ContentType.objects.get_for_model(model_class)
+
+                # Backwards-compat: migrate legacy researcher_notes from older JSON archives
+                legacy_rn = (e_data.get('researcher_notes') or '').strip()
+                if legacy_rn:
+                    SourcedNote.objects.get_or_create(
+                        content_type=ct,
+                        object_id=obj.id,
+                        note_type='note',
+                        label='Researcher Note',
+                        text=legacy_rn,
+                        is_private=True,
+                        owner=self.user,
+                        defaults={'sequence': 0},
+                    )
 
                 # Sourced Notes first so DisputedFact.disputed_note can link to restored notes
                 notes_by_orig_id = {}

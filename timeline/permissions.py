@@ -180,11 +180,7 @@ def _linked_timeline_ids_for_entity(obj, scoped_tl_ids):
         return {tid for tid in ev_tls if tid} | {tid for tid in ann_tls if tid}
     if isinstance(obj, Source):
         ev_tls = TimelineEvent.objects.filter(
-            Q(description_sources=obj)
-            | Q(start_date_source=obj)
-            | Q(end_date_source=obj)
-            | Q(location_source=obj)
-            | Q(end_location_source=obj)
+            Q(citations__source=obj)
             | Q(sourced_notes__source=obj),
             timelines__id__in=scoped_tl_ids,
         ).values_list('timelines__id', flat=True)

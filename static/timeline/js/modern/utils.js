@@ -393,17 +393,6 @@
     return `${dispYear}${suffixPart}`;
   }
 
-  function renderStatusBadge(status) {
-    const map = {
-      verified: ['Verified', 'tw-status-verified', 'fa-circle-check'],
-      unverified: ['Unverified', 'tw-status-unverified', 'fa-circle-question'],
-      estimate: ['Estimate', 'tw-status-estimate', 'fa-compass'],
-      disputed: ['Disputed', 'tw-status-disputed', 'fa-triangle-exclamation'],
-    };
-    const [label, cls, icon] = map[status] || map.unverified;
-    return `<span class="tw-status-pill ${cls}"><i class="fa-solid ${icon}"></i>${label}</span>`;
-  }
-
   function computeAgeAtDate(birthIso, eventIso) {
     const b = parseHistoricalIso(birthIso);
     const e = parseHistoricalIso(eventIso);
@@ -595,7 +584,6 @@
     formatAxisLabel,
     wireHistoricalDateInputs,
     computeAgeAtDate,
-    renderStatusBadge,
     renderSourceTierBadge,
     renderDisputedFacts,
     renderSourcesList,
