@@ -47,6 +47,8 @@
       deleteBatchBtn: document.getElementById('m-stg-delete-batch-btn'),
       recheckMatchesBtn: document.getElementById('m-stg-recheck-matches-btn'),
       aiReconcileBtn: document.getElementById('m-stg-ai-reconcile-btn'),
+      acceptAiBtn: document.getElementById('m-stg-accept-ai-btn'),
+      acceptAiLabel: document.getElementById('m-stg-accept-ai-label'),
       guidePanel: document.getElementById('m-stg-guide-panel'),
       approveNonInferredBtn: document.getElementById('m-stg-approve-non-inferred-btn'),
       typeFilterSelect: document.getElementById('m-stg-type-filter'),
@@ -368,6 +370,26 @@
     `;
   }
 
+  function _getPendingAiSuggestionBuckets(records) {
+    const approveIds = [];
+    const rejectIds = [];
+    (records || []).forEach(rec => {
+      if (rec.review_status !== 'pending') return;
+      const action = rec.reconcile_meta && rec.reconcile_meta.action;
+      if (!action) return;
+      if (action === 'link_existing' || action === 'enrich_existing_event' || action === 'upgrade_relationship') {
+        approveIds.push(Number(rec.id));
+      } else if (action === 'skip_duplicate') {
+        rejectIds.push(Number(rec.id));
+      }
+    });
+    return {
+      approveIds,
+      rejectIds,
+      total: approveIds.length + rejectIds.length,
+    };
+  }
+
   function _renderReconcileBanner(rec) {
     const meta = rec.reconcile_meta;
     if (!meta || !meta.action) return '';
@@ -400,6 +422,11 @@
       badgeText = `New (Suggest: ${meta.suggested_name})`;
     }
 
+    const suggestedName = String(meta.suggested_name || '').trim();
+    const nameKey = rec.record_type === 'event' ? 'title' : 'name';
+    const currentName = String((rec.payload && rec.payload[nameKey]) || '').trim();
+    const hasUnappliedSuggestedName = Boolean(suggestedName && suggestedName !== currentName);
+
     let controlsHtml = '';
     if (!isCommitted) {
       if (action === 'enrich_existing_event') {
@@ -412,34 +439,66 @@
             <option value="create_new">Create New</option>
           </select>
         `;
-      } else if (action === 'link_existing' || action === 'upgrade_relationship') {
+        if (rec.review_status === 'pending') {
+          controlsHtml += `
+            <button type="button" class="tw-btn tw-btn-soft m-stg-approve-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;color:var(--emerald);" ${disabled}>
+              <i class="fa-solid fa-check"></i><span>Merge &amp; Approve</span>
+            </button>
+          `;
+        }
+      } else if (action === 'link_existing') {
         controlsHtml += `
           <button type="button" class="tw-btn tw-btn-soft m-stg-reconcile-new-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;">
             Create New
           </button>
         `;
-      } else if (action === 'skip_duplicate') {
+        if (rec.review_status === 'pending') {
+          controlsHtml += `
+            <button type="button" class="tw-btn tw-btn-soft m-stg-approve-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;color:var(--emerald);" ${disabled}>
+              <i class="fa-solid fa-check"></i><span>Apply Link &amp; Approve</span>
+            </button>
+          `;
+        }
+      } else if (action === 'upgrade_relationship') {
         controlsHtml += `
-          <button type="button" class="tw-btn tw-btn-soft m-stg-reject-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;color:var(--rose);">
-            Reject Duplicate
+          <button type="button" class="tw-btn tw-btn-soft m-stg-reconcile-new-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;">
+            Create New
           </button>
+        `;
+        if (rec.review_status === 'pending') {
+          controlsHtml += `
+            <button type="button" class="tw-btn tw-btn-soft m-stg-approve-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;color:var(--emerald);" ${disabled}>
+              <i class="fa-solid fa-check"></i><span>Upgrade &amp; Approve</span>
+            </button>
+          `;
+        }
+      } else if (action === 'skip_duplicate') {
+        if (rec.review_status !== 'rejected') {
+          controlsHtml += `
+            <button type="button" class="tw-btn tw-btn-soft m-stg-reject-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;color:var(--rose);">
+              <i class="fa-solid fa-xmark"></i><span>Reject Duplicate</span>
+            </button>
+          `;
+        }
+        controlsHtml += `
           <button type="button" class="tw-btn tw-btn-soft m-stg-reconcile-new-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;">
             Keep as New
           </button>
         `;
-      } else if (action === 'create_new' && meta.suggested_name) {
-        controlsHtml += `
-          <button type="button" class="tw-btn tw-btn-soft m-stg-apply-name-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;">
-            Use "${escapeHtml(meta.suggested_name)}"
-          </button>
-        `;
-      }
-      if (rec.review_status === 'pending' && action !== 'skip_duplicate') {
-        controlsHtml += `
-          <button type="button" class="tw-btn tw-btn-soft m-stg-approve-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;color:var(--emerald);" ${disabled}>
-            <i class="fa-solid fa-check"></i><span>Accept</span>
-          </button>
-        `;
+      } else if (action === 'create_new' && hasUnappliedSuggestedName) {
+        if (rec.review_status === 'pending') {
+          controlsHtml += `
+            <button type="button" class="tw-btn tw-btn-soft m-stg-apply-name-approve-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;color:var(--emerald);" title="Apply &quot;${escapeHtml(suggestedName)}&quot; and approve">
+              <i class="fa-solid fa-check"></i><span>Use Suggested Name &amp; Approve</span>
+            </button>
+          `;
+        } else {
+          controlsHtml += `
+            <button type="button" class="tw-btn tw-btn-soft m-stg-apply-name-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;">
+              Use "${escapeHtml(suggestedName)}"
+            </button>
+          `;
+        }
       }
     }
 
@@ -625,6 +684,8 @@
       deleteBatchBtn,
       recheckMatchesBtn,
       aiReconcileBtn,
+      acceptAiBtn,
+      acceptAiLabel,
       approveNonInferredBtn,
       recordsList,
     } = _els();
@@ -659,6 +720,17 @@
     }
     if (recheckMatchesBtn) recheckMatchesBtn.disabled = isBatchCommitted;
     if (aiReconcileBtn) aiReconcileBtn.disabled = isBatchCommitted;
+    if (acceptAiBtn) {
+      const aiBuckets = _getPendingAiSuggestionBuckets(records);
+      const showAcceptAi = !isBatchCommitted && aiBuckets.total > 0;
+      acceptAiBtn.classList.toggle('hidden', !showAcceptAi);
+      acceptAiBtn.disabled = !showAcceptAi;
+      if (acceptAiLabel) {
+        acceptAiLabel.textContent = aiBuckets.total > 0
+          ? `Accept AI Suggestions (${aiBuckets.total})`
+          : 'Accept AI Suggestions';
+      }
+    }
     if (approveNonInferredBtn) approveNonInferredBtn.disabled = isBatchCommitted;
 
     document.querySelectorAll('[data-stg-filter]').forEach(btn => {
@@ -831,6 +903,22 @@
         const nextPayload = Object.assign({}, rec.payload || {}, { [key]: suggested });
         try {
           await _patchRecord(rec.id, { payload: nextPayload });
+          _renderBatchReview();
+        } catch (err) {
+          _showError(err.message);
+        }
+      });
+    });
+
+    recordsList.querySelectorAll('.m-stg-apply-name-approve-btn').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const rec = _findRecord(btn.dataset.recId);
+        const suggested = rec?.reconcile_meta?.suggested_name;
+        if (!rec || !suggested) return;
+        const key = rec.record_type === 'event' ? 'title' : 'name';
+        const nextPayload = Object.assign({}, rec.payload || {}, { [key]: suggested });
+        try {
+          await _patchRecord(rec.id, { payload: nextPayload, review_status: 'approved' });
           _renderBatchReview();
         } catch (err) {
           _showError(err.message);
@@ -1062,6 +1150,54 @@
     }
   }
 
+  async function _acceptAiSuggestions() {
+    if (!currentBatch) return;
+    const { acceptAiBtn } = _els();
+    const { approveIds, rejectIds, total } = _getPendingAiSuggestionBuckets(currentBatch.records);
+    if (total === 0) return;
+    _showError('');
+    _showSuccess('');
+    if (acceptAiBtn) acceptAiBtn.disabled = true;
+    try {
+      const base = _urls().stagingBatches || '/api/staging/batches/';
+      let latestBatch = currentBatch;
+      let approvedCount = 0;
+      let rejectedCount = 0;
+
+      if (approveIds.length > 0) {
+        const res = await _apiFetch(`${base}${currentBatch.id}/records/bulk-action/`, {
+          method: 'POST',
+          body: JSON.stringify({ action: 'approve', record_ids: approveIds }),
+        });
+        if (res.batch) latestBatch = res.batch;
+        approvedCount = res.updated_count || approveIds.length;
+      }
+
+      if (rejectIds.length > 0) {
+        const res = await _apiFetch(`${base}${currentBatch.id}/records/bulk-action/`, {
+          method: 'POST',
+          body: JSON.stringify({ action: 'reject', record_ids: rejectIds }),
+        });
+        if (res.batch) latestBatch = res.batch;
+        rejectedCount = res.updated_count || rejectIds.length;
+      }
+
+      approveIds.forEach(id => selectedRecordIds.delete(id));
+      rejectIds.forEach(id => selectedRecordIds.delete(id));
+      _showReviewView(latestBatch);
+      _showSuccess(
+        `Applied AI suggestions: approved ${approvedCount} link/merge/upgrade record(s) and rejected ${rejectedCount} duplicate(s).`
+      );
+    } catch (err) {
+      _showError(err.message);
+    } finally {
+      if (acceptAiBtn) {
+        const remaining = _getPendingAiSuggestionBuckets(currentBatch && currentBatch.records).total;
+        acceptAiBtn.disabled = Boolean((currentBatch && currentBatch.status === 'committed') || remaining === 0);
+      }
+    }
+  }
+
   function _toggleGuidePanel(forceState) {
     const { guidePanel } = _els();
     if (!guidePanel) return;
@@ -1171,6 +1307,7 @@
     document.getElementById('m-stg-delete-batch-btn')?.addEventListener('click', _deleteCurrentBatch);
     document.getElementById('m-stg-recheck-matches-btn')?.addEventListener('click', () => _runBulkAction('recheck_matches'));
     document.getElementById('m-stg-ai-reconcile-btn')?.addEventListener('click', _aiReconcileBatch);
+    document.getElementById('m-stg-accept-ai-btn')?.addEventListener('click', _acceptAiSuggestions);
     document.getElementById('m-stg-guide-toggle-btn')?.addEventListener('click', () => _toggleGuidePanel());
     document.getElementById('m-stg-guide-close-btn')?.addEventListener('click', () => _toggleGuidePanel(false));
     document.getElementById('m-stg-copy-photo-prompt-btn')?.addEventListener('click', (e) => {
