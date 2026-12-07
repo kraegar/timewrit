@@ -795,7 +795,7 @@
     document.getElementById('m-inspector-edit-btn')?.classList.add('hidden');
     const mergeBtn = document.getElementById('m-inspector-merge-btn');
     if (mergeBtn) {
-      if (mergeTarget && mergeTarget.id && (mergeTarget.type === 'person' || mergeTarget.type === 'location')) {
+      if (mergeTarget && mergeTarget.id && (mergeTarget.type === 'person' || mergeTarget.type === 'location' || mergeTarget.type === 'event')) {
         mergeBtn.classList.remove('hidden');
         mergeBtn.onclick = () => openMergeModal(mergeTarget.type, mergeTarget.id);
       } else {
@@ -815,6 +815,8 @@
     }
 
     const body = document.getElementById('m-inspector-body');
+    body.classList.add('is-editing');
+    body.scrollTop = 0;
     body.innerHTML = formHtml;
     _wireChecklistFilters(body);
     _wireImagePreview(body);
@@ -1077,7 +1079,13 @@
           </div>
         </form>`;
 
-      const body = _openEditorShell(isNew ? 'Create Event' : 'Editing Event', isNew ? 'New Historical Event' : (ev.event_title || ev.content), adminUrl, html);
+      const body = _openEditorShell(
+        isNew ? 'Create Event' : 'Editing Event',
+        isNew ? 'New Historical Event' : (ev.event_title || ev.content),
+        adminUrl,
+        html,
+        !isNew ? { type: 'event', id: eventId } : null
+      );
       window.TW.utils.wireHistoricalDateInputs(body);
       _wireSourcedNotesEditor(body, opts.sources, 'event');
       if (!isNew) _wireAttachmentsEditor(body, 'timelineevent', eventId);
@@ -2355,8 +2363,8 @@
   // -------------------------------------------------------------------------
   async function openMergeModal(entityType, initialSurvivorId = null, opts = {}) {
     const etype = String(entityType || '').toLowerCase();
-    const keyMap = { person: 'people', location: 'locations', source: 'sources', tag: 'tags' };
-    const labelMap = { person: 'Person', location: 'Location', source: 'Source', tag: 'Tag' };
+    const keyMap = { person: 'people', location: 'locations', event: 'events', source: 'sources', tag: 'tags' };
+    const labelMap = { person: 'Person', location: 'Location', event: 'Event', source: 'Source', tag: 'Tag' };
     const optKey = keyMap[etype];
     if (!optKey) return;
 
@@ -2384,6 +2392,17 @@
     try {
       const editorOpts = await loadEditorOptions(true);
       items = editorOpts[optKey] || [];
+      if (etype === 'event' && initialSurvivorId) {
+        const survEv = items.find(it => Number(it.id) === Number(initialSurvivorId));
+        const survTls = new Set((survEv && Array.isArray(survEv.timeline_ids)) ? survEv.timeline_ids.map(Number) : []);
+        if (survTls.size > 0) {
+          items = items.filter(it => {
+            if (Number(it.id) === Number(initialSurvivorId)) return true;
+            const tls = Array.isArray(it.timeline_ids) ? it.timeline_ids : [];
+            return tls.some(tid => survTls.has(Number(tid)));
+          });
+        }
+      }
     } catch (err) {
       errEl.textContent = err.message || 'Could not load records';
       errEl.classList.remove('hidden');
@@ -2416,6 +2435,7 @@
       const s = preview.summary || {};
       const badges = [
         ['Aliases', s.aliases],
+        ['Participants', s.participants],
         ['Events', s.events],
         ['Relationships', s.relationships],
         ['Citations', s.citations],
@@ -2426,6 +2446,9 @@
         ['Locations', s.locations],
         ['Sources', s.sources],
         ['Stories', s.stories],
+        ['Images', s.images],
+        ['Timelines', s.timelines],
+        ['Tags', s.tags],
         ['Child Items', s.children],
         ['Map Overlays', s.map_overlays],
         ['Map Markup', s.map_annotations],
@@ -2532,6 +2555,8 @@
           await window.TW.inspector.openPerson(data.survivor_id);
         } else if (etype === 'location' && window.TW.inspector?.openLocation) {
           await window.TW.inspector.openLocation(data.survivor_id);
+        } else if (etype === 'event' && window.TW.inspector?.openEvent) {
+          await window.TW.inspector.openEvent(data.survivor_id);
         }
         if (typeof opts.onMerged === 'function') opts.onMerged(data);
       } catch (err) {

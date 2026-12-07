@@ -305,9 +305,19 @@ def editor_options_json(request):
         'events': [
             {
                 'id': e.id,
-                'name': f"{e.title} ({format_year_short(e.get_historical_jdn('start_date'))})" if e.get_historical_jdn('start_date') is not None else e.title,
+                'name': (
+                    f"{e.title} ({format_year_short(e.get_historical_jdn('start_date'))})"
+                    if e.get_historical_jdn('start_date') is not None
+                    else e.title
+                ),
+                'date_label': e.get_historical_iso('start_date') or (
+                    format_year_short(e.get_historical_jdn('start_date'))
+                    if e.get_historical_jdn('start_date') is not None
+                    else ''
+                ),
+                'timeline_ids': [t.id for t in e.timelines.all()],
             }
-            for e in TimelineEvent.objects.order_by('-start_date_jdn', 'title')
+            for e in TimelineEvent.objects.prefetch_related('timelines').order_by('-start_date_jdn', 'title')
         ],
         'map_overlays': [{'id': o.id, 'name': str(o), 'folder_path': o.folder_path or ''} for o in sorted(ov_qs, key=_map_overlay_sort_key)],
         'attachments': [{'id': a.id, 'title': a.title, 'type': a.file_type} for a in Attachment.objects.order_by('title')],
@@ -4912,9 +4922,9 @@ def get_history(request, model_name, obj_id):
     interleaved with any MergeAuditLog entries involving that entity.
     """
     model_map = {
-        'TimelineEvent': (TimelineEvent, None),
-        'timelineevent': (TimelineEvent, None),
-        'event': (TimelineEvent, None),
+        'TimelineEvent': (TimelineEvent, 'event'),
+        'timelineevent': (TimelineEvent, 'event'),
+        'event': (TimelineEvent, 'event'),
         'Person': (Person, 'person'),
         'person': (Person, 'person'),
         'Location': (Location, 'location'),
@@ -6783,7 +6793,7 @@ def _parse_merge_request(request):
 
     entity_type = (payload.get('entity_type') or '').strip().lower()
     if entity_type not in ENTITY_MODEL_MAP:
-        return None, JsonResponse({'error': 'Invalid entity_type. Must be person, location, source, or tag.'}, status=400)
+        return None, JsonResponse({'error': 'Invalid entity_type. Must be person, location, event, source, or tag.'}, status=400)
 
     try:
         survivor_id = int(payload.get('survivor_id'))
@@ -6856,6 +6866,8 @@ def merge_execute_json(request):
             request_user=request.user,
             include_private=True,
         )
+    elif entity_type == 'event':
+        serialized_entity = _serialize_merged_event(survivor, request.user)
     elif entity_type == 'source':
         survivor = Source.objects.select_related('parent').prefetch_related(
             'tags', 'attachments', 'sourced_notes__source', 'sourced_notes__disputes__source',
@@ -6871,6 +6883,77 @@ def merge_execute_json(request):
         'entity_type': entity_type,
         'survivor_id': survivor.id,
         'entity': serialized_entity,
+        'audit_log': serialize_merge_audit_log(audit_log),
+    })
+
+
+def _serialize_merged_event(survivor, request_user):
+    """Refetches and serializes a surviving TimelineEvent after merge."""
+    survivor = TimelineEvent.objects.select_related(
+        'parent', 'location', 'end_location', 'owner',
+    ).prefetch_related(
+        'timelines', 'tags', 'attachments', 'additional_images',
+        'participants__person', 'participants__source',
+        'disputed_facts__source', 'disputed_facts__disputed_note',
+        'research_questions', 'sourced_notes__source', 'sourced_notes__disputes__source', 'citations__source',
+    ).get(pk=survivor.pk)
+    return serialize_event(
+        survivor,
+        sources_cache={},
+        request_user=request_user,
+        include_private=True,
+    )
+
+
+def event_merge_json(request, survivor_id):
+    """POST /api/events/<survivor_id>/merge/ accepting JSON {"absorbed_id": <int>} or form POST."""
+    from .merge import execute_merge
+    from .serializers import serialize_merge_audit_log
+
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not request.user or not request.user.is_authenticated:
+        return JsonResponse({'error': 'Authentication required'}, status=403)
+
+    raw_absorbed_id = None
+    if request.content_type and 'application/json' in request.content_type:
+        try:
+            payload = json.loads(request.body.decode('utf-8'))
+            raw_absorbed_id = payload.get('absorbed_id') if isinstance(payload, dict) else None
+        except Exception:
+            return JsonResponse({'error': 'Invalid JSON payload'}, status=400)
+    else:
+        raw_absorbed_id = request.POST.get('absorbed_id')
+        if raw_absorbed_id is None and request.body:
+            try:
+                payload = json.loads(request.body.decode('utf-8'))
+                raw_absorbed_id = payload.get('absorbed_id') if isinstance(payload, dict) else None
+            except Exception:
+                pass
+
+    try:
+        absorbed_id = int(raw_absorbed_id)
+    except (TypeError, ValueError):
+        return JsonResponse({'error': 'Valid absorbed_id is required.'}, status=400)
+
+    if absorbed_id <= 0:
+        return JsonResponse({'error': 'absorbed_id must be a positive integer.'}, status=400)
+
+    survivor = get_object_or_404(TimelineEvent, pk=survivor_id)
+    absorbed = get_object_or_404(TimelineEvent, pk=absorbed_id)
+
+    try:
+        survivor, audit_log = execute_merge('event', survivor, absorbed, user=request.user)
+    except PermissionError as exc:
+        return JsonResponse({'error': str(exc)}, status=403)
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=400)
+
+    return JsonResponse({
+        'status': 'ok',
+        'entity_type': 'event',
+        'survivor_id': survivor.id,
+        'entity': _serialize_merged_event(survivor, request.user),
         'audit_log': serialize_merge_audit_log(audit_log),
     })
 

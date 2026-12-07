@@ -1856,6 +1856,7 @@ class UserPreference(models.Model):
 MERGE_ENTITY_TYPE_CHOICES = [
     ('person', 'Person'),
     ('location', 'Location'),
+    ('event', 'Event'),
     ('source', 'Source'),
     ('tag', 'Tag'),
 ]
@@ -1864,7 +1865,7 @@ MERGE_ENTITY_TYPE_CHOICES = [
 class MergeAuditLog(models.Model):
     """
     Immutable provenance record written whenever two duplicate entities
-    (Person, Location, Source, or Tag) are merged into a single survivor.
+    (Person, Location, Event, Source, or Tag) are merged into a single survivor.
     """
     entity_type = models.CharField(max_length=20, choices=MERGE_ENTITY_TYPE_CHOICES, db_index=True)
     survivor_id = models.PositiveIntegerField(db_index=True)
