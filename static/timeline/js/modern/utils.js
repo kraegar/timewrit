@@ -474,6 +474,20 @@
     return parts.join(' · ');
   }
 
+  function formatCanonicalAliasTooltip(canonicalName, aliasName, validFrom, validTo, extra = '') {
+    const parts = [];
+    if (aliasName && canonicalName && aliasName !== canonicalName) {
+      parts.push(`Historical alias: ${aliasName}`);
+      if (validFrom || validTo) {
+        const fromLabel = validFrom ? formatDate(validFrom) : '…';
+        const toLabel = validTo ? formatDate(validTo) : '…';
+        parts.push(`(${fromLabel} – ${toLabel})`);
+      }
+    }
+    if (extra) parts.push(extra);
+    return parts.join(' · ');
+  }
+
   function formatAgeBadge(age, precision = 'exact', label = null) {
     if (label) return label;
     if (age === null || age === undefined) return '';
@@ -667,6 +681,7 @@
     formatTimeRange,
     compareEventsChronologically,
     formatAliasTooltip,
+    formatCanonicalAliasTooltip,
     formatAgeBadge,
     wireHistoricalDateInputs,
     computeAgeAtDate,

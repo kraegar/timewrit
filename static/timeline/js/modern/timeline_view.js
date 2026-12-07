@@ -349,18 +349,18 @@
   }
 
   function _buildEventTooltip(ev, dateLabel) {
-    const { formatAliasTooltip, formatAgeBadge, formatTimeRange } = window.TW.utils;
+    const { formatCanonicalAliasTooltip, formatAgeBadge, formatTimeRange } = window.TW.utils;
     const lines = [ev.event_title || ev.content];
     const timeRange = formatTimeRange(ev.start_time, ev.end_time);
     lines.push(timeRange ? `${dateLabel} · ${timeRange}` : dateLabel);
 
     if (ev.location) {
-      const locName = ev.location.display_name || ev.location.name;
-      const locTip = formatAliasTooltip(locName, ev.location.name, ev.location.alias_valid_from, ev.location.alias_valid_to);
+      const locName = ev.location.name || ev.location.display_name;
+      const locTip = formatCanonicalAliasTooltip(locName, ev.location.display_name, ev.location.alias_valid_from, ev.location.alias_valid_to);
       let locStr = `Location: ${locName}`;
       if (locTip) locStr += ` (${locTip})`;
       if (ev.end_location) {
-        const endName = ev.end_location.display_name || ev.end_location.name;
+        const endName = ev.end_location.name || ev.end_location.display_name;
         locStr += ` → ${endName}`;
       }
       lines.push(locStr);
@@ -369,11 +369,10 @@
     const parts = ev.participants || [];
     if (parts.length) {
       const pLabels = parts.slice(0, 6).map(pt => {
-        const dName = pt.display_name || pt.person_name || pt.name;
+        const canonical = pt.name || pt.person_name || pt.display_name;
         const ageLbl = formatAgeBadge(pt.age_at_event, pt.birth_date_precision, pt.age_at_event_label);
-        const canonical = pt.name || pt.person_name;
-        const aliasTip = formatAliasTooltip(dName, canonical, pt.alias_valid_from, pt.alias_valid_to);
-        let txt = ageLbl ? `${dName} (${ageLbl})` : dName;
+        const aliasTip = formatCanonicalAliasTooltip(canonical, pt.display_name, pt.alias_valid_from, pt.alias_valid_to);
+        let txt = ageLbl ? `${canonical} (${ageLbl})` : canonical;
         if (aliasTip) txt += ` [${aliasTip}]`;
         return txt;
       });
@@ -637,7 +636,7 @@
       const thumbCount = (ev.images && ev.images.length) || 0;
       const dateLabel = formatDate(ev.start_date || ev.start, ev.start_date_precision, ev.start_date_granularity);
       const timeLabel = formatTimeRange(ev.start_time, ev.end_time);
-      const locDisplay = ev.location ? (ev.location.display_name || ev.location.name) : '';
+      const locDisplay = ev.location ? (ev.location.name || ev.location.display_name) : '';
       const tooltipText = _buildEventTooltip(ev, dateLabel);
 
       if (ev.is_era_band && endDt) {
@@ -702,11 +701,11 @@
       if (groupBy === 'timeline') {
         keys = (ev.timelines && ev.timelines.length) ? ev.timelines : ['Unassigned'];
       } else if (groupBy === 'location') {
-        const locName = ev.location ? (ev.location.display_name || ev.location.name) : null;
+        const locName = ev.location ? (ev.location.name || ev.location.display_name) : null;
         keys = locName ? [locName] : ['Unknown Location'];
       } else if (groupBy === 'person') {
         const pNames = (ev.participants && ev.participants.length)
-          ? ev.participants.map(p => p.display_name || p.person_name || p.name)
+          ? ev.participants.map(p => p.name || p.person_name || p.display_name)
           : (ev.people || []);
         keys = pNames.length ? pNames : ['No People Linked'];
       } else if (groupBy === 'story') {
@@ -729,7 +728,7 @@
         const endDt = endBase ? _applySubDayTime(endBase, ev.end_time, ev.day_order, true) : null;
         const dateLabel = formatDate(ev.start_date || ev.start, ev.start_date_precision, ev.start_date_granularity);
         const timeLabel = formatTimeRange(ev.start_time, ev.end_time);
-        const locDisplay = ev.location ? (ev.location.display_name || ev.location.name) : '';
+        const locDisplay = ev.location ? (ev.location.name || ev.location.display_name) : '';
         const tooltipText = _buildEventTooltip(ev, dateLabel);
 
         if (ev.is_era_band && endDt) {

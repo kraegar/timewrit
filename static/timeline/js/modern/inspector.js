@@ -749,7 +749,7 @@
     }
     if (!ev) return;
 
-    const { escapeHtml, formatDate, computeAgeAtDate, renderMarkdown, renderDisputedFacts, renderSourcesList, formatAliasTooltip, formatAgeBadge, formatTimeRange } = window.TW.utils;
+    const { escapeHtml, formatDate, computeAgeAtDate, renderMarkdown, renderDisputedFacts, renderSourcesList, formatCanonicalAliasTooltip, formatAgeBadge, formatTimeRange } = window.TW.utils;
     const evIsoDate = ev.start_date || ev.start;
     const startStr = formatDate(evIsoDate, ev.start_date_precision, ev.start_date_granularity);
     const endStr = ev.end_date ? ` — ${formatDate(ev.end_date, ev.end_date_precision, ev.end_date_granularity)}` : '';
@@ -779,20 +779,20 @@
 
     const participantRows = (ev.participants && ev.participants.length)
       ? ev.participants.map(part => {
-          const canon = part.name || part.person_name;
+          const canon = part.name || part.person_name || part.display_name || '';
           const p = window.TW.state.peopleById?.[part.person_id] || window.TW.state.peopleByName[canon];
-          const displayName = part.display_name || canon;
+          const aliasName = part.display_name || '';
           const age = (part.age_at_event !== null && part.age_at_event !== undefined)
             ? part.age_at_event
             : (p ? computeAgeAtDate(p.birth_date, evIsoDate) : null);
           const ageLbl = formatAgeBadge(age, part.birth_date_precision || p?.birth_date_precision, part.age_at_event_label);
-          return { p, canon, displayName, role: part.role || '', ageLbl, validFrom: part.alias_valid_from, validTo: part.alias_valid_to };
+          return { p, canon, aliasName, role: part.role || '', ageLbl, validFrom: part.alias_valid_from, validTo: part.alias_valid_to };
         })
       : (ev.people || []).map(name => {
           const p = window.TW.state.peopleByName[name];
           const age = p ? computeAgeAtDate(p.birth_date, evIsoDate) : null;
           const ageLbl = formatAgeBadge(age, p?.birth_date_precision);
-          return { p, canon: name, displayName: name, role: '', ageLbl, validFrom: null, validTo: null };
+          return { p, canon: name, aliasName: '', role: '', ageLbl, validFrom: null, validTo: null };
         });
 
     const peopleHtml = participantRows.length ? `
@@ -802,16 +802,16 @@
           ${participantRows.map(row => {
             const roleTag = row.role ? ` <span style="opacity:.75;font-weight:500;">· ${escapeHtml(row.role)}</span>` : '';
             const ageTag = row.ageLbl ? ` <span style="opacity:.7;font-weight:500;">(${escapeHtml(row.ageLbl)})</span>` : '';
-            const titleText = formatAliasTooltip(
-              row.displayName,
+            const titleText = formatCanonicalAliasTooltip(
               row.canon,
+              row.aliasName,
               row.validFrom,
               row.validTo,
-              row.ageLbl ? `${row.displayName} (${row.ageLbl})` : row.displayName
+              row.ageLbl ? `${row.canon} (${row.ageLbl})` : row.canon
             );
             return row.p
-              ? `<button type="button" class="tw-chip tw-chip-btn" data-open-person="${row.p.id}" title="${escapeHtml(titleText)}"><i class="fa-solid fa-user" style="color:var(--emerald);font-size:10px;"></i>${escapeHtml(row.displayName)}${roleTag}${ageTag}</button>`
-              : `<span class="tw-chip" title="${escapeHtml(titleText)}">${escapeHtml(row.displayName)}${roleTag}${ageTag}</span>`;
+              ? `<button type="button" class="tw-chip tw-chip-btn" data-open-person="${row.p.id}" title="${escapeHtml(titleText)}"><i class="fa-solid fa-user" style="color:var(--emerald);font-size:10px;"></i>${escapeHtml(row.canon)}${roleTag}${ageTag}</button>`
+              : `<span class="tw-chip" title="${escapeHtml(titleText)}">${escapeHtml(row.canon)}${roleTag}${ageTag}</span>`;
           }).join('')}
         </div>
       </div>` : '';
@@ -884,13 +884,13 @@
 
     const locChips = [];
     if (ev.location) {
-      const locLabel = ev.location.display_name || ev.location.name;
-      const locTip = formatAliasTooltip(locLabel, ev.location.name, ev.location.alias_valid_from, ev.location.alias_valid_to);
+      const locLabel = ev.location.name || ev.location.display_name;
+      const locTip = formatCanonicalAliasTooltip(locLabel, ev.location.display_name, ev.location.alias_valid_from, ev.location.alias_valid_to);
       locChips.push(`<button type="button" class="tw-chip tw-chip-btn" data-open-location="${ev.location.id}" title="${escapeHtml(locTip)}"><i class="fa-solid fa-location-dot" style="color:var(--amber);font-size:10px;"></i>${escapeHtml(locLabel)}</button>`);
     }
     if (ev.end_location) {
-      const endLocLabel = ev.end_location.display_name || ev.end_location.name;
-      const endLocTip = formatAliasTooltip(endLocLabel, ev.end_location.name, ev.end_location.alias_valid_from, ev.end_location.alias_valid_to);
+      const endLocLabel = ev.end_location.name || ev.end_location.display_name;
+      const endLocTip = formatCanonicalAliasTooltip(endLocLabel, ev.end_location.display_name, ev.end_location.alias_valid_from, ev.end_location.alias_valid_to);
       locChips.push(`<span style="color:var(--text-muted);font-size:12px;">&rarr;</span>`);
       locChips.push(`<button type="button" class="tw-chip tw-chip-btn" data-open-location="${ev.end_location.id}" title="${escapeHtml(endLocTip)}"><i class="fa-solid fa-flag-checkered" style="color:var(--accent);font-size:10px;"></i>${escapeHtml(endLocLabel)}</button>`);
     }
