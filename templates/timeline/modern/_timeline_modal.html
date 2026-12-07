@@ -1,0 +1,78 @@
+<div id="m-timeline-modal" class="tw-modal-overlay hidden" style="z-index:125;">
+  <div class="tw-modal" style="max-width:560px;width:94vw;max-height:90vh;display:flex;flex-direction:column;">
+    <div class="tw-modal-header">
+      <strong id="m-tl-modal-title" style="font-size:15px;">
+        <i class="fa-solid fa-layer-group" style="color:var(--accent);margin-right:8px;"></i>New Timeline
+      </strong>
+      <button type="button" id="m-tl-modal-close" class="tw-btn tw-btn-ghost tw-btn-icon" title="Close">
+        <i class="fa-solid fa-xmark"></i>
+      </button>
+    </div>
+    <form id="m-timeline-modal-form" style="padding:16px 18px;overflow-y:auto;display:flex;flex-direction:column;gap:12px;">
+      <input type="hidden" name="timeline_id" value="">
+
+      <div class="tw-form-row">
+        <div class="tw-form-field">
+          <label>Name *</label>
+          <input type="text" name="name" id="m-tl-name-input" class="tw-input" required placeholder="e.g. Goshen, Indiana or 212 S. Main St.">
+        </div>
+        <div class="tw-form-field">
+          <label>Parent Timeline</label>
+          <select name="parent_id" id="m-tl-parent-select" class="tw-select" style="width:100%;">
+            <option value="">None — Top-level</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="tw-form-field">
+        <label>Description</label>
+        <textarea name="description" id="m-tl-desc-input" rows="3" class="tw-textarea" placeholder="Scope, historical period, or notes (Markdown supported)…"></textarea>
+      </div>
+
+      <div class="tw-form-row">
+        <div class="tw-form-field">
+          <label>Default Window Start</label>
+          <input type="text" name="default_window_start" id="m-tl-win-start" class="tw-input" data-hist-date placeholder="e.g. 1880-01-01 or 44 BCE">
+        </div>
+        <div class="tw-form-field">
+          <label>Default Window End</label>
+          <input type="text" name="default_window_end" id="m-tl-win-end" class="tw-input" data-hist-date placeholder="e.g. 1885-12-31">
+        </div>
+      </div>
+
+      <div id="m-tl-private-wrap">
+        <label class="tw-check-row" style="padding:2px 0;">
+          <input type="checkbox" name="is_private" id="m-tl-private-cb">
+          <span>Private (Visible only to owner and collaborators)</span>
+        </label>
+      </div>
+
+      <div id="m-tl-collab-section" style="border-top:1px solid var(--border-subtle);padding-top:10px;display:flex;flex-direction:column;gap:8px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;">
+          <label style="font-size:12px;font-weight:700;color:var(--text-secondary);margin:0;">
+            <i class="fa-solid fa-users" style="color:var(--accent);margin-right:5px;"></i>Collaborators
+          </label>
+          <span style="font-size:11px;color:var(--text-muted);">Permissions cascade to child timelines</span>
+        </div>
+        <div id="m-tl-collab-list" style="display:flex;flex-direction:column;gap:5px;"></div>
+        <div id="m-tl-collab-add-row" style="display:flex;gap:6px;align-items:center;">
+          <input type="text" id="m-tl-collab-user" class="tw-input" placeholder="Username or email…" style="flex:1;">
+          <select id="m-tl-collab-role" class="tw-select" style="width:120px;">
+            <option value="editor">Editor</option>
+            <option value="viewer">Viewer</option>
+          </select>
+          <button type="button" id="m-tl-collab-add-btn" class="tw-btn tw-btn-soft" style="padding:6px 10px;">
+            <i class="fa-solid fa-plus"></i> Add
+          </button>
+        </div>
+      </div>
+
+      <div id="m-tl-modal-error" class="hidden" style="padding:8px 10px;border-radius:6px;background:var(--rose-soft);color:var(--rose);font-size:12px;font-weight:600;"></div>
+
+      <div style="display:flex;justify-content:flex-end;gap:8px;padding-top:6px;border-top:1px solid var(--border-subtle);">
+        <button type="button" id="m-tl-modal-cancel" class="tw-btn">Cancel</button>
+        <button type="submit" id="m-tl-modal-save" class="tw-btn tw-btn-primary">Save Timeline</button>
+      </div>
+    </form>
+  </div>
+</div>

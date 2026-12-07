@@ -3225,3 +3225,64 @@ html.dark .leaflet-container.tw-canvas-blank {
   opacity: 0.68;
   border-color: var(--rose-soft) !important;
 }
+
+/* Nested Timeline Switcher, Roll-Up Toggle & Sub-Timeline Badges */
+.tw-tl-tree-connector {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  margin-right: 4px;
+  flex-shrink: 0;
+  opacity: 0.75;
+}
+
+.tw-rollup-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.15s ease;
+}
+.tw-rollup-toggle:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+.tw-rollup-toggle.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.tw-rollup-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border: 1px solid var(--accent-border);
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.tw-tl-collab-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  font-size: 12px;
+}
