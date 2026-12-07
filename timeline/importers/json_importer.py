@@ -1120,6 +1120,7 @@ class JsonEventImporter:
                     ov_obj.corners = ov.get("corners") or {}
                     ov_obj.default_opacity = ov.get("default_opacity") if ov.get("default_opacity") is not None else 0.75
                     ov_obj.z_order = ov.get("z_order") if ov.get("z_order") is not None else 0
+                    ov_obj.folder_path = MapOverlay.normalize_folder_path(ov.get("folder_path") or "")
                     ov_obj.is_private = bool(ov.get("is_private", False))
                     ov_obj.set_historical_date("map_date", self._v2_resolve_jdn(ov, "map_date"))
                     ov_obj.save()

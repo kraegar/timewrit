@@ -439,13 +439,28 @@
             <div class="tw-map-overlays-header">
               <strong>Historical Map Overlays</strong>
               {% if user.is_authenticated and user.is_staff or can_edit_workspace %}
-              <button type="button" id="m-overlays-add-btn" class="tw-btn tw-btn-primary" style="padding:3px 9px;font-size:11px;">
-                <i class="fa-solid fa-plus"></i> Add Map
-              </button>
+              <div style="display:flex;align-items:center;gap:4px;">
+                <button type="button" id="m-overlays-select-btn" class="tw-btn tw-btn-ghost" style="padding:3px 7px;font-size:11px;" title="Select multiple maps to move into drawers">
+                  <i class="fa-solid fa-list-check"></i> Select
+                </button>
+                <button type="button" id="m-overlays-add-btn" class="tw-btn tw-btn-primary" style="padding:3px 9px;font-size:11px;">
+                  <i class="fa-solid fa-plus"></i> Add Map
+                </button>
+              </div>
               {% endif %}
             </div>
             <div id="m-overlays-search-wrap" class="hidden" style="padding:6px 10px 4px;border-bottom:1px solid var(--border-subtle);">
-              <input type="search" id="m-overlays-search" class="tw-input" placeholder="Filter maps by year or title..." style="width:100%;padding:4px 8px;font-size:11.5px;">
+              <input type="search" id="m-overlays-search" class="tw-input" placeholder="Filter maps by folder, year, or title..." style="width:100%;padding:4px 8px;font-size:11.5px;">
+            </div>
+            <div id="m-overlays-bulk-bar" class="tw-ov-bulk-bar hidden">
+              <div class="tw-ov-bulk-row">
+                <span id="m-overlays-bulk-count" style="font-size:11px;font-weight:700;color:var(--accent-text);">0 selected</span>
+                <button type="button" id="m-overlays-bulk-clear-btn" class="tw-btn tw-btn-ghost" style="padding:2px 6px;font-size:10.5px;">Done</button>
+              </div>
+              <div class="tw-ov-bulk-row">
+                <input type="text" id="m-overlays-bulk-folder" class="tw-input" list="m-ov-folder-list" placeholder="Move selected to… (blank = Unfiled)" style="flex:1;padding:3px 7px;font-size:11px;" autocomplete="off">
+                <button type="button" id="m-overlays-bulk-move-btn" class="tw-btn tw-btn-primary" style="padding:3px 8px;font-size:11px;">Move</button>
+              </div>
             </div>
             <div id="m-overlays-list" class="tw-map-overlays-list"></div>
           </div>
@@ -854,6 +869,11 @@
                 <input type="text" id="m-ov-title" class="tw-input" placeholder="e.g. Sanborn Sheet 2 (Tombstone) — 1882" required>
               </div>
               <div class="tw-form-field">
+                <label for="m-ov-folder">Drawer / Folder</label>
+                <input type="text" id="m-ov-folder" class="tw-input" list="m-ov-folder-list" placeholder="e.g. Bisbee/1902" autocomplete="off">
+                <datalist id="m-ov-folder-list"></datalist>
+              </div>
+              <div class="tw-form-field">
                 <label>Timeline</label>
                 <select id="m-ov-timeline" class="tw-select" style="width:100%;"></select>
               </div>
@@ -1260,6 +1280,7 @@
         createTimeline: "{% url 'create_timeline_json' %}",
         mapOverlays: "{% url 'map_overlays_json' %}",
         saveMapOverlay: "{% url 'save_map_overlay_json' %}",
+        moveMapOverlays: "{% url 'move_map_overlays_json' %}",
         mapAnnotations: "{% url 'map_annotations_json' %}",
         saveMapAnnotation: "{% url 'save_map_annotation_json' %}",
         saveDefaultTimelines: "{% url 'save_default_timelines_json' %}",

@@ -850,6 +850,7 @@ def export_workspace_bundle(user=None, timeline_ids=None):
             "corners": ov.corners or {},
             "default_opacity": ov.default_opacity,
             "z_order": ov.z_order,
+            "folder_path": ov.folder_path or "",
             "is_private": bool(ov.is_private),
             "owner": ov.owner.username if ov.owner else None,
         })

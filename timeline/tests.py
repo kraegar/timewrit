@@ -4550,6 +4550,185 @@ class SecurityPrivacyAndRegressionTests(TestCase):
             'Undated Survey',
         ])
 
+    def test_map_overlay_folder_path_normalization(self):
+        import io
+        import json
+        from PIL import Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from .models import MapOverlay
+
+        self.client.force_login(self.staff_user)
+        tl = Timeline.objects.create(name='Bisbee Maps', owner=self.staff_user)
+
+        buf = io.BytesIO()
+        Image.new('RGB', (8, 8), color='beige').save(buf, format='PNG')
+        ov = MapOverlay(
+            title='Sheet 1',
+            timeline=tl,
+            owner=self.staff_user,
+            folder_path=' /Bisbee// 1902 / ',
+            corners={'tl': [31.45, -109.95], 'tr': [31.45, -109.90], 'bl': [31.40, -109.95]},
+            image=SimpleUploadedFile('sheet1.png', buf.getvalue(), content_type='image/png'),
+        )
+        ov.full_clean()
+        self.assertEqual(ov.folder_path, 'Bisbee/1902')
+        ov.folder_path = '///'
+        ov.save()
+        ov.refresh_from_db()
+        self.assertEqual(ov.folder_path, '')
+
+        buf2 = io.BytesIO()
+        Image.new('RGB', (8, 8), color='tan').save(buf2, format='PNG')
+        resp = self.client.post(
+            reverse('save_map_overlay_json'),
+            data={
+                'payload': json.dumps({
+                    'title': 'Sheet 2',
+                    'timeline_id': tl.id,
+                    'folder_path': '//Bisbee\\1906//',
+                    'corners': {'tl': [31.45, -109.95], 'tr': [31.45, -109.90], 'bl': [31.40, -109.95]},
+                }),
+                'image': SimpleUploadedFile('sheet2.png', buf2.getvalue(), content_type='image/png'),
+            },
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()['overlay']['folder_path'], 'Bisbee/1906')
+
+        list_resp = self.client.get(reverse('map_overlays_json'), {'timeline': [tl.id]})
+        self.assertEqual(list_resp.status_code, 200)
+        by_title = {o['title']: o for o in list_resp.json()['overlays']}
+        self.assertEqual(by_title['Sheet 1']['folder_path'], '')
+        self.assertEqual(by_title['Sheet 2']['folder_path'], 'Bisbee/1906')
+
+    def test_map_overlay_bulk_move_endpoint_permissions_and_persistence(self):
+        import io
+        import json
+        from PIL import Image
+        from django.core.cache import cache
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from .models import MapOverlay
+
+        tl = Timeline.objects.create(name='Tombstone Maps', owner=self.staff_user)
+
+        def make_ov(title, owner_user):
+            buf = io.BytesIO()
+            Image.new('RGB', (8, 8), color='ivory').save(buf, format='PNG')
+            return MapOverlay.objects.create(
+                title=title,
+                timeline=tl,
+                owner=owner_user,
+                folder_path='Old/Path',
+                corners={'tl': [31.72, -110.07], 'tr': [31.72, -110.05], 'bl': [31.70, -110.07]},
+                image=SimpleUploadedFile(f'{title}.png', buf.getvalue(), content_type='image/png'),
+            )
+
+        ov1 = make_ov('Tombstone 1882 Sheet 1', self.staff_user)
+        ov2 = make_ov('Tombstone 1882 Sheet 2', self.staff_user)
+        other_ov = make_ov('Other User Sheet', self.other_user)
+        orig_img_name = ov1.image.name
+        orig_corners = dict(ov1.corners)
+
+        # GET rejected
+        self.client.force_login(self.staff_user)
+        self.assertEqual(self.client.get(reverse('move_map_overlays_json')).status_code, 405)
+
+        # Unauthenticated / non-editor rejected
+        self.client.logout()
+        self.assertEqual(
+            self.client.post(
+                reverse('move_map_overlays_json'),
+                data=json.dumps({'overlay_ids': [ov1.id], 'folder_path': 'Tombstone/1882'}),
+                content_type='application/json',
+            ).status_code,
+            403,
+        )
+
+        # Non-staff user without edit permission on staff_user's overlay is rejected atomically
+        self.client.force_login(self.other_user)
+        deny_resp = self.client.post(
+            reverse('move_map_overlays_json'),
+            data=json.dumps({'overlay_ids': [ov1.id, other_ov.id], 'folder_path': 'Tombstone/1882'}),
+            content_type='application/json',
+        )
+        self.assertEqual(deny_resp.status_code, 403)
+        other_ov.refresh_from_db()
+        self.assertEqual(other_ov.folder_path, 'Old/Path')
+
+        # Staff user: empty overlay_ids -> 400
+        self.client.force_login(self.staff_user)
+        self.assertEqual(
+            self.client.post(
+                reverse('move_map_overlays_json'),
+                data=json.dumps({'overlay_ids': [], 'folder_path': 'Tombstone'}),
+                content_type='application/json',
+            ).status_code,
+            400,
+        )
+
+        # Staff user: bulk move preserves image & corners and clears cache
+        cache.set('overlay_drawer_sentinel', '1', 60)
+        resp = self.client.post(
+            reverse('move_map_overlays_json'),
+            data=json.dumps({'overlay_ids': [ov1.id, ov2.id], 'folder_path': '/Tombstone//1882/'}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body['moved_count'], 2)
+        self.assertEqual(body['folder_path'], 'Tombstone/1882')
+        self.assertIsNone(cache.get('overlay_drawer_sentinel'))
+
+        ov1.refresh_from_db()
+        ov2.refresh_from_db()
+        self.assertEqual(ov1.folder_path, 'Tombstone/1882')
+        self.assertEqual(ov2.folder_path, 'Tombstone/1882')
+        self.assertEqual(ov1.image.name, orig_img_name)
+        self.assertEqual(ov1.corners, orig_corners)
+
+        # Single move back to unfiled ("")
+        resp2 = self.client.post(
+            reverse('move_map_overlays_json'),
+            data=json.dumps({'overlay_ids': [ov1.id], 'folder_path': '  '}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp2.status_code, 200)
+        ov1.refresh_from_db()
+        self.assertEqual(ov1.folder_path, '')
+
+    def test_map_overlay_folder_path_v2_interchange_roundtrip(self):
+        import io
+        from PIL import Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from .importers.json_importer import JsonEventImporter
+        from .interchange import export_workspace_bundle
+        from .models import MapOverlay
+
+        tl = Timeline.objects.create(name='Drawer Interchange TL', owner=self.staff_user)
+        buf = io.BytesIO()
+        Image.new('RGB', (8, 8), color='beige').save(buf, format='PNG')
+        ov = MapOverlay.objects.create(
+            title='Sanborn Sheet A',
+            timeline=tl,
+            owner=self.staff_user,
+            folder_path='Bisbee/1902',
+            corners={'tl': [31.45, -109.95], 'tr': [31.45, -109.90], 'bl': [31.40, -109.95]},
+            image=SimpleUploadedFile('sanborn_a.png', buf.getvalue(), content_type='image/png'),
+        )
+
+        bundle = export_workspace_bundle(user=self.staff_user, timeline_ids=[tl.id])
+        self.assertEqual(bundle['schema_version'], '2.0')
+        exported_ovs = {item['title']: item for item in bundle['map_overlays']}
+        self.assertEqual(exported_ovs['Sanborn Sheet A']['folder_path'], 'Bisbee/1902')
+
+        # Mutate folder_path locally and re-import to verify lossless round-trip
+        ov.folder_path = 'Wrong/Folder'
+        ov.save()
+        importer = JsonEventImporter(user=self.staff_user)
+        result = importer.import_bundle(bundle, mode='commit')
+        self.assertTrue(result['ok'], result.get('errors'))
+        ov.refresh_from_db()
+        self.assertEqual(ov.folder_path, 'Bisbee/1902')
+
     def test_timeline_default_window_validation_and_serialization(self):
         import json
         from .serializers import serialize_timeline

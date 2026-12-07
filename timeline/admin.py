@@ -619,9 +619,9 @@ class HelpTopicAdmin(SuperuserOnlyMixin, admin.ModelAdmin):
 
 @admin.register(MapOverlay)
 class MapOverlayAdmin(OwnedAdmin):
-    list_display = ('title', 'timeline', 'map_type', 'map_date', 'default_opacity', 'is_private', 'owner')
-    list_filter = ('map_type', 'is_private', 'timeline')
-    search_fields = ('title', 'description')
+    list_display = ('title', 'folder_path', 'timeline', 'map_type', 'map_date', 'default_opacity', 'is_private', 'owner')
+    list_filter = ('folder_path', 'map_type', 'is_private', 'timeline')
+    search_fields = ('title', 'folder_path', 'description')
 
 
 @admin.register(MapAnnotation)
