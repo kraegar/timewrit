@@ -7475,6 +7475,263 @@ class StagingWorkflowTests(TestCase):
             ).exists()
         )
 
+    def test_non_llm_staging_and_commit_works_without_api_key(self):
+        import os
+        from unittest.mock import patch
+
+        self.client.force_login(self.user)
+        with patch.dict('os.environ', {}, clear=False):
+            os.environ.pop('GEMINI_API_KEY', None)
+            with self.settings(GEMINI_API_KEY=''):
+                with patch('timeline.staging.requests.post') as mock_post:
+                    create_resp = self.client.post(
+                        '/api/staging/batches/',
+                        data=json.dumps({
+                            'title': 'Manual Non-LLM Batch',
+                            'timeline_id': self.tl.id,
+                            'source_id': self.source.id,
+                            'raw_json': {
+                                'records': [
+                                    {
+                                        'record_type': 'person',
+                                        'verbatim_quote': 'Morgan Earp served as deputy.',
+                                        'citation_detail': 'p. 2',
+                                        'is_inferred': False,
+                                        'payload': {'name': 'Morgan Earp'},
+                                    }
+                                ]
+                            },
+                        }),
+                        content_type='application/json',
+                    )
+                    self.assertEqual(create_resp.status_code, 201)
+                    batch = create_resp.json()['batch']
+                    rec_id = batch['records'][0]['id']
+
+                    patch_resp = self.client.patch(
+                        f'/api/staging/records/{rec_id}/',
+                        data=json.dumps({'review_status': 'approved'}),
+                        content_type='application/json',
+                    )
+                    self.assertEqual(patch_resp.status_code, 200)
+
+                    commit_resp = self.client.post(
+                        f"/api/staging/batches/{batch['id']}/commit/",
+                        data='{}',
+                        content_type='application/json',
+                    )
+                    self.assertEqual(commit_resp.status_code, 200)
+                    self.assertEqual(commit_resp.json()['summary']['committed_count'], 1)
+                    mock_post.assert_not_called()
+
+        self.assertTrue(Person.objects.filter(name='Morgan Earp').exists())
+
+    def test_reconcile_token_and_cost_telemetry(self):
+        from unittest.mock import MagicMock, patch
+        from .staging import _call_gemini_json, create_staging_batch
+
+        batch = create_staging_batch(
+            self.user,
+            {
+                'title': 'Telemetry Batch',
+                'records': [
+                    {
+                        'record_type': 'person',
+                        'verbatim_quote': 'Virgil Earp was city marshal.',
+                        'citation_detail': 'p. 3',
+                        'is_inferred': False,
+                        'payload': {'name': 'Virgil Earp'},
+                    }
+                ],
+            },
+            timeline_id=self.tl.id,
+        )
+        rec = batch.records.first()
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            'candidates': [{
+                'content': {
+                    'parts': [{
+                        'text': json.dumps({
+                            'recommendations': [{
+                                'record_id': rec.id,
+                                'reconcile_action': 'create_new',
+                                'confidence': 0.9,
+                                'reason': 'New canonical person.',
+                            }]
+                        })
+                    }]
+                }
+            }],
+            'usageMetadata': {
+                'promptTokenCount': 9420,
+                'candidatesTokenCount': 1850,
+                'thoughtsTokenCount': 200,
+                'totalTokenCount': 11470,
+            },
+        }
+
+        with patch('timeline.staging.requests.post', return_value=mock_resp):
+            parsed, direct_usage = _call_gemini_json(
+                api_key='AIza-telemetry-test',
+                model='gemini-2.5-flash',
+                system_prompt='sys',
+                user_text='usr',
+            )
+            self.assertIn('recommendations', parsed)
+            self.assertEqual(direct_usage['input_tokens'], 9420)
+            self.assertEqual(direct_usage['output_tokens'], 1850)
+            self.assertEqual(direct_usage['thinking_tokens'], 200)
+            self.assertEqual(direct_usage['total_tokens'], 11470)
+            # 9420/1e6 * 0.30 + (1850+200)/1e6 * 2.50 = 0.002826 + 0.005125 = 0.007951
+            self.assertEqual(direct_usage['estimated_cost_usd'], 0.007951)
+
+            self.client.force_login(self.user)
+            resp = self.client.post(
+                f'/api/staging/batches/{batch.id}/reconcile/',
+                data=json.dumps({'api_key': 'AIza-telemetry-test', 'model': 'gemini-2.5-flash'}),
+                content_type='application/json',
+            )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body['usage']['input_tokens'], 9420)
+        self.assertEqual(body['usage']['output_tokens'], 1850)
+        self.assertEqual(body['usage']['estimated_cost_usd'], 0.007951)
+
+    def test_commit_graph_aware_enrichment_aliases_parent_and_relationship_upgrade(self):
+        from unittest.mock import MagicMock, patch
+        from .models import LocationAlias, PersonAlias, PersonRelationship
+        from .staging import commit_batch, create_staging_batch
+
+        existing_person = Person.objects.create(
+            name='Nellie Catchim',
+            description='Curated canonical bio.',
+            owner=self.user,
+        )
+        tombstone = Location.objects.create(name='Tombstone, Arizona', owner=self.user)
+        oriental = Location.objects.create(name='Oriental Saloon', owner=self.user)
+        wyatt = Person.objects.create(name='Wyatt Earp', owner=self.user)
+        ike = Person.objects.create(name='Ike Clanton', owner=self.user)
+        rel = PersonRelationship.objects.create(
+            from_person=wyatt,
+            to_person=ike,
+            relationship_type='associate',
+        )
+
+        batch = create_staging_batch(
+            self.user,
+            {
+                'title': 'Enrichment Commit Batch',
+                'records': [
+                    {
+                        'record_type': 'person',
+                        'verbatim_quote': 'Bessie Earp was born in 1855.',
+                        'citation_detail': 'p. 1',
+                        'is_inferred': False,
+                        'payload': {'name': 'Bessie Earp', 'birth_date': '1855'},
+                    },
+                    {
+                        'record_type': 'location',
+                        'verbatim_quote': 'At the Oriental Saloon in Tombstone, Arizona.',
+                        'citation_detail': 'p. 2',
+                        'is_inferred': False,
+                        'payload': {'name': 'Oriental Saloon', 'coordinates': '31.7128,-110.0675'},
+                    },
+                    {
+                        'record_type': 'relationship',
+                        'verbatim_quote': 'Wyatt Earp and Ike Clanton were bitter rivals in 1881.',
+                        'citation_detail': 'p. 3',
+                        'is_inferred': False,
+                        'payload': {
+                            'from_person': 'Wyatt Earp',
+                            'to_person': 'Ike Clanton',
+                            'relationship_type': 'rival',
+                            'start_date': '1881',
+                        },
+                    },
+                ],
+            },
+            timeline_id=self.tl.id,
+            source_id=self.source.id,
+        )
+        recs = list(batch.records.order_by('id'))
+
+        llm_recs = {
+            'recommendations': [
+                {
+                    'record_id': recs[0].id,
+                    'reconcile_action': 'link_existing',
+                    'target_id': existing_person.id,
+                    'enrich_fields': {'birth_date': '1855', 'description': 'Should not clobber'},
+                    'add_aliases': ['Bessie Earp', 'Bessie'],
+                    'confidence': 0.95,
+                    'reason': 'Link Bessie Earp to Nellie Catchim and fill birth_date.',
+                },
+                {
+                    'record_id': recs[1].id,
+                    'reconcile_action': 'link_existing',
+                    'target_id': oriental.id,
+                    'enrich_fields': {'coordinates': '31.7128,-110.0675'},
+                    'parent_location_id': tombstone.id,
+                    'confidence': 0.92,
+                    'reason': 'Oriental Saloon is a venue inside Tombstone, Arizona.',
+                },
+                {
+                    'record_id': recs[2].id,
+                    'reconcile_action': 'upgrade_relationship',
+                    'target_id': rel.id,
+                    'upgraded_relationship_type': 'rival',
+                    'enrich_fields': {'start_date': '1881'},
+                    'confidence': 0.9,
+                    'reason': 'Upgrade associate to rival with 1881 start date.',
+                },
+            ]
+        }
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            'candidates': [{'content': {'parts': [{'text': json.dumps(llm_recs)}]}}]
+        }
+
+        self.client.force_login(self.user)
+        with patch('timeline.staging.requests.post', return_value=mock_resp):
+            rec_resp = self.client.post(
+                f'/api/staging/batches/{batch.id}/reconcile/',
+                data=json.dumps({'api_key': 'AIza-enrich-test'}),
+                content_type='application/json',
+            )
+        self.assertEqual(rec_resp.status_code, 200)
+        self.assertEqual(rec_resp.json()['summary']['upgrade_relationship'], 1)
+
+        # Bare single-name 'Bessie' filtered out, 'description' not in enrich_fields because already populated
+        recs[0].refresh_from_db()
+        self.assertEqual(recs[0].reconcile_meta['add_aliases'], ['Bessie Earp'])
+        self.assertNotIn('description', recs[0].reconcile_meta['enrich_fields'])
+        self.assertEqual(recs[0].reconcile_meta['enrich_fields'].get('birth_date'), '1855')
+
+        batch.records.update(review_status='approved')
+        commit_summary = commit_batch(batch, self.user)
+        self.assertEqual(commit_summary['committed_count'], 3)
+        self.assertEqual(commit_summary['enriched'], 3)
+
+        existing_person.refresh_from_db()
+        self.assertEqual(existing_person.description, 'Curated canonical bio.')
+        self.assertIsNotNone(existing_person.birth_date_jdn)
+        self.assertTrue(PersonAlias.objects.filter(person=existing_person, name='Bessie Earp').exists())
+        self.assertFalse(PersonAlias.objects.filter(person=existing_person, name='Bessie').exists())
+
+        oriental.refresh_from_db()
+        self.assertEqual(oriental.coordinates, '31.7128,-110.0675')
+        self.assertEqual(oriental.parent_id, tombstone.id)
+
+        rel.refresh_from_db()
+        self.assertEqual(rel.relationship_type, 'rival')
+        self.assertIsNotNone(rel.start_date_jdn)
+        self.assertEqual(PersonRelationship.objects.filter(from_person=wyatt, to_person=ike).count(), 1)
+
 
 class Batch3BInterchangeTests(TestCase):
     def setUp(self):

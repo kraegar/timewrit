@@ -6,6 +6,7 @@ import requests
 from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
 from django.core.cache import cache
+from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Q
 
@@ -64,7 +65,7 @@ VALID_RECORD_TYPES = (
 )
 
 VALID_REVIEW_STATUSES = ('pending', 'approved', 'rejected', 'committed')
-VALID_RECONCILE_ACTIONS = ('link_existing', 'enrich_existing_event', 'skip_duplicate', 'create_new')
+VALID_RECONCILE_ACTIONS = ('link_existing', 'enrich_existing_event', 'upgrade_relationship', 'skip_duplicate', 'create_new')
 VALID_PRECISIONS = {c[0] for c in DATE_PRECISION_CHOICES}
 VALID_GENDERS = {c[0] for c in GENDER_CHOICES}
 VALID_ALIAS_TYPES = {c[0] for c in PERSON_ALIAS_TYPE_CHOICES}
@@ -919,6 +920,18 @@ def update_staged_record(record, user, data):
                 clean_meta['target_label'] = _clean_str(raw_meta.get('target_label'), 255) or None
             if 'reason' in raw_meta:
                 clean_meta['reason'] = _clean_str(raw_meta.get('reason'), 300)
+            if 'apply_enrichment' in raw_meta:
+                clean_meta['apply_enrichment'] = bool(raw_meta.get('apply_enrichment'))
+            if 'enrich_fields' in raw_meta and isinstance(raw_meta.get('enrich_fields'), dict):
+                clean_meta['enrich_fields'] = dict(raw_meta.get('enrich_fields'))
+            if 'add_aliases' in raw_meta and isinstance(raw_meta.get('add_aliases'), list):
+                clean_meta['add_aliases'] = [_clean_str(a, 255) for a in raw_meta.get('add_aliases') if _clean_str(a, 255)]
+            if 'parent_location_id' in raw_meta:
+                clean_meta['parent_location_id'] = raw_meta.get('parent_location_id')
+            if 'upgraded_relationship_type' in raw_meta:
+                urt = _clean_str(raw_meta.get('upgraded_relationship_type')).lower()
+                if urt in VALID_RELATIONSHIP_TYPES:
+                    clean_meta['upgraded_relationship_type'] = urt
             record.reconcile_meta = clean_meta
         updated_fields.append('reconcile_meta')
 
@@ -1005,8 +1018,46 @@ def _resolve_named_entity(model_cls, name, resolved_map, etype):
     return obj
 
 
+def _apply_location_enrichment(loc, meta, cal_cfg):
+    """Applies blank-only field enrichments, parent venue link, and clean aliases to a canonical Location."""
+    enrich_fields = meta.get('enrich_fields') if isinstance(meta.get('enrich_fields'), dict) else {}
+    updated_fields = []
+    if enrich_fields.get('description') and not (loc.description or '').strip():
+        loc.description = _clean_str(enrich_fields['description'])
+        updated_fields.append('description')
+    if enrich_fields.get('coordinates') and not (loc.coordinates or '').strip():
+        loc.coordinates = _clean_str(enrich_fields['coordinates'], 255)
+        updated_fields.append('coordinates')
+    for df in ('established_date', 'ceased_date'):
+        if enrich_fields.get(df) and loc.get_historical_jdn(df) is None:
+            _apply_parsed_date(loc, df, enrich_fields[df], enrich_fields.get(f'{df}_precision'), cal_cfg)
+            if loc.get_historical_jdn(df) is not None:
+                updated_fields.extend([df, f'{df}_jdn', f'{df}_precision', f'{df}_granularity'])
+
+    parent_id = meta.get('parent_location_id')
+    if parent_id and loc.parent_id is None and int(parent_id) != loc.pk:
+        parent_loc = Location.objects.filter(pk=parent_id).first()
+        if parent_loc:
+            loc.parent = parent_loc
+            try:
+                loc.clean()
+                updated_fields.append('parent')
+            except ValidationError:
+                loc.parent = None
+
+    if updated_fields:
+        loc.save(update_fields=list(dict.fromkeys(updated_fields)))
+
+    for al in (meta.get('add_aliases') or []):
+        clean_al = _clean_str(al, 255)
+        if clean_al and _classify_staged_alias(clean_al, loc.name, 'location') == 'keep':
+            LocationAlias.objects.get_or_create(location=loc, name=clean_al)
+
+
 def _commit_location(rec, batch, user, resolved_map, cal_cfg):
     p = rec.payload or {}
+    meta = rec.reconcile_meta or {}
+    apply_enrich = bool(meta.get('apply_enrichment', True))
     name = _clean_str(p.get('name'), 255)
     created_new = False
     if rec.matched_entity_id:
@@ -1015,6 +1066,8 @@ def _commit_location(rec, batch, user, resolved_map, cal_cfg):
             raise LookupError(f"Matched location #{rec.matched_entity_id} no longer exists.")
         if not can_edit_entity(user, loc):
             raise PermissionError(f"No permission to edit matched location #{loc.id}.")
+        if apply_enrich:
+            _apply_location_enrichment(loc, meta, cal_cfg)
     else:
         loc = Location(
             name=name,
@@ -1026,6 +1079,8 @@ def _commit_location(rec, batch, user, resolved_map, cal_cfg):
         _apply_parsed_date(loc, 'ceased_date', p.get('ceased_date'), p.get('ceased_date_precision'), cal_cfg)
         loc.save()
         created_new = True
+        if apply_enrich and meta.get('parent_location_id'):
+            _apply_location_enrichment(loc, {'parent_location_id': meta.get('parent_location_id')}, cal_cfg)
 
     loc_ct = ContentType.objects.get_for_model(Location)
     quote_lower = (rec.verbatim_quote or '').lower()
@@ -1055,8 +1110,32 @@ def _commit_location(rec, batch, user, resolved_map, cal_cfg):
     return loc, created_new
 
 
+def _apply_person_enrichment(person, meta, cal_cfg):
+    """Applies blank-only biographical enrichments and clean aliases to a canonical Person."""
+    enrich_fields = meta.get('enrich_fields') if isinstance(meta.get('enrich_fields'), dict) else {}
+    updated_fields = []
+    if enrich_fields.get('description') and not (person.description or '').strip():
+        person.description = _clean_str(enrich_fields['description'])
+        updated_fields.append('description')
+    for df in ('birth_date', 'death_date'):
+        if enrich_fields.get(df) and person.get_historical_jdn(df) is None:
+            _apply_parsed_date(person, df, enrich_fields[df], enrich_fields.get(f'{df}_precision'), cal_cfg)
+            if person.get_historical_jdn(df) is not None:
+                updated_fields.extend([df, f'{df}_jdn', f'{df}_precision', f'{df}_granularity'])
+
+    if updated_fields:
+        person.save(update_fields=list(dict.fromkeys(updated_fields)))
+
+    for al in (meta.get('add_aliases') or []):
+        clean_al = _clean_str(al, 255)
+        if clean_al and _classify_staged_alias(clean_al, person.name, 'person') == 'keep':
+            PersonAlias.objects.get_or_create(person=person, name=clean_al, defaults={'alias_type': 'other'})
+
+
 def _commit_person(rec, batch, user, resolved_map, cal_cfg):
     p = rec.payload or {}
+    meta = rec.reconcile_meta or {}
+    apply_enrich = bool(meta.get('apply_enrichment', True))
     name = _clean_str(p.get('name'), 255)
     created_new = False
     if rec.matched_entity_id:
@@ -1065,6 +1144,8 @@ def _commit_person(rec, batch, user, resolved_map, cal_cfg):
             raise LookupError(f"Matched person #{rec.matched_entity_id} no longer exists.")
         if not can_edit_entity(user, person):
             raise PermissionError(f"No permission to edit matched person #{person.id}.")
+        if apply_enrich:
+            _apply_person_enrichment(person, meta, cal_cfg)
     else:
         gender = _clean_str(p.get('gender')).lower()
         if gender not in VALID_GENDERS:
@@ -1177,6 +1258,39 @@ def _commit_event(rec, batch, user, resolved_map, cal_cfg):
 
 def _commit_relationship(rec, batch, user, resolved_map, cal_cfg):
     p = rec.payload or {}
+    meta = rec.reconcile_meta or {}
+    if meta.get('action') == 'upgrade_relationship' and rec.matched_entity_id and meta.get('apply_enrichment', True):
+        rel = PersonRelationship.objects.select_related('from_person', 'to_person').filter(pk=rec.matched_entity_id).first()
+        if not rel:
+            raise LookupError(f"Matched relationship #{rec.matched_entity_id} no longer exists.")
+        if not (can_edit_entity(user, rel.from_person) or can_edit_entity(user, rel.to_person)):
+            raise PermissionError(f"No permission to edit matched relationship #{rel.id}.")
+        updated_fields = []
+        new_type = _clean_str(meta.get('upgraded_relationship_type')).lower()
+        if new_type in VALID_RELATIONSHIP_TYPES and rel.relationship_type != new_type:
+            rel.relationship_type = new_type
+            updated_fields.append('relationship_type')
+        enrich_fields = meta.get('enrich_fields') if isinstance(meta.get('enrich_fields'), dict) else {}
+        for df in ('start_date', 'end_date'):
+            val = enrich_fields.get(df) or p.get(df)
+            if val and rel.get_historical_jdn(df) is None:
+                _apply_parsed_date(rel, df, val, None, cal_cfg)
+                if rel.get_historical_jdn(df) is not None:
+                    updated_fields.extend([df, f'{df}_jdn', f'{df}_precision', f'{df}_granularity'])
+        notes_val = enrich_fields.get('notes') or p.get('notes')
+        if notes_val and not (rel.notes or '').strip():
+            rel.notes = _clean_str(notes_val)
+            updated_fields.append('notes')
+        if batch.source and rel.source_id is None:
+            rel.source = batch.source
+            updated_fields.append('source')
+        if rec.citation_detail and not (rel.citation_detail or '').strip():
+            rel.citation_detail = _clean_str(rec.citation_detail, 255)
+            updated_fields.append('citation_detail')
+        if updated_fields:
+            rel.save(update_fields=list(dict.fromkeys(updated_fields)))
+        return rel.from_person, False
+
     from_name = _clean_str(p.get('from_person'), 255)
     to_name = _clean_str(p.get('to_person'), 255)
     rel_type = _clean_str(p.get('relationship_type')).lower() or 'associate'
@@ -1449,6 +1563,46 @@ def _resolve_llm_credentials(api_key=None, model=None):
     return clean_key, clean_model
 
 
+_GEMINI_PRICING_PER_1M = {
+    'gemini-2.5-flash-lite': (0.10, 0.40),
+    'gemini-2.5-flash': (0.30, 2.50),
+    'gemini-2.5-pro': (1.25, 10.00),
+    'gemini-2.0-flash': (0.10, 0.40),
+    'gemini-1.5-flash': (0.075, 0.30),
+    'gemini-1.5-pro': (1.25, 5.00),
+    'hydrogen': (0.30, 2.50),
+}
+_DEFAULT_GEMINI_RATES = (0.30, 2.50)
+
+
+def estimate_gemini_usage(model, usage_metadata):
+    """Computes token counts and estimated USD cost from Gemini usageMetadata."""
+    meta = usage_metadata if isinstance(usage_metadata, dict) else {}
+    in_tok = int(meta.get('promptTokenCount') or 0)
+    out_tok = int(meta.get('candidatesTokenCount') or 0)
+    think_tok = int(meta.get('thoughtsTokenCount') or 0)
+    total_tok = int(meta.get('totalTokenCount') or (in_tok + out_tok + think_tok))
+
+    model_l = (model or '').strip().lower()
+    rates = _GEMINI_PRICING_PER_1M.get(model_l)
+    if rates is None:
+        best_prefix = ''
+        for prefix, pair in _GEMINI_PRICING_PER_1M.items():
+            if model_l.startswith(prefix) and len(prefix) > len(best_prefix):
+                best_prefix = prefix
+                rates = pair
+    in_rate, out_rate = rates or _DEFAULT_GEMINI_RATES
+    cost = (in_tok / 1_000_000.0) * in_rate + ((out_tok + think_tok) / 1_000_000.0) * out_rate
+    return {
+        'model': model,
+        'input_tokens': in_tok,
+        'output_tokens': out_tok,
+        'thinking_tokens': think_tok,
+        'total_tokens': total_tok,
+        'estimated_cost_usd': round(cost, 6),
+    }
+
+
 def _call_gemini_json(api_key, model, system_prompt, user_text, timeout=60):
     endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     body = {
@@ -1503,9 +1657,12 @@ def _call_gemini_json(api_key, model, system_prompt, user_text, timeout=60):
         raise RuntimeError("Gemini API returned an empty response.")
 
     try:
-        return json.loads(_strip_json_fences(raw_text))
+        parsed = json.loads(_strip_json_fences(raw_text))
     except json.JSONDecodeError as exc:
         raise ValueError(f"Gemini returned invalid JSON: {exc.msg}") from exc
+
+    usage = estimate_gemini_usage(model, resp_data.get('usageMetadata'))
+    return parsed, usage
 
 
 def extract_with_gemini_byok(user, source_text, api_key, title=None, timeline_id=None, source_id=None, model='gemini-2.5-flash'):
@@ -1532,7 +1689,7 @@ def extract_with_gemini_byok(user, source_text, api_key, title=None, timeline_id
     # Validate permissions/relations before making external API call
     _resolve_batch_relations(user, timeline_id=timeline_id, source_id=source_id)
 
-    parsed_json = _call_gemini_json(
+    parsed_json, _usage = _call_gemini_json(
         api_key=clean_key,
         model=clean_model,
         system_prompt=STAGING_EXTRACTION_PROMPT,
@@ -1554,20 +1711,28 @@ Given a JSON object containing `staged_records` and existing canonical records (
 
 ACTIONS:
 1. "link_existing": Use for `person` or `location` staged records that refer to an existing canonical person/location ID in `existing_people` / `existing_locations`, even when phrased differently (e.g., "Bessie Earp" -> "Nellie Catchim", maiden/married names, nicknames, abbreviations, or disambiguated entries). Set `target_id` to the matched canonical ID.
+   - Canonical Enrichment: If the matched canonical record lists `missing_fields` (currently blank/null) and the staged record supplies verified values for any of those fields (`birth_date`, `death_date`, `description` for person; `description`, `coordinates`, `established_date`, `ceased_date` for location), include them in `enrich_fields` (ONLY for fields in `missing_fields`).
+   - Alias Proposals: If the staged record reveals a genuine alternative name/title not already in `aliases`, include it in `add_aliases` (never emit bare single given names/surnames or one-off misspellings).
+   - Venue Hierarchy: If a `location` record (whether `link_existing` or `create_new`) is a specific venue inside an existing canonical municipality in `existing_locations` (e.g., "Oriental Saloon" inside "Tombstone, Arizona"), set `parent_location_id` to that municipality's ID.
 2. "enrich_existing_event": Use for `event` staged records that describe an event already present in `existing_events` (same historical event, even with slightly different title or wording). Instead of creating a duplicate event, recommend attaching the staged quote/citation as a `sourced_note` (`enrich_as: "sourced_note"`) or, if the staged date/location/claim conflicts with the canonical event, as a `dispute` (`enrich_as: "dispute"`, plus `dispute_field` and `dispute_alternative_value`). Set `target_id` to the existing `TimelineEvent` ID.
-3. "skip_duplicate": Use for `relationship` or `sourced_note` staged records that are already represented in `existing_relationships` or `existing_sourced_notes`. Set `target_id` to null (or the target entity ID if applicable).
-4. "create_new": Use when the staged record is genuinely new. Optionally provide `suggested_name` if normalizing the name/title would better match existing timeline naming conventions.
+3. "upgrade_relationship": Use for `relationship` staged records that match an existing `id` in `existing_relationships` where the staged source provides a more specific `relationship_type` (e.g., upgrading `"associate"` -> `"rival"` or `"business_partner"`) or fills missing `start_date`/`end_date`/`notes`. Set `target_id` to the existing relationship ID, `upgraded_relationship_type`, and optional `enrich_fields`.
+4. "skip_duplicate": Use for `relationship` or `sourced_note` staged records that are already represented in `existing_relationships` or `existing_sourced_notes` with no new specificity or dates. Set `target_id` to null (or the target entity ID if applicable).
+5. "create_new": Use when the staged record is genuinely new. Optionally provide `suggested_name` if normalizing the name/title would better match existing timeline naming conventions, or `parent_location_id` for new venue locations.
 
 OUTPUT FORMAT (return ONLY valid JSON, no markdown fences):
 {
   "recommendations": [
     {
       "record_id": 123,
-      "reconcile_action": "link_existing | enrich_existing_event | skip_duplicate | create_new",
+      "reconcile_action": "link_existing | enrich_existing_event | upgrade_relationship | skip_duplicate | create_new",
       "target_id": 45,
       "enrich_as": "sourced_note | dispute",
       "dispute_field": "start_date",
       "dispute_alternative_value": "1881-10-27",
+      "enrich_fields": {"birth_date": "1855-01-01"},
+      "add_aliases": ["Bessie Earp"],
+      "parent_location_id": null,
+      "upgraded_relationship_type": null,
       "suggested_name": null,
       "confidence": 0.92,
       "reason": "Short 1-sentence rationale."
@@ -1678,6 +1843,15 @@ def _build_reconcile_context(batch, user, uncommitted_records):
             p_item['birth_year'] = byr
         if dyr is not None:
             p_item['death_year'] = dyr
+        missing_p = []
+        if person.get_historical_jdn('birth_date') is None:
+            missing_p.append('birth_date')
+        if person.get_historical_jdn('death_date') is None:
+            missing_p.append('death_date')
+        if not (person.description or '').strip():
+            missing_p.append('description')
+        if missing_p:
+            p_item['missing_fields'] = missing_p
         people_out.append(p_item)
 
     all_locations = _load_scoped_entities('location', user, timeline_id=None)
@@ -1689,6 +1863,21 @@ def _build_reconcile_context(batch, user, uncommitted_records):
         aliases = [al.name for al in loc.aliases.all() if al.name]
         if aliases:
             l_item['aliases'] = aliases
+        if loc.parent_id:
+            l_item['parent_id'] = loc.parent_id
+        missing_l = []
+        if not (loc.description or '').strip():
+            missing_l.append('description')
+        if not (loc.coordinates or '').strip():
+            missing_l.append('coordinates')
+        if loc.get_historical_jdn('established_date') is None:
+            missing_l.append('established_date')
+        if loc.get_historical_jdn('ceased_date') is None:
+            missing_l.append('ceased_date')
+        if loc.parent_id is None:
+            missing_l.append('parent')
+        if missing_l:
+            l_item['missing_fields'] = missing_l
         locations_out.append(l_item)
 
     context_payload = {
@@ -1699,21 +1888,31 @@ def _build_reconcile_context(batch, user, uncommitted_records):
         'existing_events': events_out,
     }
 
+    rel_index = {}
     if has_relationship and selected_people:
         sel_p_ids = [p.id for p in selected_people]
-        rels_qs = (
+        rels_list = list(
             PersonRelationship.objects.select_related('from_person', 'to_person')
             .filter(Q(from_person_id__in=sel_p_ids) | Q(to_person_id__in=sel_p_ids))
             .order_by('id')[:150]
         )
-        context_payload['existing_relationships'] = [
-            {
+        rels_out = []
+        for r in rels_list:
+            rel_index[r.id] = r
+            r_item = {
+                'id': r.id,
                 'from': r.from_person.name,
                 'type': r.relationship_type,
                 'to': r.to_person.name,
             }
-            for r in rels_qs
-        ]
+            rs_iso = jdn_to_iso(r.get_historical_jdn('start_date'))
+            re_iso = jdn_to_iso(r.get_historical_jdn('end_date'))
+            if rs_iso:
+                r_item['start_date'] = rs_iso
+            if re_iso:
+                r_item['end_date'] = re_iso
+            rels_out.append(r_item)
+        context_payload['existing_relationships'] = rels_out
 
     if has_sourced_note:
         notes_out = []
@@ -1741,8 +1940,61 @@ def _build_reconcile_context(batch, user, uncommitted_records):
         'person': {p.id: p for p in all_people},
         'location': {l.id: l for l in all_locations},
         'event': {e.id: e for e in all_events},
+        'relationship': rel_index,
     }
     return context_payload, entity_index
+
+
+def _sanitize_enrich_fields(raw_fields, record_type, target_obj):
+    """Returns only allowed fields that are currently blank/null on `target_obj`."""
+    if not isinstance(raw_fields, dict) or target_obj is None:
+        return {}
+    cleaned = {}
+    if record_type == 'person':
+        if raw_fields.get('description') and not (target_obj.description or '').strip():
+            cleaned['description'] = _clean_str(raw_fields['description'])
+        for df in ('birth_date', 'death_date'):
+            if raw_fields.get(df) and target_obj.get_historical_jdn(df) is None:
+                cleaned[df] = _clean_str(raw_fields[df], 64)
+                if raw_fields.get(f'{df}_precision') in VALID_PRECISIONS:
+                    cleaned[f'{df}_precision'] = raw_fields[f'{df}_precision']
+    elif record_type == 'location':
+        if raw_fields.get('description') and not (target_obj.description or '').strip():
+            cleaned['description'] = _clean_str(raw_fields['description'])
+        if raw_fields.get('coordinates') and not (target_obj.coordinates or '').strip():
+            cleaned['coordinates'] = _clean_str(raw_fields['coordinates'], 255)
+        for df in ('established_date', 'ceased_date'):
+            if raw_fields.get(df) and target_obj.get_historical_jdn(df) is None:
+                cleaned[df] = _clean_str(raw_fields[df], 64)
+                if raw_fields.get(f'{df}_precision') in VALID_PRECISIONS:
+                    cleaned[f'{df}_precision'] = raw_fields[f'{df}_precision']
+    elif record_type == 'relationship':
+        if raw_fields.get('notes') and not (target_obj.notes or '').strip():
+            cleaned['notes'] = _clean_str(raw_fields['notes'])
+        for df in ('start_date', 'end_date'):
+            if raw_fields.get(df) and target_obj.get_historical_jdn(df) is None:
+                cleaned[df] = _clean_str(raw_fields[df], 64)
+    return cleaned
+
+
+def _sanitize_add_aliases(raw_aliases, record_type, target_obj):
+    if not isinstance(raw_aliases, list) or target_obj is None or record_type not in ('person', 'location'):
+        return []
+    existing_lower = {al.name.strip().lower() for al in target_obj.aliases.all() if al.name}
+    existing_lower.add((target_obj.name or '').strip().lower())
+    out = []
+    seen = set()
+    for raw_al in raw_aliases:
+        clean_al = _clean_str(raw_al, 255)
+        if not clean_al:
+            continue
+        key = clean_al.lower()
+        if key in existing_lower or key in seen:
+            continue
+        if _classify_staged_alias(clean_al, target_obj.name, record_type) == 'keep':
+            seen.add(key)
+            out.append(clean_al)
+    return out
 
 
 def reconcile_batch_with_llm(batch, user, api_key=None, model=None):
@@ -1763,7 +2015,7 @@ def reconcile_batch_with_llm(batch, user, api_key=None, model=None):
     clean_key, clean_model = _resolve_llm_credentials(api_key=api_key, model=model)
     context_payload, entity_index = _build_reconcile_context(batch, user, uncommitted)
 
-    parsed = _call_gemini_json(
+    parsed, usage = _call_gemini_json(
         api_key=clean_key,
         model=clean_model,
         system_prompt=STAGING_RECONCILE_PROMPT,
@@ -1780,8 +2032,10 @@ def reconcile_batch_with_llm(batch, user, api_key=None, model=None):
         'reconciled_count': 0,
         'link_existing': 0,
         'enrich_existing_event': 0,
+        'upgrade_relationship': 0,
         'skip_duplicate': 0,
         'create_new': 0,
+        'usage': usage,
     }
 
     with transaction.atomic():
@@ -1803,25 +2057,47 @@ def reconcile_batch_with_llm(batch, user, api_key=None, model=None):
             raw_tid = item.get('target_id')
             target_id = None
             target_label = None
+            target_obj = None
             if raw_tid not in (None, '', 0, '0'):
                 try:
                     cand_id = int(raw_tid)
                 except (TypeError, ValueError):
                     cand_id = None
                 if cand_id is not None:
-                    lookup_type = 'event' if action == 'enrich_existing_event' else rec.record_type
-                    target_obj = entity_index.get(lookup_type, {}).get(cand_id)
-                    if target_obj and can_edit_entity(user, target_obj):
-                        target_id = cand_id
-                        target_label = _entity_label(lookup_type, target_obj)
+                    lookup_type = (
+                        'event' if action == 'enrich_existing_event'
+                        else 'relationship' if action == 'upgrade_relationship'
+                        else rec.record_type
+                    )
+                    cand_obj = entity_index.get(lookup_type, {}).get(cand_id)
+                    if cand_obj:
+                        if lookup_type == 'relationship':
+                            can_edit = can_edit_entity(user, cand_obj.from_person) or can_edit_entity(user, cand_obj.to_person)
+                        else:
+                            can_edit = can_edit_entity(user, cand_obj)
+                        if can_edit:
+                            target_id = cand_id
+                            target_obj = cand_obj
+                            if lookup_type == 'relationship':
+                                target_label = f"{cand_obj.from_person.name} -> {cand_obj.to_person.name} ({cand_obj.relationship_type})"
+                            else:
+                                target_label = _entity_label(lookup_type, cand_obj)
 
             enrich_as = None
             dispute_field = None
             dispute_alternative_value = None
+            enrich_fields = {}
+            add_aliases = []
+            parent_location_id = None
+            parent_location_label = None
+            upgraded_relationship_type = None
 
             if action == 'link_existing':
                 if rec.record_type in ('person', 'location', 'event') and target_id is not None:
                     rec.matched_entity_id = target_id
+                    if rec.record_type in ('person', 'location'):
+                        enrich_fields = _sanitize_enrich_fields(item.get('enrich_fields'), rec.record_type, target_obj)
+                        add_aliases = _sanitize_add_aliases(item.get('add_aliases'), rec.record_type, target_obj)
                 else:
                     action = 'create_new'
                     rec.matched_entity_id = None
@@ -1841,8 +2117,33 @@ def reconcile_batch_with_llm(batch, user, api_key=None, model=None):
                     rec.matched_entity_id = None
                     target_id = None
                     target_label = None
+            elif action == 'upgrade_relationship':
+                if rec.record_type == 'relationship' and target_id is not None:
+                    rec.matched_entity_id = target_id
+                    urt = _clean_str(item.get('upgraded_relationship_type')).lower()
+                    if urt in VALID_RELATIONSHIP_TYPES:
+                        upgraded_relationship_type = urt
+                    enrich_fields = _sanitize_enrich_fields(item.get('enrich_fields'), 'relationship', target_obj)
+                else:
+                    action = 'create_new'
+                    rec.matched_entity_id = None
+                    target_id = None
+                    target_label = None
             else:
                 rec.matched_entity_id = None
+
+            if rec.record_type == 'location' and action in ('link_existing', 'create_new'):
+                raw_pid = item.get('parent_location_id')
+                if raw_pid not in (None, '', 0, '0'):
+                    try:
+                        pid = int(raw_pid)
+                    except (TypeError, ValueError):
+                        pid = None
+                    if pid is not None and pid != target_id:
+                        p_loc = entity_index.get('location', {}).get(pid)
+                        if p_loc and can_edit_entity(user, p_loc):
+                            parent_location_id = pid
+                            parent_location_label = _entity_label('location', p_loc)
 
             try:
                 conf = float(item.get('confidence')) if item.get('confidence') is not None else None
@@ -1851,6 +2152,9 @@ def reconcile_batch_with_llm(batch, user, api_key=None, model=None):
             if conf is not None:
                 conf = round(max(0.0, min(1.0, conf)), 2)
 
+            has_enrichment = bool(
+                enrich_fields or add_aliases or parent_location_id or upgraded_relationship_type
+            )
             meta = {
                 'action': action,
                 'target_id': target_id,
@@ -1858,6 +2162,12 @@ def reconcile_batch_with_llm(batch, user, api_key=None, model=None):
                 'enrich_as': enrich_as,
                 'dispute_field': dispute_field,
                 'dispute_alternative_value': dispute_alternative_value,
+                'enrich_fields': enrich_fields,
+                'add_aliases': add_aliases,
+                'parent_location_id': parent_location_id,
+                'parent_location_label': parent_location_label,
+                'upgraded_relationship_type': upgraded_relationship_type,
+                'apply_enrichment': True if has_enrichment else False,
                 'suggested_name': _clean_str(item.get('suggested_name'), 255) or None,
                 'confidence': conf,
                 'reason': _clean_str(item.get('reason'), 300),

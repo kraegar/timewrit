@@ -7454,5 +7454,6 @@ def staging_batch_reconcile_json(request, batch_id):
     return JsonResponse({
         'status': 'ok',
         'summary': summary,
+        'usage': summary.get('usage'),
         'batch': serialize_batch(batch, request.user),
     })
