@@ -7015,6 +7015,140 @@ class StagingWorkflowTests(TestCase):
         self.assertEqual(recs[1].matched_entity_id, loc.id)
         self.assertEqual(recs[2].matched_entity_id, ev.id)
 
+    def test_staging_alias_hygiene_and_canonical_event_serialization(self):
+        import datetime
+        from .dates import date_to_jdn
+        from .models import EventParticipant, LocationAlias, PersonAlias, SourcedNote
+        from .staging import _build_entity_pool, commit_batch, create_staging_batch, find_match_candidates
+
+        # 1. Existing person with a bare given-name alias should NOT false-match a different person
+        other_wyatt = Person.objects.create(name='Wyatt Berry', owner=self.user)
+        PersonAlias.objects.create(person=other_wyatt, name='Wyatt', alias_type='nickname')
+        pool = _build_entity_pool(self.user)
+        cands = find_match_candidates(
+            'person',
+            {'name': 'Wyatt Norton', 'aliases': ['Wyatt', 'Norton']},
+            pool,
+            limit=5,
+        )
+        self.assertFalse(any(c['id'] == other_wyatt.id for c in cands))
+
+        # 2. Stage records with bare aliases, phonetic misspellings, and legitimate aliases
+        raw = {
+            'title': 'Wichita Dispatch',
+            'records': [
+                {
+                    'record_type': 'person',
+                    'verbatim_quote': 'Wiat Erp served as deputy in Wichita.',
+                    'citation_detail': 'p. 1, col. 2',
+                    'is_inferred': False,
+                    'payload': {
+                        'name': 'Wyatt Earp',
+                        'aliases': ['Wyatt', 'Wiat Erp', 'W. S. Earp', 'Marshal Earp'],
+                    },
+                },
+                {
+                    'record_type': 'person',
+                    'verbatim_quote': 'Bessie Earp arrived by train.',
+                    'citation_detail': 'p. 1, col. 3',
+                    'is_inferred': False,
+                    'payload': {
+                        'name': 'Betsy Earp',
+                        'aliases': ['Sally', 'James', 'Betsey Erp'],
+                    },
+                },
+                {
+                    'record_type': 'location',
+                    'verbatim_quote': 'In Witchita, Kansas, the marshal patrolled.',
+                    'citation_detail': 'p. 2',
+                    'is_inferred': False,
+                    'payload': {
+                        'name': 'Wichita, Kansas',
+                        'aliases': ['Wichita', 'Kansas', 'Witchita, Kansas', 'Cowtown Capital'],
+                    },
+                },
+                {
+                    'record_type': 'event',
+                    'verbatim_quote': 'Wyatt Earp patrolled Wichita, Kansas.',
+                    'citation_detail': 'p. 2',
+                    'is_inferred': False,
+                    'payload': {
+                        'title': 'Wichita Patrol',
+                        'start_date': '1875-05-01',
+                        'location': 'Wichita, Kansas',
+                        'participants': [{'name': 'Wyatt Earp', 'role': 'Marshal'}],
+                    },
+                },
+            ],
+        }
+        batch = create_staging_batch(self.user, raw, timeline_id=self.tl.id, source_id=self.source.id)
+        recs = list(batch.records.order_by('id'))
+        # Bare aliases were stripped during staging normalization
+        self.assertEqual(recs[0].payload['aliases'], ['Wiat Erp', 'W. S. Earp', 'Marshal Earp'])
+        self.assertEqual(recs[1].payload['aliases'], ['Betsey Erp'])
+        self.assertEqual(recs[2].payload['aliases'], ['Witchita, Kansas', 'Cowtown Capital'])
+
+        batch.records.update(review_status='approved')
+        commit_batch(batch, self.user)
+
+        wyatt = Person.objects.get(name='Wyatt Earp', owner=self.user)
+        betsy = Person.objects.get(name='Betsy Earp', owner=self.user)
+        wichita = Location.objects.get(name='Wichita, Kansas', owner=self.user)
+        ev = TimelineEvent.objects.get(title='Wichita Patrol', owner=self.user)
+
+        # Bare & phonetic misspelling aliases were NOT created as PersonAlias/LocationAlias rows
+        self.assertEqual(
+            set(PersonAlias.objects.filter(person=wyatt).values_list('name', flat=True)),
+            {'W. S. Earp', 'Marshal Earp'},
+        )
+        self.assertEqual(list(PersonAlias.objects.filter(person=betsy).values_list('name', flat=True)), [])
+        self.assertEqual(
+            set(LocationAlias.objects.filter(location=wichita).values_list('name', flat=True)),
+            {'Cowtown Capital'},
+        )
+
+        # Phonetic misspellings not in verbatim_quote were preserved as SourcedNote quotes
+        betsy_ct = ContentType.objects.get_for_model(Person)
+        self.assertTrue(
+            SourcedNote.objects.filter(
+                content_type=betsy_ct,
+                object_id=betsy.id,
+                note_type='quote',
+                text__icontains='Betsey Erp',
+            ).exists()
+        )
+        # Wiat Erp was already in verbatim_quote (saved as a SourcedNote quote)
+        self.assertTrue(
+            SourcedNote.objects.filter(
+                content_type=betsy_ct,
+                object_id=wyatt.id,
+                note_type='quote',
+                text__icontains='Wiat Erp',
+            ).exists()
+        )
+
+        # Committed entities with unbounded aliases still resolve & serialize with canonical name primary
+        jdn_1875 = date_to_jdn(datetime.date(1875, 5, 1))
+        self.assertEqual(wyatt.name_at_jdn(jdn_1875), 'Wyatt Earp')
+        self.assertEqual(wichita.name_at_jdn(jdn_1875), 'Wichita, Kansas')
+
+        self.client.force_login(self.user)
+        list_resp = self.client.get(reverse('events_json'), {'timeline': str(self.tl.id)})
+        self.assertEqual(list_resp.status_code, 200)
+        ev_list_item = next(e for e in list_resp.json()['events'] if e['id'] == ev.id)
+        self.assertEqual(ev_list_item['location']['name'], 'Wichita, Kansas')
+        self.assertEqual(ev_list_item['location']['display_name'], 'Wichita, Kansas')
+        self.assertEqual(ev_list_item['participants'][0]['name'], 'Wyatt Earp')
+        self.assertEqual(ev_list_item['participants'][0]['display_name'], 'Wyatt Earp')
+
+        det_resp = self.client.get(reverse('event_detail_json', args=[ev.id]))
+        self.assertEqual(det_resp.status_code, 200)
+        ev_det = det_resp.json()['event']
+        self.assertEqual(ev_det['location']['name'], 'Wichita, Kansas')
+        self.assertEqual(ev_det['location']['display_name'], 'Wichita, Kansas')
+        self.assertEqual(ev_det['participants'][0]['name'], 'Wyatt Earp')
+        self.assertEqual(ev_det['participants'][0]['display_name'], 'Wyatt Earp')
+
 
 class Batch3BInterchangeTests(TestCase):
     def setUp(self):
@@ -7485,12 +7619,13 @@ class Batch4AVizAndCompareTests(TestCase):
             owner=self.editor,
             calendar_config={'enabled': False},
         )
+        from .dates import astro_to_jdn
         self.origin = Location.objects.create(name='Rome', coordinates='41.9028,12.4964', owner=self.editor)
         LocationAlias.objects.create(
             location=self.origin,
             name='Roma Antiqua',
-            valid_from=None,
-            valid_to=None,
+            valid_from_jdn=astro_to_jdn(-752, 4, 21),
+            valid_to_jdn=astro_to_jdn(476, 9, 4),
         )
         self.dest = Location.objects.create(name='Brundisium', coordinates='40.6327,17.9418', owner=self.editor)
         LocationAlias.objects.create(

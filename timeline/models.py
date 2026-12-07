@@ -361,7 +361,7 @@ class Location(HistoricalDateSyncMixin, models.Model):
             vf = alias.get_historical_jdn('valid_from')
             vt = alias.get_historical_jdn('valid_to')
             if vf is None and vt is None:
-                return alias
+                continue
             if (vf is None or target_jdn >= vf) and (vt is None or target_jdn <= vt):
                 return alias
 
@@ -792,14 +792,11 @@ class Person(HistoricalDateSyncMixin, models.Model):
 
         best_bounded = None
         best_bounded_key = None
-        first_unbounded = None
 
         for alias in alias_iter:
             vf = alias.get_historical_jdn('valid_from')
             vt = alias.get_historical_jdn('valid_to')
             if vf is None and vt is None:
-                if first_unbounded is None:
-                    first_unbounded = alias
                 continue
             if (vf is None or target_jdn >= vf) and (vt is None or target_jdn <= vt):
                 # Prefer aliases bounded on both ends and with narrower date spans
@@ -812,8 +809,6 @@ class Person(HistoricalDateSyncMixin, models.Model):
 
         if best_bounded is not None:
             return best_bounded
-        if first_unbounded is not None:
-            return first_unbounded
         return None
 
     def name_at_jdn(self, jdn, aliases=None):

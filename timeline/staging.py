@@ -132,7 +132,10 @@ STRICT EPISTEMIC RULES:
    - `verbatim_quote`: the exact, unmodified quote/passage from the supplied text backing that record.
    - `citation_detail`: pinpoint locator if present in the text (e.g. `"p. 42"`, `"col. 3"`, `"Oct. 27, 1881"`), or `""` if none.
    - `is_inferred`: `false` when directly stated; `true` if ANY attribute, date, or entity link is inferred from context.
-4. Return ONLY valid JSON matching the schema below — no markdown fences, no commentary.
+4. ALIAS HYGIENE:
+   - Do NOT emit bare single-given-name or single-surname aliases (e.g. `"James"`, `"Sally"`, `"Wyatt"`, `"Norton"`) in `aliases`.
+   - Do NOT emit one-off phonetic newspaper misspellings (e.g. `"Wiat Erp"`, `"Betsey Erp"`) as `aliases`; preserve them in `verbatim_quote` or a `sourced_note` quote instead.
+5. Return ONLY valid JSON matching the schema below — no markdown fences, no commentary.
 
 OUTPUT JSON STRUCTURE:
 {
@@ -178,6 +181,114 @@ def _clean_str(val, max_len=None):
     return text
 
 
+_PERSON_TITLE_TOKENS = frozenset({
+    'marshal', 'sheriff', 'deputy', 'dr', 'doctor', 'col', 'colonel',
+    'gen', 'general', 'capt', 'captain', 'lt', 'lieutenant', 'maj', 'major',
+    'sgt', 'sergeant', 'judge', 'rev', 'reverend', 'mr', 'mrs', 'ms', 'miss',
+    'sir', 'lord', 'lady', 'king', 'queen', 'prince', 'princess', 'emperor',
+    'empress', 'imperator', 'president', 'senator', 'governor', 'mayor',
+    'constable', 'prof', 'professor',
+})
+
+
+def _phonetic_skeleton(word):
+    w = _strip_accents_and_punct(word).replace(' ', '')
+    if not w:
+        return ''
+    for pat, repl in (('ph', 'f'), ('ck', 'k'), ('qu', 'kw'), ('x', 'ks'), ('gh', ''), ('dg', 'j')):
+        w = w.replace(pat, repl)
+    if w.endswith('ey') or w.endswith('ie'):
+        w = w[:-2] + 'i'
+    elif w.endswith('y') and len(w) > 1:
+        w = w[:-1] + 'i'
+    # Collapse adjacent duplicate letters
+    collapsed = []
+    for ch in w:
+        if not collapsed or collapsed[-1] != ch:
+            collapsed.append(ch)
+    if not collapsed:
+        return ''
+    # Keep leading character, strip non-leading vowels
+    head = collapsed[0]
+    tail = [ch for ch in collapsed[1:] if ch not in ('a', 'e', 'i', 'o', 'u', 'y')]
+    return head + ''.join(tail)
+
+
+def _is_phonetic_misspelling(alias_name, canonical_name):
+    toks_a = _strip_accents_and_punct(alias_name).split()
+    toks_b = _strip_accents_and_punct(canonical_name).split()
+    if len(toks_a) != len(toks_b) or len(toks_a) < 2 or toks_a == toks_b:
+        return False
+    if any(len(t) == 1 or t in _PERSON_TITLE_TOKENS for t in toks_a):
+        return False
+
+    last_a, last_b = toks_a[-1], toks_b[-1]
+    if last_a != last_b and _phonetic_skeleton(last_a) == _phonetic_skeleton(last_b) and _name_similarity(last_a, last_b) >= 0.55:
+        if all(_name_similarity(ta, tb) >= 0.62 for ta, tb in zip(toks_a[:-1], toks_b[:-1])):
+            return True
+
+    for ta, tb in zip(toks_a, toks_b):
+        if ta == tb:
+            continue
+        if abs(len(ta) - len(tb)) >= 3 and (ta.startswith(tb) or tb.startswith(ta)):
+            return False
+        skel_match = _phonetic_skeleton(ta) == _phonetic_skeleton(tb) and _name_similarity(ta, tb) >= 0.55
+        sim_match = _name_similarity(ta, tb) >= 0.72
+        if not (skel_match or sim_match):
+            return False
+
+    return _name_similarity(' '.join(toks_a), ' '.join(toks_b)) >= 0.70
+
+
+def _classify_staged_alias(alias_name, canonical_name, record_type):
+    clean_al = _clean_str(alias_name, 255)
+    if not clean_al:
+        return 'drop_same'
+    clean_canon = _clean_str(canonical_name, 255)
+    if clean_al.lower() == clean_canon.lower():
+        return 'drop_same'
+    toks_a = _strip_accents_and_punct(clean_al).split()
+    toks_c = _strip_accents_and_punct(clean_canon).split()
+    if not toks_a or toks_a == toks_c:
+        return 'drop_same'
+
+    if record_type == 'person':
+        if len(toks_a) < 2:
+            return 'drop_bare'
+        if _is_phonetic_misspelling(clean_al, clean_canon):
+            return 'misspelling'
+        return 'keep'
+
+    if record_type == 'location':
+        if len(toks_a) == 1 and (len(toks_a[0]) <= 2 or toks_a[0] in toks_c):
+            return 'drop_bare'
+        if _is_phonetic_misspelling(clean_al, clean_canon):
+            return 'misspelling'
+        return 'keep'
+
+    return 'keep'
+
+
+def _sanitize_staged_aliases(payload, record_type):
+    if record_type not in ('person', 'location') or not isinstance(payload.get('aliases'), list):
+        return
+    canonical = payload.get('name') or ''
+    cleaned = []
+    seen = set()
+    for raw_al in payload.get('aliases') or []:
+        clean_al = _clean_str(raw_al, 255)
+        if not clean_al:
+            continue
+        cls = _classify_staged_alias(clean_al, canonical, record_type)
+        if cls in ('drop_bare', 'drop_same'):
+            continue
+        key = clean_al.lower()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(clean_al)
+    payload['aliases'] = cleaned
+
+
 def validate_and_normalize_staging_payload(raw_data, default_title=None):
     """
     Validates and normalizes an extracted staging JSON payload (either a dict with
@@ -214,10 +325,12 @@ def validate_and_normalize_staging_payload(raw_data, default_title=None):
         is_inferred = bool(item.get('is_inferred', False))
 
         _validate_record_payload(rtype, payload, verbatim_quote, idx)
+        clean_payload = dict(payload)
+        _sanitize_staged_aliases(clean_payload, rtype)
 
         normalized.append({
             'record_type': rtype,
-            'payload': dict(payload),
+            'payload': clean_payload,
             'verbatim_quote': verbatim_quote,
             'citation_detail': citation_detail,
             'is_inferred': is_inferred,
@@ -279,8 +392,16 @@ def _score_staged_person(payload, person):
     if d_yr_a is not None and d_yr_b is not None and d_exact_a and d_exact_b and abs(d_yr_a - d_yr_b) > 2:
         return None
 
-    aliases_a = {_normalize_person_name(al): al for al in (payload.get('aliases') or []) if _normalize_person_name(al)}
-    aliases_b = {_normalize_person_name(al.name): al.name for al in person.aliases.all() if _normalize_person_name(al.name)}
+    aliases_a = {
+        _normalize_person_name(al): al
+        for al in (payload.get('aliases') or [])
+        if _normalize_person_name(al) and len(_strip_accents_and_punct(al).split()) >= 2
+    }
+    aliases_b = {
+        _normalize_person_name(al.name): al.name
+        for al in person.aliases.all()
+        if _normalize_person_name(al.name) and len(_strip_accents_and_punct(al.name).split()) >= 2
+    }
 
     reasons = []
     base_score = 0.0
@@ -361,8 +482,16 @@ def _score_staged_location(payload, location):
     if not norm_a or not norm_b:
         return None
 
-    aliases_a = {_normalize_location_name(al): al for al in (payload.get('aliases') or []) if _normalize_location_name(al)}
-    aliases_b = {_normalize_location_name(al.name): al.name for al in location.aliases.all() if _normalize_location_name(al.name)}
+    aliases_a = {
+        _normalize_location_name(al): al
+        for al in (payload.get('aliases') or [])
+        if _normalize_location_name(al) and _classify_staged_alias(al, name, 'location') != 'drop_bare'
+    }
+    aliases_b = {
+        _normalize_location_name(al.name): al.name
+        for al in location.aliases.all()
+        if _normalize_location_name(al.name) and _classify_staged_alias(al.name, location.name, 'location') != 'drop_bare'
+    }
 
     reasons = []
     base_score = 0.0
@@ -857,10 +986,27 @@ def _commit_location(rec, batch, user, resolved_map, cal_cfg):
         loc.save()
         created_new = True
 
+    loc_ct = ContentType.objects.get_for_model(Location)
+    quote_lower = (rec.verbatim_quote or '').lower()
     for alias_name in (p.get('aliases') or []):
         clean_al = _clean_str(alias_name, 255)
-        if clean_al and clean_al.lower() != loc.name.lower():
+        cls = _classify_staged_alias(clean_al, loc.name, 'location')
+        if cls == 'keep':
             LocationAlias.objects.get_or_create(location=loc, name=clean_al)
+        elif cls == 'misspelling':
+            if clean_al.lower() not in quote_lower:
+                SourcedNote.objects.get_or_create(
+                    content_type=loc_ct,
+                    object_id=loc.pk,
+                    note_type='quote',
+                    label='Source Spelling Variant',
+                    text=f'Source spelling variant: "{clean_al}"',
+                    source=batch.source,
+                    defaults={
+                        'citation_detail': _clean_str(rec.citation_detail, 255) or None,
+                        'owner': user,
+                    },
+                )
 
     _attach_citation(loc, 'description', batch.source, rec.citation_detail)
     resolved_map['location'][_strip_accents_and_punct(name)] = loc
@@ -894,10 +1040,27 @@ def _commit_person(rec, batch, user, resolved_map, cal_cfg):
         person.save()
         created_new = True
 
+    person_ct = ContentType.objects.get_for_model(Person)
+    quote_lower = (rec.verbatim_quote or '').lower()
     for alias_name in (p.get('aliases') or []):
         clean_al = _clean_str(alias_name, 255)
-        if clean_al and clean_al.lower() != person.name.lower():
+        cls = _classify_staged_alias(clean_al, person.name, 'person')
+        if cls == 'keep':
             PersonAlias.objects.get_or_create(person=person, name=clean_al, defaults={'alias_type': 'other'})
+        elif cls == 'misspelling':
+            if clean_al.lower() not in quote_lower:
+                SourcedNote.objects.get_or_create(
+                    content_type=person_ct,
+                    object_id=person.pk,
+                    note_type='quote',
+                    label='Source Spelling Variant',
+                    text=f'Source spelling variant: "{clean_al}"',
+                    source=batch.source,
+                    defaults={
+                        'citation_detail': _clean_str(rec.citation_detail, 255) or None,
+                        'owner': user,
+                    },
+                )
 
     _attach_citation(person, 'description', batch.source, rec.citation_detail)
     resolved_map['person'][_strip_accents_and_punct(name)] = person

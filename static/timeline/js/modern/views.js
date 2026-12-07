@@ -192,7 +192,7 @@
       _applyBasemapToEntry(entry, preferredKey, false);
     }
 
-    const { escapeHtml, formatDate, isoToTimeMs, isoToJdn, formatAliasTooltip, formatAgeBadge, formatTimeRange } = window.TW.utils;
+    const { escapeHtml, formatDate, isoToTimeMs, isoToJdn, formatCanonicalAliasTooltip, formatAgeBadge, formatTimeRange } = window.TW.utils;
     const allBounds = [];
     const locEvents = new Map();
 
@@ -290,11 +290,11 @@
           dashArray: isApprox ? '7, 7' : null,
           opacity: 0.82,
         });
-        const origLabel = ev.location.display_name || ev.location.name;
-        const destLabel = ev.end_location.display_name || ev.end_location.name;
+        const origLabel = ev.location.name || ev.location.display_name;
+        const destLabel = ev.end_location.name || ev.end_location.display_name;
         const dStr = formatDate(ev.start_date || ev.start, ev.start_date_precision, ev.start_date_granularity);
         const partList = (ev.participants || []).slice(0, 4).map(pt => {
-          const dn = pt.display_name || pt.person_name || pt.name;
+          const dn = pt.name || pt.person_name || pt.display_name;
           const ageLbl = formatAgeBadge(pt.age_at_event, pt.birth_date_precision, pt.age_at_event_label);
           return ageLbl ? `${dn} (${ageLbl})` : dn;
         });
@@ -320,13 +320,13 @@
     });
 
     locEvents.forEach(({ loc, coords, events }) => {
-      const displayLocName = loc.display_name || loc.name;
-      const locTip = formatAliasTooltip(displayLocName, loc.name, loc.alias_valid_from, loc.alias_valid_to);
+      const displayLocName = loc.name || loc.display_name;
+      const locTip = formatCanonicalAliasTooltip(displayLocName, loc.display_name, loc.alias_valid_from, loc.alias_valid_to);
       const listHtml = events.slice(0, 8).map(ev => {
         const d = formatDate(ev.start_date || ev.start, ev.start_date_precision, ev.start_date_granularity);
         const tRange = formatTimeRange(ev.start_time, ev.end_time);
         const partChips = (ev.participants || []).slice(0, 3).map(pt => {
-          const dn = pt.display_name || pt.person_name || pt.name;
+          const dn = pt.name || pt.person_name || pt.display_name;
           const ageLbl = formatAgeBadge(pt.age_at_event, pt.birth_date_precision, pt.age_at_event_label);
           return ageLbl ? `${dn} (${ageLbl})` : dn;
         }).join(', ');
@@ -420,7 +420,7 @@
     laneEvents.forEach(ev => {
       if (Array.isArray(ev.participants) && ev.participants.length) {
         ev.participants.forEach(pt => {
-          const dn = pt.display_name || pt.person_name || pt.name;
+          const dn = pt.name || pt.person_name || pt.display_name;
           if (dn) figureCounts.set(dn, (figureCounts.get(dn) || 0) + 1);
         });
       } else {
@@ -472,7 +472,7 @@
   function renderReading() {
     const feed = document.getElementById('m-reading-feed');
     if (!feed) return;
-    const { escapeHtml, formatDate, renderMarkdown, compareEventsChronologically, formatTimeRange, formatAliasTooltip, formatAgeBadge } = window.TW.utils;
+    const { escapeHtml, formatDate, renderMarkdown, compareEventsChronologically, formatTimeRange, formatCanonicalAliasTooltip, formatAgeBadge } = window.TW.utils;
     const rawEvents = (window.TW.state.events || []).slice().sort(compareEventsChronologically);
 
     if (!rawEvents.length) {
@@ -505,9 +505,9 @@
 
       let locText = '';
       if (ev.location) {
-        const lName = ev.location.display_name || ev.location.name;
-        const lTip = formatAliasTooltip(lName, ev.location.name, ev.location.alias_valid_from, ev.location.alias_valid_to);
-        const endName = ev.end_location ? (ev.end_location.display_name || ev.end_location.name) : '';
+        const lName = ev.location.name || ev.location.display_name;
+        const lTip = formatCanonicalAliasTooltip(lName, ev.location.display_name, ev.location.alias_valid_from, ev.location.alias_valid_to);
+        const endName = ev.end_location ? (ev.end_location.name || ev.end_location.display_name) : '';
         locText = `<span title="${escapeHtml(lTip)}"><i class="fa-solid fa-location-dot" style="color:var(--amber);"></i> ${escapeHtml(lName)}${endName ? ` &rarr; ${escapeHtml(endName)}` : ''}</span>`;
       } else if (ev.location_name) {
         locText = `<span><i class="fa-solid fa-location-dot" style="color:var(--amber);"></i> ${escapeHtml(ev.location_name)}${ev.end_location_name ? ` &rarr; ${escapeHtml(ev.end_location_name)}` : ''}</span>`;
@@ -515,9 +515,9 @@
 
       const partItems = (ev.participants && ev.participants.length)
         ? ev.participants.map(pt => {
-            const dn = pt.display_name || pt.person_name || pt.name;
+            const dn = pt.name || pt.person_name || pt.display_name;
             const ageLbl = formatAgeBadge(pt.age_at_event, pt.birth_date_precision, pt.age_at_event_label);
-            const tip = formatAliasTooltip(dn, pt.name || pt.person_name, pt.alias_valid_from, pt.alias_valid_to);
+            const tip = formatCanonicalAliasTooltip(dn, pt.display_name, pt.alias_valid_from, pt.alias_valid_to);
             return `<span title="${escapeHtml(tip)}">${escapeHtml(dn)}${ageLbl ? ` <span style="opacity:.75;">(${escapeHtml(ageLbl)})</span>` : ''}</span>`;
           })
         : (ev.people || []).map(n => `<span>${escapeHtml(n)}</span>`);
@@ -1505,7 +1505,7 @@
         ? `<span class="tw-shared-badge" style="margin:0;">Shared</span>`
         : '';
       const partSummary = (ev.participants || []).slice(0, 3).map(pt => {
-        const dn = pt.display_name || pt.person_name || pt.name;
+        const dn = pt.name || pt.person_name || pt.display_name;
         const ageLbl = formatAgeBadge(pt.age_at_event, pt.birth_date_precision, pt.age_at_event_label);
         return ageLbl ? `${dn} (${ageLbl})` : dn;
       }).join(', ');
