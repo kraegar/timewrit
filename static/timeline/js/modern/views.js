@@ -538,6 +538,11 @@
         }
       }
 
+      const rollupSources = window.TW.api?.getEventRollupSources?.(ev) || [];
+      const rollupBadges = rollupSources.map(name =>
+        `<span class="tw-rollup-badge" title="Rolled up from child timeline: ${escapeHtml(name)}"><i class="fa-solid fa-turn-up" style="font-size:9px;"></i> ${escapeHtml(name)}</span>`
+      ).join('');
+
       const thumb = (ev.images && ev.images.length) ? `<img src="${escapeHtml(ev.images[0].url)}" alt="" style="width:110px;height:82px;object-fit:cover;border-radius:8px;flex-shrink:0;border:1px solid var(--border-subtle);">` : '';
       const children = childrenByParent.get(ev.id) || [];
       const subHtml = children.length
@@ -553,6 +558,7 @@
                 <span class="tw-reading-date" style="margin:0;">${escapeHtml(startLabel + endLabel)}</span>
                 ${timeBadge}
                 ${compareBadges}
+                ${rollupBadges}
               </div>
               <h3 class="tw-reading-title" style="${isSub ? 'font-size:16.5px;' : ''}">${escapeHtml(ev.event_title || ev.content)}</h3>
               <div style="display:flex;flex-wrap:wrap;gap:14px;font-size:12px;color:var(--text-secondary);margin-bottom:10px;">
@@ -1614,6 +1620,9 @@
 
     const params = new URLSearchParams();
     tlIds.forEach(id => params.append('timeline', id));
+    if (window.TW.state && window.TW.state.includeChildren === false) {
+      params.set('include_children', 'false');
+    }
     const chosenDate = explicitDate || (dateInput ? dateInput.value : '');
     if (chosenDate) params.set('date', chosenDate);
     if (winSelect && winSelect.value) params.set('window_days', winSelect.value);

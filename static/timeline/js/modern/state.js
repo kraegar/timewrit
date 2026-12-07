@@ -22,6 +22,7 @@
     compareMode: false,
     playbackMode: false,
     splitMap: false,
+    includeChildren: true,
     colorBy: _validColorBy.has(_savedColorBy) ? _savedColorBy : 'tag',
     syncMapToTimeline: localStorage.getItem('tw_sync_map_window') === '1',
     timelineWindowJdn: null,
@@ -44,6 +45,7 @@
   function buildFilterParams() {
     const params = new URLSearchParams();
     getSelectedTimelines().forEach(id => params.append('timeline', id));
+    if (!state.includeChildren) params.set('include_children', 'false');
     getSelectedStories().forEach(id => params.append('story', id));
 
     state.selectedFilters.locations.forEach(id => params.append('location', id));
@@ -153,10 +155,63 @@
     return resp.json();
   }
 
+  function getRollupContext() {
+    const selectedIds = new Set(getSelectedTimelines().map(Number));
+    const metas = (window.TIMEWRIT_CONFIG && window.TIMEWRIT_CONFIG.timelinesMeta) || [];
+    const metaById = new Map();
+    const childrenByParent = new Map();
+    metas.forEach(tl => {
+      const id = Number(tl.id);
+      metaById.set(id, tl);
+      if (tl.parent_id) {
+        const pid = Number(tl.parent_id);
+        if (!childrenByParent.has(pid)) childrenByParent.set(pid, []);
+        childrenByParent.get(pid).push(id);
+      }
+    });
+    const descendantIds = new Set();
+    const queue = Array.from(selectedIds);
+    while (queue.length) {
+      const curr = queue.shift();
+      (childrenByParent.get(curr) || []).forEach(cid => {
+        if (!descendantIds.has(cid)) {
+          descendantIds.add(cid);
+          queue.push(cid);
+        }
+      });
+    }
+    return {
+      selectedIds,
+      descendantIds,
+      hasSubTimelines: descendantIds.size > 0,
+      metaById,
+    };
+  }
+
+  function getEventRollupSources(ev) {
+    if (!state.includeChildren || !ev) return [];
+    const ctx = getRollupContext();
+    if (!ctx.hasSubTimelines) return [];
+    const evTlIds = (ev.timeline_ids || []).map(Number);
+    if (!evTlIds.length) return [];
+    // If directly attached to a selected timeline, it is not solely a rolled-up event
+    if (evTlIds.some(id => ctx.selectedIds.has(id))) return [];
+    const names = [];
+    evTlIds.forEach(id => {
+      if (ctx.descendantIds.has(id)) {
+        const meta = ctx.metaById.get(id);
+        names.push(meta ? meta.name : `Timeline #${id}`);
+      }
+    });
+    return names;
+  }
+
   window.TW.state = state;
   window.TW.api = {
     getSelectedTimelines,
     getSelectedStories,
+    getRollupContext,
+    getEventRollupSources,
     buildFilterParams,
     loadEvents,
     fetchPersonDetail,

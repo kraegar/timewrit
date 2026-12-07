@@ -288,7 +288,16 @@ def editor_options_json(request):
             Q(timeline__isnull=True) | Q(timeline__is_private=False) | Q(timeline__owner=request.user) | Q(timeline_id__in=viewable_tl_ids)
         )
     return JsonResponse({
-        'timelines': [{'id': t.id, 'name': str(t)} for t in tl_qs],
+        'timelines': [
+            {
+                'id': t.id,
+                'name': str(t),
+                'raw_name': t.name,
+                'parent_id': t.parent_id,
+                'parent_name': t.parent.name if t.parent else None,
+            }
+            for t in tl_qs
+        ],
         'locations': [{'id': l.id, 'name': str(l)} for l in Location.objects.select_related('parent').order_by('name')],
         'people': [{'id': p.id, 'name': p.name} for p in Person.objects.order_by('name')],
         'tags': [{'id': t.id, 'name': t.name, 'color': t.color} for t in Tag.objects.order_by('name')],
@@ -1625,6 +1634,59 @@ def delete_relationship_json(request, rel_id):
     return JsonResponse({'status': 'ok'})
 
 
+def _sync_timeline_collaborators(timeline, raw_collaborators, acting_user):
+    """
+    Replaces `TimelineCollaborator` rows for `timeline` from a list of
+    `{"username": str, "role": "editor"|"viewer"}` dicts.
+    Raises ValueError on invalid format, unknown user, or invalid role.
+    """
+    from django.contrib.auth import get_user_model
+
+    if raw_collaborators is None:
+        return []
+    if not isinstance(raw_collaborators, list):
+        raise ValueError('collaborators must be a list.')
+
+    valid_roles = {c[0] for c in COLLABORATOR_ROLE_CHOICES}
+    UserModel = get_user_model()
+    desired = {}  # user_id -> (target_user, role)
+    for item in raw_collaborators:
+        if isinstance(item, str):
+            ident = item.strip()
+            role = 'editor'
+        elif isinstance(item, dict):
+            ident = (item.get('username') or '').strip()
+            role = (item.get('role') or 'editor').strip().lower()
+        else:
+            raise ValueError('Each collaborator entry must be an object or username string.')
+        if not ident:
+            continue
+        if role not in valid_roles:
+            raise ValueError('Collaborator role must be editor or viewer.')
+        target_user = (
+            UserModel.objects.filter(is_active=True)
+            .filter(Q(username__iexact=ident) | Q(email__iexact=ident))
+            .order_by('id')
+            .first()
+        )
+        if not target_user:
+            raise ValueError(f'No active user found matching "{ident}".')
+        if timeline.owner_id and target_user.id == timeline.owner_id:
+            continue
+        desired[target_user.id] = (target_user, role)
+
+    TimelineCollaborator.objects.filter(timeline=timeline).exclude(user_id__in=desired.keys()).delete()
+    synced = []
+    for target_user, role in desired.values():
+        collab, _ = TimelineCollaborator.objects.update_or_create(
+            timeline=timeline,
+            user=target_user,
+            defaults={'role': role, 'added_by': acting_user},
+        )
+        synced.append(collab)
+    return synced
+
+
 def save_timeline_json(request, timeline_id):
     """Allows the timeline owner, an editor collaborator, or a global Researcher to rename or update a Timeline inline."""
     if request.method != 'POST':
@@ -1641,15 +1703,21 @@ def save_timeline_json(request, timeline_id):
     except Exception:
         return JsonResponse({'error': 'Invalid JSON'}, status=400)
 
-    name = (payload.get('name') or '').strip()
-    if not name:
-        return JsonResponse({'error': 'Timeline name is required.'}, status=400)
+    if 'name' in payload:
+        name = (payload.get('name') or '').strip()
+        if not name:
+            return JsonResponse({'error': 'Timeline name is required.'}, status=400)
+    else:
+        name = timeline.name
 
     if 'is_private' in payload:
         desired_priv = bool(payload.get('is_private'))
         if desired_priv != bool(timeline.is_private) and not (can_manage_timeline(request.user, timeline) or is_global_researcher(request.user)):
             return JsonResponse({'error': 'Only the timeline owner can change timeline privacy.'}, status=403)
         timeline.is_private = desired_priv
+
+    if 'collaborators' in payload and not (can_manage_timeline(request.user, timeline) or is_global_researcher(request.user)):
+        return JsonResponse({'error': 'Only the timeline owner can manage collaborators.'}, status=403)
 
     if 'parent_id' in payload:
         raw_pid = payload.get('parent_id')
@@ -1684,18 +1752,30 @@ def save_timeline_json(request, timeline_id):
         timeline.needs_research = bool(payload.get('needs_research'))
 
     from django.core.exceptions import ValidationError
+    from django.db import transaction
     try:
         timeline.clean()
     except ValidationError as exc:
         return JsonResponse({'error': '; '.join(exc.messages)}, status=400)
 
-    timeline.save()
-    if 'sourced_notes' in payload:
-        _sync_entity_sourced_notes(timeline, payload.get('sourced_notes'), request.user)
+    try:
+        with transaction.atomic():
+            timeline.save()
+            if 'collaborators' in payload:
+                _sync_timeline_collaborators(timeline, payload.get('collaborators'), request.user)
+            if 'sourced_notes' in payload:
+                _sync_entity_sourced_notes(timeline, payload.get('sourced_notes'), request.user)
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=400)
 
     from django.core.cache import cache
     cache.clear()
     from .serializers import serialize_sourced_notes
+    collabs = list(
+        TimelineCollaborator.objects.filter(timeline=timeline)
+        .select_related('user')
+        .order_by('user__username')
+    )
     return JsonResponse({
         'status': 'ok',
         'timeline': {
@@ -1711,6 +1791,12 @@ def save_timeline_json(request, timeline_id):
             'is_private': bool(timeline.is_private),
             'needs_research': bool(timeline.needs_research),
             'sourced_notes': serialize_sourced_notes(timeline.sourced_notes, include_private=True, request_user=request.user),
+            'owner': timeline.owner.username if timeline.owner else 'Public',
+            'role': get_user_timeline_role(request.user, timeline),
+            'can_edit': can_edit_timeline(request.user, timeline),
+            'can_manage': can_manage_timeline(request.user, timeline),
+            'collaborator_count': len(collabs),
+            'collaborators': [_serialize_collaborator(c) for c in collabs],
         },
     })
 
@@ -1822,11 +1908,11 @@ def remove_timeline_collaborator_json(request, timeline_id, user_id):
 
 
 def create_timeline_json(request):
-    """Staff-only inline quick-create endpoint for Timelines."""
+    """Self-service inline create endpoint for Timelines (any authenticated user)."""
     if request.method != 'POST':
         return JsonResponse({'error': 'POST required'}, status=405)
-    if not _can_edit_entity(request.user):
-        return JsonResponse({'error': 'Staff access required'}, status=403)
+    if not request.user.is_authenticated:
+        return JsonResponse({'error': 'Authentication required'}, status=403)
 
     try:
         payload = json.loads(request.body.decode('utf-8'))
@@ -1865,13 +1951,22 @@ def create_timeline_json(request):
         owner=request.user,
     )
     from django.core.exceptions import ValidationError
+    from django.db import transaction
     try:
         tl.clean()
     except ValidationError as exc:
         return JsonResponse({'error': '; '.join(exc.messages)}, status=400)
-    tl.save()
-    if 'sourced_notes' in payload:
-        _sync_entity_sourced_notes(tl, payload.get('sourced_notes'), request.user)
+
+    try:
+        with transaction.atomic():
+            tl.save()
+            collabs = []
+            if 'collaborators' in payload:
+                collabs = _sync_timeline_collaborators(tl, payload.get('collaborators'), request.user)
+            if 'sourced_notes' in payload:
+                _sync_entity_sourced_notes(tl, payload.get('sourced_notes'), request.user)
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=400)
 
     from django.core.cache import cache
     cache.clear()
@@ -1896,7 +1991,8 @@ def create_timeline_json(request):
             'role': 'owner',
             'can_edit': True,
             'can_manage': True,
-            'collaborator_count': 0,
+            'collaborator_count': len(collabs),
+            'collaborators': [_serialize_collaborator(c) for c in collabs],
         },
     })
 
@@ -1996,8 +2092,13 @@ def _serialize_map_overlay(ov, user):
 
 
 def map_overlays_json(request):
-    """Returns historical MapOverlay records scoped to the active timeline selection."""
-    tl_ids = [int(x) for x in request.GET.getlist('timeline') if str(x).isdigit()]
+    """Returns historical MapOverlay records scoped to the active timeline selection (including child timelines by default)."""
+    raw_tl_ids = [int(x) for x in request.GET.getlist('timeline') if str(x).isdigit()]
+    if not raw_tl_ids:
+        return JsonResponse({'overlays': []})
+
+    expanded = _get_expanded_timelines(raw_tl_ids) if _include_children_param(request) else set(raw_tl_ids)
+    tl_ids = _filter_visible_timeline_ids(expanded, request.user)
     if not tl_ids:
         return JsonResponse({'overlays': []})
 
@@ -2319,8 +2420,13 @@ def _serialize_map_annotation(ann, user):
 
 
 def map_annotations_json(request):
-    """Returns tactical/historiographical MapAnnotation records scoped to selected timelines."""
-    tl_ids = [int(x) for x in request.GET.getlist('timeline') if str(x).isdigit()]
+    """Returns tactical/historiographical MapAnnotation records scoped to selected timelines (including child timelines by default)."""
+    raw_tl_ids = [int(x) for x in request.GET.getlist('timeline') if str(x).isdigit()]
+    if not raw_tl_ids:
+        return JsonResponse({'annotations': []})
+
+    expanded = _get_expanded_timelines(raw_tl_ids) if _include_children_param(request) else set(raw_tl_ids)
+    tl_ids = _filter_visible_timeline_ids(expanded, request.user)
     if not tl_ids:
         return JsonResponse({'annotations': []})
 
@@ -3330,14 +3436,24 @@ def _filter_visible_timeline_ids(timeline_ids, user):
         .values_list('id', flat=True)
     )
 
+def _include_children_param(request):
+    raw = (request.GET.get('include_children') or 'true').strip().lower()
+    return raw not in ('0', 'false', 'no', 'off')
+
+
+def _parse_int_id_set(raw_ids):
+    return {int(x) for x in raw_ids if str(x).isdigit()}
+
+
 def _collect_child_ids(parent, id_set):
     """
     Recursively adds all child IDs of ``parent`` to ``id_set``.
     Used by the timeline and location expansion helpers.
     """
     for child in parent.children.all():
-        id_set.add(child.id)
-        _collect_child_ids(child, id_set)
+        if child.id not in id_set:
+            id_set.add(child.id)
+            _collect_child_ids(child, id_set)
 
 
 def _get_expanded_timelines(timeline_ids):
@@ -3472,7 +3588,8 @@ def _get_filtered_events(request):
         return TimelineEvent.objects.none()
 
     # 1.1 Base Timeline Scope
-    all_timeline_ids = _filter_visible_timeline_ids(_get_expanded_timelines(timeline_ids), request.user)
+    base_tl_ids = _get_expanded_timelines(timeline_ids) if _include_children_param(request) else _parse_int_id_set(timeline_ids)
+    all_timeline_ids = _filter_visible_timeline_ids(base_tl_ids, request.user)
     if not all_timeline_ids:
         return TimelineEvent.objects.none()
     events = events.filter(timelines__id__in=all_timeline_ids).distinct()
@@ -6395,7 +6512,8 @@ def timeslice_json(request):
     """
     access = ViewerAccess(request.user)
     timeline_ids = request.GET.getlist('timeline')
-    expanded_ids = _filter_visible_timeline_ids(_get_expanded_timelines(timeline_ids), request.user)
+    base_tl_ids = _get_expanded_timelines(timeline_ids) if _include_children_param(request) else _parse_int_id_set(timeline_ids)
+    expanded_ids = _filter_visible_timeline_ids(base_tl_ids, request.user)
     cal_cfg = _get_active_calendar_config_for_timelines(timeline_ids)
 
     try:

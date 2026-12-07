@@ -2542,10 +2542,272 @@
     };
   }
 
+  async function openTimelineModal(timelineId = null) {
+    const modal = document.getElementById('m-timeline-modal');
+    const form = document.getElementById('m-timeline-modal-form');
+    if (!modal || !form) return;
+
+    const { escapeHtml, getCsrfToken, wireHistoricalDateInputs } = window.TW.utils;
+    const titleEl = document.getElementById('m-tl-modal-title');
+    const parentSelect = document.getElementById('m-tl-parent-select');
+    const privateWrap = document.getElementById('m-tl-private-wrap');
+    const collabSection = document.getElementById('m-tl-collab-section');
+    const collabListEl = document.getElementById('m-tl-collab-list');
+    const collabAddRow = document.getElementById('m-tl-collab-add-row');
+    const collabUserInp = document.getElementById('m-tl-collab-user');
+    const collabRoleSel = document.getElementById('m-tl-collab-role');
+    const collabAddBtn = document.getElementById('m-tl-collab-add-btn');
+    const errEl = document.getElementById('m-tl-modal-error');
+    const saveBtn = document.getElementById('m-tl-modal-save');
+
+    const metas = (window.TIMEWRIT_CONFIG && window.TIMEWRIT_CONFIG.timelinesMeta) || [];
+    const existing = timelineId ? metas.find(t => Number(t.id) === Number(timelineId)) : null;
+    const isEdit = Boolean(existing);
+
+    if (titleEl) {
+      titleEl.innerHTML = isEdit
+        ? '<i class="fa-solid fa-gear" style="color:var(--accent);margin-right:8px;"></i>Timeline Settings'
+        : '<i class="fa-solid fa-layer-group" style="color:var(--accent);margin-right:8px;"></i>New Timeline';
+    }
+    if (saveBtn) {
+      saveBtn.textContent = isEdit ? 'Save Changes' : 'Create Timeline';
+      saveBtn.disabled = false;
+    }
+    if (errEl) {
+      errEl.textContent = '';
+      errEl.classList.add('hidden');
+    }
+
+    // Build excluded IDs (self + descendants) to prevent cycles in parent dropdown
+    const excludedIds = new Set();
+    if (isEdit) {
+      const queue = [Number(existing.id)];
+      while (queue.length) {
+        const curr = queue.shift();
+        if (excludedIds.has(curr)) continue;
+        excludedIds.add(curr);
+        metas.forEach(t => {
+          if (Number(t.parent_id) === curr) queue.push(Number(t.id));
+        });
+      }
+    }
+
+    // Build indented parent options
+    if (parentSelect) {
+      const byId = new Map(metas.map(t => [Number(t.id), t]));
+      const childrenMap = new Map();
+      const roots = [];
+      metas.forEach(t => {
+        const pid = t.parent_id ? Number(t.parent_id) : null;
+        if (pid && byId.has(pid) && pid !== Number(t.id)) {
+          if (!childrenMap.has(pid)) childrenMap.set(pid, []);
+          childrenMap.get(pid).push(t);
+        } else {
+          roots.push(t);
+        }
+      });
+      const sortByName = (a, b) => String(a.name || '').localeCompare(String(b.name || ''));
+      roots.sort(sortByName);
+      childrenMap.forEach(arr => arr.sort(sortByName));
+
+      const opts = ['<option value="">None — Top-level</option>'];
+      const seen = new Set();
+      function walkOpt(node, depth) {
+        const nid = Number(node.id);
+        if (seen.has(nid)) return;
+        seen.add(nid);
+        if (!excludedIds.has(nid)) {
+          const prefix = depth > 0 ? `${'  '.repeat(depth)}└─ ` : '';
+          opts.push(`<option value="${nid}">${escapeHtml(prefix + node.name)}</option>`);
+        }
+        (childrenMap.get(nid) || []).forEach(ch => walkOpt(ch, depth + 1));
+      }
+      roots.forEach(r => walkOpt(r, 0));
+      parentSelect.innerHTML = opts.join('');
+      parentSelect.value = existing && existing.parent_id ? String(existing.parent_id) : '';
+    }
+
+    form.timeline_id.value = existing ? String(existing.id) : '';
+    form.name.value = existing ? (existing.name || '') : '';
+    form.description.value = existing ? (existing.description || '') : '';
+    form.default_window_start.value = existing ? (existing.default_window_start || '') : '';
+    form.default_window_end.value = existing ? (existing.default_window_end || '') : '';
+    form.is_private.checked = existing ? Boolean(existing.is_private) : false;
+
+    const canManage = !isEdit || Boolean(existing.can_manage);
+    if (privateWrap) privateWrap.classList.toggle('hidden', !canManage);
+    if (collabSection) collabSection.classList.toggle('hidden', !canManage);
+    if (collabAddRow) collabAddRow.classList.toggle('hidden', !canManage);
+
+    let collabDraft = [];
+    function renderCollabDraft() {
+      if (!collabListEl) return;
+      if (!collabDraft.length) {
+        collabListEl.innerHTML = '<div style="font-size:11.5px;color:var(--text-muted);font-style:italic;">No collaborators added yet.</div>';
+        return;
+      }
+      collabListEl.innerHTML = collabDraft.map((c, idx) => `
+        <div class="tw-tl-collab-row" data-collab-idx="${idx}">
+          <span style="font-weight:600;color:var(--text-primary);">${escapeHtml(c.username)}</span>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <select class="tw-select m-tl-collab-role-sel" data-collab-idx="${idx}" style="font-size:11.5px;padding:2px 6px;">
+              <option value="editor" ${c.role === 'editor' ? 'selected' : ''}>Editor</option>
+              <option value="viewer" ${c.role === 'viewer' ? 'selected' : ''}>Viewer</option>
+            </select>
+            <button type="button" class="tw-btn tw-btn-ghost m-tl-collab-del" data-collab-idx="${idx}" title="Remove collaborator" style="padding:2px 6px;color:var(--rose);">&times;</button>
+          </div>
+        </div>`).join('');
+
+      collabListEl.querySelectorAll('.m-tl-collab-role-sel').forEach(sel => {
+        sel.onchange = () => {
+          const i = Number(sel.dataset.collabIdx);
+          if (collabDraft[i]) collabDraft[i].role = sel.value;
+        };
+      });
+      collabListEl.querySelectorAll('.m-tl-collab-del').forEach(btn => {
+        btn.onclick = () => {
+          const i = Number(btn.dataset.collabIdx);
+          collabDraft.splice(i, 1);
+          renderCollabDraft();
+        };
+      });
+    }
+
+    renderCollabDraft();
+    if (isEdit && canManage) {
+      try {
+        const resp = await fetch(`/api/timelines/${existing.id}/collaborators/`);
+        if (resp.ok) {
+          const data = await resp.json();
+          collabDraft = (data.collaborators || []).map(c => ({ username: c.username, role: c.role || 'editor' }));
+          renderCollabDraft();
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    if (collabAddBtn && collabUserInp && collabRoleSel) {
+      collabAddBtn.onclick = () => {
+        const uname = (collabUserInp.value || '').trim();
+        if (!uname) return;
+        const role = collabRoleSel.value || 'editor';
+        const existingIdx = collabDraft.findIndex(c => c.username.toLowerCase() === uname.toLowerCase());
+        if (existingIdx >= 0) {
+          collabDraft[existingIdx].role = role;
+        } else {
+          collabDraft.push({ username: uname, role });
+        }
+        collabUserInp.value = '';
+        renderCollabDraft();
+      };
+    }
+
+    const closeModal = () => modal.classList.add('hidden');
+    document.getElementById('m-tl-modal-close').onclick = closeModal;
+    document.getElementById('m-tl-modal-cancel').onclick = closeModal;
+    modal.onclick = (e) => { if (e.target === modal) closeModal(); };
+
+    wireHistoricalDateInputs(form);
+    modal.classList.remove('hidden');
+    form.name.focus();
+
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      if (errEl) errEl.classList.add('hidden');
+      if (saveBtn) saveBtn.disabled = true;
+
+      const payload = {
+        name: (form.name.value || '').trim(),
+        parent_id: form.parent_id.value ? Number(form.parent_id.value) : null,
+        description: form.description.value || '',
+        default_window_start: (form.default_window_start.value || '').trim(),
+        default_window_end: (form.default_window_end.value || '').trim(),
+      };
+      if (canManage) {
+        payload.is_private = Boolean(form.is_private.checked);
+        payload.collaborators = collabDraft.map(c => ({ username: c.username, role: c.role }));
+      }
+
+      const url = isEdit
+        ? `${window.TIMEWRIT_CONFIG.urls.updateTimelineBase || '/api/timelines/'}${existing.id}/update/`
+        : (window.TIMEWRIT_CONFIG.urls.createTimeline || '/api/timelines/create/');
+
+      try {
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCsrfToken() },
+          body: JSON.stringify(payload),
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || 'Could not save timeline');
+
+        const saved = data.timeline;
+        optionsCache = null;
+
+        if (!isEdit) {
+          const newMeta = {
+            id: saved.id,
+            name: saved.raw_name || saved.name,
+            parent_id: saved.parent_id || null,
+            parent_name: saved.parent_name || null,
+            description: saved.description || '',
+            map_basemap: saved.map_basemap || 'default',
+            calendar_config: saved.calendar_config || {},
+            default_window_start: saved.default_window_start || '',
+            default_window_end: saved.default_window_end || '',
+            owner: saved.owner || 'You',
+            is_default: false,
+            is_private: Boolean(saved.is_private),
+            needs_research: Boolean(saved.needs_research),
+            sourced_notes: saved.sourced_notes || [],
+            collaborator_count: Number(saved.collaborator_count || 0),
+            role: 'owner',
+            can_edit: true,
+            can_manage: true,
+          };
+          if (Array.isArray(window.TIMEWRIT_CONFIG?.timelinesMeta)) {
+            window.TIMEWRIT_CONFIG.timelinesMeta.push(newMeta);
+          }
+          window.TW.app?.renderTimelineSwitcher?.(false);
+          document.querySelectorAll('.m-timeline-cb').forEach(cb => {
+            cb.checked = Number(cb.value) === Number(saved.id);
+          });
+          window.TW.app?.saveAnonTimelineCookie?.();
+          closeModal();
+          showToast(`Timeline "${newMeta.name}" created!`);
+          await window.TW.app?.refresh?.({ fit: true });
+        } else {
+          Object.assign(existing, {
+            name: saved.name,
+            parent_id: saved.parent_id || null,
+            parent_name: saved.parent_name || null,
+            description: saved.description || '',
+            default_window_start: saved.default_window_start || '',
+            default_window_end: saved.default_window_end || '',
+            is_private: Boolean(saved.is_private),
+            collaborator_count: Number(saved.collaborator_count || 0),
+          });
+          window.TW.app?.renderTimelineSwitcher?.(true);
+          closeModal();
+          showToast(`Timeline "${saved.name}" updated!`);
+          await window.TW.app?.refresh?.({ preserveWindow: true });
+        }
+      } catch (err) {
+        if (errEl) {
+          errEl.textContent = err.message;
+          errEl.classList.remove('hidden');
+        }
+        if (saveBtn) saveBtn.disabled = false;
+      }
+    };
+  }
+
   window.TW.editor = {
     openEventEditor,
     openPersonEditor,
     openLocationEditor,
+    openTimelineModal,
     openBulkEntryModal,
     openMergeModal,
     openQuickCreateModal,

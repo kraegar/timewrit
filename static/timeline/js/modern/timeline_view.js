@@ -249,6 +249,13 @@
       sh.textContent = 'Shared';
       wrap.appendChild(sh);
     }
+    if (Array.isArray(item.rollupSources) && item.rollupSources.length) {
+      const rb = document.createElement('span');
+      rb.className = 'tw-rollup-badge';
+      rb.title = `From sub-timeline: ${item.rollupSources.join(', ')}`;
+      rb.textContent = item.rollupSources[0];
+      wrap.appendChild(rb);
+    }
     if (item.childCount > 0) {
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -657,6 +664,7 @@
       }
 
       const sortJdn = ev.start_date_jdn ?? isoToJdn(ev.start_date || ev.start) ?? 0;
+      const rollupSources = window.TW.api?.getEventRollupSources?.(ev) || [];
       const baseFields = {
         eventId: ev.id,
         type: _itemType(ev, style),
@@ -669,6 +677,7 @@
         dateLabel,
         locationName: locDisplay,
         isShared,
+        rollupSources,
         sortJdn,
         sortTime: ev.start_time || '',
         sortDayOrder: ev.day_order ?? null,
@@ -753,6 +762,7 @@
 
         const colorMeta = _resolveEventColorMeta(ev, effectiveMode, timelinePaletteMap, false);
         const sortJdn = ev.start_date_jdn ?? isoToJdn(ev.start_date || ev.start) ?? 0;
+        const rollupSources = window.TW.api?.getEventRollupSources?.(ev) || [];
 
         items.push({
           id: groupBy === 'none' ? ev.id : `${ev.id}_${idx}`,
@@ -767,6 +777,7 @@
           thumbCount,
           dateLabel,
           locationName: locDisplay,
+          rollupSources,
           isSubEvent: isSub,
           childCount: children.length,
           isExpanded: window.TW.state.expandedParents.has(ev.id),

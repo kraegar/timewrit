@@ -90,6 +90,102 @@
       fBadge.textContent = activeCount;
       fBadge.classList.toggle('hidden', activeCount === 0);
     }
+
+    // Roll-up toggle visibility & label
+    const rollupBtn = document.getElementById('m-rollup-toggle');
+    const rollupLbl = document.getElementById('m-rollup-toggle-label');
+    const rollupCtx = window.TW.api?.getRollupContext?.();
+    if (rollupBtn) {
+      const showRollup = Boolean(rollupCtx && rollupCtx.hasSubTimelines);
+      rollupBtn.classList.toggle('hidden', !showRollup);
+      if (showRollup) {
+        const inc = window.TW.state.includeChildren !== false;
+        rollupBtn.classList.toggle('is-active', inc);
+        if (rollupLbl) {
+          rollupLbl.textContent = inc ? 'Including sub-timelines' : 'Direct events only';
+        }
+      }
+    }
+
+    // Timeline Settings button (first editable selected timeline)
+    const settingsBtn = document.getElementById('m-timeline-settings-btn');
+    if (settingsBtn) {
+      const selectedIds = new Set(window.TW.api.getSelectedTimelines().map(Number));
+      const editableTl = (window.TIMEWRIT_CONFIG?.timelinesMeta || []).find(
+        t => selectedIds.has(Number(t.id)) && t.can_edit
+      );
+      if (editableTl) {
+        settingsBtn.classList.remove('hidden');
+        settingsBtn.dataset.editTimelineId = String(editableTl.id);
+        settingsBtn.title = `Timeline Settings (${editableTl.name})`;
+      } else {
+        settingsBtn.classList.add('hidden');
+        delete settingsBtn.dataset.editTimelineId;
+      }
+    }
+  }
+
+  function renderTimelineSwitcher(preserveSelection = true) {
+    const listEl = document.getElementById('m-timelines-list');
+    if (!listEl) return;
+    const { escapeHtml } = window.TW.utils;
+    const metas = (window.TIMEWRIT_CONFIG && window.TIMEWRIT_CONFIG.timelinesMeta) || [];
+    const prevSelected = preserveSelection
+      ? new Set(Array.from(document.querySelectorAll('.m-timeline-cb:checked')).map(cb => String(cb.value)))
+      : new Set();
+
+    if (!metas.length) {
+      listEl.innerHTML = '<div style="padding:12px;font-size:12px;color:var(--text-muted);font-style:italic;">No timelines found.</div>';
+      return;
+    }
+
+    const byId = new Map();
+    const childrenMap = new Map();
+    metas.forEach(tl => {
+      byId.set(Number(tl.id), tl);
+    });
+    const roots = [];
+    metas.forEach(tl => {
+      const pid = tl.parent_id ? Number(tl.parent_id) : null;
+      if (pid && byId.has(pid) && pid !== Number(tl.id)) {
+        if (!childrenMap.has(pid)) childrenMap.set(pid, []);
+        childrenMap.get(pid).push(tl);
+      } else {
+        roots.push(tl);
+      }
+    });
+
+    const sortByName = (a, b) => String(a.name || '').localeCompare(String(b.name || ''));
+    roots.sort(sortByName);
+    childrenMap.forEach(arr => arr.sort(sortByName));
+
+    const ordered = [];
+    const visited = new Set();
+    function walk(node, depth) {
+      const nid = Number(node.id);
+      if (visited.has(nid)) return;
+      visited.add(nid);
+      ordered.push({ tl: node, depth });
+      (childrenMap.get(nid) || []).forEach(child => walk(child, depth + 1));
+    }
+    roots.forEach(r => walk(r, 0));
+    metas.forEach(tl => {
+      if (!visited.has(Number(tl.id))) walk(tl, 0);
+    });
+
+    listEl.innerHTML = ordered.map(({ tl, depth }) => {
+      const idStr = String(tl.id);
+      const checked = prevSelected.has(idStr) ? 'checked' : '';
+      const indentPx = 8 + depth * 16;
+      const connector = depth > 0 ? '<span class="tw-tl-tree-connector">└─</span>' : '';
+      return `<label class="tw-check-row" data-tl-row="${tl.id}" style="padding-left:${indentPx}px;">
+        <input type="checkbox" class="m-timeline-cb" value="${tl.id}" data-name="${escapeHtml(tl.name)}" data-parent-id="${tl.parent_id || ''}" data-is-default="${tl.is_default ? 'True' : 'False'}" ${checked}>
+        ${connector}<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+          <strong style="color:var(--accent-text);font-size:11px;">[${escapeHtml(tl.owner || 'Public')}]</strong>
+          <span class="m-tl-label-name">${escapeHtml(tl.name)}</span>
+        </span>
+      </label>`;
+    }).join('');
   }
 
   function renderFilterLists() {
@@ -334,6 +430,7 @@
   }
 
   function init() {
+    renderTimelineSwitcher(false);
     // 1. Hydrate initial timelines using 5-tier priority:
     //    (1) URL ?timeline= -> (2) UserPreference defaults -> (3) Anonymous cookie -> (4) Global is_default -> (5) First timeline
     const urlParams = new URLSearchParams(window.location.search);
@@ -428,6 +525,22 @@
     });
     document.getElementById('m-context-pill')?.addEventListener('click', () => {
       window.TW.inspector.openTimelineOverview();
+    });
+    document.getElementById('m-rollup-toggle')?.addEventListener('click', () => {
+      window.TW.state.includeChildren = !(window.TW.state.includeChildren !== false);
+      updateContextBadges();
+      refresh();
+    });
+    document.getElementById('m-new-timeline-btn')?.addEventListener('click', () => {
+      document.querySelectorAll('.tw-popover').forEach(p => p.classList.add('hidden'));
+      window.TW.editor?.openTimelineModal?.(null);
+    });
+    document.getElementById('m-subbar-new-tl-btn')?.addEventListener('click', () => {
+      window.TW.editor?.openTimelineModal?.(null);
+    });
+    document.getElementById('m-timeline-settings-btn')?.addEventListener('click', (e) => {
+      const tlId = Number(e.currentTarget.dataset.editTimelineId);
+      if (tlId) window.TW.editor?.openTimelineModal?.(tlId);
     });
 
     document.getElementById('m-stories-list')?.addEventListener('change', (e) => {
@@ -974,6 +1087,6 @@
     });
   }
 
-  window.TW.app = { refresh, switchView, syncUrlState, setOpenUrlParam, openSnapshotAtDate, clampPopoverToViewport };
+  window.TW.app = { refresh, switchView, syncUrlState, setOpenUrlParam, openSnapshotAtDate, clampPopoverToViewport, renderTimelineSwitcher, saveAnonTimelineCookie: _saveAnonTimelineCookie };
   document.addEventListener('DOMContentLoaded', init);
 })();

@@ -8731,6 +8731,245 @@ class ProvenanceCascadeAndAdminTests(TestCase):
         self.assertEqual(sn_resp.status_code, 200)
 
 
+class TimelineHierarchyAndSelfServiceTests(TestCase):
+    """Tests for self-service timeline creation/editing, hierarchy cycle guards, child-to-parent roll-ups, and v2 export/import."""
+
+    def setUp(self):
+        from django.contrib.auth.models import User
+
+        self.owner = User.objects.create_user(username='tl_owner', password='pw', is_staff=False)
+        self.collab = User.objects.create_user(username='tl_collab', password='pw', is_staff=False)
+        self.viewer_user = User.objects.create_user(username='tl_viewer', password='pw', is_staff=False)
+        self.outsider = User.objects.create_user(username='tl_outsider', password='pw', is_staff=False)
+
+    def test_self_service_create_update_permissions_and_cycle_guard(self):
+        import json
+        from .models import TimelineCollaborator
+
+        # Anonymous rejected with 403
+        anon_resp = self.client.post(
+            '/api/timelines/create/',
+            data=json.dumps({'name': 'Anon TL'}),
+            content_type='application/json',
+        )
+        self.assertEqual(anon_resp.status_code, 403)
+
+        # Authenticated non-staff user can create top-level + child timeline with collaborators
+        self.client.force_login(self.owner)
+        parent_resp = self.client.post(
+            '/api/timelines/create/',
+            data=json.dumps({
+                'name': 'Goshen, Indiana',
+                'description': 'City history',
+                'default_window_start': '1870-01-01',
+                'default_window_end': '1920-12-31',
+                'is_private': True,
+                'collaborators': [{'username': 'tl_collab', 'role': 'editor'}],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(parent_resp.status_code, 200)
+        parent_tl = parent_resp.json()['timeline']
+        self.assertEqual(parent_tl['raw_name'], 'Goshen, Indiana')
+        self.assertIsNone(parent_tl['parent_id'])
+        self.assertEqual(parent_tl['collaborator_count'], 1)
+        self.assertTrue(
+            TimelineCollaborator.objects.filter(
+                timeline_id=parent_tl['id'], user=self.collab, role='editor'
+            ).exists()
+        )
+
+        child_resp = self.client.post(
+            '/api/timelines/create/',
+            data=json.dumps({
+                'name': '212 S. Main St.',
+                'parent_id': parent_tl['id'],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(child_resp.status_code, 200)
+        child_tl = child_resp.json()['timeline']
+        self.assertEqual(child_tl['parent_id'], parent_tl['id'])
+        self.assertEqual(child_tl['parent_name'], 'Goshen, Indiana')
+
+        grandchild_resp = self.client.post(
+            '/api/timelines/create/',
+            data=json.dumps({
+                'name': 'Upstairs Parlor',
+                'parent_id': child_tl['id'],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(grandchild_resp.status_code, 200)
+        grandchild_tl = grandchild_resp.json()['timeline']
+
+        # Cycle rejection: self-parenting (A -> A) and ancestor cycle (A -> B -> C -> A)
+        self_cycle = self.client.post(
+            f"/api/timelines/{parent_tl['id']}/update/",
+            data=json.dumps({'name': 'Goshen, Indiana', 'parent_id': parent_tl['id']}),
+            content_type='application/json',
+        )
+        self.assertEqual(self_cycle.status_code, 400)
+
+        anc_cycle = self.client.post(
+            f"/api/timelines/{parent_tl['id']}/update/",
+            data=json.dumps({'name': 'Goshen, Indiana', 'parent_id': grandchild_tl['id']}),
+            content_type='application/json',
+        )
+        self.assertEqual(anc_cycle.status_code, 400)
+
+        # Update collaborators & metadata via /api/timelines/<id>/update/
+        upd_resp = self.client.post(
+            f"/api/timelines/{parent_tl['id']}/update/",
+            data=json.dumps({
+                'name': 'Goshen, IN',
+                'collaborators': [
+                    {'username': 'tl_collab', 'role': 'editor'},
+                    {'username': 'tl_viewer', 'role': 'viewer'},
+                ],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(upd_resp.status_code, 200)
+        self.assertEqual(upd_resp.json()['timeline']['name'], 'Goshen, IN')
+        self.assertEqual(upd_resp.json()['timeline']['collaborator_count'], 2)
+
+        # Viewer and outsider cannot update
+        self.client.force_login(self.viewer_user)
+        self.assertEqual(
+            self.client.post(
+                f"/api/timelines/{parent_tl['id']}/update/",
+                data=json.dumps({'name': 'Hacked'}),
+                content_type='application/json',
+            ).status_code,
+            403,
+        )
+        self.client.force_login(self.outsider)
+        self.assertEqual(
+            self.client.post(
+                f"/api/timelines/{parent_tl['id']}/update/",
+                data=json.dumps({'name': 'Hacked'}),
+                content_type='application/json',
+            ).status_code,
+            403,
+        )
+
+    def test_rollup_queries_include_children_toggle_and_staging_commit(self):
+        import datetime
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from .models import MapAnnotation, MapOverlay
+        from .staging import commit_batch, create_staging_batch
+
+        parent_tl = Timeline.objects.create(name='Parent TL', owner=self.owner)
+        child_a = Timeline.objects.create(name='Child A', parent=parent_tl, owner=self.owner)
+        child_b = Timeline.objects.create(name='Child B', parent=parent_tl, owner=self.owner)
+        grandchild = Timeline.objects.create(name='Grandchild A1', parent=child_a, owner=self.owner)
+
+        ev_p = TimelineEvent.objects.create(title='Parent Event', start_date=datetime.date(1880, 1, 1), owner=self.owner)
+        ev_p.timelines.add(parent_tl)
+        ev_a = TimelineEvent.objects.create(title='Child A Event', start_date=datetime.date(1881, 1, 1), owner=self.owner)
+        ev_a.timelines.add(child_a)
+        ev_b = TimelineEvent.objects.create(title='Child B Event', start_date=datetime.date(1882, 1, 1), owner=self.owner)
+        ev_b.timelines.add(child_b)
+        ev_g = TimelineEvent.objects.create(title='Grandchild Event', start_date=datetime.date(1883, 1, 1), owner=self.owner)
+        ev_g.timelines.add(grandchild)
+
+        ov_a = MapOverlay.objects.create(
+            title='Child A Plat',
+            timeline=child_a,
+            image=SimpleUploadedFile('plat_a.png', b'fake', content_type='image/png'),
+            corners={'tl': [41.5, -85.8], 'tr': [41.5, -85.7], 'bl': [41.4, -85.8]},
+            owner=self.owner,
+        )
+        ann_g = MapAnnotation.objects.create(
+            label='Grandchild Marker',
+            timeline=grandchild,
+            geometry={'point': [41.5, -85.8]},
+            owner=self.owner,
+        )
+
+        # Stage & commit an event into child_b; it should automatically roll up to parent_tl
+        batch = create_staging_batch(
+            self.owner,
+            {
+                'title': 'Child B Batch',
+                'records': [
+                    {
+                        'record_type': 'event',
+                        'verbatim_quote': 'Staged child B event.',
+                        'citation_detail': 'p. 1',
+                        'is_inferred': False,
+                        'payload': {'title': 'Staged Child B Event', 'start_date': '1884-05-01'},
+                    }
+                ],
+            },
+            timeline_id=child_b.id,
+        )
+        batch.records.update(review_status='approved')
+        commit_batch(batch, self.owner)
+
+        self.client.force_login(self.owner)
+
+        # Parent query rolls up parent + child_a + child_b + grandchild
+        p_resp = self.client.get(reverse('events_json'), {'timeline': str(parent_tl.id)})
+        self.assertEqual(p_resp.status_code, 200)
+        p_titles = {e['event_title'] for e in p_resp.json()['events']}
+        self.assertEqual(
+            p_titles,
+            {'Parent Event', 'Child A Event', 'Child B Event', 'Grandchild Event', 'Staged Child B Event'},
+        )
+
+        # include_children=false returns only events directly on parent_tl
+        direct_resp = self.client.get(
+            reverse('events_json'), {'timeline': str(parent_tl.id), 'include_children': 'false'}
+        )
+        self.assertEqual(direct_resp.status_code, 200)
+        self.assertEqual([e['event_title'] for e in direct_resp.json()['events']], ['Parent Event'])
+
+        # Child A query isolates Child A + Grandchild (no parent, no Child B)
+        ca_resp = self.client.get(reverse('events_json'), {'timeline': str(child_a.id)})
+        self.assertEqual({e['event_title'] for e in ca_resp.json()['events']}, {'Child A Event', 'Grandchild Event'})
+
+        # Map overlays & annotations roll up to parent and respect include_children=false
+        ov_resp = self.client.get(reverse('map_overlays_json'), {'timeline': str(parent_tl.id)})
+        self.assertEqual([o['id'] for o in ov_resp.json()['overlays']], [ov_a.id])
+        ov_direct = self.client.get(reverse('map_overlays_json'), {'timeline': str(parent_tl.id), 'include_children': 'false'})
+        self.assertEqual(ov_direct.json()['overlays'], [])
+
+        ann_resp = self.client.get(reverse('map_annotations_json'), {'timeline': str(parent_tl.id)})
+        self.assertEqual([a['id'] for a in ann_resp.json()['annotations']], [ann_g.id])
+        ann_direct = self.client.get(reverse('map_annotations_json'), {'timeline': str(parent_tl.id), 'include_children': 'false'})
+        self.assertEqual(ann_direct.json()['annotations'], [])
+
+    def test_v2_export_import_preserves_timeline_parent_hierarchy(self):
+        from .importers.json_importer import JsonEventImporter
+        from .interchange import export_workspace_bundle
+
+        root_tl = Timeline.objects.create(name='Root Era', owner=self.owner)
+        sub_tl = Timeline.objects.create(name='Sub Chapter', parent=root_tl, owner=self.owner)
+        leaf_tl = Timeline.objects.create(name='Leaf Scene', parent=sub_tl, owner=self.owner)
+
+        bundle = export_workspace_bundle(user=self.owner, timeline_ids=[root_tl.id])
+        tl_by_name = {t['name']: t for t in bundle['timelines']}
+        self.assertIn('Root Era', tl_by_name)
+        self.assertIn('Sub Chapter', tl_by_name)
+        self.assertIn('Leaf Scene', tl_by_name)
+        self.assertEqual(tl_by_name['Sub Chapter']['parent_export_uid'], tl_by_name['Root Era']['export_uid'])
+        self.assertEqual(tl_by_name['Leaf Scene']['parent_export_uid'], tl_by_name['Sub Chapter']['export_uid'])
+
+        Timeline.objects.all().delete()
+        res = JsonEventImporter(user=self.owner).import_bundle(bundle, mode='commit')
+        self.assertTrue(res['ok'], res.get('errors'))
+
+        r_root = Timeline.objects.get(name='Root Era', owner=self.owner)
+        r_sub = Timeline.objects.get(name='Sub Chapter', owner=self.owner)
+        r_leaf = Timeline.objects.get(name='Leaf Scene', owner=self.owner)
+        self.assertIsNone(r_root.parent_id)
+        self.assertEqual(r_sub.parent_id, r_root.id)
+        self.assertEqual(r_leaf.parent_id, r_sub.id)
+
+
+
 
 
 

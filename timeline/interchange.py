@@ -157,8 +157,24 @@ def export_workspace_bundle(user=None, timeline_ids=None):
             if tl.id in tl_map:
                 continue
             tl_map[tl.id] = tl
-            if tl.parent and tl.parent_id not in tl_map and _is_visible_entity(tl.parent, user, is_editor):
-                queue.append(tl.parent)
+            for child in tl.children.select_related("parent", "owner").all():
+                if child.id not in tl_map and _is_visible_entity(child, user, is_editor):
+                    queue.append(child)
+
+        # Also preserve ancestor parent links without pulling in sibling branches
+        parent_queue = [
+            tl.parent
+            for tl in tl_map.values()
+            if tl.parent and tl.parent_id not in tl_map and _is_visible_entity(tl.parent, user, is_editor)
+        ]
+        while parent_queue:
+            ptl = parent_queue.pop(0)
+            if ptl.id in tl_map:
+                continue
+            tl_map[ptl.id] = ptl
+            if ptl.parent and ptl.parent_id not in tl_map and _is_visible_entity(ptl.parent, user, is_editor):
+                parent_queue.append(ptl.parent)
+
         scoped_tl_ids = set(tl_map.keys())
     else:
         all_tls = Timeline.objects.select_related("parent", "owner").all()

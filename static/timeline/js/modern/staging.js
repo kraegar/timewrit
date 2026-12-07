@@ -145,7 +145,12 @@
         const prev = tlSelect.value;
         tlSelect.innerHTML = '<option value="">— None —</option>' +
           (opts.timelines || []).map(t => `<option value="${t.id}">${escapeHtml(t.name)}</option>`).join('');
-        if (prev) tlSelect.value = prev;
+        if (prev) {
+          tlSelect.value = prev;
+        } else {
+          const activeTls = window.TW.api?.getSelectedTimelines?.() || [];
+          if (activeTls.length) tlSelect.value = String(activeTls[0]);
+        }
       }
       if (srcSelect) {
         availableSources = opts.sources || [];

@@ -924,11 +924,17 @@
         </div>
       </div>` : '';
 
+    const rollupSources = window.TW.api?.getEventRollupSources?.(ev) || [];
+    const rollupBadgesHtml = rollupSources.map(name =>
+      `<span class="tw-rollup-badge" title="Rolled up from sub-timeline: ${escapeHtml(name)}"><i class="fa-solid fa-turn-up" style="font-size:9px;"></i> ${escapeHtml(name)}</span>`
+    ).join('');
+
     const bodyHtml = `
       ${parentBanner}
       <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
         <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
           ${ev.is_era_band ? '<span class="tw-chip" style="font-size:10.5px;color:var(--purple);"><i class="fa-solid fa-layer-group"></i> Era Band</span>' : ''}
+          ${rollupBadgesHtml}
           <span style="font-size:13px;font-weight:700;color:var(--text-primary);"><i class="fa-regular fa-calendar" style="margin-right:5px;color:var(--accent);"></i>${escapeHtml(startStr + endStr)}${timeRange ? ` · ${escapeHtml(timeRange)}` : ''}</span>
         </div>
         ${evIsoDate ? `<button type="button" class="tw-btn tw-btn-ghost" data-snapshot-date="${escapeHtml(String(evIsoDate).split('T')[0])}" title="Open Time-Slice Snapshot for this date" style="padding:3px 8px;font-size:11px;color:var(--purple);"><i class="fa-solid fa-hourglass-half"></i> Snapshot</button>` : ''}

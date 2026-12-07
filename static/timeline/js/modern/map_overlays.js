@@ -513,6 +513,9 @@
     const tlIds = window.TW.api.getSelectedTimelines();
     const params = new URLSearchParams();
     tlIds.forEach(id => params.append('timeline', id));
+    if (window.TW.state && window.TW.state.includeChildren === false) {
+      params.set('include_children', 'false');
+    }
 
     try {
       const resp = await fetch(`${url}?${params.toString()}`);

@@ -45,6 +45,7 @@ urlpatterns = [
     path('api/relationships/save/', views.save_relationship_json, name='save_relationship_json'),
     path('api/relationships/<int:rel_id>/delete/', views.delete_relationship_json, name='delete_relationship_json'),
     path('api/timelines/<int:timeline_id>/save/', views.save_timeline_json, name='save_timeline_json'),
+    path('api/timelines/<int:timeline_id>/update/', views.save_timeline_json, name='update_timeline_json'),
     path('api/timelines/<int:timeline_id>/delete/', views.delete_timeline_json, name='delete_timeline_json'),
     path('api/timelines/<int:timeline_id>/collaborators/', views.timeline_collaborators_json, name='timeline_collaborators_json'),
     path('api/timelines/<int:timeline_id>/collaborators/save/', views.save_timeline_collaborator_json, name='save_timeline_collaborator_json'),

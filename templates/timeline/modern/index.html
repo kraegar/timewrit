@@ -77,7 +77,7 @@
           <div class="tw-popover-body" id="m-timelines-list">
             {% for tl in timelines %}
             <label class="tw-check-row" data-tl-row="{{ tl.id }}">
-              <input type="checkbox" class="m-timeline-cb" value="{{ tl.id }}" data-name="{{ tl.name }}" data-is-default="{{ tl.is_default|yesno:'True,False' }}">
+              <input type="checkbox" class="m-timeline-cb" value="{{ tl.id }}" data-name="{{ tl.name }}" data-parent-id="{{ tl.parent_id|default:'' }}" data-is-default="{{ tl.is_default|yesno:'True,False' }}">
               <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
                 <strong style="color:var(--accent-text);font-size:11px;">[{{ tl.owner.username|default:"Public" }}]</strong>
                 <span class="m-tl-label-name">{{ tl.name }}</span>
@@ -87,8 +87,11 @@
             <div style="padding:12px;font-size:12px;color:var(--text-muted);font-style:italic;">No timelines found.</div>
             {% endfor %}
           </div>
-          <div style="padding:8px 10px;border-top:1px solid var(--border-subtle);background:var(--bg-subtle);display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <div style="padding:8px 10px;border-top:1px solid var(--border-subtle);background:var(--bg-subtle);display:flex;flex-direction:column;gap:6px;">
             {% if user.is_authenticated %}
+            <button type="button" id="m-new-timeline-btn" class="tw-btn tw-btn-primary" style="width:100%;font-size:11.5px;padding:5px 8px;">
+              <i class="fa-solid fa-plus"></i> New Timeline
+            </button>
             <button type="button" id="m-save-default-timelines" class="tw-btn tw-btn-soft" style="width:100%;font-size:11.5px;padding:5px 8px;">
               <i class="fa-regular fa-star"></i> Save Current as My Default
             </button>
@@ -173,6 +176,22 @@
       <button type="button" id="m-context-pill" class="tw-context-pill tw-context-btn" title="View active timeline description & details">
         <i class="fa-solid fa-circle-info" style="color:var(--accent);"></i>
         <span id="m-context-pill-text">Loading...</span>
+      </button>
+
+      <!-- Timeline Settings & Roll-Up Controls -->
+      {% if user.is_authenticated %}
+      <button type="button" id="m-subbar-new-tl-btn" class="tw-btn tw-btn-ghost" title="Create a new timeline" style="padding:5px 8px;">
+        <i class="fa-solid fa-plus" style="color:var(--accent);"></i>
+        <span>New Timeline</span>
+      </button>
+      {% endif %}
+      <button type="button" id="m-timeline-settings-btn" class="tw-btn tw-btn-ghost hidden" title="Timeline Settings (Parent, Window, Collaborators)" style="padding:5px 8px;">
+        <i class="fa-solid fa-gear" style="color:var(--accent);"></i>
+        <span>Settings</span>
+      </button>
+      <button type="button" id="m-rollup-toggle" class="tw-rollup-toggle is-active hidden" title="Toggle rolling up events from child sub-timelines">
+        <i class="fa-solid fa-sitemap"></i>
+        <span id="m-rollup-toggle-label">Including sub-timelines</span>
       </button>
     </div>
 
@@ -1283,6 +1302,7 @@
   {% include 'timeline/modern/_staging_modal.html' %}
   {% include 'timeline/modern/_json_import_modal.html' %}
   {% include 'timeline/modern/_guide_modal.html' %}
+  {% include 'timeline/modern/_timeline_modal.html' %}
 
   {{ timelines_meta|json_script:"tw-timelines-meta" }}
   {{ user_default_timeline_ids|json_script:"tw-user-default-tls" }}
@@ -1319,6 +1339,7 @@
         saveAttachment: "{% url 'save_attachment_json' %}",
         saveSourcedNote: "{% url 'save_sourced_note_json' %}",
         createTimeline: "{% url 'create_timeline_json' %}",
+        updateTimelineBase: "/api/timelines/",
         mapOverlays: "{% url 'map_overlays_json' %}",
         saveMapOverlay: "{% url 'save_map_overlay_json' %}",
         moveMapOverlays: "{% url 'move_map_overlays_json' %}",
