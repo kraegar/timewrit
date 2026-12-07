@@ -626,10 +626,10 @@ class MapOverlayAdmin(OwnedAdmin):
 
 @admin.register(MapAnnotation)
 class MapAnnotationAdmin(OwnedAdmin):
-    list_display = ('label', 'kind', 'timeline', 'overlay', 'color', 'is_private', 'owner')
-    list_filter = ('kind', 'is_private', 'timeline', 'overlay')
-    search_fields = ('label', 'notes')
-    filter_horizontal = ('people',)
+    list_display = ('label', 'folder_path', 'kind', 'timeline', 'overlay', 'color', 'is_private', 'owner')
+    list_filter = ('folder_path', 'kind', 'is_private', 'timeline', 'overlay')
+    search_fields = ('label', 'folder_path', 'notes')
+    filter_horizontal = ('people', 'map_overlays')
 
 
 @admin.register(MergeAuditLog)

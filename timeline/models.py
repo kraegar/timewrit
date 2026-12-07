@@ -1763,8 +1763,20 @@ class MapAnnotation(models.Model):
         on_delete=models.SET_NULL,
         null=True,
         blank=True,
-        related_name='annotations',
+        related_name='legacy_annotations',
         help_text="Optional: show this markup only when the selected historical map overlay is active.",
+    )
+    map_overlays = models.ManyToManyField(
+        MapOverlay,
+        blank=True,
+        related_name='annotations',
+        help_text="Optional: associate this markup with zero, one, or multiple historical map overlays.",
+    )
+    folder_path = models.CharField(
+        max_length=255,
+        blank=True,
+        default="",
+        help_text="Optional slash-separated drawer path, e.g. 'Bisbee/1902' or 'Routes'",
     )
     kind = models.CharField(max_length=16, choices=ANNOTATION_KIND_CHOICES, default='pin')
     label = models.CharField(max_length=255)
@@ -1811,6 +1823,21 @@ class MapAnnotation(models.Model):
     is_private = models.BooleanField(default=False, help_text="Check to hide this annotation from public view")
     created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
+
+    @staticmethod
+    def normalize_folder_path(raw_path):
+        if raw_path is None:
+            return ""
+        parts = [seg.strip() for seg in str(raw_path).replace('\\', '/').split('/')]
+        return '/'.join(seg for seg in parts if seg)
+
+    def clean(self):
+        super().clean()
+        self.folder_path = self.normalize_folder_path(self.folder_path)
+
+    def save(self, *args, **kwargs):
+        self.folder_path = self.normalize_folder_path(self.folder_path)
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"[{self.get_kind_display()}] {self.label}"

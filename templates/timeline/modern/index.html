@@ -476,10 +476,20 @@
           <div id="m-markup-panel" class="tw-map-overlays-card hidden">
             <div class="tw-map-overlays-header">
               <strong>Map Markup</strong>
-              <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;font-weight:600;cursor:pointer;">
-                <input type="checkbox" id="m-markup-visible-cb" checked style="accent-color:var(--emerald);">
-                <span>Show</span>
-              </label>
+              <div style="display:flex;align-items:center;gap:5px;">
+                <button type="button" id="m-markup-scope-toggle" class="tw-btn tw-btn-ghost tw-mk-scope-btn" title="Toggle between All Markup and Active Map Only">
+                  All Markup
+                </button>
+                {% if user.is_authenticated and user.is_staff or can_edit_workspace %}
+                <button type="button" id="m-markup-select-btn" class="tw-btn tw-btn-ghost" style="padding:3px 7px;font-size:11px;" title="Select multiple markup items to move or link maps">
+                  <i class="fa-solid fa-list-check"></i> Select
+                </button>
+                {% endif %}
+                <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;font-weight:600;cursor:pointer;">
+                  <input type="checkbox" id="m-markup-visible-cb" checked style="accent-color:var(--emerald);">
+                  <span>Show</span>
+                </label>
+              </div>
             </div>
             {% if user.is_authenticated and user.is_staff or can_edit_workspace %}
             <div class="tw-markup-quickbar">
@@ -497,6 +507,26 @@
               </button>
             </div>
             {% endif %}
+            <div id="m-markup-search-wrap" class="hidden" style="padding:6px 10px 4px;border-bottom:1px solid var(--border-subtle);">
+              <input type="search" id="m-markup-search" class="tw-input" placeholder="Filter markup by folder, label, or map..." style="width:100%;padding:4px 8px;font-size:11.5px;">
+            </div>
+            <div id="m-markup-bulk-bar" class="tw-ov-bulk-bar hidden">
+              <div class="tw-ov-bulk-row">
+                <span id="m-markup-bulk-count" style="font-size:11px;font-weight:700;color:var(--accent-text);">0 selected</span>
+                <div style="display:flex;align-items:center;gap:4px;">
+                  <button type="button" id="m-markup-bulk-maps-btn" class="tw-btn tw-btn-ghost" style="padding:2px 7px;font-size:10.5px;">
+                    <i class="fa-solid fa-layer-group"></i> Link Maps…
+                  </button>
+                  <button type="button" id="m-markup-bulk-clear-btn" class="tw-btn tw-btn-ghost" style="padding:2px 6px;font-size:10.5px;">Done</button>
+                </div>
+              </div>
+              <div class="tw-ov-bulk-row">
+                <input type="text" id="m-markup-bulk-folder" class="tw-input" list="m-mk-folder-list" placeholder="Move selected to… (blank = Unfiled)" style="flex:1;padding:3px 7px;font-size:11px;" autocomplete="off">
+                <button type="button" id="m-markup-bulk-move-btn" class="tw-btn tw-btn-primary" style="padding:3px 8px;font-size:11px;">Move</button>
+              </div>
+              <div id="m-markup-bulk-maps-wrap" class="hidden"></div>
+            </div>
+            <datalist id="m-mk-folder-list"></datalist>
             <div id="m-markup-list" class="tw-map-overlays-list"></div>
           </div>
         </div>
@@ -1016,9 +1046,20 @@
               <select id="m-ann-timeline" class="tw-select" style="width:100%;"></select>
             </div>
             <div class="tw-form-field">
-              <label>Visibility Layer</label>
-              <select id="m-ann-overlay" class="tw-select" style="width:100%;"></select>
+              <label for="m-ann-folder">Drawer / Folder Path</label>
+              <input type="text" id="m-ann-folder" class="tw-input" list="m-mk-folder-list" placeholder="e.g. Bisbee/1902 or Routes (optional)" autocomplete="off">
             </div>
+          </div>
+
+          <div class="tw-form-field">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <label>Associated Historical Maps (0, 1, or many)</label>
+              <div style="display:flex;align-items:center;gap:4px;">
+                <button type="button" id="m-ann-ov-use-active" class="tw-btn tw-btn-ghost" style="padding:1px 6px;font-size:10.5px;">Use Active</button>
+                <button type="button" id="m-ann-ov-clear" class="tw-btn tw-btn-ghost" style="padding:1px 6px;font-size:10.5px;">Clear (Shared)</button>
+              </div>
+            </div>
+            <div id="m-ann-overlays-picker" class="tw-mk-map-picker"></div>
           </div>
 
           <div style="padding:10px 12px;border-radius:8px;border:1px solid var(--border-subtle);background:var(--bg-subtle);display:flex;flex-direction:column;gap:10px;">
@@ -1283,6 +1324,7 @@
         moveMapOverlays: "{% url 'move_map_overlays_json' %}",
         mapAnnotations: "{% url 'map_annotations_json' %}",
         saveMapAnnotation: "{% url 'save_map_annotation_json' %}",
+        organizeMapAnnotations: "{% url 'organize_map_annotations_json' %}",
         saveDefaultTimelines: "{% url 'save_default_timelines_json' %}",
         networkGraph: "{% url 'network_graph_api' %}",
         globalSearch: "{% url 'global_search_json' %}",
