@@ -8093,6 +8093,195 @@ class StagingWorkflowTests(TestCase):
         ):
             self.assertIn(expected, js_src)
 
+    def test_staging_location_parent_resolution_and_serialization(self):
+        from .models import LocationAlias
+        from .staging import commit_batch, create_staging_batch, serialize_batch, update_staged_record
+
+        # 1. Stage child venue BEFORE parent municipality in the same batch (topological ordering)
+        batch = create_staging_batch(
+            self.user,
+            {
+                'title': 'Tombstone Venues',
+                'records': [
+                    {
+                        'record_type': 'location',
+                        'verbatim_quote': 'The shooting happened near the O.K. Corral in Tombstone.',
+                        'citation_detail': 'p. 10',
+                        'is_inferred': False,
+                        'payload': {
+                            'name': 'O.K. Corral',
+                            'parent_location': 'Tombstone, Arizona Territory',
+                        },
+                    },
+                    {
+                        'record_type': 'location',
+                        'verbatim_quote': 'Tombstone, Arizona Territory grew rapidly.',
+                        'citation_detail': 'p. 9',
+                        'is_inferred': False,
+                        'payload': {
+                            'name': 'Tombstone, Arizona Territory',
+                        },
+                    },
+                ],
+            },
+            timeline_id=self.tl.id,
+            source_id=self.source.id,
+        )
+        serialized = serialize_batch(batch, self.user, include_candidates=False)
+        corral_row = next(r for r in serialized['records'] if r['payload'].get('name') == 'O.K. Corral')
+        self.assertEqual(corral_row['parent_location'], 'Tombstone, Arizona Territory')
+
+        # Reviewers can inspect and edit parent_location before commit
+        corral_rec = batch.records.get(id=corral_row['id'])
+        update_staged_record(corral_rec, self.user, {'parent_location': 'Tombstone'})
+        corral_rec.refresh_from_db()
+        self.assertEqual(corral_rec.payload.get('parent_location'), 'Tombstone')
+        update_staged_record(corral_rec, self.user, {'parent_location': 'Tombstone, Arizona Territory'})
+
+        batch.records.update(review_status='approved')
+        commit_batch(batch, self.user)
+
+        tombstone = Location.objects.get(name='Tombstone, Arizona Territory')
+        corral = Location.objects.get(name='O.K. Corral')
+        self.assertEqual(corral.parent_id, tombstone.id)
+
+        # 2. Match child venues to an existing nested '>' parent and via LocationAlias
+        nested_parent = Location.objects.create(
+            name='Arizona > Cochise County > Charleston',
+            owner=self.user,
+        )
+        LocationAlias.objects.create(location=nested_parent, name='Charleston, A.T.')
+
+        other_parent = Location.objects.create(name='Benson, Arizona Territory', owner=self.user)
+        already_parented = Location.objects.create(name='Oriental Saloon', parent=tombstone, owner=self.user)
+
+        batch2 = create_staging_batch(
+            self.user,
+            {
+                'title': 'Nested & Existing Parent Resolution',
+                'records': [
+                    {
+                        'record_type': 'location',
+                        'verbatim_quote': 'Charleston Mill stood near Charleston.',
+                        'citation_detail': 'p. 20',
+                        'is_inferred': False,
+                        'payload': {
+                            'name': 'Charleston Mill',
+                            'parent_location': 'Charleston, Arizona Territory',
+                        },
+                    },
+                    {
+                        'record_type': 'location',
+                        'verbatim_quote': 'San Pedro Crossing in Charleston, A.T.',
+                        'citation_detail': 'p. 21',
+                        'is_inferred': False,
+                        'payload': {
+                            'name': 'San Pedro Crossing',
+                            'parent_location': 'Charleston, A.T.',
+                        },
+                    },
+                    {
+                        'record_type': 'location',
+                        'verbatim_quote': 'Oriental Saloon mentioned.',
+                        'citation_detail': 'p. 22',
+                        'is_inferred': False,
+                        'payload': {
+                            'name': 'Oriental Saloon',
+                            'parent_location': 'Benson, Arizona Territory',
+                        },
+                    },
+                ],
+            },
+            timeline_id=self.tl.id,
+            source_id=self.source.id,
+        )
+        oriental_rec = next(r for r in batch2.records.all() if r.payload.get('name') == 'Oriental Saloon')
+        update_staged_record(
+            oriental_rec,
+            self.user,
+            {
+                'matched_entity_id': already_parented.id,
+                'reconcile_meta': {'action': 'link_existing', 'parent_location_id': other_parent.id},
+            },
+        )
+        batch2.records.update(review_status='approved')
+        commit_batch(batch2, self.user)
+
+        self.assertEqual(Location.objects.get(name='Charleston Mill').parent_id, nested_parent.id)
+        self.assertEqual(Location.objects.get(name='San Pedro Crossing').parent_id, nested_parent.id)
+        # Existing parent is NOT overwritten without explicit overwrite_parent acceptance
+        already_parented.refresh_from_db()
+        self.assertEqual(already_parented.parent_id, tombstone.id)
+
+        # Explicit overwrite_parent=True updates Location.parent when accepted
+        batch3 = create_staging_batch(
+            self.user,
+            {
+                'title': 'Explicit Parent Override',
+                'records': [
+                    {
+                        'record_type': 'location',
+                        'verbatim_quote': 'Oriental Saloon moved.',
+                        'citation_detail': 'p. 23',
+                        'is_inferred': False,
+                        'payload': {'name': 'Oriental Saloon'},
+                    }
+                ],
+            },
+            timeline_id=self.tl.id,
+            source_id=self.source.id,
+        )
+        rec3 = batch3.records.first()
+        update_staged_record(
+            rec3,
+            self.user,
+            {
+                'matched_entity_id': already_parented.id,
+                'review_status': 'approved',
+                'reconcile_meta': {
+                    'action': 'link_existing',
+                    'parent_location_id': other_parent.id,
+                    'overwrite_parent': True,
+                    'apply_enrichment': True,
+                },
+            },
+        )
+        commit_batch(batch3, self.user)
+        already_parented.refresh_from_db()
+        self.assertEqual(already_parented.parent_id, other_parent.id)
+
+    def test_staging_modal_built_in_prompts_in_sync(self):
+        import html as html_lib
+        import re
+
+        self.client.force_login(self.user)
+        resp = self.client.get('/')
+        self.assertEqual(resp.status_code, 200)
+        body = resp.content.decode('utf-8')
+
+        m_photo = re.search(
+            r'<pre id="m-stg-photo-prompt-text"[^>]*>(.*?)</pre>',
+            body,
+            re.DOTALL,
+        )
+        m_rev = re.search(
+            r'<pre id="m-stg-reviewer-prompt-text"[^>]*>(.*?)</pre>',
+            body,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m_photo)
+        self.assertIsNotNone(m_rev)
+
+        photo_text = html_lib.unescape(m_photo.group(1))
+        rev_text = html_lib.unescape(m_rev.group(1))
+
+        self.assertIn('Point Events vs. Multi-Date Spans (`end_date`)', photo_text)
+        self.assertIn('Nested Location Hierarchy (`parent_location`)', photo_text)
+        self.assertIn('"parent_location": str|null', photo_text)
+        self.assertIn('Canonical Naming, Nested Locations, Title Casing & Alias Hygiene', rev_text)
+        self.assertIn('"Arizona > Cochise County > Tombstone"', rev_text)
+        self.assertIn('Point Events & Date Precision Alignment', rev_text)
+
 
 
 class Batch3BInterchangeTests(TestCase):
