@@ -295,6 +295,7 @@
     if (rtype === 'location') {
       return [
         { key: 'name', label: 'Name', required: true },
+        { key: 'parent_location', label: 'Parent Location' },
         { key: 'coordinates', label: 'Coordinates (lat,lng)' },
         { key: 'established_date', label: 'Established Date' },
         { key: 'description', label: 'Description', multiline: true },

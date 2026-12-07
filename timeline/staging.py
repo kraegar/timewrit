@@ -175,7 +175,7 @@ OUTPUT JSON STRUCTURE:
 
 PAYLOAD FIELDS BY `record_type`:
 - "person": {"name": str (required), "disambiguation": str|null, "description": str|null, "birth_date": "YYYY-MM-DD"|"YYYY"|"-0043"|null, "birth_date_precision": "exact|circa|before|after|decade"|null, "death_date": str|null, "death_date_precision": str|null, "gender": "male|female|non-binary|intersex|other|unknown"|null, "aliases": [str]}
-- "location": {"name": str (required), "description": str|null, "coordinates": "lat,lng"|null, "established_date": str|null, "ceased_date": str|null, "aliases": [str]}
+- "location": {"name": str (required), "parent_location": str|null, "description": str|null, "coordinates": "lat,lng"|null, "established_date": str|null, "ceased_date": str|null, "aliases": [str]}
 - "event": {"title": str (required), "description": str|null, "start_date": "YYYY-MM-DD"|"YYYY"|"44 BCE"|null, "start_date_precision": "exact|circa|before|after|decade"|null, "end_date": str|null, "end_date_precision": str|null, "location": str|null, "end_location": str|null, "participants": [{"name": str, "role": str|null}]}
 - "sourced_note": {"target_type": "person|location|event", "target_name": str, "note_type": "fact|quote|note", "label": str|null, "date_context": str|null, "text": str (required)}
 - "relationship": {"from_person": str (required), "to_person": str (required), "relationship_type": "parent|child|spouse|sibling|relative|guardian|ward|romantic_partner|friend|ally|rival|business_partner|colleague|associate|employer|employee|commanding_officer|subordinate|mentor|student|attorney|client|witness|other", "start_date": str|null, "end_date": str|null, "notes": str|null}
@@ -889,6 +889,7 @@ def serialize_batch(batch, user, include_candidates=True):
             'batch_id': rec.batch_id,
             'record_type': rec.record_type,
             'payload': rec.payload,
+            'parent_location': (_clean_str((rec.payload or {}).get('parent_location'), 255) or None) if rec.record_type == 'location' else None,
             'verbatim_quote': rec.verbatim_quote,
             'citation_detail': rec.citation_detail,
             'is_inferred': rec.is_inferred,
@@ -934,6 +935,13 @@ def update_staged_record(record, user, data):
         _validate_record_payload(record.record_type, payload, record.verbatim_quote, record.id)
         record.payload = payload
         updated_fields.append('payload')
+
+    if 'parent_location' in data and record.record_type == 'location':
+        updated_payload = dict(record.payload or {})
+        updated_payload['parent_location'] = _clean_str(data.get('parent_location'), 255) or None
+        record.payload = updated_payload
+        if 'payload' not in updated_fields:
+            updated_fields.append('payload')
 
     if 'matched_entity_id' in data:
         raw_mid = data.get('matched_entity_id')
@@ -1020,6 +1028,8 @@ def update_staged_record(record, user, data):
                     clean_meta['add_aliases'] = [_clean_str(a, 255) for a in raw_meta.get('add_aliases') if _clean_str(a, 255)]
             if 'parent_location_id' in raw_meta:
                 clean_meta['parent_location_id'] = raw_meta.get('parent_location_id')
+            if 'overwrite_parent' in raw_meta:
+                clean_meta['overwrite_parent'] = bool(raw_meta.get('overwrite_parent'))
             if 'upgraded_relationship_type' in raw_meta:
                 urt = _clean_str(raw_meta.get('upgraded_relationship_type')).lower()
                 if urt in VALID_RELATIONSHIP_TYPES:
@@ -1130,7 +1140,113 @@ def _resolve_named_entity(model_cls, name, resolved_map, etype):
     return obj
 
 
-def _apply_location_enrichment(loc, meta, cal_cfg):
+_PARENT_QUALIFIER_STOPWORDS = frozenset({'territory', 'state', 'county', 'province', 'of', 'the'})
+
+
+def _match_parent_location_in_candidates(candidates, parent_name, exclude_loc_id=None):
+    target_lower = parent_name.lower()
+    target_key = _strip_accents_and_punct(parent_name)
+    target_leaf = parent_name.split('>')[-1].strip() if '>' in parent_name else parent_name.split(',')[0].strip()
+    target_leaf_key = _strip_accents_and_punct(target_leaf)
+    qual_tokens = set()
+    if ',' in parent_name and '>' not in parent_name:
+        qual_tokens = set(_strip_accents_and_punct(parent_name.split(',', 1)[1]).split()) - _PARENT_QUALIFIER_STOPWORDS
+
+    filtered = [loc for loc in candidates if loc is not None and loc.pk != exclude_loc_id]
+
+    # Priority 1: exact name or full hierarchy string match
+    for loc in filtered:
+        loc_str = str(loc)
+        if (
+            loc.name.strip().lower() == target_lower
+            or _strip_accents_and_punct(loc.name) == target_key
+            or loc_str.strip().lower() == target_lower
+            or _strip_accents_and_punct(loc_str) == target_key
+        ):
+            return loc
+
+    # Priority 2: LocationAlias match
+    for loc in filtered:
+        for al in loc.aliases.all():
+            if not al.name:
+                continue
+            if al.name.strip().lower() == target_lower or _strip_accents_and_punct(al.name) == target_key:
+                return loc
+
+    # Priority 3: leaf segment after '>' match (e.g. "Tombstone, Arizona Territory" -> "Arizona > Cochise County > Tombstone")
+    leaf_matches = []
+    for loc in filtered:
+        raw_path = loc.name if '>' in loc.name else (str(loc) if loc.parent_id else loc.name)
+        if '>' not in raw_path:
+            continue
+        ancestor_part, leaf_seg = raw_path.rsplit('>', 1)
+        leaf_key = _strip_accents_and_punct(leaf_seg.strip())
+        if not leaf_key:
+            continue
+        if leaf_key == target_key or (target_leaf_key and leaf_key == target_leaf_key):
+            anc_tokens = set(_strip_accents_and_punct(ancestor_part).split())
+            overlap = len(qual_tokens & anc_tokens) if qual_tokens else 0
+            leaf_matches.append((-overlap, loc.pk, loc))
+
+    if leaf_matches:
+        leaf_matches.sort(key=lambda item: (item[0], item[1]))
+        return leaf_matches[0][2]
+
+    return None
+
+
+def _resolve_parent_location(parent_name=None, parent_id=None, resolved_map=None, exclude_loc_id=None):
+    """Resolves a parent Location by ID, exact name, LocationAlias, or '>' leaf segment."""
+    if parent_id not in (None, '', 0, '0'):
+        try:
+            pid = int(parent_id)
+        except (TypeError, ValueError):
+            pid = None
+        if pid is not None and pid != exclude_loc_id:
+            found = Location.objects.filter(pk=pid).first()
+            if found:
+                return found
+
+    clean_name = _clean_str(parent_name, 255)
+    if not clean_name:
+        return None
+
+    if resolved_map and resolved_map.get('location'):
+        loc_map = resolved_map['location']
+        direct = loc_map.get(_strip_accents_and_punct(clean_name))
+        if direct is not None and direct.pk != exclude_loc_id:
+            return direct
+        unique_locs = list({obj.pk: obj for obj in loc_map.values() if obj is not None}.values())
+        matched = _match_parent_location_in_candidates(unique_locs, clean_name, exclude_loc_id=exclude_loc_id)
+        if matched:
+            return matched
+
+    qs = Location.objects.select_related('parent').prefetch_related('aliases').order_by('id')
+    if exclude_loc_id is not None:
+        qs = qs.exclude(pk=exclude_loc_id)
+    return _match_parent_location_in_candidates(list(qs), clean_name, exclude_loc_id=exclude_loc_id)
+
+
+def _assign_location_parent(loc, parent_loc, overwrite=False):
+    """Assigns `parent_loc` to `loc.parent` without overwriting an existing parent unless `overwrite=True`."""
+    if parent_loc is None or parent_loc.pk == loc.pk:
+        return False
+    if loc.parent_id is not None and not overwrite:
+        return False
+    if loc.parent_id == parent_loc.pk:
+        return False
+    old_parent_id = loc.parent_id
+    loc.parent = parent_loc
+    try:
+        loc.clean()
+    except ValidationError:
+        loc.parent_id = old_parent_id
+        return False
+    loc.save(update_fields=['parent'])
+    return True
+
+
+def _apply_location_enrichment(loc, meta, cal_cfg, payload=None, resolved_map=None):
     """Applies blank-only field enrichments, parent venue link, and clean aliases to a canonical Location."""
     enrich_fields = meta.get('enrich_fields') if isinstance(meta.get('enrich_fields'), dict) else {}
     updated_fields = []
@@ -1146,19 +1262,16 @@ def _apply_location_enrichment(loc, meta, cal_cfg):
             if loc.get_historical_jdn(df) is not None:
                 updated_fields.extend([df, f'{df}_jdn', f'{df}_precision', f'{df}_granularity'])
 
-    parent_id = meta.get('parent_location_id')
-    if parent_id and loc.parent_id is None and int(parent_id) != loc.pk:
-        parent_loc = Location.objects.filter(pk=parent_id).first()
-        if parent_loc:
-            loc.parent = parent_loc
-            try:
-                loc.clean()
-                updated_fields.append('parent')
-            except ValidationError:
-                loc.parent = None
-
     if updated_fields:
         loc.save(update_fields=list(dict.fromkeys(updated_fields)))
+
+    parent_loc = _resolve_parent_location(
+        parent_name=(payload or {}).get('parent_location'),
+        parent_id=meta.get('parent_location_id'),
+        resolved_map=resolved_map,
+        exclude_loc_id=loc.pk,
+    )
+    _assign_location_parent(loc, parent_loc, overwrite=bool(meta.get('overwrite_parent')))
 
     for al in (meta.get('add_aliases') or []):
         clean_al = _clean_str(al, 255)
@@ -1179,7 +1292,7 @@ def _commit_location(rec, batch, user, resolved_map, cal_cfg):
         if not can_edit_entity(user, loc):
             raise PermissionError(f"No permission to edit matched location #{loc.id}.")
         if apply_enrich:
-            _apply_location_enrichment(loc, meta, cal_cfg)
+            _apply_location_enrichment(loc, meta, cal_cfg, payload=p, resolved_map=resolved_map)
     else:
         loc = Location(
             name=name,
@@ -1191,8 +1304,13 @@ def _commit_location(rec, batch, user, resolved_map, cal_cfg):
         _apply_parsed_date(loc, 'ceased_date', p.get('ceased_date'), p.get('ceased_date_precision'), cal_cfg)
         loc.save()
         created_new = True
-        if apply_enrich and meta.get('parent_location_id'):
-            _apply_location_enrichment(loc, {'parent_location_id': meta.get('parent_location_id')}, cal_cfg)
+        parent_loc = _resolve_parent_location(
+            parent_name=p.get('parent_location'),
+            parent_id=meta.get('parent_location_id') if apply_enrich else None,
+            resolved_map=resolved_map,
+            exclude_loc_id=loc.pk,
+        )
+        _assign_location_parent(loc, parent_loc, overwrite=False)
 
     loc_ct = ContentType.objects.get_for_model(Location)
     quote_lower = (rec.verbatim_quote or '').lower()
@@ -1594,6 +1712,91 @@ def _enrich_existing_event(rec, batch, user, resolved_map):
     return ev, note_created_inline
 
 
+def _sort_location_records_parent_first(location_records):
+    """Topologically orders staged location records so referenced parents commit before children."""
+    if len(location_records) <= 1:
+        return list(location_records)
+
+    by_id = {rec.id: rec for rec in location_records}
+    name_to_rec_id = {}
+    for rec in sorted(location_records, key=lambda r: r.id):
+        p = rec.payload or {}
+        raw_name = _clean_str(p.get('name'), 255)
+        keys = set()
+        if raw_name:
+            keys.add(_strip_accents_and_punct(raw_name))
+            if '>' in raw_name:
+                keys.add(_strip_accents_and_punct(raw_name.split('>')[-1].strip()))
+        for raw_al in (p.get('aliases') or []):
+            al_str, _, _ = _unpack_staged_alias(raw_al)
+            if al_str and _classify_staged_alias(al_str, raw_name, 'location') != 'drop_bare':
+                keys.add(_strip_accents_and_punct(al_str))
+        keys.discard('')
+        for k in keys:
+            name_to_rec_id.setdefault(k, rec.id)
+
+    children_of = {rec.id: [] for rec in location_records}
+    in_degree = {rec.id: 0 for rec in location_records}
+
+    for rec in location_records:
+        parent_name = _clean_str((rec.payload or {}).get('parent_location'), 255)
+        if not parent_name:
+            continue
+        p_keys = [_strip_accents_and_punct(parent_name)]
+        if '>' in parent_name:
+            p_keys.append(_strip_accents_and_punct(parent_name.split('>')[-1].strip()))
+        elif ',' in parent_name:
+            p_keys.append(_strip_accents_and_punct(parent_name.split(',')[0].strip()))
+        parent_rec_id = None
+        for pk in p_keys:
+            if pk and pk in name_to_rec_id:
+                parent_rec_id = name_to_rec_id[pk]
+                break
+        if parent_rec_id and parent_rec_id != rec.id:
+            children_of[parent_rec_id].append(rec.id)
+            in_degree[rec.id] += 1
+
+    ready = sorted(rid for rid, deg in in_degree.items() if deg == 0)
+    ordered = []
+    seen = set()
+    while ready:
+        rid = ready.pop(0)
+        seen.add(rid)
+        ordered.append(by_id[rid])
+        for child_id in children_of[rid]:
+            in_degree[child_id] -= 1
+            if in_degree[child_id] == 0:
+                ready.append(child_id)
+                ready.sort()
+
+    if len(ordered) < len(location_records):
+        for rec in sorted(location_records, key=lambda r: r.id):
+            if rec.id not in seen:
+                ordered.append(rec)
+    return ordered
+
+
+def _run_location_parent_pass(committed_locations, resolved_map):
+    for loc_obj, loc_rec in committed_locations:
+        lp = loc_rec.payload or {}
+        lmeta = loc_rec.reconcile_meta or {}
+        apply_enrich = bool(lmeta.get('apply_enrichment', True))
+        if loc_obj.parent_id is not None and not (apply_enrich and lmeta.get('overwrite_parent')):
+            continue
+        if lp.get('parent_location') or (apply_enrich and lmeta.get('parent_location_id')):
+            parent_loc = _resolve_parent_location(
+                parent_name=lp.get('parent_location'),
+                parent_id=lmeta.get('parent_location_id') if apply_enrich else None,
+                resolved_map=resolved_map,
+                exclude_loc_id=loc_obj.pk,
+            )
+            _assign_location_parent(
+                loc_obj,
+                parent_loc,
+                overwrite=bool(apply_enrich and lmeta.get('overwrite_parent')),
+            )
+
+
 def commit_batch(batch, user):
     """
     Atomically commits all `approved` StagedRecord rows in `batch`, creating or
@@ -1608,20 +1811,32 @@ def commit_batch(batch, user):
     cal_cfg = (batch.timeline.calendar_config or None) if batch.timeline_id and batch.timeline else None
 
     with transaction.atomic():
-        approved_records = sorted(
-            batch.records.filter(review_status='approved'),
+        raw_approved = list(batch.records.filter(review_status='approved'))
+        loc_records = _sort_location_records_parent_first(
+            [r for r in raw_approved if r.record_type == 'location']
+        )
+        other_records = sorted(
+            [r for r in raw_approved if r.record_type != 'location'],
             key=lambda r: (_RECORD_ORDER.get(r.record_type, 99), r.id),
         )
+        approved_records = loc_records + other_records
         resolved_map = {'person': {}, 'location': {}, 'event': {}}
         created_count = 0
         enriched_count = 0
         notes_attached = 0
+        committed_locations = []
+        parent_pass_done = False
 
         for rec in approved_records:
+            if not parent_pass_done and rec.record_type != 'location' and committed_locations:
+                _run_location_parent_pass(committed_locations, resolved_map)
+                parent_pass_done = True
+
             skip_auto_quote_note = False
             if rec.record_type == 'location':
                 target, is_new = _commit_location(rec, batch, user, resolved_map, cal_cfg)
                 rec.matched_entity_id = target.pk
+                committed_locations.append((target, rec))
             elif rec.record_type == 'person':
                 target, is_new = _commit_person(rec, batch, user, resolved_map, cal_cfg)
                 rec.matched_entity_id = target.pk
@@ -1654,6 +1869,9 @@ def commit_batch(batch, user):
 
             rec.review_status = 'committed'
             rec.save(update_fields=['review_status', 'matched_entity_id'])
+
+        if not parent_pass_done and committed_locations:
+            _run_location_parent_pass(committed_locations, resolved_map)
 
         remaining_open = batch.records.filter(review_status__in=['pending', 'approved']).count()
         batch.status = 'committed' if remaining_open == 0 else 'draft'
@@ -2026,7 +2244,7 @@ def _build_reconcile_context(batch, user, uncommitted_records):
 
     all_locations = _load_scoped_entities('location', user, timeline_id=None)
     staged_loc_texts = [
-        f"{_clean_str((rec.payload or {}).get('name'))} {_clean_str((rec.payload or {}).get('description'))}".lower()
+        f"{_clean_str((rec.payload or {}).get('name'))} {_clean_str((rec.payload or {}).get('parent_location'))} {_clean_str((rec.payload or {}).get('description'))}".lower()
         for rec in uncommitted_records
         if rec.record_type == 'location'
     ]
@@ -2068,9 +2286,15 @@ def _build_reconcile_context(batch, user, uncommitted_records):
             continue
         sp = s_item['payload'] or {}
         s_name = _clean_str(sp.get('name'))
+        s_parent_name = _clean_str(sp.get('parent_location'))
         s_desc = _clean_str(sp.get('description'))
         s_norm = _normalize_location_name(s_name)
-        combined = f"{s_name} {s_desc}".lower()
+        if s_parent_name:
+            matched_parent = _match_parent_location_in_candidates(selected_locs, s_parent_name)
+            if matched_parent:
+                s_item['suggested_parent_location'] = {'id': matched_parent.id, 'name': matched_parent.name}
+                continue
+        combined = f"{s_name} {s_parent_name} {s_desc}".lower()
         for loc in selected_locs:
             if _normalize_location_name(loc.name) == s_norm:
                 continue
