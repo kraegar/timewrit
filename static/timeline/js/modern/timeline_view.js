@@ -318,20 +318,39 @@
     return base;
   }
 
+  function _hasDistinctEndDate(ev) {
+    if (!ev) return false;
+    const rawEnd = ev.end_date !== undefined ? ev.end_date : ev.end;
+    if (!rawEnd) return false;
+    const startJdn = ev.start_date_jdn ?? ev.start_jdn ?? null;
+    const endJdn = ev.end_date_jdn ?? ev.end_jdn ?? null;
+    if (endJdn !== null && startJdn !== null) {
+      return Number(endJdn) > Number(startJdn);
+    }
+    if (ev.end_date_jdn === null && ev.start_date_jdn !== undefined && ev.start_date_jdn !== null) {
+      return false;
+    }
+    const rawStart = ev.start_date !== undefined ? ev.start_date : ev.start;
+    if (rawStart && String(rawEnd).trim() === String(rawStart).trim()) {
+      return false;
+    }
+    return true;
+  }
+
   function _itemType(ev, style) {
-    if (ev.end) return 'range';
+    if (_hasDistinctEndDate(ev)) return 'range';
     return style === 'axis-bottom' ? 'box' : 'point';
   }
 
   function _isDateUncertain(ev) {
     const sp = ev.start_date_precision || 'exact';
-    const ep = ev.end ? (ev.end_date_precision || 'exact') : 'exact';
+    const ep = _hasDistinctEndDate(ev) ? (ev.end_date_precision || 'exact') : 'exact';
     return sp !== 'exact' || ep !== 'exact';
   }
 
   function _dateUncertaintyPrefix(ev) {
     const sp = ev.start_date_precision || 'exact';
-    const ep = ev.end ? (ev.end_date_precision || 'exact') : 'exact';
+    const ep = _hasDistinctEndDate(ev) ? (ev.end_date_precision || 'exact') : 'exact';
     const map = { circa: 'c.', before: 'bef.', after: 'aft.', decade: '~' };
     if (map[sp]) return map[sp];
     if (map[ep]) return '~';
@@ -636,7 +655,8 @@
       const startBase = isoToJsDate(ev.start);
       if (!startBase) return;
       const startDt = _applySubDayTime(startBase, ev.start_time, ev.day_order, false);
-      const endBase = ev.end ? isoToJsDate(ev.end) : null;
+      const hasSpan = _hasDistinctEndDate(ev);
+      const endBase = hasSpan && ev.end ? isoToJsDate(ev.end) : null;
       const endDt = endBase ? _applySubDayTime(endBase, ev.end_time, ev.day_order, true) : null;
 
       const thumbUrl = (ev.images && ev.images.length) ? ev.images[0].url : null;
@@ -733,7 +753,8 @@
         const startBase = isoToJsDate(ev.start);
         if (!startBase) return;
         const startDt = _applySubDayTime(startBase, ev.start_time, ev.day_order, false);
-        const endBase = ev.end ? isoToJsDate(ev.end) : null;
+        const hasSpan = _hasDistinctEndDate(ev);
+        const endBase = hasSpan && ev.end ? isoToJsDate(ev.end) : null;
         const endDt = endBase ? _applySubDayTime(endBase, ev.end_time, ev.day_order, true) : null;
         const dateLabel = formatDate(ev.start_date || ev.start, ev.start_date_precision, ev.start_date_granularity);
         const timeLabel = formatTimeRange(ev.start_time, ev.end_time);

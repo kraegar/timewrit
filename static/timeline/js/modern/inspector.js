@@ -752,7 +752,8 @@
     const { escapeHtml, formatDate, computeAgeAtDate, renderMarkdown, renderDisputedFacts, renderSourcesList, formatCanonicalAliasTooltip, formatAgeBadge, formatTimeRange } = window.TW.utils;
     const evIsoDate = ev.start_date || ev.start;
     const startStr = formatDate(evIsoDate, ev.start_date_precision, ev.start_date_granularity);
-    const endStr = ev.end_date ? ` — ${formatDate(ev.end_date, ev.end_date_precision, ev.end_date_granularity)}` : '';
+    const formattedEnd = ev.end_date ? formatDate(ev.end_date, ev.end_date_precision, ev.end_date_granularity) : '';
+    const endStr = (formattedEnd && formattedEnd !== startStr) ? ` — ${formattedEnd}` : '';
     const timeRange = formatTimeRange(ev.start_time, ev.end_time);
 
     const disputedSources = [];

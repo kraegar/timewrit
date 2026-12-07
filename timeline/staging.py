@@ -72,6 +72,14 @@ VALID_ALIAS_TYPES = {c[0] for c in PERSON_ALIAS_TYPE_CHOICES}
 VALID_RELATIONSHIP_TYPES = {c[0] for c in PersonRelationship.RELATIONSHIP_CHOICES}
 VALID_NOTE_TYPES = {c[0] for c in SOURCED_NOTE_TYPE_CHOICES}
 VALID_DISPUTE_FIELDS = {c[0] for c in DisputedFact.DISPUTED_FIELD_CHOICES}
+SYMMETRIC_RELATIONSHIP_TYPES = frozenset({
+    'spouse',
+    'sibling',
+    'rival',
+    'ally',
+    'friend',
+    'business_partner',
+})
 
 _RECORD_ORDER = {
     'location': 0,
@@ -144,7 +152,9 @@ STRICT EPISTEMIC RULES:
    - `verbatim_quote`: the exact, unmodified quote/passage from the supplied text backing that record.
    - `citation_detail`: pinpoint locator if present in the text (e.g. `"p. 42"`, `"col. 3"`, `"Oct. 27, 1881"`), or `""` if none.
    - `is_inferred`: `false` when directly stated; `true` if ANY attribute, date, or entity link is inferred from context.
-4. ALIAS HYGIENE:
+4. ALIAS & EVENT HYGIENE:
+   - Use Title Case for `event.title` (e.g. `"Wyatt Earp Appointed Deputy Marshal"`).
+   - Set `"end_date": null` for all single-point events (even when only a year or month is known; never duplicate `start_date` into `end_date`).
    - Do NOT emit bare single-given-name or single-surname aliases (e.g. `"James"`, `"Sally"`, `"Wyatt"`, `"Norton"`) in `aliases`.
    - Do NOT emit one-off phonetic newspaper misspellings (e.g. `"Wiat Erp"`, `"Betsey Erp"`) as `aliases`; preserve them in `verbatim_quote` or a `sourced_note` quote instead.
 5. Return ONLY valid JSON matching the schema below — no markdown fences, no commentary.
@@ -252,7 +262,18 @@ def _is_phonetic_misspelling(alias_name, canonical_name):
     return _name_similarity(' '.join(toks_a), ' '.join(toks_b)) >= 0.70
 
 
-def _classify_staged_alias(alias_name, canonical_name, record_type):
+def _unpack_staged_alias(raw_al):
+    """Unpacks a staged alias string or dict into (clean_name, is_moniker, alias_type)."""
+    if isinstance(raw_al, dict):
+        clean_name = _clean_str(raw_al.get('name') or raw_al.get('alias') or raw_al.get('value'), 255)
+        raw_type = _clean_str(raw_al.get('alias_type')).lower()
+        is_moniker = bool(raw_al.get('is_moniker')) or raw_type == 'moniker'
+        alias_type = raw_type if raw_type in VALID_ALIAS_TYPES else ('nickname' if is_moniker else 'other')
+        return clean_name, is_moniker, alias_type
+    return _clean_str(raw_al, 255), False, 'other'
+
+
+def _classify_staged_alias(alias_name, canonical_name, record_type, is_moniker=False):
     clean_al = _clean_str(alias_name, 255)
     if not clean_al:
         return 'drop_same'
@@ -266,6 +287,8 @@ def _classify_staged_alias(alias_name, canonical_name, record_type):
 
     if record_type == 'person':
         if len(toks_a) < 2:
+            if is_moniker and toks_a[0] not in toks_c:
+                return 'keep'
             return 'drop_bare'
         if _is_phonetic_misspelling(clean_al, clean_canon):
             return 'misspelling'
@@ -288,17 +311,53 @@ def _sanitize_staged_aliases(payload, record_type):
     cleaned = []
     seen = set()
     for raw_al in payload.get('aliases') or []:
-        clean_al = _clean_str(raw_al, 255)
+        clean_al, is_moniker, _ = _unpack_staged_alias(raw_al)
         if not clean_al:
             continue
-        cls = _classify_staged_alias(clean_al, canonical, record_type)
+        cls = _classify_staged_alias(clean_al, canonical, record_type, is_moniker=is_moniker)
         if cls in ('drop_bare', 'drop_same'):
             continue
         key = clean_al.lower()
         if key not in seen:
             seen.add(key)
-            cleaned.append(clean_al)
+            if isinstance(raw_al, dict) and is_moniker:
+                cleaned.append({'name': clean_al, 'is_moniker': True})
+            else:
+                cleaned.append(clean_al)
     payload['aliases'] = cleaned
+
+
+def _get_assigned_person_aliases_in_context(batch=None, user=None, exclude_person_id=None):
+    """Returns normalized alias keys already assigned to other Person records in the active context."""
+    qs = PersonAlias.objects.all()
+    if exclude_person_id is not None:
+        qs = qs.exclude(person_id=exclude_person_id)
+
+    if batch and getattr(batch, 'timeline_id', None):
+        scoped_tl_ids = get_ancestor_timeline_ids([batch.timeline_id]) | get_descendant_timeline_ids([batch.timeline_id])
+        tl_p_ids = set(
+            EventParticipant.objects.filter(event__timelines__id__in=scoped_tl_ids).values_list('person_id', flat=True)
+        )
+        owner_q = Q(person__owner_id=batch.owner_id)
+        if user and getattr(user, 'is_authenticated', False):
+            owner_q |= Q(person__owner=user)
+        qs = qs.filter(owner_q | Q(person_id__in=[pid for pid in tl_p_ids if pid]))
+    elif user and getattr(user, 'is_authenticated', False) and not is_global_researcher(user):
+        editable_tl_ids = get_editable_timeline_ids(user)
+        tl_p_ids = set(
+            EventParticipant.objects.filter(event__timelines__id__in=editable_tl_ids).values_list('person_id', flat=True)
+        )
+        qs = qs.filter(Q(person__owner=user) | Q(person_id__in=[pid for pid in tl_p_ids if pid]))
+
+    keys = set()
+    for al_name in qs.values_list('name', flat=True):
+        if not al_name:
+            continue
+        keys.add(al_name.strip().lower())
+        norm = _strip_accents_and_punct(al_name)
+        if norm:
+            keys.add(norm)
+    return keys
 
 
 def validate_and_normalize_staging_payload(raw_data, default_title=None):
@@ -404,11 +463,12 @@ def _score_staged_person(payload, person):
     if d_yr_a is not None and d_yr_b is not None and d_exact_a and d_exact_b and abs(d_yr_a - d_yr_b) > 2:
         return None
 
-    aliases_a = {
-        _normalize_person_name(al): al
-        for al in (payload.get('aliases') or [])
-        if _normalize_person_name(al) and len(_strip_accents_and_punct(al).split()) >= 2
-    }
+    aliases_a = {}
+    for raw_al in (payload.get('aliases') or []):
+        al_str, _, _ = _unpack_staged_alias(raw_al)
+        norm_al = _normalize_person_name(al_str)
+        if norm_al and len(_strip_accents_and_punct(al_str).split()) >= 2:
+            aliases_a[norm_al] = al_str
     aliases_b = {
         _normalize_person_name(al.name): al.name
         for al in person.aliases.all()
@@ -494,11 +554,12 @@ def _score_staged_location(payload, location):
     if not norm_a or not norm_b:
         return None
 
-    aliases_a = {
-        _normalize_location_name(al): al
-        for al in (payload.get('aliases') or [])
-        if _normalize_location_name(al) and _classify_staged_alias(al, name, 'location') != 'drop_bare'
-    }
+    aliases_a = {}
+    for raw_al in (payload.get('aliases') or []):
+        al_str, _, _ = _unpack_staged_alias(raw_al)
+        norm_al = _normalize_location_name(al_str)
+        if norm_al and _classify_staged_alias(al_str, name, 'location') != 'drop_bare':
+            aliases_a[norm_al] = al_str
     aliases_b = {
         _normalize_location_name(al.name): al.name
         for al in location.aliases.all()
@@ -931,7 +992,32 @@ def update_staged_record(record, user, data):
             if 'enrich_fields' in raw_meta and isinstance(raw_meta.get('enrich_fields'), dict):
                 clean_meta['enrich_fields'] = dict(raw_meta.get('enrich_fields'))
             if 'add_aliases' in raw_meta and isinstance(raw_meta.get('add_aliases'), list):
-                clean_meta['add_aliases'] = [_clean_str(a, 255) for a in raw_meta.get('add_aliases') if _clean_str(a, 255)]
+                if record.record_type == 'person':
+                    assigned_keys = _get_assigned_person_aliases_in_context(
+                        record.batch, user, exclude_person_id=record.matched_entity_id
+                    )
+                    target_person = (
+                        Person.objects.filter(pk=record.matched_entity_id).first()
+                        if record.matched_entity_id else None
+                    )
+                    canon_name = target_person.name if target_person else _clean_str((record.payload or {}).get('name'), 255)
+                    filtered_aliases = []
+                    seen_al = set()
+                    for raw_al in raw_meta.get('add_aliases'):
+                        clean_al, is_moniker, _ = _unpack_staged_alias(raw_al)
+                        if not clean_al:
+                            continue
+                        if _classify_staged_alias(clean_al, canon_name, 'person', is_moniker=is_moniker) != 'keep':
+                            continue
+                        norm_k = _strip_accents_and_punct(clean_al)
+                        if clean_al.lower() in assigned_keys or (norm_k and norm_k in assigned_keys):
+                            continue
+                        if clean_al.lower() not in seen_al:
+                            seen_al.add(clean_al.lower())
+                            filtered_aliases.append({'name': clean_al, 'is_moniker': True} if isinstance(raw_al, dict) and is_moniker else clean_al)
+                    clean_meta['add_aliases'] = filtered_aliases
+                else:
+                    clean_meta['add_aliases'] = [_clean_str(a, 255) for a in raw_meta.get('add_aliases') if _clean_str(a, 255)]
             if 'parent_location_id' in raw_meta:
                 clean_meta['parent_location_id'] = raw_meta.get('parent_location_id')
             if 'upgraded_relationship_type' in raw_meta:
@@ -969,12 +1055,19 @@ def _apply_parsed_date(obj, field_name, raw_date, raw_precision=None, calendar_c
     jdn, gran = parse_historical_date(raw_date, calendar_config=calendar_config)
     if jdn is None:
         return
+    eff_gran = gran or 'day'
     setattr(obj, f'{field_name}_jdn', jdn)
     setattr(obj, field_name, jdn_to_date_or_none(jdn))
-    setattr(obj, f'{field_name}_granularity', gran or 'day')
+    setattr(obj, f'{field_name}_granularity', eff_gran)
     prec = _clean_str(raw_precision).lower()
-    if prec in VALID_PRECISIONS:
+    if prec in ('circa', 'before', 'after', 'decade'):
         setattr(obj, f'{field_name}_precision', prec)
+    elif eff_gran in ('year', 'month'):
+        setattr(obj, f'{field_name}_precision', eff_gran)
+    elif prec in VALID_PRECISIONS:
+        setattr(obj, f'{field_name}_precision', prec)
+    else:
+        setattr(obj, f'{field_name}_precision', 'exact')
 
 
 def _attach_citation(obj, field_name, source, citation_detail):
@@ -999,6 +1092,19 @@ def _attach_verbatim_quote_note(obj, rec, batch, user):
     if not quote or not obj or not obj.pk:
         return None
     ct = ContentType.objects.get_for_model(obj.__class__)
+    detail = _clean_str(rec.citation_detail, 255) or None
+    dup_qs = SourcedNote.objects.filter(
+        content_type=ct,
+        object_id=obj.pk,
+        source=batch.source,
+        text=quote,
+    )
+    if detail:
+        dup_qs = dup_qs.filter(citation_detail=detail)
+    else:
+        dup_qs = dup_qs.filter(Q(citation_detail__isnull=True) | Q(citation_detail=''))
+    if dup_qs.exists():
+        return None
     return SourcedNote.objects.create(
         content_type=ct,
         object_id=obj.pk,
@@ -1006,7 +1112,7 @@ def _attach_verbatim_quote_note(obj, rec, batch, user):
         label=f"Staged {rec.get_record_type_display()}",
         text=quote,
         source=batch.source,
-        citation_detail=_clean_str(rec.citation_detail, 255) or None,
+        citation_detail=detail,
         owner=user,
     )
 
@@ -1116,7 +1222,7 @@ def _commit_location(rec, batch, user, resolved_map, cal_cfg):
     return loc, created_new
 
 
-def _apply_person_enrichment(person, meta, cal_cfg):
+def _apply_person_enrichment(person, meta, cal_cfg, batch=None, user=None):
     """Applies blank-only biographical enrichments and clean aliases to a canonical Person."""
     enrich_fields = meta.get('enrich_fields') if isinstance(meta.get('enrich_fields'), dict) else {}
     updated_fields = []
@@ -1132,10 +1238,22 @@ def _apply_person_enrichment(person, meta, cal_cfg):
     if updated_fields:
         person.save(update_fields=list(dict.fromkeys(updated_fields)))
 
-    for al in (meta.get('add_aliases') or []):
-        clean_al = _clean_str(al, 255)
-        if clean_al and _classify_staged_alias(clean_al, person.name, 'person') == 'keep':
-            PersonAlias.objects.get_or_create(person=person, name=clean_al, defaults={'alias_type': 'other'})
+    raw_add_aliases = meta.get('add_aliases') or []
+    if raw_add_aliases:
+        assigned_keys = _get_assigned_person_aliases_in_context(batch, user, exclude_person_id=person.pk)
+        for raw_al in raw_add_aliases:
+            clean_al, is_moniker, alias_type = _unpack_staged_alias(raw_al)
+            if not clean_al:
+                continue
+            if _classify_staged_alias(clean_al, person.name, 'person', is_moniker=is_moniker) != 'keep':
+                continue
+            norm_k = _strip_accents_and_punct(clean_al)
+            if clean_al.lower() in assigned_keys or (norm_k and norm_k in assigned_keys):
+                continue
+            PersonAlias.objects.get_or_create(person=person, name=clean_al, defaults={'alias_type': alias_type})
+            assigned_keys.add(clean_al.lower())
+            if norm_k:
+                assigned_keys.add(norm_k)
 
 
 def _commit_person(rec, batch, user, resolved_map, cal_cfg):
@@ -1151,7 +1269,7 @@ def _commit_person(rec, batch, user, resolved_map, cal_cfg):
         if not can_edit_entity(user, person):
             raise PermissionError(f"No permission to edit matched person #{person.id}.")
         if apply_enrich:
-            _apply_person_enrichment(person, meta, cal_cfg)
+            _apply_person_enrichment(person, meta, cal_cfg, batch=batch, user=user)
     else:
         gender = _clean_str(p.get('gender')).lower()
         if gender not in VALID_GENDERS:
@@ -1170,11 +1288,19 @@ def _commit_person(rec, batch, user, resolved_map, cal_cfg):
 
     person_ct = ContentType.objects.get_for_model(Person)
     quote_lower = (rec.verbatim_quote or '').lower()
-    for alias_name in (p.get('aliases') or []):
-        clean_al = _clean_str(alias_name, 255)
-        cls = _classify_staged_alias(clean_al, person.name, 'person')
+    raw_aliases = p.get('aliases') or []
+    assigned_keys = _get_assigned_person_aliases_in_context(batch, user, exclude_person_id=person.pk) if raw_aliases else set()
+    for alias_item in raw_aliases:
+        clean_al, is_moniker, alias_type = _unpack_staged_alias(alias_item)
+        cls = _classify_staged_alias(clean_al, person.name, 'person', is_moniker=is_moniker)
         if cls == 'keep':
-            PersonAlias.objects.get_or_create(person=person, name=clean_al, defaults={'alias_type': 'other'})
+            norm_k = _strip_accents_and_punct(clean_al)
+            if clean_al.lower() in assigned_keys or (norm_k and norm_k in assigned_keys):
+                continue
+            PersonAlias.objects.get_or_create(person=person, name=clean_al, defaults={'alias_type': alias_type})
+            assigned_keys.add(clean_al.lower())
+            if norm_k:
+                assigned_keys.add(norm_k)
         elif cls == 'misspelling':
             if clean_al.lower() not in quote_lower:
                 SourcedNote.objects.get_or_create(
@@ -1229,8 +1355,20 @@ def _commit_event(rec, batch, user, resolved_map, cal_cfg):
             end_location=end_loc_obj,
             owner=user,
         )
-        _apply_parsed_date(ev, 'start_date', p.get('start_date'), p.get('start_date_precision'), cal_cfg)
-        _apply_parsed_date(ev, 'end_date', p.get('end_date'), p.get('end_date_precision'), cal_cfg)
+        raw_start = p.get('start_date')
+        raw_end = p.get('end_date')
+        _apply_parsed_date(ev, 'start_date', raw_start, p.get('start_date_precision'), cal_cfg)
+        if raw_end and _clean_str(raw_end) != _clean_str(raw_start):
+            _apply_parsed_date(ev, 'end_date', raw_end, p.get('end_date_precision'), cal_cfg)
+            if (
+                ev.start_date_jdn is not None
+                and ev.end_date_jdn is not None
+                and ev.end_date_jdn == ev.start_date_jdn
+            ):
+                ev.end_date = None
+                ev.end_date_jdn = None
+                ev.end_date_precision = 'exact'
+                ev.end_date_granularity = 'day'
         ev.save()
         created_new = True
 
@@ -1280,7 +1418,8 @@ def _commit_relationship(rec, batch, user, resolved_map, cal_cfg):
         for df in ('start_date', 'end_date'):
             val = enrich_fields.get(df) or p.get(df)
             if val and rel.get_historical_jdn(df) is None:
-                _apply_parsed_date(rel, df, val, None, cal_cfg)
+                prec_val = enrich_fields.get(f'{df}_precision') or p.get(f'{df}_precision')
+                _apply_parsed_date(rel, df, val, prec_val, cal_cfg)
                 if rel.get_historical_jdn(df) is not None:
                     updated_fields.extend([df, f'{df}_jdn', f'{df}_precision', f'{df}_granularity'])
         notes_val = enrich_fields.get('notes') or p.get('notes')
@@ -1320,8 +1459,8 @@ def _commit_relationship(rec, batch, user, resolved_map, cal_cfg):
         source=batch.source,
         citation_detail=_clean_str(rec.citation_detail, 255) or None,
     )
-    _apply_parsed_date(rel, 'start_date', p.get('start_date'), None, cal_cfg)
-    _apply_parsed_date(rel, 'end_date', p.get('end_date'), None, cal_cfg)
+    _apply_parsed_date(rel, 'start_date', p.get('start_date'), p.get('start_date_precision'), cal_cfg)
+    _apply_parsed_date(rel, 'end_date', p.get('end_date'), p.get('end_date_precision'), cal_cfg)
     rel.save()
     return from_p, True
 
@@ -1725,11 +1864,11 @@ Given a JSON object containing `staged_records` and existing canonical records (
 ACTIONS:
 1. "link_existing": Use for `person` or `location` staged records that refer to an existing canonical person/location ID in `existing_people` / `existing_locations`, even when phrased differently (e.g., "Bessie Earp" -> "Nellie Catchim", maiden/married names, nicknames, abbreviations, or disambiguated entries). Set `target_id` to the matched canonical ID.
    - Canonical Enrichment: If the matched canonical record lists `missing_fields` (currently blank/null) and the staged record supplies verified values for any of those fields (`birth_date`, `death_date`, `description` for person; `description`, `coordinates`, `established_date`, `ceased_date` for location), include them in `enrich_fields` (ONLY for fields in `missing_fields`).
-   - Alias Proposals: If the staged record reveals a genuine alternative name/title not already in `aliases`, include it in `add_aliases` (never emit bare single given names/surnames or one-off misspellings).
-   - Venue Hierarchy: If a `location` record (whether `link_existing` or `create_new`) is a specific venue inside an existing canonical municipality in `existing_locations` (e.g., "Oriental Saloon" inside "Tombstone, Arizona"), set `parent_location_id` to that municipality's ID.
+   - Alias Proposals: If the staged record reveals a genuine alternative name/title not already in `aliases` (and not already assigned to another person), include it in `add_aliases` (never emit bare single given names/surnames unless explicitly a moniker, and never emit one-off misspellings).
+   - Venue Hierarchy: If a `location` record (whether `link_existing` or `create_new`) is a specific venue inside an existing canonical municipality in `existing_locations` (e.g., `"Van Buren jail"` inside `"Van Buren, Arkansas"`, or `"Oriental Saloon"` inside `"Tombstone, Arizona"`), set `parent_location_id` to that municipality's ID (use `suggested_parent_location` hints on staged locations when applicable).
 2. "enrich_existing_event": Use for `event` staged records that describe an event already present in `existing_events` (same historical event, even with slightly different title or wording). Instead of creating a duplicate event, recommend attaching the staged quote/citation as a `sourced_note` (`enrich_as: "sourced_note"`) or, if the staged date/location/claim conflicts with the canonical event, as a `dispute` (`enrich_as: "dispute"`, plus `dispute_field` and `dispute_alternative_value`). Set `target_id` to the existing `TimelineEvent` ID.
-3. "upgrade_relationship": Use for `relationship` staged records that match an existing `id` in `existing_relationships` where the staged source provides a more specific `relationship_type` (e.g., upgrading `"associate"` -> `"rival"` or `"business_partner"`) or fills missing `start_date`/`end_date`/`notes`. Set `target_id` to the existing relationship ID, `upgraded_relationship_type`, and optional `enrich_fields`.
-4. "skip_duplicate": Use for `relationship` or `sourced_note` staged records that are already represented in `existing_relationships` or `existing_sourced_notes` with no new specificity or dates. Set `target_id` to null (or the target entity ID if applicable).
+3. "upgrade_relationship": Use for `relationship` staged records that match an existing `id` in `existing_relationships` (checking **bidirectionally** for symmetric types: `spouse`, `sibling`, `rival`, `ally`, `friend`, `business_partner`, where `A -> B` and `B -> A` are equivalent) where the staged source provides a more specific `relationship_type` (e.g., upgrading `"associate"` -> `"rival"` or `"business_partner"`) or fills missing `start_date`/`end_date`/`notes`. Set `target_id` to the existing relationship ID, `upgraded_relationship_type`, and optional `enrich_fields`.
+4. "skip_duplicate": Use for `relationship` or `sourced_note` staged records that are already represented in `existing_relationships` (checking **bidirectionally** for symmetric types `spouse`, `sibling`, `rival`, `ally`, `friend`, `business_partner` — e.g. a duplicate `spouse` link in either direction) or `existing_sourced_notes` with no new specificity or dates. Set `target_id` to null (or the target entity ID if applicable).
 5. "create_new": Use when the staged record is genuinely new. Optionally provide `suggested_name` if normalizing the name/title would better match existing timeline naming conventions, or `parent_location_id` for new venue locations.
 
 OUTPUT FORMAT (return ONLY valid JSON, no markdown fences):
@@ -1842,6 +1981,24 @@ def _build_reconcile_context(batch, user, uncommitted_records):
         events_out.append(ev_item)
 
     all_people = _load_scoped_entities('person', user, timeline_id=None)
+    staged_person_keys = set()
+    for rec in uncommitted_records:
+        rp = rec.payload or {}
+        if rec.record_type == 'person':
+            k = _strip_accents_and_punct(rp.get('name') or '')
+            if k:
+                staged_person_keys.add(k)
+        elif rec.record_type == 'relationship':
+            for pk_field in ('from_person', 'to_person'):
+                k = _strip_accents_and_punct(rp.get(pk_field) or '')
+                if k:
+                    staged_person_keys.add(k)
+    for p in all_people:
+        if _strip_accents_and_punct(p.name) in staged_person_keys:
+            context_people_ids.add(p.id)
+        elif any(_strip_accents_and_punct(al.name) in staged_person_keys for al in p.aliases.all() if al.name):
+            context_people_ids.add(p.id)
+
     prioritized_people = [p for p in all_people if p.id in context_people_ids] + [p for p in all_people if p.id not in context_people_ids]
     selected_people = prioritized_people[:200]
     people_out = []
@@ -1868,6 +2025,18 @@ def _build_reconcile_context(batch, user, uncommitted_records):
         people_out.append(p_item)
 
     all_locations = _load_scoped_entities('location', user, timeline_id=None)
+    staged_loc_texts = [
+        f"{_clean_str((rec.payload or {}).get('name'))} {_clean_str((rec.payload or {}).get('description'))}".lower()
+        for rec in uncommitted_records
+        if rec.record_type == 'location'
+    ]
+    for loc in all_locations:
+        loc_city = loc.name.split(',')[0].strip().lower()
+        if ',' in loc.name and len(loc_city) >= 4:
+            pat = re.compile(r'\b' + re.escape(loc_city) + r'\b')
+            if any(pat.search(txt) for txt in staged_loc_texts):
+                context_location_ids.add(loc.id)
+
     prioritized_locs = [l for l in all_locations if l.id in context_location_ids] + [l for l in all_locations if l.id not in context_location_ids]
     selected_locs = prioritized_locs[:150]
     locations_out = []
@@ -1893,6 +2062,25 @@ def _build_reconcile_context(batch, user, uncommitted_records):
             l_item['missing_fields'] = missing_l
         locations_out.append(l_item)
 
+    # Annotate staged locations with parent municipality hints (e.g. "Van Buren jail" -> "Van Buren, Arkansas")
+    for s_item in staged_out:
+        if s_item['record_type'] != 'location':
+            continue
+        sp = s_item['payload'] or {}
+        s_name = _clean_str(sp.get('name'))
+        s_desc = _clean_str(sp.get('description'))
+        s_norm = _normalize_location_name(s_name)
+        combined = f"{s_name} {s_desc}".lower()
+        for loc in selected_locs:
+            if _normalize_location_name(loc.name) == s_norm:
+                continue
+            if ',' not in loc.name:
+                continue
+            city_part = loc.name.split(',')[0].strip().lower()
+            if len(city_part) >= 4 and re.search(r'\b' + re.escape(city_part) + r'\b', combined):
+                s_item['suggested_parent_location'] = {'id': loc.id, 'name': loc.name}
+                break
+
     context_payload = {
         'timeline_name': str(batch.timeline) if batch.timeline_id and batch.timeline else None,
         'staged_records': staged_out,
@@ -1909,6 +2097,15 @@ def _build_reconcile_context(batch, user, uncommitted_records):
             .filter(Q(from_person_id__in=sel_p_ids) | Q(to_person_id__in=sel_p_ids))
             .order_by('id')[:150]
         )
+        person_name_keys = {}
+        for person in selected_people:
+            keys = {_strip_accents_and_punct(person.name)}
+            for al in person.aliases.all():
+                if al.name:
+                    keys.add(_strip_accents_and_punct(al.name))
+            keys.discard('')
+            person_name_keys[person.id] = keys
+
         rels_out = []
         for r in rels_list:
             rel_index[r.id] = r
@@ -1917,6 +2114,7 @@ def _build_reconcile_context(batch, user, uncommitted_records):
                 'from': r.from_person.name,
                 'type': r.relationship_type,
                 'to': r.to_person.name,
+                'symmetric': r.relationship_type in SYMMETRIC_RELATIONSHIP_TYPES,
             }
             rs_iso = jdn_to_iso(r.get_historical_jdn('start_date'))
             re_iso = jdn_to_iso(r.get_historical_jdn('end_date'))
@@ -1926,6 +2124,34 @@ def _build_reconcile_context(batch, user, uncommitted_records):
                 r_item['end_date'] = re_iso
             rels_out.append(r_item)
         context_payload['existing_relationships'] = rels_out
+
+        # Flag bidirectional matches on staged symmetric relationships
+        for s_item in staged_out:
+            if s_item['record_type'] != 'relationship':
+                continue
+            sp = s_item['payload'] or {}
+            s_type = _clean_str(sp.get('relationship_type')).lower()
+            s_from_k = _strip_accents_and_punct(sp.get('from_person') or '')
+            s_to_k = _strip_accents_and_punct(sp.get('to_person') or '')
+            if not s_from_k or not s_to_k:
+                continue
+            for r in rels_list:
+                f_keys = person_name_keys.get(r.from_person_id) or {_strip_accents_and_punct(r.from_person.name)}
+                t_keys = person_name_keys.get(r.to_person_id) or {_strip_accents_and_punct(r.to_person.name)}
+                direct_match = (s_from_k in f_keys and s_to_k in t_keys)
+                reverse_match = (
+                    (s_type in SYMMETRIC_RELATIONSHIP_TYPES or r.relationship_type in SYMMETRIC_RELATIONSHIP_TYPES)
+                    and (s_from_k in t_keys and s_to_k in f_keys)
+                )
+                if direct_match or reverse_match:
+                    s_item['existing_relationship_match'] = {
+                        'id': r.id,
+                        'from': r.from_person.name,
+                        'to': r.to_person.name,
+                        'type': r.relationship_type,
+                        'reversed': bool(reverse_match and not direct_match),
+                    }
+                    break
 
     if has_sourced_note:
         notes_out = []
@@ -1969,8 +2195,9 @@ def _sanitize_enrich_fields(raw_fields, record_type, target_obj):
         for df in ('birth_date', 'death_date'):
             if raw_fields.get(df) and target_obj.get_historical_jdn(df) is None:
                 cleaned[df] = _clean_str(raw_fields[df], 64)
-                if raw_fields.get(f'{df}_precision') in VALID_PRECISIONS:
-                    cleaned[f'{df}_precision'] = raw_fields[f'{df}_precision']
+                raw_p = _clean_str(raw_fields.get(f'{df}_precision')).lower()
+                if raw_p in VALID_PRECISIONS or raw_p in ('year', 'month'):
+                    cleaned[f'{df}_precision'] = raw_p
     elif record_type == 'location':
         if raw_fields.get('description') and not (target_obj.description or '').strip():
             cleaned['description'] = _clean_str(raw_fields['description'])
@@ -1979,34 +2206,45 @@ def _sanitize_enrich_fields(raw_fields, record_type, target_obj):
         for df in ('established_date', 'ceased_date'):
             if raw_fields.get(df) and target_obj.get_historical_jdn(df) is None:
                 cleaned[df] = _clean_str(raw_fields[df], 64)
-                if raw_fields.get(f'{df}_precision') in VALID_PRECISIONS:
-                    cleaned[f'{df}_precision'] = raw_fields[f'{df}_precision']
+                raw_p = _clean_str(raw_fields.get(f'{df}_precision')).lower()
+                if raw_p in VALID_PRECISIONS or raw_p in ('year', 'month'):
+                    cleaned[f'{df}_precision'] = raw_p
     elif record_type == 'relationship':
         if raw_fields.get('notes') and not (target_obj.notes or '').strip():
             cleaned['notes'] = _clean_str(raw_fields['notes'])
         for df in ('start_date', 'end_date'):
             if raw_fields.get(df) and target_obj.get_historical_jdn(df) is None:
                 cleaned[df] = _clean_str(raw_fields[df], 64)
+                raw_p = _clean_str(raw_fields.get(f'{df}_precision')).lower()
+                if raw_p in VALID_PRECISIONS or raw_p in ('year', 'month'):
+                    cleaned[f'{df}_precision'] = raw_p
     return cleaned
 
 
-def _sanitize_add_aliases(raw_aliases, record_type, target_obj):
+def _sanitize_add_aliases(raw_aliases, record_type, target_obj, batch=None, user=None):
     if not isinstance(raw_aliases, list) or target_obj is None or record_type not in ('person', 'location'):
         return []
     existing_lower = {al.name.strip().lower() for al in target_obj.aliases.all() if al.name}
     existing_lower.add((target_obj.name or '').strip().lower())
+    assigned_other = (
+        _get_assigned_person_aliases_in_context(batch, user, exclude_person_id=target_obj.pk)
+        if record_type == 'person' else set()
+    )
     out = []
     seen = set()
     for raw_al in raw_aliases:
-        clean_al = _clean_str(raw_al, 255)
+        clean_al, is_moniker, _ = _unpack_staged_alias(raw_al)
         if not clean_al:
             continue
         key = clean_al.lower()
+        norm_k = _strip_accents_and_punct(clean_al)
         if key in existing_lower or key in seen:
             continue
-        if _classify_staged_alias(clean_al, target_obj.name, record_type) == 'keep':
+        if record_type == 'person' and (key in assigned_other or (norm_k and norm_k in assigned_other)):
+            continue
+        if _classify_staged_alias(clean_al, target_obj.name, record_type, is_moniker=is_moniker) == 'keep':
             seen.add(key)
-            out.append(clean_al)
+            out.append({'name': clean_al, 'is_moniker': True} if isinstance(raw_al, dict) and is_moniker else clean_al)
     return out
 
 
@@ -2110,7 +2348,9 @@ def reconcile_batch_with_llm(batch, user, api_key=None, model=None):
                     rec.matched_entity_id = target_id
                     if rec.record_type in ('person', 'location'):
                         enrich_fields = _sanitize_enrich_fields(item.get('enrich_fields'), rec.record_type, target_obj)
-                        add_aliases = _sanitize_add_aliases(item.get('add_aliases'), rec.record_type, target_obj)
+                        add_aliases = _sanitize_add_aliases(
+                            item.get('add_aliases'), rec.record_type, target_obj, batch=batch, user=user
+                        )
                 else:
                     action = 'create_new'
                     rec.matched_entity_id = None

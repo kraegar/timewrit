@@ -7808,6 +7808,268 @@ class StagingWorkflowTests(TestCase):
         self.assertIsNotNone(rel.start_date_jdn)
         self.assertEqual(PersonRelationship.objects.filter(from_person=wyatt, to_person=ike).count(), 1)
 
+    def test_commit_event_normalizes_same_end_date_and_aligns_precision(self):
+        from .models import PersonRelationship
+        from .staging import commit_batch, create_staging_batch
+
+        batch = create_staging_batch(
+            self.user,
+            {
+                'title': 'Date Normalization & Precision Alignment',
+                'records': [
+                    {
+                        'record_type': 'person',
+                        'verbatim_quote': 'Nicholas Earp was born in 1813.',
+                        'citation_detail': 'p. 10',
+                        'is_inferred': False,
+                        'payload': {
+                            'name': 'Nicholas Porter Earp',
+                            'birth_date': '1813',
+                            'birth_date_precision': 'exact',
+                            'death_date': '1907-02',
+                            'death_date_precision': 'exact',
+                        },
+                    },
+                    {
+                        'record_type': 'location',
+                        'verbatim_quote': 'Van Buren was settled in 1818.',
+                        'citation_detail': 'p. 11',
+                        'is_inferred': False,
+                        'payload': {
+                            'name': 'Van Buren, Arkansas',
+                            'established_date': '1818',
+                            'established_date_precision': 'exact',
+                        },
+                    },
+                    {
+                        'record_type': 'event',
+                        'verbatim_quote': 'In September 1875 he served in Wichita.',
+                        'citation_detail': 'p. 12',
+                        'is_inferred': False,
+                        'payload': {
+                            'title': 'Wichita Appointment',
+                            'start_date': '1875-09',
+                            'start_date_precision': 'exact',
+                            'end_date': '1875-09',
+                            'end_date_precision': 'exact',
+                        },
+                    },
+                    {
+                        'record_type': 'event',
+                        'verbatim_quote': 'In 1870 he moved west.',
+                        'citation_detail': 'p. 13',
+                        'is_inferred': False,
+                        'payload': {
+                            'title': 'Move West',
+                            'start_date': '1870',
+                            'start_date_precision': 'exact',
+                            'end_date': '1870',
+                        },
+                    },
+                    {
+                        'record_type': 'event',
+                        'verbatim_quote': 'Around 1869 he visited Lamar.',
+                        'citation_detail': 'p. 14',
+                        'is_inferred': True,
+                        'payload': {
+                            'title': 'Visit To Lamar',
+                            'start_date': '1869',
+                            'start_date_precision': 'circa',
+                        },
+                    },
+                    {
+                        'record_type': 'relationship',
+                        'verbatim_quote': 'They married in 1840.',
+                        'citation_detail': 'p. 15',
+                        'is_inferred': False,
+                        'payload': {
+                            'from_person': 'Nicholas Porter Earp',
+                            'to_person': 'Virginia Ann Cooksey',
+                            'relationship_type': 'spouse',
+                            'start_date': '1840',
+                            'start_date_precision': 'exact',
+                        },
+                    },
+                ],
+            },
+            timeline_id=self.tl.id,
+            source_id=self.source.id,
+        )
+        batch.records.update(review_status='approved')
+        commit_batch(batch, self.user)
+
+        ev_month = TimelineEvent.objects.get(title='Wichita Appointment', owner=self.user)
+        self.assertIsNone(ev_month.end_date)
+        self.assertIsNone(ev_month.end_date_jdn)
+        self.assertEqual(ev_month.start_date_granularity, 'month')
+        self.assertEqual(ev_month.start_date_precision, 'month')
+
+        ev_year = TimelineEvent.objects.get(title='Move West', owner=self.user)
+        self.assertIsNone(ev_year.end_date)
+        self.assertIsNone(ev_year.end_date_jdn)
+        self.assertEqual(ev_year.start_date_granularity, 'year')
+        self.assertEqual(ev_year.start_date_precision, 'year')
+
+        ev_circa = TimelineEvent.objects.get(title='Visit To Lamar', owner=self.user)
+        self.assertEqual(ev_circa.start_date_granularity, 'year')
+        self.assertEqual(ev_circa.start_date_precision, 'circa')
+
+        nicholas = Person.objects.get(name='Nicholas Porter Earp', owner=self.user)
+        self.assertEqual(nicholas.birth_date_granularity, 'year')
+        self.assertEqual(nicholas.birth_date_precision, 'year')
+        self.assertEqual(nicholas.death_date_granularity, 'month')
+        self.assertEqual(nicholas.death_date_precision, 'month')
+
+        loc = Location.objects.get(name='Van Buren, Arkansas', owner=self.user)
+        self.assertEqual(loc.established_date_granularity, 'year')
+        self.assertEqual(loc.established_date_precision, 'year')
+
+        rel = PersonRelationship.objects.get(from_person=nicholas, relationship_type='spouse')
+        self.assertEqual(rel.start_date_granularity, 'year')
+        self.assertEqual(rel.start_date_precision, 'year')
+
+    def test_alias_hygiene_cross_person_dedup_and_relationship_note_dedup(self):
+        from .models import EventParticipant, PersonAlias, PersonRelationship, SourcedNote
+        from .staging import _build_reconcile_context, commit_batch, create_staging_batch, update_staged_record
+
+        walter = Person.objects.create(name='Walter Earp', owner=self.user)
+        PersonAlias.objects.create(person=walter, name='Judge Earp', alias_type='title')
+        nicholas = Person.objects.create(name='Nicholas Earp', owner=self.user)
+        virginia = Person.objects.create(name='Virginia Earp', owner=self.user)
+        van_buren = Location.objects.create(name='Van Buren, Arkansas', owner=self.user)
+        anchor_ev = TimelineEvent.objects.create(title='Van Buren Anchor', location=van_buren, owner=self.user)
+        anchor_ev.timelines.add(self.tl)
+        EventParticipant.objects.create(event=anchor_ev, person=walter, role='Resident')
+        EventParticipant.objects.create(event=anchor_ev, person=nicholas, role='Resident')
+        EventParticipant.objects.create(event=anchor_ev, person=virginia, role='Resident')
+
+        # Existing spouse link in reverse direction (Virginia -> Nicholas)
+        PersonRelationship.objects.create(
+            from_person=virginia,
+            to_person=nicholas,
+            relationship_type='spouse',
+        )
+
+        # 1. Cross-person duplicate alias, bare single-token alias, moniker alias, and multi-child relationship notes
+        shared_quote = 'Nicholas and Virginia had children James, Virgil, and Wyatt.'
+        batch = create_staging_batch(
+            self.user,
+            {
+                'title': 'Hygiene & Deduplication Batch',
+                'records': [
+                    {
+                        'record_type': 'person',
+                        'verbatim_quote': 'Nicholas Earp was called Judge Earp and Curly.',
+                        'citation_detail': 'p. 20',
+                        'is_inferred': False,
+                        'payload': {
+                            'name': 'Nicholas Earp',
+                            'aliases': [
+                                'Wyatt',
+                                'James',
+                                'Sally',
+                                'Norton',
+                                'Judge Earp',
+                                {'name': 'Curly', 'is_moniker': True},
+                            ],
+                        },
+                    },
+                    {
+                        'record_type': 'location',
+                        'verbatim_quote': 'He worked at the Van Buren jail.',
+                        'citation_detail': 'p. 21',
+                        'is_inferred': False,
+                        'payload': {
+                            'name': 'Van Buren jail',
+                            'description': 'County jail in Van Buren, Arkansas.',
+                        },
+                    },
+                    {
+                        'record_type': 'relationship',
+                        'verbatim_quote': shared_quote,
+                        'citation_detail': 'p. 22',
+                        'is_inferred': False,
+                        'payload': {
+                            'from_person': 'Nicholas Earp',
+                            'to_person': 'Virginia Earp',
+                            'relationship_type': 'spouse',
+                        },
+                    },
+                    {
+                        'record_type': 'relationship',
+                        'verbatim_quote': shared_quote,
+                        'citation_detail': 'p. 22',
+                        'is_inferred': False,
+                        'payload': {
+                            'from_person': 'Nicholas Earp',
+                            'to_person': 'James Earp',
+                            'relationship_type': 'parent',
+                        },
+                    },
+                    {
+                        'record_type': 'relationship',
+                        'verbatim_quote': shared_quote,
+                        'citation_detail': 'p. 22',
+                        'is_inferred': False,
+                        'payload': {
+                            'from_person': 'Nicholas Earp',
+                            'to_person': 'Virgil Earp',
+                            'relationship_type': 'parent',
+                        },
+                    },
+                ],
+            },
+            timeline_id=self.tl.id,
+            source_id=self.source.id,
+        )
+        recs = list(batch.records.order_by('id'))
+        # Bare single-token aliases dropped on ingest, moniker preserved
+        self.assertEqual(
+            recs[0].payload['aliases'],
+            ['Judge Earp', {'name': 'Curly', 'is_moniker': True}],
+        )
+
+        # update_staged_record also filters out bare and cross-person duplicate aliases in add_aliases
+        update_staged_record(
+            recs[0],
+            self.user,
+            {
+                'matched_entity_id': nicholas.id,
+                'reconcile_meta': {
+                    'action': 'link_existing',
+                    'target_id': nicholas.id,
+                    'add_aliases': ['Wyatt', 'Judge Earp', 'Nicholas P. Earp'],
+                },
+            },
+        )
+        recs[0].refresh_from_db()
+        self.assertEqual(recs[0].reconcile_meta['add_aliases'], ['Nicholas P. Earp'])
+
+        # Check _build_reconcile_context bidirectional symmetric match & sub-venue parent hint
+        ctx, _ = _build_reconcile_context(batch, self.user, recs)
+        ctx_by_id = {item['id']: item for item in ctx['staged_records']}
+        self.assertEqual(ctx_by_id[recs[1].id]['suggested_parent_location']['id'], van_buren.id)
+        self.assertTrue(ctx_by_id[recs[2].id]['existing_relationship_match']['reversed'])
+        self.assertEqual(ctx_by_id[recs[2].id]['existing_relationship_match']['type'], 'spouse')
+
+        # Commit and verify cross-person alias rejection, moniker preservation, and SourcedNote dedup
+        batch.records.update(review_status='approved')
+        commit_batch(batch, self.user)
+
+        nicholas_aliases = set(PersonAlias.objects.filter(person=nicholas).values_list('name', flat=True))
+        self.assertEqual(nicholas_aliases, {'Curly', 'Nicholas P. Earp'})
+        self.assertNotIn('Judge Earp', nicholas_aliases)
+
+        nicholas_ct = ContentType.objects.get_for_model(Person)
+        rel_notes = SourcedNote.objects.filter(
+            content_type=nicholas_ct,
+            object_id=nicholas.id,
+            source=self.source,
+            text=shared_quote,
+        )
+        self.assertEqual(rel_notes.count(), 1)
+
+
 
 class Batch3BInterchangeTests(TestCase):
     def setUp(self):
