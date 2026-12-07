@@ -7,6 +7,7 @@
   const LOCAL_KEY_STORAGE = 'tw_gemini_api_key_local';
 
   let currentBatch = null;
+  let lastReconcileUsage = null;
   let cachedSchemaPrompt = null;
   let availableSources = [];
   let activeFilter = 'all';
@@ -44,6 +45,8 @@
       batchStatusEl: document.getElementById('m-stg-batch-status'),
       deleteBatchBtn: document.getElementById('m-stg-delete-batch-btn'),
       recheckMatchesBtn: document.getElementById('m-stg-recheck-matches-btn'),
+      aiReconcileBtn: document.getElementById('m-stg-ai-reconcile-btn'),
+      guidePanel: document.getElementById('m-stg-guide-panel'),
       approveNonInferredBtn: document.getElementById('m-stg-approve-non-inferred-btn'),
       typeFilterSelect: document.getElementById('m-stg-type-filter'),
       selectAllCheckbox: document.getElementById('m-stg-select-all'),
@@ -52,6 +55,7 @@
       bulkRejectBtn: document.getElementById('m-stg-bulk-reject-btn'),
       bulkRestoreBtn: document.getElementById('m-stg-bulk-restore-btn'),
       countsBar: document.getElementById('m-stg-counts-bar'),
+      usageBadge: document.getElementById('m-stg-usage-badge'),
       recordsList: document.getElementById('m-stg-records-list'),
       commitBtn: document.getElementById('m-stg-commit-btn'),
       commitLabel: document.getElementById('m-stg-commit-label'),
@@ -135,6 +139,13 @@
     _showSuccess('Saved Gemini API key cleared from browser storage.');
   }
 
+  function _getSavedApiKey() {
+    const { apiKeyInput } = _els();
+    const typed = (apiKeyInput?.value || '').trim();
+    if (typed) return typed;
+    return (localStorage.getItem(LOCAL_KEY_STORAGE) || sessionStorage.getItem(SESSION_KEY_STORAGE) || '').trim();
+  }
+
   async function _populateContextOptions() {
     const { tlSelect, srcSelect, draftSelect } = _els();
     const { escapeHtml } = window.TW.utils;
@@ -204,6 +215,7 @@
       selectedRecordIds.clear();
       activeFilter = 'all';
       activeTypeFilter = 'all';
+      lastReconcileUsage = null;
       const { typeFilterSelect } = _els();
       if (typeFilterSelect) typeFilterSelect.value = 'all';
     }
@@ -211,7 +223,32 @@
     const { setupView, reviewView } = _els();
     if (setupView) setupView.classList.add('hidden');
     if (reviewView) reviewView.classList.remove('hidden');
+    _renderUsageBadge();
     _renderBatchReview();
+  }
+
+  function _formatUsdCost(usd) {
+    const num = Number(usd || 0);
+    if (num <= 0) return '$0.000';
+    if (num < 0.01) return `$${num.toFixed(4)}`;
+    return `$${num.toFixed(3)}`;
+  }
+
+  function _renderUsageBadge() {
+    const { usageBadge } = _els();
+    if (!usageBadge) return;
+    if (!lastReconcileUsage) {
+      usageBadge.classList.add('hidden');
+      usageBadge.textContent = '';
+      return;
+    }
+    const u = lastReconcileUsage;
+    const inTok = Number(u.input_tokens || 0).toLocaleString();
+    const outTok = Number(u.output_tokens || 0).toLocaleString();
+    const thinkPart = u.thinking_tokens > 0 ? ` (+${Number(u.thinking_tokens).toLocaleString()} think)` : '';
+    const costStr = _formatUsdCost(u.estimated_cost_usd);
+    usageBadge.textContent = `${inTok} in / ${outTok} out${thinkPart} · ~${costStr}`;
+    usageBadge.classList.remove('hidden');
   }
 
   function _renderCountsBar(counts) {
@@ -318,6 +355,127 @@
     `;
   }
 
+  function _renderReconcileBanner(rec) {
+    const meta = rec.reconcile_meta;
+    if (!meta || !meta.action) return '';
+    const { escapeHtml } = window.TW.utils;
+    const isCommitted = rec.review_status === 'committed';
+    const disabled = isCommitted ? 'disabled' : '';
+    const action = meta.action;
+    const targetLabel = meta.target_label || (meta.target_id ? `#${meta.target_id}` : '');
+    const confStr = meta.confidence != null ? ` (${Math.round(Number(meta.confidence) * 100)}%)` : '';
+
+    let badgeClass = 'tw-stg-reconcile-badge--new';
+    let badgeText = 'New Entity';
+    if (action === 'link_existing') {
+      badgeClass = 'tw-stg-reconcile-badge--link';
+      badgeText = `Link -> ${targetLabel}`;
+    } else if (action === 'enrich_existing_event') {
+      badgeClass = 'tw-stg-reconcile-badge--enrich';
+      badgeText = meta.enrich_as === 'dispute'
+        ? `Merge as Dispute -> ${targetLabel}`
+        : `Merge as Note -> ${targetLabel}`;
+    } else if (action === 'upgrade_relationship') {
+      badgeClass = 'tw-stg-reconcile-badge--upgrade';
+      const newRel = meta.upgraded_relationship_type ? ` (${meta.upgraded_relationship_type})` : '';
+      badgeText = `Upgrade Rel${newRel} -> ${targetLabel}`;
+    } else if (action === 'skip_duplicate') {
+      badgeClass = 'tw-stg-reconcile-badge--skip';
+      const typeLabel = rec.record_type === 'relationship' ? 'Relationship' : rec.record_type.replace('_', ' ');
+      badgeText = `Duplicate ${typeLabel}`;
+    } else if (action === 'create_new' && meta.suggested_name) {
+      badgeText = `New (Suggest: ${meta.suggested_name})`;
+    }
+
+    let controlsHtml = '';
+    if (!isCommitted) {
+      if (action === 'enrich_existing_event') {
+        const modeVal = meta.enrich_as === 'dispute' ? 'enrich_dispute' : 'enrich_note';
+        controlsHtml += `
+          <select class="tw-select m-stg-reconcile-mode" data-rec-id="${rec.id}" style="font-size:11.5px;">
+            <option value="enrich_note" ${modeVal === 'enrich_note' ? 'selected' : ''}>Merge as Note</option>
+            <option value="enrich_dispute" ${modeVal === 'enrich_dispute' ? 'selected' : ''}>Merge as Dispute</option>
+            <option value="link_existing">Link &amp; Enrich Event</option>
+            <option value="create_new">Create New</option>
+          </select>
+        `;
+      } else if (action === 'link_existing' || action === 'upgrade_relationship') {
+        controlsHtml += `
+          <button type="button" class="tw-btn tw-btn-soft m-stg-reconcile-new-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;">
+            Create New
+          </button>
+        `;
+      } else if (action === 'skip_duplicate') {
+        controlsHtml += `
+          <button type="button" class="tw-btn tw-btn-soft m-stg-reject-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;color:var(--rose);">
+            Reject Duplicate
+          </button>
+          <button type="button" class="tw-btn tw-btn-soft m-stg-reconcile-new-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;">
+            Keep as New
+          </button>
+        `;
+      } else if (action === 'create_new' && meta.suggested_name) {
+        controlsHtml += `
+          <button type="button" class="tw-btn tw-btn-soft m-stg-apply-name-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;">
+            Use "${escapeHtml(meta.suggested_name)}"
+          </button>
+        `;
+      }
+      if (rec.review_status === 'pending' && action !== 'skip_duplicate') {
+        controlsHtml += `
+          <button type="button" class="tw-btn tw-btn-soft m-stg-approve-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;color:var(--emerald);" ${disabled}>
+            <i class="fa-solid fa-check"></i><span>Accept</span>
+          </button>
+        `;
+      }
+    }
+
+    const enrichChips = [];
+    if (meta.enrich_fields && typeof meta.enrich_fields === 'object') {
+      Object.entries(meta.enrich_fields).forEach(([k, v]) => {
+        if (v != null && String(v).trim() !== '') {
+          enrichChips.push(`<span class="tw-stg-enrich-chip"><strong>+${escapeHtml(k)}:</strong> ${escapeHtml(String(v).slice(0, 60))}</span>`);
+        }
+      });
+    }
+    if (Array.isArray(meta.add_aliases) && meta.add_aliases.length) {
+      enrichChips.push(`<span class="tw-stg-enrich-chip"><strong>+Aliases:</strong> ${escapeHtml(meta.add_aliases.join(', '))}</span>`);
+    }
+    if (meta.parent_location_id && meta.parent_location_label) {
+      enrichChips.push(`<span class="tw-stg-enrich-chip"><strong>Parent:</strong> ${escapeHtml(meta.parent_location_label)}</span>`);
+    }
+    if (action === 'upgrade_relationship' && meta.upgraded_relationship_type) {
+      enrichChips.push(`<span class="tw-stg-enrich-chip"><strong>Type -></strong> ${escapeHtml(meta.upgraded_relationship_type)}</span>`);
+    }
+
+    const enrichChecked = meta.apply_enrichment !== false;
+    const enrichStripHtml = enrichChips.length
+      ? `
+        <div class="tw-stg-enrich-strip">
+          <div class="tw-stg-enrich-chips">${enrichChips.join('')}</div>
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:600;color:var(--text-secondary);cursor:pointer;">
+            <input type="checkbox" class="m-stg-toggle-enrich" data-rec-id="${rec.id}" style="accent-color:var(--accent);" ${enrichChecked ? 'checked' : ''} ${disabled}>
+            <span>Apply enrichment on commit</span>
+          </label>
+        </div>
+      `
+      : '';
+
+    return `
+      <div class="tw-stg-reconcile-bar">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;min-width:200px;">
+          <span class="tw-stg-reconcile-badge ${badgeClass}">
+            <i class="fa-solid fa-wand-magic-sparkles"></i>
+            <span>${escapeHtml(badgeText)}${escapeHtml(confStr)}</span>
+          </span>
+          ${meta.reason ? `<span class="tw-stg-reconcile-reason">${escapeHtml(meta.reason)}</span>` : ''}
+        </div>
+        ${controlsHtml ? `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">${controlsHtml}</div>` : ''}
+        ${enrichStripHtml}
+      </div>
+    `;
+  }
+
   function _renderRecordCard(rec) {
     const { escapeHtml } = window.TW.utils;
     const isCommitted = rec.review_status === 'committed';
@@ -399,6 +557,7 @@
           </div>
         </div>
 
+        ${_renderReconcileBanner(rec)}
         ${_renderMatchSelector(rec)}
 
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px;">
@@ -452,6 +611,7 @@
       batchStatusEl,
       deleteBatchBtn,
       recheckMatchesBtn,
+      aiReconcileBtn,
       approveNonInferredBtn,
       recordsList,
     } = _els();
@@ -485,6 +645,7 @@
       deleteBatchBtn.disabled = hideDelete;
     }
     if (recheckMatchesBtn) recheckMatchesBtn.disabled = isBatchCommitted;
+    if (aiReconcileBtn) aiReconcileBtn.disabled = isBatchCommitted;
     if (approveNonInferredBtn) approveNonInferredBtn.disabled = isBatchCommitted;
 
     document.querySelectorAll('[data-stg-filter]').forEach(btn => {
@@ -584,6 +745,80 @@
         try {
           const val = sel.value ? Number(sel.value) : null;
           await _patchRecord(sel.dataset.recId, { matched_entity_id: val });
+          _renderBatchReview();
+        } catch (err) {
+          _showError(err.message);
+        }
+      });
+    });
+
+    recordsList.querySelectorAll('.m-stg-reconcile-mode').forEach(sel => {
+      sel.addEventListener('change', async () => {
+        const rec = _findRecord(sel.dataset.recId);
+        if (!rec) return;
+        const mode = sel.value;
+        try {
+          if (mode === 'create_new') {
+            await _patchRecord(rec.id, {
+              matched_entity_id: null,
+              reconcile_meta: { action: 'create_new', target_id: null, target_label: null, enrich_as: null },
+            });
+          } else if (mode === 'link_existing') {
+            await _patchRecord(rec.id, {
+              reconcile_meta: { action: 'link_existing', enrich_as: null },
+            });
+          } else if (mode === 'enrich_dispute') {
+            await _patchRecord(rec.id, {
+              reconcile_meta: { action: 'enrich_existing_event', enrich_as: 'dispute' },
+            });
+          } else {
+            await _patchRecord(rec.id, {
+              reconcile_meta: { action: 'enrich_existing_event', enrich_as: 'sourced_note' },
+            });
+          }
+          _renderBatchReview();
+        } catch (err) {
+          _showError(err.message);
+        }
+      });
+    });
+
+    recordsList.querySelectorAll('.m-stg-reconcile-new-btn').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        try {
+          await _patchRecord(btn.dataset.recId, {
+            matched_entity_id: null,
+            reconcile_meta: { action: 'create_new', target_id: null, target_label: null, enrich_as: null },
+          });
+          _renderBatchReview();
+        } catch (err) {
+          _showError(err.message);
+        }
+      });
+    });
+
+    recordsList.querySelectorAll('.m-stg-toggle-enrich').forEach(chk => {
+      chk.addEventListener('change', async () => {
+        try {
+          await _patchRecord(chk.dataset.recId, {
+            reconcile_meta: { apply_enrichment: chk.checked },
+          });
+        } catch (err) {
+          _showError(err.message);
+        }
+      });
+    });
+
+    recordsList.querySelectorAll('.m-stg-apply-name-btn').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const rec = _findRecord(btn.dataset.recId);
+        const suggested = rec?.reconcile_meta?.suggested_name;
+        if (!rec || !suggested) return;
+        const key = rec.record_type === 'event' ? 'title' : 'name';
+        const nextPayload = Object.assign({}, rec.payload || {}, { [key]: suggested });
+        try {
+          await _patchRecord(rec.id, { payload: nextPayload });
+          _renderBatchReview();
         } catch (err) {
           _showError(err.message);
         }
@@ -791,6 +1026,67 @@
     }
   }
 
+  async function _aiReconcileBatch() {
+    if (!currentBatch) return;
+    const { aiReconcileBtn, modelSelect } = _els();
+    _showError('');
+    _showSuccess('');
+    const origHtml = aiReconcileBtn ? aiReconcileBtn.innerHTML : '';
+    if (aiReconcileBtn) {
+      aiReconcileBtn.disabled = true;
+      aiReconcileBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin" style="color:var(--accent);"></i><span>Reconciling...</span>';
+    }
+    try {
+      const base = _urls().stagingBatches || '/api/staging/batches/';
+      const res = await _apiFetch(`${base}${currentBatch.id}/reconcile/`, {
+        method: 'POST',
+        body: JSON.stringify({
+          api_key: _getSavedApiKey(),
+          model: modelSelect?.value || '',
+        }),
+      });
+      lastReconcileUsage = res.usage || (res.summary && res.summary.usage) || null;
+      _showReviewView(res.batch);
+      const s = res.summary || {};
+      const costPart = lastReconcileUsage ? ` (~${_formatUsdCost(lastReconcileUsage.estimated_cost_usd)})` : '';
+      _showSuccess(
+        `AI Reconcile evaluated ${s.reconciled_count || 0} record(s): ` +
+        `${s.link_existing || 0} link(s), ${s.enrich_existing_event || 0} event merge(s), ` +
+        `${s.upgrade_relationship || 0} rel upgrade(s), ${s.skip_duplicate || 0} duplicate(s), ${s.create_new || 0} new${costPart}.`
+      );
+    } catch (err) {
+      _showError(err.message);
+    } finally {
+      if (aiReconcileBtn) {
+        aiReconcileBtn.innerHTML = origHtml;
+        aiReconcileBtn.disabled = Boolean(currentBatch && currentBatch.status === 'committed');
+      }
+    }
+  }
+
+  function _toggleGuidePanel(forceState) {
+    const { guidePanel } = _els();
+    if (!guidePanel) return;
+    if (typeof forceState === 'boolean') {
+      guidePanel.classList.toggle('hidden', !forceState);
+    } else {
+      guidePanel.classList.toggle('hidden');
+    }
+  }
+
+  async function _copyGuidePrompt(preId, label) {
+    _showError('');
+    const pre = document.getElementById(preId);
+    const text = pre ? pre.textContent.trim() : '';
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      _showSuccess(`${label} copied to clipboard!`);
+    } catch (err) {
+      _showError(err.message || `Could not copy ${label}.`);
+    }
+  }
+
   async function _approveAllNonInferred() {
     if (!currentBatch) return;
     _showError('');
@@ -873,6 +1169,19 @@
     });
     document.getElementById('m-stg-delete-batch-btn')?.addEventListener('click', _deleteCurrentBatch);
     document.getElementById('m-stg-recheck-matches-btn')?.addEventListener('click', () => _runBulkAction('recheck_matches'));
+    document.getElementById('m-stg-ai-reconcile-btn')?.addEventListener('click', _aiReconcileBatch);
+    document.getElementById('m-stg-guide-toggle-btn')?.addEventListener('click', () => _toggleGuidePanel());
+    document.getElementById('m-stg-guide-close-btn')?.addEventListener('click', () => _toggleGuidePanel(false));
+    document.getElementById('m-stg-copy-photo-prompt-btn')?.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      _copyGuidePrompt('m-stg-photo-prompt-text', 'Photo Extractor Prompt');
+    });
+    document.getElementById('m-stg-copy-reviewer-prompt-btn')?.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      _copyGuidePrompt('m-stg-reviewer-prompt-text', 'JSON Reviewer Prompt');
+    });
     document.getElementById('m-stg-bulk-approve-btn')?.addEventListener('click', () => _runBulkAction('approve'));
     document.getElementById('m-stg-bulk-reject-btn')?.addEventListener('click', () => _runBulkAction('reject'));
     document.getElementById('m-stg-bulk-restore-btn')?.addEventListener('click', () => _runBulkAction('restore'));
