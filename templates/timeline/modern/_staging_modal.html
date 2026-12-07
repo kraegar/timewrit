@@ -7,13 +7,103 @@
         </strong>
         <span id="m-stg-subtitle" style="font-size:11.5px;color:var(--text-muted);">Extract, fact-check &amp; link before committing</span>
       </div>
-      <button type="button" id="m-stg-close" class="tw-btn tw-btn-ghost tw-btn-icon" title="Close">
-        <i class="fa-solid fa-xmark"></i>
-      </button>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <button type="button" id="m-stg-guide-toggle-btn" class="tw-btn tw-btn-soft" title="Open Ingestion Workflow &amp; Extraction Prompts">
+          <i class="fa-regular fa-circle-question" style="color:var(--accent);"></i><span>How to Import &amp; Prompts</span>
+        </button>
+        <button type="button" id="m-stg-close" class="tw-btn tw-btn-ghost tw-btn-icon" title="Close">
+          <i class="fa-solid fa-xmark"></i>
+        </button>
+      </div>
     </div>
 
     <div id="m-stg-error" class="hidden" style="margin:10px 18px 0;padding:8px 12px;border-radius:8px;background:var(--rose-soft);color:var(--rose);font-size:12px;font-weight:600;"></div>
     <div id="m-stg-success" class="hidden" style="margin:10px 18px 0;padding:8px 12px;border-radius:8px;background:var(--emerald-soft);color:var(--emerald);font-size:12px;font-weight:600;"></div>
+
+    <!-- Built-In Ingestion Workflow & Extraction Prompts Drawer -->
+    <div id="m-stg-guide-panel" class="tw-stg-guide-panel hidden">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;">
+        <strong style="font-size:13px;color:var(--text-primary);">
+          <i class="fa-solid fa-book-open" style="color:var(--accent);margin-right:6px;"></i>Ingestion Workflow &amp; Extraction Prompts
+        </strong>
+        <button type="button" id="m-stg-guide-close-btn" class="tw-btn tw-btn-ghost" style="font-size:11.5px;padding:3px 8px;">Hide</button>
+      </div>
+
+      <div class="tw-stg-workflow-steps">
+        <div class="tw-stg-workflow-step">
+          <span class="tw-stg-step-num">1</span>
+          <div>
+            <strong>Extract &amp; Review in Gemini Web</strong>
+            <p>Run <code>@timewrit-photo-extractor</code> on source photos/text, then <code>@timewrit-json-reviewer</code> to audit dates, prune incidental mentions, and standardize names/aliases.</p>
+          </div>
+        </div>
+        <div class="tw-stg-workflow-step">
+          <span class="tw-stg-step-num">2</span>
+          <div>
+            <strong>Stage &amp; AI Reconcile in TimeWrit</strong>
+            <p>Select the target Timeline &amp; Source, paste/upload the reviewed JSON, and click <strong>AI Reconcile</strong> to match existing people/locations and merge overlapping events as notes/disputes.</p>
+          </div>
+        </div>
+        <div class="tw-stg-workflow-step">
+          <span class="tw-stg-step-num">3</span>
+          <div>
+            <strong>Verify &amp; Commit</strong>
+            <p>Review flagged rows, adjust resolutions if needed, and click <strong>Commit</strong> to write canonical records.</p>
+          </div>
+        </div>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
+        <details class="tw-stg-prompt-card">
+          <summary>
+            <span><i class="fa-solid fa-camera" style="color:var(--accent);margin-right:6px;"></i>Photo Extractor Prompt (<code>@timewrit-photo-extractor</code>)</span>
+            <button type="button" id="m-stg-copy-photo-prompt-btn" class="tw-btn tw-btn-soft" style="font-size:11.5px;padding:3px 9px;">
+              <i class="fa-regular fa-copy"></i><span>Copy Photo Extractor Prompt</span>
+            </button>
+          </summary>
+          <pre id="m-stg-photo-prompt-text" class="tw-stg-prompt-pre">You are a rigorous historical data extraction assistant for TimeWrit. Read ONLY the supplied source material (whether pasted text or text visible in an uploaded image/photo) and extract structured historical records into a single JSON object.
+
+## IMAGE &amp; OCR HANDLING RULES
+- Transcribe text accurately from the image, respecting reading order across multi-column layouts (such as newspapers or encyclopedias).
+- Check headers, footers, captions, and margin notes for `citation_detail` (e.g., page numbers, dates, publication names).
+- If a word or date is obscured by glare, blur, or cropping, do NOT guess it—omit that attribute (`null`) or note the illegibility if partial.
+
+## STRICT EPISTEMIC RULES
+1. Extract ONLY facts explicitly stated in the supplied source (or directly computed from explicit anchor dates via Rule 2). Do NOT bring in outside knowledge or hallucinate missing details.
+2. **Dates, Relative Arithmetic &amp; Precision Matching:**
+   - NEVER guess unknown dates, month/day values, coordinates, or locations. Use `null` for any field not explicitly stated (never fabricate `YYYY-01-01`).
+   - **Relative Date Arithmetic:** When a passage states a clear relative interval anchored to an explicit date in the text (e.g., `"1839"` followed by `"Eight months later"`), compute the resulting date (`"1840"`) and set `"is_inferred": true` on that record.
+   - **Strict Date Precision Matching:** Match `*_precision` strictly to the granularity of the date string—never use `"exact"` unless a full `YYYY-MM-DD` day is present (`YYYY` -&gt; `"year"` or `"circa"`, `YYYY-MM` -&gt; `"month"`, `YYYY-MM-DD` -&gt; `"exact"` or `"before"`/`"after"`).
+   - **Partial Dates:** If a month and day are stated without a year (e.g., `"October 30"`) and the year is not explicitly printed, set the date field to `null` and preserve the partial date string in `sourced_note.date_context` or the event `description`.
+3. **Entity Granularity, Sparse Bios, Family Symmetry &amp; Per-Appearance Citations:**
+   - Only create `person` or `location` records for entities that actively participate in, host, or are substantively described in the passage. Omit passing geographic analogies or cut-off sentence fragments from prior pages.
+   - **Sparse Canonical Descriptions (`description`):** Populate `description` ONLY when the passage explicitly states an enduring biographical role, occupation, or geographic identity (e.g., `"Tombstone justice of the peace"`). If the passage only describes what the person or place *did* in that scene, set `description` to `null`. Never put scene actions in `description`.
+   - **Vital Dates &amp; Coordinates:** Leave `birth_date`, `death_date`, `established_date`, `ceased_date`, and `coordinates` as `null` unless explicitly printed in the supplied text.
+   - **Venue Hierarchy:** When a specific venue inside a town is named (e.g., `"Tombstone jail"`), create that specific `location` record with the parent municipality noted in `description`.
+4. **Relationship Strictness &amp; Parent Symmetry:**
+   - Emit `parent` relationships from **both** parents when children are born to a married couple in the narrative.
+   - Use `"rival"` only for mutual personal, political, or factional antagonism; use `"other"` with clear `notes` for formal legal roles.
+5. **Provenance &amp; `is_inferred` Strictness:**
+   - Every item in `records` MUST include `verbatim_quote` (exact quote with inner quotes escaped as `\"`), `citation_detail` (`"p. 42"`, etc., or `""`), and `is_inferred` (`false` only when every field is directly stated in `verbatim_quote`).
+6. Return ONLY a single ` ```json ` code block matching `{"title": str, "records": [{"record_type": "person|location|event|sourced_note|relationship|dispute", "verbatim_quote": str, "citation_detail": str, "is_inferred": bool, "payload": {}}]}`.</pre>
+        </details>
+
+        <details class="tw-stg-prompt-card">
+          <summary>
+            <span><i class="fa-solid fa-spell-check" style="color:var(--emerald);margin-right:6px;"></i>JSON Reviewer Prompt (<code>@timewrit-json-reviewer</code>)</span>
+            <button type="button" id="m-stg-copy-reviewer-prompt-btn" class="tw-btn tw-btn-soft" style="font-size:11.5px;padding:3px 9px;">
+              <i class="fa-regular fa-copy"></i><span>Copy JSON Reviewer Prompt</span>
+            </button>
+          </summary>
+          <pre id="m-stg-reviewer-prompt-text" class="tw-stg-prompt-pre">Audit an extracted TimeWrit JSON payload against TimeWrit's schema, source images/text (when present in context), and historical consensus, then output a concise audit summary followed by a repaired, ready-to-import ` ```json ` block:
+1. **Schema &amp; Referential Integrity:** Verify `record_type` (`person`, `location`, `event`, `sourced_note`, `relationship`, `dispute`) and ensure every `location`, `end_location`, `participants[].name`, `from_person`, `to_person`, and `target_name` matches an entity `name`/`title` without spelling drift.
+2. **Canonical Naming &amp; Alias Hygiene:** Prefer concise widely recognized canonical names (`"Wyatt Earp"` as `name`, `"Wyatt Berry Stapp Earp"` in `aliases`). Standardize municipality names to `"City, State"` (or `"City, Territory"`). Strip bare single-given-name/surname aliases (`"Wyatt"`, `"Stapp"`) and one-off phonetic newspaper misspellings (`"Wiat Erp"`) from `aliases` (preserving variants inside `verbatim_quote` or `sourced_note`).
+3. **Date Precision &amp; Symmetry:** Never leave `"exact"` on `YYYY` (`"year"`/`"circa"`) or `YYYY-MM` (`"month"`). Ensure symmetrical `parent` links from both married parents, sparse canonical `description` values, and accurate `is_inferred` flags.
+4. **Automatic Pruning &amp; Cascade Cleanup:** Drop `person` records for secondary biographers/historians cited only as sources, purely incidental background mentions, and single-mention passive bystanders outside the core setting/era. Cascade-remove pruned names from `event.participants` and delete orphaned `relationship`/`sourced_note` records, listing every pruned person in the audit summary.
+5. **OCR vs. Historical Consensus:** Fix OCR misreads directly in the JSON. If the printed source itself states a historically disputed date/claim, keep the source's text intact and attach a `dispute` record (`claim_label: "Historical consensus / external verification"`) documenting the consensus value.</pre>
+        </details>
+      </div>
+    </div>
 
     <!-- Setup View: Paste/Upload JSON or Extract with Gemini BYOK + Resume Draft -->
     <div id="m-stg-setup-view" class="tw-modal-body" style="flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:14px;">
@@ -144,6 +234,9 @@
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <button type="button" id="m-stg-recheck-matches-btn" class="tw-btn tw-btn-soft" title="Re-run canonical entity matching against current database records">
               <i class="fa-solid fa-arrows-rotate" style="color:var(--accent);"></i><span>Re-check Matches</span>
+            </button>
+            <button type="button" id="m-stg-ai-reconcile-btn" class="tw-btn tw-btn-soft" title="Run AI reconciliation against existing timeline entities and events">
+              <i class="fa-solid fa-wand-magic-sparkles" style="color:var(--accent);"></i><span>AI Reconcile</span>
             </button>
             <button type="button" id="m-stg-approve-non-inferred-btn" class="tw-btn tw-btn-soft" title="Approve all pending records where is_inferred is false">
               <i class="fa-solid fa-check-double" style="color:var(--emerald);"></i><span>Approve All Non-Inferred</span>

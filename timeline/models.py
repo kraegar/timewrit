@@ -1978,6 +1978,7 @@ class StagedRecord(models.Model):
     citation_detail = models.CharField(max_length=255, blank=True, default='')
     is_inferred = models.BooleanField(default=False)
     matched_entity_id = models.PositiveIntegerField(null=True, blank=True)
+    reconcile_meta = models.JSONField(default=dict, blank=True)
     review_status = models.CharField(
         max_length=20,
         choices=STAGED_RECORD_REVIEW_STATUS_CHOICES,

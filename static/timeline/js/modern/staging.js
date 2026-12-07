@@ -44,6 +44,8 @@
       batchStatusEl: document.getElementById('m-stg-batch-status'),
       deleteBatchBtn: document.getElementById('m-stg-delete-batch-btn'),
       recheckMatchesBtn: document.getElementById('m-stg-recheck-matches-btn'),
+      aiReconcileBtn: document.getElementById('m-stg-ai-reconcile-btn'),
+      guidePanel: document.getElementById('m-stg-guide-panel'),
       approveNonInferredBtn: document.getElementById('m-stg-approve-non-inferred-btn'),
       typeFilterSelect: document.getElementById('m-stg-type-filter'),
       selectAllCheckbox: document.getElementById('m-stg-select-all'),
@@ -133,6 +135,13 @@
     if (apiKeyInput) apiKeyInput.value = '';
     if (rememberLocal) rememberLocal.checked = false;
     _showSuccess('Saved Gemini API key cleared from browser storage.');
+  }
+
+  function _getSavedApiKey() {
+    const { apiKeyInput } = _els();
+    const typed = (apiKeyInput?.value || '').trim();
+    if (typed) return typed;
+    return (localStorage.getItem(LOCAL_KEY_STORAGE) || sessionStorage.getItem(SESSION_KEY_STORAGE) || '').trim();
   }
 
   async function _populateContextOptions() {
@@ -318,6 +327,91 @@
     `;
   }
 
+  function _renderReconcileBanner(rec) {
+    const meta = rec.reconcile_meta;
+    if (!meta || !meta.action) return '';
+    const { escapeHtml } = window.TW.utils;
+    const isCommitted = rec.review_status === 'committed';
+    const disabled = isCommitted ? 'disabled' : '';
+    const action = meta.action;
+    const targetLabel = meta.target_label || (meta.target_id ? `#${meta.target_id}` : '');
+    const confStr = meta.confidence != null ? ` (${Math.round(Number(meta.confidence) * 100)}%)` : '';
+
+    let badgeClass = 'tw-stg-reconcile-badge--new';
+    let badgeText = 'New Entity';
+    if (action === 'link_existing') {
+      badgeClass = 'tw-stg-reconcile-badge--link';
+      badgeText = `Link -> ${targetLabel}`;
+    } else if (action === 'enrich_existing_event') {
+      badgeClass = 'tw-stg-reconcile-badge--enrich';
+      badgeText = meta.enrich_as === 'dispute'
+        ? `Merge as Dispute -> ${targetLabel}`
+        : `Merge as Note -> ${targetLabel}`;
+    } else if (action === 'skip_duplicate') {
+      badgeClass = 'tw-stg-reconcile-badge--skip';
+      const typeLabel = rec.record_type === 'relationship' ? 'Relationship' : rec.record_type.replace('_', ' ');
+      badgeText = `Duplicate ${typeLabel}`;
+    } else if (action === 'create_new' && meta.suggested_name) {
+      badgeText = `New (Suggest: ${meta.suggested_name})`;
+    }
+
+    let controlsHtml = '';
+    if (!isCommitted) {
+      if (action === 'enrich_existing_event') {
+        const modeVal = meta.enrich_as === 'dispute' ? 'enrich_dispute' : 'enrich_note';
+        controlsHtml += `
+          <select class="tw-select m-stg-reconcile-mode" data-rec-id="${rec.id}" style="font-size:11.5px;">
+            <option value="enrich_note" ${modeVal === 'enrich_note' ? 'selected' : ''}>Merge as Note</option>
+            <option value="enrich_dispute" ${modeVal === 'enrich_dispute' ? 'selected' : ''}>Merge as Dispute</option>
+            <option value="link_existing">Link &amp; Enrich Event</option>
+            <option value="create_new">Create New</option>
+          </select>
+        `;
+      } else if (action === 'link_existing') {
+        controlsHtml += `
+          <button type="button" class="tw-btn tw-btn-soft m-stg-reconcile-new-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;">
+            Create New
+          </button>
+        `;
+      } else if (action === 'skip_duplicate') {
+        controlsHtml += `
+          <button type="button" class="tw-btn tw-btn-soft m-stg-reject-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;color:var(--rose);">
+            Reject Duplicate
+          </button>
+          <button type="button" class="tw-btn tw-btn-soft m-stg-reconcile-new-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;">
+            Keep as New
+          </button>
+        `;
+      } else if (action === 'create_new' && meta.suggested_name) {
+        controlsHtml += `
+          <button type="button" class="tw-btn tw-btn-soft m-stg-apply-name-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;">
+            Use "${escapeHtml(meta.suggested_name)}"
+          </button>
+        `;
+      }
+      if (rec.review_status === 'pending' && action !== 'skip_duplicate') {
+        controlsHtml += `
+          <button type="button" class="tw-btn tw-btn-soft m-stg-approve-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;color:var(--emerald);" ${disabled}>
+            <i class="fa-solid fa-check"></i><span>Accept</span>
+          </button>
+        `;
+      }
+    }
+
+    return `
+      <div class="tw-stg-reconcile-bar">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;min-width:200px;">
+          <span class="tw-stg-reconcile-badge ${badgeClass}">
+            <i class="fa-solid fa-wand-magic-sparkles"></i>
+            <span>${escapeHtml(badgeText)}${escapeHtml(confStr)}</span>
+          </span>
+          ${meta.reason ? `<span class="tw-stg-reconcile-reason">${escapeHtml(meta.reason)}</span>` : ''}
+        </div>
+        ${controlsHtml ? `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">${controlsHtml}</div>` : ''}
+      </div>
+    `;
+  }
+
   function _renderRecordCard(rec) {
     const { escapeHtml } = window.TW.utils;
     const isCommitted = rec.review_status === 'committed';
@@ -399,6 +493,7 @@
           </div>
         </div>
 
+        ${_renderReconcileBanner(rec)}
         ${_renderMatchSelector(rec)}
 
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px;">
@@ -452,6 +547,7 @@
       batchStatusEl,
       deleteBatchBtn,
       recheckMatchesBtn,
+      aiReconcileBtn,
       approveNonInferredBtn,
       recordsList,
     } = _els();
@@ -485,6 +581,7 @@
       deleteBatchBtn.disabled = hideDelete;
     }
     if (recheckMatchesBtn) recheckMatchesBtn.disabled = isBatchCommitted;
+    if (aiReconcileBtn) aiReconcileBtn.disabled = isBatchCommitted;
     if (approveNonInferredBtn) approveNonInferredBtn.disabled = isBatchCommitted;
 
     document.querySelectorAll('[data-stg-filter]').forEach(btn => {
@@ -584,6 +681,68 @@
         try {
           const val = sel.value ? Number(sel.value) : null;
           await _patchRecord(sel.dataset.recId, { matched_entity_id: val });
+          _renderBatchReview();
+        } catch (err) {
+          _showError(err.message);
+        }
+      });
+    });
+
+    recordsList.querySelectorAll('.m-stg-reconcile-mode').forEach(sel => {
+      sel.addEventListener('change', async () => {
+        const rec = _findRecord(sel.dataset.recId);
+        if (!rec) return;
+        const mode = sel.value;
+        try {
+          if (mode === 'create_new') {
+            await _patchRecord(rec.id, {
+              matched_entity_id: null,
+              reconcile_meta: { action: 'create_new', target_id: null, target_label: null, enrich_as: null },
+            });
+          } else if (mode === 'link_existing') {
+            await _patchRecord(rec.id, {
+              reconcile_meta: { action: 'link_existing', enrich_as: null },
+            });
+          } else if (mode === 'enrich_dispute') {
+            await _patchRecord(rec.id, {
+              reconcile_meta: { action: 'enrich_existing_event', enrich_as: 'dispute' },
+            });
+          } else {
+            await _patchRecord(rec.id, {
+              reconcile_meta: { action: 'enrich_existing_event', enrich_as: 'sourced_note' },
+            });
+          }
+          _renderBatchReview();
+        } catch (err) {
+          _showError(err.message);
+        }
+      });
+    });
+
+    recordsList.querySelectorAll('.m-stg-reconcile-new-btn').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        try {
+          await _patchRecord(btn.dataset.recId, {
+            matched_entity_id: null,
+            reconcile_meta: { action: 'create_new', target_id: null, target_label: null, enrich_as: null },
+          });
+          _renderBatchReview();
+        } catch (err) {
+          _showError(err.message);
+        }
+      });
+    });
+
+    recordsList.querySelectorAll('.m-stg-apply-name-btn').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const rec = _findRecord(btn.dataset.recId);
+        const suggested = rec?.reconcile_meta?.suggested_name;
+        if (!rec || !suggested) return;
+        const key = rec.record_type === 'event' ? 'title' : 'name';
+        const nextPayload = Object.assign({}, rec.payload || {}, { [key]: suggested });
+        try {
+          await _patchRecord(rec.id, { payload: nextPayload });
+          _renderBatchReview();
         } catch (err) {
           _showError(err.message);
         }
@@ -791,6 +950,65 @@
     }
   }
 
+  async function _aiReconcileBatch() {
+    if (!currentBatch) return;
+    const { aiReconcileBtn, modelSelect } = _els();
+    _showError('');
+    _showSuccess('');
+    const origHtml = aiReconcileBtn ? aiReconcileBtn.innerHTML : '';
+    if (aiReconcileBtn) {
+      aiReconcileBtn.disabled = true;
+      aiReconcileBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin" style="color:var(--accent);"></i><span>Reconciling...</span>';
+    }
+    try {
+      const base = _urls().stagingBatches || '/api/staging/batches/';
+      const res = await _apiFetch(`${base}${currentBatch.id}/reconcile/`, {
+        method: 'POST',
+        body: JSON.stringify({
+          api_key: _getSavedApiKey(),
+          model: modelSelect?.value || '',
+        }),
+      });
+      _showReviewView(res.batch);
+      const s = res.summary || {};
+      _showSuccess(
+        `AI Reconcile evaluated ${s.reconciled_count || 0} record(s): ` +
+        `${s.link_existing || 0} link(s), ${s.enrich_existing_event || 0} event merge(s), ` +
+        `${s.skip_duplicate || 0} duplicate(s), ${s.create_new || 0} new.`
+      );
+    } catch (err) {
+      _showError(err.message);
+    } finally {
+      if (aiReconcileBtn) {
+        aiReconcileBtn.innerHTML = origHtml;
+        aiReconcileBtn.disabled = Boolean(currentBatch && currentBatch.status === 'committed');
+      }
+    }
+  }
+
+  function _toggleGuidePanel(forceState) {
+    const { guidePanel } = _els();
+    if (!guidePanel) return;
+    if (typeof forceState === 'boolean') {
+      guidePanel.classList.toggle('hidden', !forceState);
+    } else {
+      guidePanel.classList.toggle('hidden');
+    }
+  }
+
+  async function _copyGuidePrompt(preId, label) {
+    _showError('');
+    const pre = document.getElementById(preId);
+    const text = pre ? pre.textContent.trim() : '';
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      _showSuccess(`${label} copied to clipboard!`);
+    } catch (err) {
+      _showError(err.message || `Could not copy ${label}.`);
+    }
+  }
+
   async function _approveAllNonInferred() {
     if (!currentBatch) return;
     _showError('');
@@ -873,6 +1091,19 @@
     });
     document.getElementById('m-stg-delete-batch-btn')?.addEventListener('click', _deleteCurrentBatch);
     document.getElementById('m-stg-recheck-matches-btn')?.addEventListener('click', () => _runBulkAction('recheck_matches'));
+    document.getElementById('m-stg-ai-reconcile-btn')?.addEventListener('click', _aiReconcileBatch);
+    document.getElementById('m-stg-guide-toggle-btn')?.addEventListener('click', () => _toggleGuidePanel());
+    document.getElementById('m-stg-guide-close-btn')?.addEventListener('click', () => _toggleGuidePanel(false));
+    document.getElementById('m-stg-copy-photo-prompt-btn')?.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      _copyGuidePrompt('m-stg-photo-prompt-text', 'Photo Extractor Prompt');
+    });
+    document.getElementById('m-stg-copy-reviewer-prompt-btn')?.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      _copyGuidePrompt('m-stg-reviewer-prompt-text', 'JSON Reviewer Prompt');
+    });
     document.getElementById('m-stg-bulk-approve-btn')?.addEventListener('click', () => _runBulkAction('approve'));
     document.getElementById('m-stg-bulk-reject-btn')?.addEventListener('click', () => _runBulkAction('reject'));
     document.getElementById('m-stg-bulk-restore-btn')?.addEventListener('click', () => _runBulkAction('restore'));

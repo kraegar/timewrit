@@ -7297,6 +7297,7 @@ def staging_record_patch_json(request, record_id):
             'citation_detail': record.citation_detail,
             'is_inferred': record.is_inferred,
             'matched_entity_id': record.matched_entity_id,
+            'reconcile_meta': record.reconcile_meta or {},
             'review_status': record.review_status,
             'reviewer_notes': record.reviewer_notes,
         },
@@ -7403,3 +7404,55 @@ def staging_extract_gemini_json(request):
         return JsonResponse({'error': str(exc)}, status=502)
 
     return JsonResponse({'status': 'ok', 'batch': serialize_batch(batch, request.user)}, status=201)
+
+
+@sensitive_post_parameters('api_key')
+def staging_batch_reconcile_json(request, batch_id):
+    """Runs an LLM-assisted reconciliation pass over uncommitted staged records in a batch."""
+    from .staging import reconcile_batch_with_llm, serialize_batch
+
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not can_use_workspace_editor(request.user):
+        return JsonResponse({'error': 'Editor access required'}, status=403)
+
+    batch = (
+        IngestionBatch.objects.select_related('timeline', 'source', 'owner')
+        .prefetch_related('records')
+        .filter(pk=batch_id)
+        .first()
+    )
+    if not batch:
+        return JsonResponse({'error': 'Staging batch not found'}, status=404)
+
+    data = {}
+    if request.body:
+        try:
+            parsed = json.loads(request.body.decode('utf-8'))
+            if isinstance(parsed, dict):
+                data = parsed
+        except Exception:
+            return JsonResponse({'error': 'Invalid JSON payload'}, status=400)
+
+    try:
+        summary = reconcile_batch_with_llm(
+            batch=batch,
+            user=request.user,
+            api_key=data.get('api_key'),
+            model=data.get('model'),
+        )
+    except PermissionError as exc:
+        return JsonResponse({'error': str(exc)}, status=403)
+    except LookupError as exc:
+        return JsonResponse({'error': str(exc)}, status=404)
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=400)
+    except RuntimeError as exc:
+        return JsonResponse({'error': str(exc)}, status=502)
+
+    batch.refresh_from_db()
+    return JsonResponse({
+        'status': 'ok',
+        'summary': summary,
+        'batch': serialize_batch(batch, request.user),
+    })

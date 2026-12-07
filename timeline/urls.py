@@ -30,6 +30,7 @@ urlpatterns = [
     path('api/staging/batches/<int:batch_id>/delete/', views.staging_batch_delete_json, name='staging_batch_delete_json'),
     path('api/staging/batches/<int:batch_id>/bulk-review/', views.staging_batch_bulk_review_json, name='staging_batch_bulk_review_json'),
     path('api/staging/batches/<int:batch_id>/records/bulk-action/', views.staging_batch_records_bulk_action_json, name='staging_batch_records_bulk_action_json'),
+    path('api/staging/batches/<int:batch_id>/reconcile/', views.staging_batch_reconcile_json, name='staging_batch_reconcile_json'),
     path('api/staging/batches/<int:batch_id>/commit/', views.staging_batch_commit_json, name='staging_batch_commit_json'),
     path('api/staging/records/<int:record_id>/', views.staging_record_patch_json, name='staging_record_patch_json'),
     path('api/staging/extract/', views.staging_extract_gemini_json, name='staging_extract_gemini_json'),

@@ -1,13 +1,15 @@
 import json
+import os
 import re
 
 import requests
+from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
 from django.core.cache import cache
 from django.db import transaction
 from django.db.models import Q
 
-from .dates import jdn_to_date_or_none, parse_historical_date
+from .dates import jdn_to_date_or_none, jdn_to_iso, parse_historical_date
 from .duplicates import (
     _classify_tier,
     _haversine_km,
@@ -46,6 +48,8 @@ from .permissions import (
     can_edit_timeline,
     can_use_workspace_editor,
     can_view_private_record,
+    get_ancestor_timeline_ids,
+    get_descendant_timeline_ids,
     get_editable_timeline_ids,
     is_global_researcher,
 )
@@ -60,6 +64,7 @@ VALID_RECORD_TYPES = (
 )
 
 VALID_REVIEW_STATUSES = ('pending', 'approved', 'rejected', 'committed')
+VALID_RECONCILE_ACTIONS = ('link_existing', 'enrich_existing_event', 'skip_duplicate', 'create_new')
 VALID_PRECISIONS = {c[0] for c in DATE_PRECISION_CHOICES}
 VALID_GENDERS = {c[0] for c in GENDER_CHOICES}
 VALID_ALIAS_TYPES = {c[0] for c in PERSON_ALIAS_TYPE_CHOICES}
@@ -822,6 +827,7 @@ def serialize_batch(batch, user, include_candidates=True):
             'matched_entity_id': rec.matched_entity_id,
             'matched_entity_label': matched_label,
             'match_candidates': cands,
+            'reconcile_meta': rec.reconcile_meta or {},
             'review_status': rec.review_status,
             'reviewer_notes': rec.reviewer_notes,
         })
@@ -880,6 +886,41 @@ def update_staged_record(record, user, data):
                 raise PermissionError(f"You do not have permission to link to {record.record_type} #{mid}.")
             record.matched_entity_id = mid
         updated_fields.append('matched_entity_id')
+
+        if 'reconcile_meta' not in data and record.matched_entity_id is None:
+            existing_meta = dict(record.reconcile_meta or {})
+            if existing_meta.get('action') in ('link_existing', 'enrich_existing_event'):
+                existing_meta['action'] = 'create_new'
+                existing_meta['target_id'] = None
+                existing_meta['target_label'] = None
+                record.reconcile_meta = existing_meta
+                updated_fields.append('reconcile_meta')
+
+    if 'reconcile_meta' in data:
+        raw_meta = data.get('reconcile_meta')
+        if raw_meta is None:
+            record.reconcile_meta = {}
+        elif not isinstance(raw_meta, dict):
+            raise ValueError("reconcile_meta must be a JSON object or null.")
+        else:
+            clean_meta = dict(record.reconcile_meta or {})
+            if 'action' in raw_meta:
+                act = _clean_str(raw_meta.get('action')).lower()
+                if act and act not in VALID_RECONCILE_ACTIONS:
+                    raise ValueError(f"Invalid reconcile action: {act}")
+                clean_meta['action'] = act
+            if 'enrich_as' in raw_meta:
+                eas = _clean_str(raw_meta.get('enrich_as')).lower()
+                if eas in ('sourced_note', 'dispute', ''):
+                    clean_meta['enrich_as'] = eas or 'sourced_note'
+            if 'target_id' in raw_meta:
+                clean_meta['target_id'] = raw_meta.get('target_id')
+            if 'target_label' in raw_meta:
+                clean_meta['target_label'] = _clean_str(raw_meta.get('target_label'), 255) or None
+            if 'reason' in raw_meta:
+                clean_meta['reason'] = _clean_str(raw_meta.get('reason'), 300)
+            record.reconcile_meta = clean_meta
+        updated_fields.append('reconcile_meta')
 
     if 'reviewer_notes' in data:
         record.reviewer_notes = _clean_str(data.get('reviewer_notes'))
@@ -1236,6 +1277,64 @@ def _commit_dispute(rec, batch, user, resolved_map):
     return target, True
 
 
+def _enrich_existing_event(rec, batch, user, resolved_map):
+    """Attaches a staged event's quote/citation or dispute to an existing TimelineEvent without duplicating it."""
+    p = rec.payload or {}
+    meta = rec.reconcile_meta or {}
+    ev = TimelineEvent.objects.filter(pk=rec.matched_entity_id).first()
+    if not ev:
+        raise LookupError(f"Matched event #{rec.matched_entity_id} no longer exists.")
+    if not can_edit_entity(user, ev):
+        raise PermissionError(f"No permission to edit matched event #{ev.id}.")
+
+    if batch.timeline_id:
+        ev.timelines.add(batch.timeline)
+
+    ev_ct = ContentType.objects.get_for_model(TimelineEvent)
+    enrich_as = _clean_str(meta.get('enrich_as')).lower() or 'sourced_note'
+    note_created_inline = False
+
+    if enrich_as == 'dispute':
+        field_name = _clean_str(meta.get('dispute_field')).lower()
+        if field_name not in VALID_DISPUTE_FIELDS:
+            field_name = 'start_date' if p.get('start_date') else 'claim'
+        alt_val = _clean_str(meta.get('dispute_alternative_value')) or _clean_str(p.get('start_date')) or _clean_str(p.get('description')) or _clean_str(p.get('title'))
+        DisputedFact.objects.create(
+            content_type=ev_ct,
+            object_id=ev.pk,
+            field_name=field_name,
+            claim_label=_clean_str(p.get('title'), 120) or 'Reconciled Alternative Account',
+            alternative_value=alt_val,
+            source=batch.source,
+            citation_detail=_clean_str(rec.citation_detail, 255) or None,
+            notes=_clean_str(meta.get('reason')) or _clean_str(p.get('description')) or None,
+            owner=user,
+        )
+    else:
+        quote_text = (rec.verbatim_quote or '').strip()
+        note_text = quote_text or _clean_str(p.get('description')) or _clean_str(p.get('title'))
+        if note_text:
+            SourcedNote.objects.create(
+                content_type=ev_ct,
+                object_id=ev.pk,
+                note_type='quote' if quote_text else 'fact',
+                label=_clean_str(p.get('title'), 100) or 'Reconciled Event Account',
+                date_context=_clean_str(p.get('start_date'), 100) or None,
+                text=note_text,
+                source=batch.source,
+                citation_detail=_clean_str(rec.citation_detail, 255) or None,
+                owner=user,
+            )
+            note_created_inline = True
+
+    _attach_citation(ev, 'description', batch.source, rec.citation_detail)
+    title = _clean_str(p.get('title'), 255)
+    if title:
+        resolved_map['event'][_strip_accents_and_punct(title)] = ev
+    resolved_map['event'][_strip_accents_and_punct(ev.title)] = ev
+    return ev, note_created_inline
+
+
 def commit_batch(batch, user):
     """
     Atomically commits all `approved` StagedRecord rows in `batch`, creating or
@@ -1260,6 +1359,7 @@ def commit_batch(batch, user):
         notes_attached = 0
 
         for rec in approved_records:
+            skip_auto_quote_note = False
             if rec.record_type == 'location':
                 target, is_new = _commit_location(rec, batch, user, resolved_map, cal_cfg)
                 rec.matched_entity_id = target.pk
@@ -1267,7 +1367,15 @@ def commit_batch(batch, user):
                 target, is_new = _commit_person(rec, batch, user, resolved_map, cal_cfg)
                 rec.matched_entity_id = target.pk
             elif rec.record_type == 'event':
-                target, is_new = _commit_event(rec, batch, user, resolved_map, cal_cfg)
+                rec_action = (rec.reconcile_meta or {}).get('action')
+                if rec_action == 'enrich_existing_event' and rec.matched_entity_id:
+                    target, note_created_inline = _enrich_existing_event(rec, batch, user, resolved_map)
+                    is_new = False
+                    if note_created_inline:
+                        notes_attached += 1
+                        skip_auto_quote_note = True
+                else:
+                    target, is_new = _commit_event(rec, batch, user, resolved_map, cal_cfg)
                 rec.matched_entity_id = target.pk
             elif rec.record_type == 'relationship':
                 target, is_new = _commit_relationship(rec, batch, user, resolved_map, cal_cfg)
@@ -1281,7 +1389,7 @@ def commit_batch(batch, user):
             else:
                 enriched_count += 1
 
-            if rec.record_type != 'sourced_note' and (rec.verbatim_quote or '').strip():
+            if not skip_auto_quote_note and rec.record_type != 'sourced_note' and (rec.verbatim_quote or '').strip():
                 if _attach_verbatim_quote_note(target, rec, batch, user) is not None:
                     notes_attached += 1
 
@@ -1319,39 +1427,38 @@ def _strip_json_fences(raw_text):
     return text
 
 
-def extract_with_gemini_byok(user, source_text, api_key, title=None, timeline_id=None, source_id=None, model='gemini-2.5-flash'):
-    """
-    Calls the Gemini REST API using a transient user-supplied API key (BYOK),
-    validates the structured JSON response, and stages an IngestionBatch.
-    The API key is never persisted or logged.
-    """
-    if not can_use_workspace_editor(user):
-        raise PermissionError("Editor access required.")
-
-    clean_text = (source_text or '').strip()
-    if not clean_text:
-        raise ValueError("source_text is required.")
-
+def _resolve_llm_credentials(api_key=None, model=None):
     clean_key = (api_key or '').strip()
     if not clean_key:
-        raise ValueError("A Google AI Studio API key is required.")
+        clean_key = (
+            getattr(settings, 'GEMINI_API_KEY', '') or os.environ.get('GEMINI_API_KEY', '')
+        ).strip()
+    if not clean_key:
+        raise ValueError(
+            "No Gemini API key configured. Enter your Google AI Studio API key in the "
+            "'Extract with Gemini API Key' tab (or set GEMINI_API_KEY on the server) to run AI Reconcile."
+        )
 
-    clean_model = (model or 'gemini-2.5-flash').strip()
+    clean_model = (model or '').strip()
+    if not clean_model:
+        clean_model = (
+            getattr(settings, 'GEMINI_MODEL', '') or os.environ.get('GEMINI_MODEL', '') or 'gemini-2.5-flash'
+        ).strip()
     if not _GEMINI_MODEL_RE.fullmatch(clean_model):
         raise ValueError("Invalid Gemini model identifier.")
+    return clean_key, clean_model
 
-    # Validate permissions/relations before making external API call
-    _resolve_batch_relations(user, timeline_id=timeline_id, source_id=source_id)
 
-    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:generateContent"
+def _call_gemini_json(api_key, model, system_prompt, user_text, timeout=60):
+    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     body = {
         "systemInstruction": {
-            "parts": [{"text": STAGING_EXTRACTION_PROMPT}],
+            "parts": [{"text": system_prompt}],
         },
         "contents": [
             {
                 "role": "user",
-                "parts": [{"text": clean_text}],
+                "parts": [{"text": user_text}],
             }
         ],
         "generationConfig": {
@@ -1365,10 +1472,10 @@ def extract_with_gemini_byok(user, source_text, api_key, title=None, timeline_id
             endpoint,
             headers={
                 "Content-Type": "application/json",
-                "x-goog-api-key": clean_key,
+                "x-goog-api-key": api_key,
             },
             json=body,
-            timeout=60,
+            timeout=timeout,
         )
     except requests.RequestException as exc:
         raise RuntimeError(f"Failed to reach Gemini API: {exc.__class__.__name__}") from exc
@@ -1396,9 +1503,42 @@ def extract_with_gemini_byok(user, source_text, api_key, title=None, timeline_id
         raise RuntimeError("Gemini API returned an empty response.")
 
     try:
-        parsed_json = json.loads(_strip_json_fences(raw_text))
+        return json.loads(_strip_json_fences(raw_text))
     except json.JSONDecodeError as exc:
         raise ValueError(f"Gemini returned invalid JSON: {exc.msg}") from exc
+
+
+def extract_with_gemini_byok(user, source_text, api_key, title=None, timeline_id=None, source_id=None, model='gemini-2.5-flash'):
+    """
+    Calls the Gemini REST API using a transient user-supplied API key (BYOK),
+    validates the structured JSON response, and stages an IngestionBatch.
+    The API key is never persisted or logged.
+    """
+    if not can_use_workspace_editor(user):
+        raise PermissionError("Editor access required.")
+
+    clean_text = (source_text or '').strip()
+    if not clean_text:
+        raise ValueError("source_text is required.")
+
+    clean_key = (api_key or '').strip()
+    if not clean_key:
+        raise ValueError("A Google AI Studio API key is required.")
+
+    clean_model = (model or 'gemini-2.5-flash').strip()
+    if not _GEMINI_MODEL_RE.fullmatch(clean_model):
+        raise ValueError("Invalid Gemini model identifier.")
+
+    # Validate permissions/relations before making external API call
+    _resolve_batch_relations(user, timeline_id=timeline_id, source_id=source_id)
+
+    parsed_json = _call_gemini_json(
+        api_key=clean_key,
+        model=clean_model,
+        system_prompt=STAGING_EXTRACTION_PROMPT,
+        user_text=clean_text,
+        timeout=60,
+    )
 
     return create_staging_batch(
         user=user,
@@ -1407,3 +1547,324 @@ def extract_with_gemini_byok(user, source_text, api_key, title=None, timeline_id
         timeline_id=timeline_id,
         source_id=source_id,
     )
+
+
+STAGING_RECONCILE_PROMPT = """You are a careful historical data reconciliation assistant for TimeWrit.
+Given a JSON object containing `staged_records` and existing canonical records (`existing_people`, `existing_locations`, `existing_events`, and optionally `existing_relationships` / `existing_sourced_notes`), evaluate EVERY item in `staged_records` and return structured JSON recommendations.
+
+ACTIONS:
+1. "link_existing": Use for `person` or `location` staged records that refer to an existing canonical person/location ID in `existing_people` / `existing_locations`, even when phrased differently (e.g., "Bessie Earp" -> "Nellie Catchim", maiden/married names, nicknames, abbreviations, or disambiguated entries). Set `target_id` to the matched canonical ID.
+2. "enrich_existing_event": Use for `event` staged records that describe an event already present in `existing_events` (same historical event, even with slightly different title or wording). Instead of creating a duplicate event, recommend attaching the staged quote/citation as a `sourced_note` (`enrich_as: "sourced_note"`) or, if the staged date/location/claim conflicts with the canonical event, as a `dispute` (`enrich_as: "dispute"`, plus `dispute_field` and `dispute_alternative_value`). Set `target_id` to the existing `TimelineEvent` ID.
+3. "skip_duplicate": Use for `relationship` or `sourced_note` staged records that are already represented in `existing_relationships` or `existing_sourced_notes`. Set `target_id` to null (or the target entity ID if applicable).
+4. "create_new": Use when the staged record is genuinely new. Optionally provide `suggested_name` if normalizing the name/title would better match existing timeline naming conventions.
+
+OUTPUT FORMAT (return ONLY valid JSON, no markdown fences):
+{
+  "recommendations": [
+    {
+      "record_id": 123,
+      "reconcile_action": "link_existing | enrich_existing_event | skip_duplicate | create_new",
+      "target_id": 45,
+      "enrich_as": "sourced_note | dispute",
+      "dispute_field": "start_date",
+      "dispute_alternative_value": "1881-10-27",
+      "suggested_name": null,
+      "confidence": 0.92,
+      "reason": "Short 1-sentence rationale."
+    }
+  ]
+}
+"""
+
+
+def _build_reconcile_context(batch, user, uncommitted_records):
+    cal_cfg = (batch.timeline.calendar_config or None) if batch.timeline_id and batch.timeline else None
+
+    staged_out = []
+    staged_jdns = []
+    has_relationship = False
+    has_sourced_note = False
+
+    for rec in uncommitted_records:
+        p = rec.payload or {}
+        if rec.record_type == 'relationship':
+            has_relationship = True
+        elif rec.record_type == 'sourced_note':
+            has_sourced_note = True
+        for dk in ('start_date', 'end_date', 'birth_date', 'death_date'):
+            raw_d = p.get(dk)
+            if raw_d:
+                jdn, _ = parse_historical_date(raw_d, calendar_config=cal_cfg)
+                if jdn is not None:
+                    staged_jdns.append(jdn)
+        staged_out.append({
+            'id': rec.id,
+            'record_type': rec.record_type,
+            'payload': p,
+            'verbatim_quote': _clean_str(rec.verbatim_quote, 300),
+            'citation_detail': _clean_str(rec.citation_detail, 120),
+            'is_inferred': bool(rec.is_inferred),
+            'current_matched_entity_id': rec.matched_entity_id,
+        })
+
+    min_jdn = (min(staged_jdns) - 3653) if staged_jdns else None
+    max_jdn = (max(staged_jdns) + 3653) if staged_jdns else None
+
+    scoped_tl_ids = None
+    if batch.timeline_id:
+        scoped_tl_ids = get_ancestor_timeline_ids([batch.timeline_id]) | get_descendant_timeline_ids([batch.timeline_id])
+        if not is_global_researcher(user):
+            editable_tl_ids = get_editable_timeline_ids(user)
+            scoped_tl_ids = (scoped_tl_ids & editable_tl_ids) | {batch.timeline_id}
+
+    events_qs = TimelineEvent.objects.select_related('location').prefetch_related('participants__person').order_by('id')
+    if scoped_tl_ids is not None:
+        events_qs = events_qs.filter(timelines__id__in=scoped_tl_ids).distinct()
+    elif not is_global_researcher(user):
+        editable_tl_ids = get_editable_timeline_ids(user)
+        events_qs = events_qs.filter(Q(owner=user) | Q(timelines__id__in=editable_tl_ids)).distinct()
+
+    all_events = list(events_qs)
+    overlapping_events = []
+    other_events = []
+    for ev in all_events:
+        s_jdn = ev.get_historical_jdn('start_date')
+        e_jdn = ev.get_historical_jdn('end_date') or s_jdn
+        if min_jdn is not None and max_jdn is not None and s_jdn is not None:
+            if e_jdn >= min_jdn and s_jdn <= max_jdn:
+                overlapping_events.append(ev)
+            else:
+                other_events.append(ev)
+        else:
+            overlapping_events.append(ev)
+    selected_events = (overlapping_events + other_events)[:120]
+
+    context_people_ids = set()
+    context_location_ids = set()
+    events_out = []
+    for ev in selected_events:
+        if ev.location_id:
+            context_location_ids.add(ev.location_id)
+        part_names = []
+        for ep in ev.participants.all():
+            if ep.person_id and ep.person:
+                context_people_ids.add(ep.person_id)
+                part_names.append(ep.person.name)
+        ev_item = {'id': ev.id, 'title': ev.title}
+        s_iso = jdn_to_iso(ev.get_historical_jdn('start_date'))
+        e_iso = jdn_to_iso(ev.get_historical_jdn('end_date'))
+        if s_iso:
+            ev_item['start_date'] = s_iso
+        if e_iso:
+            ev_item['end_date'] = e_iso
+        if ev.location_id and ev.location:
+            ev_item['location_name'] = ev.location.name
+        if part_names:
+            ev_item['participants'] = part_names
+        events_out.append(ev_item)
+
+    all_people = _load_scoped_entities('person', user, timeline_id=None)
+    prioritized_people = [p for p in all_people if p.id in context_people_ids] + [p for p in all_people if p.id not in context_people_ids]
+    selected_people = prioritized_people[:200]
+    people_out = []
+    for person in selected_people:
+        p_item = {'id': person.id, 'name': person.name}
+        aliases = [al.name for al in person.aliases.all() if al.name]
+        if aliases:
+            p_item['aliases'] = aliases
+        byr = _jdn_to_year(person.get_historical_jdn('birth_date'))
+        dyr = _jdn_to_year(person.get_historical_jdn('death_date'))
+        if byr is not None:
+            p_item['birth_year'] = byr
+        if dyr is not None:
+            p_item['death_year'] = dyr
+        people_out.append(p_item)
+
+    all_locations = _load_scoped_entities('location', user, timeline_id=None)
+    prioritized_locs = [l for l in all_locations if l.id in context_location_ids] + [l for l in all_locations if l.id not in context_location_ids]
+    selected_locs = prioritized_locs[:150]
+    locations_out = []
+    for loc in selected_locs:
+        l_item = {'id': loc.id, 'name': loc.name}
+        aliases = [al.name for al in loc.aliases.all() if al.name]
+        if aliases:
+            l_item['aliases'] = aliases
+        locations_out.append(l_item)
+
+    context_payload = {
+        'timeline_name': str(batch.timeline) if batch.timeline_id and batch.timeline else None,
+        'staged_records': staged_out,
+        'existing_people': people_out,
+        'existing_locations': locations_out,
+        'existing_events': events_out,
+    }
+
+    if has_relationship and selected_people:
+        sel_p_ids = [p.id for p in selected_people]
+        rels_qs = (
+            PersonRelationship.objects.select_related('from_person', 'to_person')
+            .filter(Q(from_person_id__in=sel_p_ids) | Q(to_person_id__in=sel_p_ids))
+            .order_by('id')[:150]
+        )
+        context_payload['existing_relationships'] = [
+            {
+                'from': r.from_person.name,
+                'type': r.relationship_type,
+                'to': r.to_person.name,
+            }
+            for r in rels_qs
+        ]
+
+    if has_sourced_note:
+        notes_out = []
+        note_filters = Q()
+        if selected_events:
+            ev_ct = ContentType.objects.get_for_model(TimelineEvent)
+            note_filters |= Q(content_type=ev_ct, object_id__in=[e.id for e in selected_events])
+        if selected_people:
+            p_ct = ContentType.objects.get_for_model(Person)
+            note_filters |= Q(content_type=p_ct, object_id__in=[p.id for p in selected_people])
+        if selected_locs:
+            l_ct = ContentType.objects.get_for_model(Location)
+            note_filters |= Q(content_type=l_ct, object_id__in=[l.id for l in selected_locs])
+        if note_filters:
+            for sn in SourcedNote.objects.select_related('content_type').filter(note_filters).order_by('id')[:100]:
+                notes_out.append({
+                    'target_type': sn.content_type.model,
+                    'target_id': sn.object_id,
+                    'label': sn.label or '',
+                    'text': _clean_str(sn.text, 120),
+                })
+        context_payload['existing_sourced_notes'] = notes_out
+
+    entity_index = {
+        'person': {p.id: p for p in all_people},
+        'location': {l.id: l for l in all_locations},
+        'event': {e.id: e for e in all_events},
+    }
+    return context_payload, entity_index
+
+
+def reconcile_batch_with_llm(batch, user, api_key=None, model=None):
+    """
+    Runs an LLM-assisted reconciliation pass over uncommitted StagedRecords in `batch`,
+    persisting proposed resolutions (`matched_entity_id` and `reconcile_meta`) without
+    auto-committing.
+    """
+    if not _can_access_batch(user, batch):
+        raise PermissionError("You do not have permission to reconcile this staging batch.")
+    if batch.status == 'committed':
+        raise ValueError("Committed batches cannot be reconciled.")
+
+    uncommitted = list(batch.records.exclude(review_status='committed').order_by('id'))
+    if not uncommitted:
+        raise ValueError("No uncommitted staged records to reconcile.")
+
+    clean_key, clean_model = _resolve_llm_credentials(api_key=api_key, model=model)
+    context_payload, entity_index = _build_reconcile_context(batch, user, uncommitted)
+
+    parsed = _call_gemini_json(
+        api_key=clean_key,
+        model=clean_model,
+        system_prompt=STAGING_RECONCILE_PROMPT,
+        user_text=json.dumps(context_payload, ensure_ascii=False),
+        timeout=60,
+    )
+
+    raw_recs = parsed.get('recommendations') if isinstance(parsed, dict) else None
+    if not isinstance(raw_recs, list):
+        raise ValueError("LLM reconciliation response must include a 'recommendations' list.")
+
+    rec_by_id = {rec.id: rec for rec in uncommitted}
+    summary = {
+        'reconciled_count': 0,
+        'link_existing': 0,
+        'enrich_existing_event': 0,
+        'skip_duplicate': 0,
+        'create_new': 0,
+    }
+
+    with transaction.atomic():
+        for item in raw_recs:
+            if not isinstance(item, dict):
+                continue
+            try:
+                rid = int(item.get('record_id'))
+            except (TypeError, ValueError):
+                continue
+            rec = rec_by_id.get(rid)
+            if not rec:
+                continue
+
+            action = _clean_str(item.get('reconcile_action') or item.get('action')).lower()
+            if action not in VALID_RECONCILE_ACTIONS:
+                continue
+
+            raw_tid = item.get('target_id')
+            target_id = None
+            target_label = None
+            if raw_tid not in (None, '', 0, '0'):
+                try:
+                    cand_id = int(raw_tid)
+                except (TypeError, ValueError):
+                    cand_id = None
+                if cand_id is not None:
+                    lookup_type = 'event' if action == 'enrich_existing_event' else rec.record_type
+                    target_obj = entity_index.get(lookup_type, {}).get(cand_id)
+                    if target_obj and can_edit_entity(user, target_obj):
+                        target_id = cand_id
+                        target_label = _entity_label(lookup_type, target_obj)
+
+            enrich_as = None
+            dispute_field = None
+            dispute_alternative_value = None
+
+            if action == 'link_existing':
+                if rec.record_type in ('person', 'location', 'event') and target_id is not None:
+                    rec.matched_entity_id = target_id
+                else:
+                    action = 'create_new'
+                    rec.matched_entity_id = None
+                    target_id = None
+                    target_label = None
+            elif action == 'enrich_existing_event':
+                if rec.record_type == 'event' and target_id is not None:
+                    rec.matched_entity_id = target_id
+                    eas = _clean_str(item.get('enrich_as')).lower()
+                    enrich_as = 'dispute' if eas == 'dispute' else 'sourced_note'
+                    if enrich_as == 'dispute':
+                        df = _clean_str(item.get('dispute_field')).lower()
+                        dispute_field = df if df in VALID_DISPUTE_FIELDS else 'claim'
+                        dispute_alternative_value = _clean_str(item.get('dispute_alternative_value'), 300) or None
+                else:
+                    action = 'create_new'
+                    rec.matched_entity_id = None
+                    target_id = None
+                    target_label = None
+            else:
+                rec.matched_entity_id = None
+
+            try:
+                conf = float(item.get('confidence')) if item.get('confidence') is not None else None
+            except (TypeError, ValueError):
+                conf = None
+            if conf is not None:
+                conf = round(max(0.0, min(1.0, conf)), 2)
+
+            meta = {
+                'action': action,
+                'target_id': target_id,
+                'target_label': target_label,
+                'enrich_as': enrich_as,
+                'dispute_field': dispute_field,
+                'dispute_alternative_value': dispute_alternative_value,
+                'suggested_name': _clean_str(item.get('suggested_name'), 255) or None,
+                'confidence': conf,
+                'reason': _clean_str(item.get('reason'), 300),
+            }
+            rec.reconcile_meta = meta
+            rec.save(update_fields=['matched_entity_id', 'reconcile_meta'])
+            summary['reconciled_count'] += 1
+            summary[action] += 1
+
+    return summary

@@ -7149,6 +7149,332 @@ class StagingWorkflowTests(TestCase):
         self.assertEqual(ev_det['participants'][0]['name'], 'Wyatt Earp')
         self.assertEqual(ev_det['participants'][0]['display_name'], 'Wyatt Earp')
 
+    def test_reconcile_endpoint_permissions_and_missing_key(self):
+        from unittest.mock import patch
+        from .staging import create_staging_batch
+
+        batch = create_staging_batch(
+            self.user,
+            {
+                'title': 'Reconcile Auth Test',
+                'records': [
+                    {
+                        'record_type': 'person',
+                        'verbatim_quote': 'Bessie Earp arrived.',
+                        'citation_detail': 'p. 1',
+                        'is_inferred': False,
+                        'payload': {'name': 'Bessie Earp'},
+                    }
+                ],
+            },
+            timeline_id=self.tl.id,
+        )
+
+        # Viewer gets 403
+        self.client.force_login(self.viewer)
+        resp_viewer = self.client.post(
+            f'/api/staging/batches/{batch.id}/reconcile/',
+            data='{}',
+            content_type='application/json',
+        )
+        self.assertEqual(resp_viewer.status_code, 403)
+
+        # Unrelated editor gets 403
+        self.client.force_login(self.other)
+        resp_other = self.client.post(
+            f'/api/staging/batches/{batch.id}/reconcile/',
+            data='{}',
+            content_type='application/json',
+        )
+        self.assertEqual(resp_other.status_code, 403)
+
+        # Missing API key returns clean 400 with setup guidance
+        self.client.force_login(self.user)
+        with patch.dict('os.environ', {}, clear=False):
+            import os
+            os.environ.pop('GEMINI_API_KEY', None)
+            with self.settings(GEMINI_API_KEY=''):
+                resp_nokey = self.client.post(
+                    f'/api/staging/batches/{batch.id}/reconcile/',
+                    data='{}',
+                    content_type='application/json',
+                )
+        self.assertEqual(resp_nokey.status_code, 400)
+        self.assertIn('API key', resp_nokey.json()['error'])
+
+    def test_reconcile_endpoint_context_and_recommendations(self):
+        import datetime
+        from unittest.mock import MagicMock, patch
+        from .models import PersonRelationship
+        from .staging import create_staging_batch
+
+        parent_tl = Timeline.objects.create(name='Southwest Frontier', owner=self.user)
+        self.tl.parent = parent_tl
+        self.tl.save(update_fields=['parent'])
+        child_tl = Timeline.objects.create(name='O.K. Corral Sub-Timeline', parent=self.tl, owner=self.user)
+
+        nellie = Person.objects.create(
+            name='Nellie Catchim',
+            birth_date=datetime.date(1855, 1, 1),
+            owner=self.user,
+        )
+        fremont = Location.objects.create(name='Fremont Street, Tombstone', owner=self.user)
+        gunfight = TimelineEvent.objects.create(
+            title='Gunfight on Fremont St.',
+            start_date=datetime.date(1881, 10, 26),
+            location=fremont,
+            owner=self.user,
+        )
+        gunfight.timelines.add(child_tl)
+
+        parent_ev = TimelineEvent.objects.create(
+            title='Territorial Incorporation',
+            start_date=datetime.date(1881, 5, 1),
+            owner=self.user,
+        )
+        parent_ev.timelines.add(parent_tl)
+
+        PersonRelationship.objects.create(
+            from_person=nellie,
+            to_person=nellie,
+            relationship_type='other',
+            notes='Self placeholder',
+        )
+
+        batch = create_staging_batch(
+            self.user,
+            {
+                'title': 'Reconcile Context Test',
+                'records': [
+                    {
+                        'record_type': 'person',
+                        'verbatim_quote': 'Bessie Earp was in Tombstone.',
+                        'citation_detail': 'p. 4',
+                        'is_inferred': False,
+                        'payload': {'name': 'Bessie Earp'},
+                    },
+                    {
+                        'record_type': 'event',
+                        'verbatim_quote': 'Shooting near Fremont Street on Oct. 26, 1881.',
+                        'citation_detail': 'p. 5',
+                        'is_inferred': False,
+                        'payload': {
+                            'title': 'Shooting near Fremont Street',
+                            'start_date': '1881-10-26',
+                            'location': 'Fremont Street, Tombstone',
+                        },
+                    },
+                    {
+                        'record_type': 'relationship',
+                        'verbatim_quote': 'Nellie Catchim...',
+                        'citation_detail': 'p. 6',
+                        'is_inferred': False,
+                        'payload': {
+                            'from_person': 'Nellie Catchim',
+                            'to_person': 'Nellie Catchim',
+                            'relationship_type': 'other',
+                        },
+                    },
+                    {
+                        'record_type': 'person',
+                        'verbatim_quote': 'John Behan was sheriff.',
+                        'citation_detail': 'p. 7',
+                        'is_inferred': False,
+                        'payload': {'name': 'Sheriff John Behan'},
+                    },
+                ],
+            },
+            timeline_id=self.tl.id,
+            source_id=self.source.id,
+        )
+        recs = list(batch.records.order_by('id'))
+
+        llm_recommendations = {
+            'recommendations': [
+                {
+                    'record_id': recs[0].id,
+                    'reconcile_action': 'link_existing',
+                    'target_id': nellie.id,
+                    'confidence': 0.94,
+                    'reason': 'Bessie Earp is a known name for Nellie Catchim.',
+                },
+                {
+                    'record_id': recs[1].id,
+                    'reconcile_action': 'enrich_existing_event',
+                    'target_id': gunfight.id,
+                    'enrich_as': 'sourced_note',
+                    'confidence': 0.91,
+                    'reason': 'Describes the same 1881-10-26 Fremont Street gunfight.',
+                },
+                {
+                    'record_id': recs[2].id,
+                    'reconcile_action': 'skip_duplicate',
+                    'target_id': None,
+                    'confidence': 0.88,
+                    'reason': 'Relationship already exists.',
+                },
+                {
+                    'record_id': recs[3].id,
+                    'reconcile_action': 'create_new',
+                    'target_id': None,
+                    'suggested_name': 'John Behan',
+                    'confidence': 0.85,
+                    'reason': 'New person; normalize without title prefix.',
+                },
+            ]
+        }
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            'candidates': [{'content': {'parts': [{'text': json.dumps(llm_recommendations)}]}}]
+        }
+
+        self.client.force_login(self.user)
+        with patch('timeline.staging.requests.post', return_value=mock_resp) as mock_post:
+            resp = self.client.post(
+                f'/api/staging/batches/{batch.id}/reconcile/',
+                data=json.dumps({'api_key': 'AIza-reconcile-key'}),
+                content_type='application/json',
+            )
+
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertEqual(data['summary']['reconciled_count'], 4)
+        self.assertEqual(data['summary']['link_existing'], 1)
+        self.assertEqual(data['summary']['enrich_existing_event'], 1)
+        self.assertEqual(data['summary']['skip_duplicate'], 1)
+        self.assertEqual(data['summary']['create_new'], 1)
+
+        # Verify compact context sent to LLM includes ancestor + descendant timeline events
+        sent_body = mock_post.call_args[1]['json']
+        sent_context = json.loads(sent_body['contents'][0]['parts'][0]['text'])
+        event_ids = {e['id'] for e in sent_context['existing_events']}
+        self.assertIn(gunfight.id, event_ids)
+        self.assertIn(parent_ev.id, event_ids)
+        self.assertIn('existing_relationships', sent_context)
+
+        # Verify StagedRecords updated without auto-committing
+        recs[0].refresh_from_db()
+        recs[1].refresh_from_db()
+        recs[2].refresh_from_db()
+        recs[3].refresh_from_db()
+        self.assertEqual(recs[0].matched_entity_id, nellie.id)
+        self.assertEqual(recs[0].reconcile_meta['action'], 'link_existing')
+        self.assertEqual(recs[0].review_status, 'pending')
+
+        self.assertEqual(recs[1].matched_entity_id, gunfight.id)
+        self.assertEqual(recs[1].reconcile_meta['action'], 'enrich_existing_event')
+        self.assertEqual(recs[1].reconcile_meta['enrich_as'], 'sourced_note')
+        self.assertEqual(recs[1].review_status, 'pending')
+
+        self.assertIsNone(recs[2].matched_entity_id)
+        self.assertEqual(recs[2].reconcile_meta['action'], 'skip_duplicate')
+        self.assertEqual(recs[3].reconcile_meta['suggested_name'], 'John Behan')
+
+    def test_commit_enrich_existing_event_as_note_and_dispute(self):
+        import datetime
+        from django.contrib.contenttypes.models import ContentType
+        from .models import DisputedFact, SourcedNote
+        from .staging import commit_batch, create_staging_batch
+
+        nellie = Person.objects.create(name='Nellie Catchim', owner=self.user)
+        existing_ev = TimelineEvent.objects.create(
+            title='Gunfight on Fremont St.',
+            start_date=datetime.date(1881, 10, 26),
+            owner=self.user,
+        )
+        existing_ev.timelines.add(self.tl)
+
+        batch = create_staging_batch(
+            self.user,
+            {
+                'title': 'Enrich Commit Test',
+                'records': [
+                    {
+                        'record_type': 'person',
+                        'verbatim_quote': 'Bessie Earp testified.',
+                        'citation_detail': 'p. 10',
+                        'is_inferred': False,
+                        'payload': {'name': 'Bessie Earp'},
+                    },
+                    {
+                        'record_type': 'event',
+                        'verbatim_quote': 'The shooting lasted thirty seconds near Fremont Street.',
+                        'citation_detail': 'p. 11',
+                        'is_inferred': False,
+                        'payload': {'title': 'Fremont Street Shooting', 'start_date': '1881-10-26'},
+                    },
+                    {
+                        'record_type': 'event',
+                        'verbatim_quote': 'A later account claimed the shooting occurred on October 27.',
+                        'citation_detail': 'p. 12',
+                        'is_inferred': False,
+                        'payload': {'title': 'Fremont Street Shooting Alt Date', 'start_date': '1881-10-27'},
+                    },
+                ],
+            },
+            timeline_id=self.tl.id,
+            source_id=self.source.id,
+        )
+        recs = list(batch.records.order_by('id'))
+
+        # Configure reconciled actions
+        recs[0].matched_entity_id = nellie.id
+        recs[0].reconcile_meta = {'action': 'link_existing', 'target_id': nellie.id}
+        recs[0].review_status = 'approved'
+        recs[0].save()
+
+        recs[1].matched_entity_id = existing_ev.id
+        recs[1].reconcile_meta = {
+            'action': 'enrich_existing_event',
+            'target_id': existing_ev.id,
+            'enrich_as': 'sourced_note',
+        }
+        recs[1].review_status = 'approved'
+        recs[1].save()
+
+        recs[2].matched_entity_id = existing_ev.id
+        recs[2].reconcile_meta = {
+            'action': 'enrich_existing_event',
+            'target_id': existing_ev.id,
+            'enrich_as': 'dispute',
+            'dispute_field': 'start_date',
+            'dispute_alternative_value': '1881-10-27',
+        }
+        recs[2].review_status = 'approved'
+        recs[2].save()
+
+        summary = commit_batch(batch, self.user)
+        self.assertEqual(summary['committed_count'], 3)
+        self.assertEqual(summary['created'], 0)
+        self.assertEqual(summary['enriched'], 3)
+
+        # No duplicate Person or TimelineEvent created
+        self.assertEqual(Person.objects.filter(name='Bessie Earp').count(), 0)
+        self.assertEqual(TimelineEvent.objects.filter(title__icontains='Fremont').count(), 1)
+
+        ev_ct = ContentType.objects.get_for_model(TimelineEvent)
+        self.assertTrue(
+            SourcedNote.objects.filter(
+                content_type=ev_ct,
+                object_id=existing_ev.id,
+                text='The shooting lasted thirty seconds near Fremont Street.',
+                source=self.source,
+                citation_detail='p. 11',
+            ).exists()
+        )
+        self.assertTrue(
+            DisputedFact.objects.filter(
+                content_type=ev_ct,
+                object_id=existing_ev.id,
+                field_name='start_date',
+                alternative_value='1881-10-27',
+                source=self.source,
+                citation_detail='p. 12',
+            ).exists()
+        )
+
 
 class Batch3BInterchangeTests(TestCase):
     def setUp(self):
