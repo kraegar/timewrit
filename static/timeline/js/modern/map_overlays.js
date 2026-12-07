@@ -869,6 +869,8 @@
       bulkSelectMode &&
       node.editableIds.length > 0 &&
       node.editableIds.every(id => selectedMoveIds.has(id));
+    const allActive = node.totalCount > 0 && node.activeCount >= node.totalCount;
+    const visLabel = allActive ? 'Hide all' : 'Show all';
 
     const childrenHtml = isOpen
       ? [
@@ -889,11 +891,9 @@
             <span class="tw-ov-drawer-name" title="${escapeHtml(node.path)}">${escapeHtml(node.name)}</span>
             <span class="tw-ov-drawer-count">${node.totalCount}</span>
           </button>
-          ${node.activeCount > 0 ? `
-            <button type="button" class="tw-btn tw-btn-ghost tw-ov-drawer-hide-btn" data-drawer-hide="${escapeHtml(node.path)}" title="Hide all active overlays in this drawer">
-              Hide (${node.activeCount})
-            </button>
-          ` : ''}
+          <button type="button" class="tw-btn tw-btn-ghost tw-ov-drawer-vis-btn ${allActive ? 'active' : ''}" data-drawer-vis="${escapeHtml(node.path)}" title="${visLabel} overlays in this drawer">
+            ${visLabel}
+          </button>
         </div>
         ${isOpen ? `<div class="tw-ov-drawer-body">${childrenHtml}</div>` : ''}
       </div>`;
@@ -1136,9 +1136,10 @@
     });
 
     listEl?.addEventListener('click', (e) => {
-      const drawerHideBtn = e.target.closest('[data-drawer-hide]');
-      if (drawerHideBtn) {
-        const dPath = drawerHideBtn.dataset.drawerHide;
+      const drawerVisBtn = e.target.closest('[data-drawer-vis]');
+      if (drawerVisBtn) {
+        e.stopPropagation();
+        const dPath = drawerVisBtn.dataset.drawerVis;
         const inWin = overlays.filter(_overlayInTimelineWindow);
         const { root, unfiled } = _buildDrawerTree(inWin);
         let ids = [];
@@ -1148,16 +1149,25 @@
           const node = _findDrawerNode(root, dPath);
           if (node) ids = node.allIds;
         }
-        ids.forEach(id => {
-          activeIds.delete(id);
-          if (calState && Number(calState.overlayId) === id) {
-            cancelCalibration();
+        if (ids.length) {
+          const allActive = ids.every(id => activeIds.has(id));
+          if (allActive) {
+            ids.forEach(id => {
+              activeIds.delete(id);
+              if (calState && Number(calState.overlayId) === id) {
+                cancelCalibration();
+              }
+            });
+          } else {
+            ids.forEach(id => activeIds.add(id));
           }
-        });
-        _renderPanel();
-        _renderCompareStrip();
-        syncAllMaps();
-        window.TW.mapMarkup?.syncVisibility();
+          activeDrawerPath = dPath;
+          _saveDrawerState();
+          _renderPanel();
+          _renderCompareStrip();
+          syncAllMaps();
+          window.TW.mapMarkup?.syncVisibility();
+        }
         return;
       }
 
