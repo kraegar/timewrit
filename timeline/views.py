@@ -2266,7 +2266,21 @@ def _sanitize_annotation_style(kind, raw_style):
 
 
 def _serialize_map_annotation(ann, user):
-    ov = ann.overlay if _can_view_private_record(ann.overlay, user) else None
+    visible_overlays = []
+    seen_ov_ids = set()
+    for o in ann.map_overlays.all():
+        if _can_view_private_record(o, user) and o.id not in seen_ov_ids:
+            seen_ov_ids.add(o.id)
+            visible_overlays.append(o)
+    if ann.overlay and _can_view_private_record(ann.overlay, user) and ann.overlay.id not in seen_ov_ids:
+        seen_ov_ids.add(ann.overlay.id)
+        visible_overlays.insert(0, ann.overlay)
+
+    ov = (
+        ann.overlay
+        if (ann.overlay and _can_view_private_record(ann.overlay, user))
+        else (visible_overlays[0] if visible_overlays else None)
+    )
     ev = ann.event if _can_view_private_record(ann.event, user) else None
     loc = ann.location if _can_view_private_record(ann.location, user) else None
     src = ann.source if _can_view_private_record(ann.source, user) else None
@@ -2274,8 +2288,13 @@ def _serialize_map_annotation(ann, user):
     return {
         'id': ann.id,
         'timeline_id': ann.timeline_id,
+        'folder_path': ann.folder_path or '',
         'overlay_id': ov.id if ov else None,
         'overlay_title': ov.title if ov else '',
+        'map_overlays': [
+            {'id': o.id, 'title': o.title, 'folder_path': o.folder_path or ''}
+            for o in visible_overlays
+        ],
         'kind': ann.kind,
         'label': ann.label,
         'notes': ann.notes or '',
@@ -2307,7 +2326,7 @@ def map_annotations_json(request):
 
     qs = (
         MapAnnotation.objects.select_related('timeline', 'overlay', 'event', 'location', 'source')
-        .prefetch_related('people')
+        .prefetch_related('people', 'map_overlays')
         .filter(timeline_id__in=tl_ids)
     )
     if not request.user.is_authenticated:
@@ -2419,8 +2438,49 @@ def save_map_annotation_json(request):
             if creating and not request.user.is_staff and new_tid is None:
                 return JsonResponse({'error': 'Collaborators must assign new map markup to a shared or owned timeline.'}, status=403)
         ann.timeline = Timeline.objects.filter(pk=new_tid).first() if new_tid else None
-    if creating or 'overlay_id' in payload:
+    if creating or 'folder_path' in payload:
+        folder_path = MapAnnotation.normalize_folder_path(payload.get('folder_path', ''))
+        if len(folder_path) > 255:
+            return JsonResponse({'error': 'Folder path must be 255 characters or fewer.'}, status=400)
+        ann.folder_path = folder_path
+
+    def _parse_pos_int_list(raw_val, field_name):
+        if not isinstance(raw_val, list):
+            raise ValueError(f'{field_name} must be a list.')
+        out = []
+        seen = set()
+        for item in raw_val:
+            if isinstance(item, bool) or not str(item).isdigit():
+                raise ValueError(f'Invalid ID in {field_name}.')
+            val = int(item)
+            if val <= 0:
+                raise ValueError(f'Invalid ID in {field_name}.')
+            if val not in seen:
+                seen.add(val)
+                out.append(val)
+        return out
+
+    ov_objs_to_sync = None
+    if 'map_overlay_ids' in payload:
+        raw_ov_ids = payload.get('map_overlay_ids')
+        if raw_ov_ids is None:
+            ov_ids = []
+        else:
+            try:
+                ov_ids = _parse_pos_int_list(raw_ov_ids, 'map_overlay_ids')
+            except ValueError as exc:
+                return JsonResponse({'error': str(exc)}, status=400)
+        ov_by_id = {
+            o.id: o
+            for o in MapOverlay.objects.filter(pk__in=ov_ids)
+            if _can_view_private_record(o, request.user)
+        }
+        ov_objs_to_sync = [ov_by_id[oid] for oid in ov_ids if oid in ov_by_id]
+        ann.overlay = ov_objs_to_sync[0] if ov_objs_to_sync else None
+    elif creating or 'overlay_id' in payload:
         ann.overlay = _fk_lookup(MapOverlay, 'overlay_id')
+        ov_objs_to_sync = [ann.overlay] if ann.overlay else []
+
     if creating or 'event_id' in payload:
         ann.event = _fk_lookup(TimelineEvent, 'event_id')
     if creating or 'location_id' in payload:
@@ -2434,6 +2494,9 @@ def save_map_annotation_json(request):
         ann.image = None
 
     ann.save()
+
+    if ov_objs_to_sync is not None:
+        ann.map_overlays.set(ov_objs_to_sync)
 
     if creating or 'person_ids' in payload or 'person_id' in payload:
         if 'person_ids' in payload and isinstance(payload.get('person_ids'), list):
@@ -2449,10 +2512,135 @@ def save_map_annotation_json(request):
     cache.clear()
     ann = (
         MapAnnotation.objects.select_related('timeline', 'overlay', 'event', 'location', 'source')
-        .prefetch_related('people')
+        .prefetch_related('people', 'map_overlays')
         .get(pk=ann.pk)
     )
     return JsonResponse({'status': 'ok', 'annotation': _serialize_map_annotation(ann, request.user)})
+
+
+def organize_map_annotations_json(request):
+    """Single or bulk organize/associate endpoint updating MapAnnotation.folder_path and/or map_overlays."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not _can_edit_entity(request.user):
+        return JsonResponse({'error': 'Editor access required'}, status=403)
+
+    try:
+        payload = _parse_save_payload(request)
+    except Exception:
+        return JsonResponse({'error': 'Invalid request payload'}, status=400)
+
+    if not isinstance(payload, dict):
+        return JsonResponse({'error': 'Invalid JSON object'}, status=400)
+
+    def _parse_id_list(raw_val, field_name, allow_empty=True):
+        if not isinstance(raw_val, list):
+            raise ValueError(f'{field_name} must be a list.')
+        if not allow_empty and not raw_val:
+            raise ValueError(f'{field_name} must be a non-empty list.')
+        out = []
+        seen = set()
+        for item in raw_val:
+            if isinstance(item, bool) or not str(item).isdigit():
+                raise ValueError(f'Invalid ID in {field_name}.')
+            val = int(item)
+            if val <= 0:
+                raise ValueError(f'Invalid ID in {field_name}.')
+            if val not in seen:
+                seen.add(val)
+                out.append(val)
+        return out
+
+    try:
+        annotation_ids = _parse_id_list(payload.get('annotation_ids'), 'annotation_ids', allow_empty=False)
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=400)
+
+    has_folder = 'folder_path' in payload
+    has_set = 'set_map_overlay_ids' in payload
+    has_add = 'add_map_overlay_ids' in payload
+    has_remove = 'remove_map_overlay_ids' in payload
+    if not (has_folder or has_set or has_add or has_remove):
+        return JsonResponse({'error': 'Provide folder_path or map overlay association updates.'}, status=400)
+
+    folder_path = None
+    if has_folder:
+        folder_path = MapAnnotation.normalize_folder_path(payload.get('folder_path', ''))
+        if len(folder_path) > 255:
+            return JsonResponse({'error': 'Folder path must be 255 characters or fewer.'}, status=400)
+
+    set_ids = add_ids = remove_ids = None
+    try:
+        if has_set:
+            set_ids = _parse_id_list(payload.get('set_map_overlay_ids') if payload.get('set_map_overlay_ids') is not None else [], 'set_map_overlay_ids')
+        if has_add:
+            add_ids = _parse_id_list(payload.get('add_map_overlay_ids') if payload.get('add_map_overlay_ids') is not None else [], 'add_map_overlay_ids')
+        if has_remove:
+            remove_ids = _parse_id_list(payload.get('remove_map_overlay_ids') if payload.get('remove_map_overlay_ids') is not None else [], 'remove_map_overlay_ids')
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=400)
+
+    annotations = list(
+        MapAnnotation.objects.select_related('timeline', 'overlay', 'event', 'location', 'source')
+        .prefetch_related('people', 'map_overlays')
+        .filter(pk__in=annotation_ids)
+    )
+    if len(annotations) != len(annotation_ids):
+        return JsonResponse({'error': 'One or more map annotations were not found.'}, status=404)
+
+    for ann in annotations:
+        if not _can_edit_entity(request.user, ann):
+            return JsonResponse({'error': f'Permission denied for annotation "{ann.label}".'}, status=403)
+
+    from django.core.cache import cache
+    from django.db import transaction
+    from django.utils import timezone
+
+    def _resolve_visible_overlays(ov_ids):
+        if not ov_ids:
+            return []
+        ov_map = {
+            o.id: o
+            for o in MapOverlay.objects.filter(pk__in=ov_ids)
+            if _can_view_private_record(o, request.user)
+        }
+        return [ov_map[oid] for oid in ov_ids if oid in ov_map]
+
+    set_overlays = _resolve_visible_overlays(set_ids) if has_set else None
+    add_overlays = _resolve_visible_overlays(add_ids) if has_add else None
+    now = timezone.now()
+
+    with transaction.atomic():
+        if has_folder:
+            MapAnnotation.objects.filter(pk__in=annotation_ids).update(folder_path=folder_path, updated_at=now)
+        if has_set or has_add or has_remove:
+            for ann in annotations:
+                if has_set:
+                    ann.map_overlays.set(set_overlays)
+                if has_add and add_overlays:
+                    ann.map_overlays.add(*add_overlays)
+                if has_remove and remove_ids:
+                    ann.map_overlays.remove(*remove_ids)
+                first_ov = ann.map_overlays.order_by('z_order', 'id').first()
+                ann.overlay = first_ov
+                ann.save(update_fields=['overlay', 'updated_at'])
+
+    cache.clear()
+    by_id = {
+        a.id: a
+        for a in MapAnnotation.objects.select_related('timeline', 'overlay', 'event', 'location', 'source')
+        .prefetch_related('people', 'map_overlays')
+        .filter(pk__in=annotation_ids)
+    }
+    updated = [by_id[aid] for aid in annotation_ids if aid in by_id]
+    resp_data = {
+        'status': 'ok',
+        'updated_count': len(updated),
+        'annotations': [_serialize_map_annotation(a, request.user) for a in updated],
+    }
+    if has_folder:
+        resp_data['folder_path'] = folder_path
+    return JsonResponse(resp_data)
 
 
 def delete_map_annotation_json(request, annotation_id):
@@ -2691,8 +2879,13 @@ def story_tour_json(request, story_id):
     if timeline_ids or overlays_by_id:
         ann_qs = access.filter_annotations(
             MapAnnotation.objects.select_related('timeline', 'overlay', 'event', 'location', 'source')
-            .prefetch_related('people')
-            .filter(Q(timeline_id__in=timeline_ids) | Q(overlay_id__in=list(overlays_by_id.keys())))
+            .prefetch_related('people', 'map_overlays')
+            .filter(
+                Q(timeline_id__in=timeline_ids)
+                | Q(overlay_id__in=list(overlays_by_id.keys()))
+                | Q(map_overlays__id__in=list(overlays_by_id.keys()))
+            )
+            .distinct()
         )
         annotations_list = [_serialize_map_annotation(a, request.user) for a in ann_qs.order_by('created_at', 'id')]
 

@@ -4729,6 +4729,278 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         ov.refresh_from_db()
         self.assertEqual(ov.folder_path, 'Bisbee/1902')
 
+    def test_map_annotation_folder_path_normalization_and_multi_map_save(self):
+        import io
+        import json
+        from PIL import Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from .models import MapAnnotation, MapOverlay
+
+        self.client.force_login(self.staff_user)
+        tl = Timeline.objects.create(name='Bisbee Markup TL', owner=self.staff_user)
+
+        def make_ov(title, folder_path):
+            buf = io.BytesIO()
+            Image.new('RGB', (8, 8), color='beige').save(buf, format='PNG')
+            return MapOverlay.objects.create(
+                title=title,
+                timeline=tl,
+                owner=self.staff_user,
+                folder_path=folder_path,
+                corners={'tl': [31.45, -109.95], 'tr': [31.45, -109.90], 'bl': [31.40, -109.95]},
+                image=SimpleUploadedFile(f'{title}.png', buf.getvalue(), content_type='image/png'),
+            )
+
+        ov1 = make_ov('Sanborn 1902', 'Bisbee/1902')
+        ov2 = make_ov('Sanborn 1906', 'Bisbee/1906')
+
+        ann = MapAnnotation(
+            timeline=tl,
+            owner=self.staff_user,
+            kind='pin',
+            label='Copper Queen Hotel',
+            folder_path=' /Bisbee// 1902 / ',
+            geometry={'point': [31.44, -109.92]},
+        )
+        ann.full_clean()
+        self.assertEqual(ann.folder_path, 'Bisbee/1902')
+        ann.folder_path = '///'
+        ann.save()
+        ann.refresh_from_db()
+        self.assertEqual(ann.folder_path, '')
+
+        # Create via save_map_annotation_json with folder_path + multi-map map_overlay_ids
+        resp = self.client.post(
+            reverse('save_map_annotation_json'),
+            data=json.dumps({
+                'timeline_id': tl.id,
+                'kind': 'pin',
+                'label': 'Brewery Gulch',
+                'folder_path': '//Bisbee\\Routes//',
+                'geometry': {'point': [31.441, -109.918]},
+                'map_overlay_ids': [ov1.id, ov2.id],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        created_ann = resp.json()['annotation']
+        self.assertEqual(created_ann['folder_path'], 'Bisbee/Routes')
+        self.assertEqual(
+            [o['id'] for o in created_ann['map_overlays']],
+            [ov1.id, ov2.id],
+        )
+        self.assertEqual(created_ann['map_overlays'][0]['folder_path'], 'Bisbee/1902')
+
+        # Update to clear map_overlay_ids -> empty list
+        upd_resp = self.client.post(
+            reverse('save_map_annotation_json'),
+            data=json.dumps({
+                'id': created_ann['id'],
+                'map_overlay_ids': [],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(upd_resp.status_code, 200)
+        self.assertEqual(upd_resp.json()['annotation']['map_overlays'], [])
+
+        # Legacy overlay_id still populates map_overlays
+        legacy_resp = self.client.post(
+            reverse('save_map_annotation_json'),
+            data=json.dumps({
+                'timeline_id': tl.id,
+                'kind': 'pin',
+                'label': 'Legacy Pin',
+                'geometry': {'point': [31.442, -109.919]},
+                'overlay_id': ov1.id,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(legacy_resp.status_code, 200)
+        self.assertEqual([o['id'] for o in legacy_resp.json()['annotation']['map_overlays']], [ov1.id])
+
+        # List endpoint includes folder_path & map_overlays
+        list_resp = self.client.get(reverse('map_annotations_json'), {'timeline': [tl.id]})
+        self.assertEqual(list_resp.status_code, 200)
+        by_label = {a['label']: a for a in list_resp.json()['annotations']}
+        self.assertEqual(by_label['Brewery Gulch']['folder_path'], 'Bisbee/Routes')
+        self.assertEqual([o['id'] for o in by_label['Legacy Pin']['map_overlays']], [ov1.id])
+
+    def test_map_annotation_organize_endpoint_permissions_and_persistence(self):
+        import io
+        import json
+        from PIL import Image
+        from django.core.cache import cache
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from .models import MapAnnotation, MapOverlay
+
+        tl = Timeline.objects.create(name='Tombstone Markup TL', owner=self.staff_user)
+
+        def make_ov(title):
+            buf = io.BytesIO()
+            Image.new('RGB', (8, 8), color='ivory').save(buf, format='PNG')
+            return MapOverlay.objects.create(
+                title=title,
+                timeline=tl,
+                owner=self.staff_user,
+                folder_path='Tombstone/1882',
+                corners={'tl': [31.72, -110.07], 'tr': [31.72, -110.05], 'bl': [31.70, -110.07]},
+                image=SimpleUploadedFile(f'{title}.png', buf.getvalue(), content_type='image/png'),
+            )
+
+        ov1 = make_ov('Sanborn 1882')
+        ov2 = make_ov('Sanborn 1886')
+
+        ann1 = MapAnnotation.objects.create(
+            timeline=tl, owner=self.staff_user, kind='pin', label='Pin 1',
+            folder_path='Old/Path', geometry={'point': [31.71, -110.06]},
+        )
+        ann2 = MapAnnotation.objects.create(
+            timeline=tl, owner=self.staff_user, kind='pin', label='Pin 2',
+            folder_path='Old/Path', geometry={'point': [31.711, -110.061]},
+        )
+        other_ann = MapAnnotation.objects.create(
+            timeline=tl, owner=self.other_user, kind='pin', label='Other Pin',
+            folder_path='Old/Path', geometry={'point': [31.712, -110.062]},
+        )
+
+        # GET rejected
+        self.client.force_login(self.staff_user)
+        self.assertEqual(self.client.get(reverse('organize_map_annotations_json')).status_code, 405)
+
+        # Unauthenticated rejected
+        self.client.logout()
+        self.assertEqual(
+            self.client.post(
+                reverse('organize_map_annotations_json'),
+                data=json.dumps({'annotation_ids': [ann1.id], 'folder_path': 'Tombstone/1882'}),
+                content_type='application/json',
+            ).status_code,
+            403,
+        )
+
+        # Non-staff user without edit permission on staff_user's annotation is rejected atomically
+        self.client.force_login(self.other_user)
+        deny_resp = self.client.post(
+            reverse('organize_map_annotations_json'),
+            data=json.dumps({'annotation_ids': [ann1.id, other_ann.id], 'folder_path': 'Tombstone/1882'}),
+            content_type='application/json',
+        )
+        self.assertEqual(deny_resp.status_code, 403)
+        other_ann.refresh_from_db()
+        self.assertEqual(other_ann.folder_path, 'Old/Path')
+
+        # Staff user: empty annotation_ids or missing operations -> 400
+        self.client.force_login(self.staff_user)
+        self.assertEqual(
+            self.client.post(
+                reverse('organize_map_annotations_json'),
+                data=json.dumps({'annotation_ids': [], 'folder_path': 'Tombstone'}),
+                content_type='application/json',
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.post(
+                reverse('organize_map_annotations_json'),
+                data=json.dumps({'annotation_ids': [ann1.id]}),
+                content_type='application/json',
+            ).status_code,
+            400,
+        )
+
+        # Staff user: bulk move + set_map_overlay_ids clears cache and persists
+        cache.set('markup_drawer_sentinel', '1', 60)
+        resp = self.client.post(
+            reverse('organize_map_annotations_json'),
+            data=json.dumps({
+                'annotation_ids': [ann1.id, ann2.id],
+                'folder_path': '/Tombstone//OK Corral/',
+                'set_map_overlay_ids': [ov1.id],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body['updated_count'], 2)
+        self.assertEqual(body['folder_path'], 'Tombstone/OK Corral')
+        self.assertIsNone(cache.get('markup_drawer_sentinel'))
+
+        ann1.refresh_from_db()
+        ann2.refresh_from_db()
+        self.assertEqual(ann1.folder_path, 'Tombstone/OK Corral')
+        self.assertEqual(list(ann1.map_overlays.values_list('id', flat=True)), [ov1.id])
+        self.assertEqual(list(ann2.map_overlays.values_list('id', flat=True)), [ov1.id])
+
+        # Add ov2 and remove ov1
+        resp2 = self.client.post(
+            reverse('organize_map_annotations_json'),
+            data=json.dumps({
+                'annotation_ids': [ann1.id],
+                'add_map_overlay_ids': [ov2.id],
+                'remove_map_overlay_ids': [ov1.id],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp2.status_code, 200)
+        self.assertEqual(
+            [o['id'] for o in resp2.json()['annotations'][0]['map_overlays']],
+            [ov2.id],
+        )
+
+    def test_map_annotation_v2_interchange_roundtrip(self):
+        import io
+        from PIL import Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from .importers.json_importer import JsonEventImporter
+        from .interchange import export_workspace_bundle
+        from .models import MapAnnotation, MapOverlay
+
+        tl = Timeline.objects.create(name='Markup Interchange TL', owner=self.staff_user)
+
+        def make_ov(title):
+            buf = io.BytesIO()
+            Image.new('RGB', (8, 8), color='beige').save(buf, format='PNG')
+            return MapOverlay.objects.create(
+                title=title,
+                timeline=tl,
+                owner=self.staff_user,
+                folder_path='Bisbee/1902',
+                corners={'tl': [31.45, -109.95], 'tr': [31.45, -109.90], 'bl': [31.40, -109.95]},
+                image=SimpleUploadedFile(f'{title}.png', buf.getvalue(), content_type='image/png'),
+            )
+
+        ov1 = make_ov('Sanborn A')
+        ov2 = make_ov('Sanborn B')
+        ann = MapAnnotation.objects.create(
+            timeline=tl,
+            owner=self.staff_user,
+            overlay=ov1,
+            folder_path='Bisbee/1902',
+            kind='pin',
+            label='Main Street Marker',
+            geometry={'point': [31.44, -109.92]},
+        )
+        ann.map_overlays.set([ov1, ov2])
+
+        bundle = export_workspace_bundle(user=self.staff_user, timeline_ids=[tl.id])
+        self.assertEqual(bundle['schema_version'], '2.0')
+        exported_anns = {item['label']: item for item in bundle['map_annotations']}
+        self.assertEqual(exported_anns['Main Street Marker']['folder_path'], 'Bisbee/1902')
+        self.assertEqual(len(exported_anns['Main Street Marker']['map_overlay_export_uids']), 2)
+
+        # Mutate locally and re-import to verify lossless round-trip
+        ann.folder_path = 'Wrong/Folder'
+        ann.overlay = None
+        ann.save()
+        ann.map_overlays.clear()
+
+        importer = JsonEventImporter(user=self.staff_user)
+        result = importer.import_bundle(bundle, mode='commit')
+        self.assertTrue(result['ok'], result.get('errors'))
+        ann.refresh_from_db()
+        self.assertEqual(ann.folder_path, 'Bisbee/1902')
+        self.assertEqual(set(ann.map_overlays.values_list('id', flat=True)), {ov1.id, ov2.id})
+
     def test_timeline_default_window_validation_and_serialization(self):
         import json
         from .serializers import serialize_timeline

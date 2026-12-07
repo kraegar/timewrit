@@ -1287,6 +1287,17 @@ class JsonEventImporter:
                 for ann in data.get("map_annotations") or []:
                     tl_obj = uid_map["timeline"].get(ann.get("timeline_export_uid"))
                     ov_obj = uid_map["map_overlay"].get(ann.get("overlay_export_uid"))
+                    ov_objs = []
+                    seen_ov_ids = set()
+                    for ov_uid in ann.get("map_overlay_export_uids") or []:
+                        resolved_ov = uid_map["map_overlay"].get(ov_uid)
+                        if resolved_ov and resolved_ov.id not in seen_ov_ids:
+                            seen_ov_ids.add(resolved_ov.id)
+                            ov_objs.append(resolved_ov)
+                    if ov_obj and ov_obj.id not in seen_ov_ids:
+                        seen_ov_ids.add(ov_obj.id)
+                        ov_objs.insert(0, ov_obj)
+                    primary_ov = ov_obj or (ov_objs[0] if ov_objs else None)
                     ev_obj = uid_map["event"].get(ann.get("event_export_uid"))
                     loc_obj = uid_map["location"].get(ann.get("location_export_uid"))
                     src_obj = uid_map["source"].get(ann.get("source_export_uid"))
@@ -1296,7 +1307,8 @@ class JsonEventImporter:
                         timeline=tl_obj,
                         owner=self.user,
                         defaults={
-                            "overlay": ov_obj,
+                            "overlay": primary_ov,
+                            "folder_path": MapAnnotation.normalize_folder_path(ann.get("folder_path") or ""),
                             "notes": ann.get("notes") or "",
                             "color": ann.get("color") or "#2563eb",
                             "style": ann.get("style") or {},
@@ -1307,6 +1319,8 @@ class JsonEventImporter:
                             "is_private": bool(ann.get("is_private", False)),
                         },
                     )
+                    if "map_overlay_export_uids" in ann or ov_objs:
+                        ann_obj.map_overlays.set(ov_objs)
                     if self._safe_relative_image(ann):
                         ann_obj.image = self._safe_relative_image(ann)
                         ann_obj.save(update_fields=["image"])

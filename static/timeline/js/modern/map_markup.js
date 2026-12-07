@@ -16,6 +16,19 @@
 
   let annotations = [];
   let markupVisible = true;
+  const disabledAnnIds = new Set();
+
+  const DRAWER_STORAGE_KEY = 'tw_markup_drawer_state_v1';
+  const SCOPE_STORAGE_KEY = 'tw_markup_active_map_only_v1';
+  let openDrawers = new Set();
+  let activeDrawerPath = '';
+  let activeMapOnly = false;
+  let bulkSelectMode = false;
+  const selectedBulkIds = new Set();
+  let quickMoveAnnId = null;
+  let quickMapsAnnId = null;
+  let bulkMapsOpen = false;
+  let markupFilterText = '';
 
   const registeredMaps = {};
   const annLayerGroups = {};
@@ -34,6 +47,7 @@
     kind: 'pin',
     geometry: null,
     selectedPeople: [], // [{ id, name }]
+    selectedOverlayIds: new Set(),
     pendingCancelCleanup: false,
     existingImageUrl: null,
     previewObjectUrl: null,
@@ -51,17 +65,127 @@
   }
 
   // -------------------------------------------------------------------------
-  // Helpers & Visibility
+  // Helpers, Drawers & Visibility
   // -------------------------------------------------------------------------
+  function _normalizeFolderPath(raw) {
+    if (!raw) return '';
+    return String(raw)
+      .replace(/\\/g, '/')
+      .split('/')
+      .map(s => s.trim())
+      .filter(Boolean)
+      .join('/');
+  }
+
+  function _loadUiState() {
+    try {
+      const raw = localStorage.getItem(DRAWER_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed.openDrawers)) {
+          openDrawers = new Set(parsed.openDrawers.map(String));
+        }
+        if (typeof parsed.activeDrawerPath === 'string') {
+          activeDrawerPath = parsed.activeDrawerPath;
+        }
+      }
+      activeMapOnly = localStorage.getItem(SCOPE_STORAGE_KEY) === '1';
+    } catch {
+      openDrawers = new Set();
+      activeDrawerPath = '';
+      activeMapOnly = false;
+    }
+  }
+  _loadUiState();
+
+  function _saveDrawerState() {
+    try {
+      localStorage.setItem(DRAWER_STORAGE_KEY, JSON.stringify({
+        openDrawers: Array.from(openDrawers),
+        activeDrawerPath,
+      }));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  function _saveScopeState() {
+    try {
+      localStorage.setItem(SCOPE_STORAGE_KEY, activeMapOnly ? '1' : '0');
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  function _openAncestors(folderPath) {
+    const norm = _normalizeFolderPath(folderPath);
+    if (!norm) return;
+    const parts = norm.split('/');
+    let acc = '';
+    parts.forEach(part => {
+      acc = acc ? `${acc}/${part}` : part;
+      openDrawers.add(acc);
+    });
+    activeDrawerPath = norm;
+  }
+
+  function _getAllFolderPaths() {
+    const set = new Set();
+    annotations.forEach(a => {
+      const norm = _normalizeFolderPath(a.folder_path);
+      if (norm) set.add(norm);
+    });
+    (window.TW.mapOverlays?.getOverlays?.() || []).forEach(ov => {
+      const norm = _normalizeFolderPath(ov.folder_path);
+      if (norm) set.add(norm);
+    });
+    return Array.from(set).sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+  }
+
+  function _populateFolderDatalist() {
+    const dl = document.getElementById('m-mk-folder-list');
+    if (!dl) return;
+    const { escapeHtml } = window.TW.utils;
+    dl.innerHTML = _getAllFolderPaths()
+      .map(p => `<option value="${escapeHtml(p)}"></option>`)
+      .join('');
+  }
+
+  function _getAnnOverlays(ann) {
+    if (!ann) return [];
+    if (Array.isArray(ann.map_overlays) && ann.map_overlays.length) {
+      return ann.map_overlays;
+    }
+    if (ann.overlay_id) {
+      return [{ id: Number(ann.overlay_id), title: ann.overlay_title || `Overlay #${ann.overlay_id}`, folder_path: '' }];
+    }
+    return [];
+  }
+
+  function _getAnnOverlayIds(ann) {
+    return _getAnnOverlays(ann).map(o => Number(o.id)).filter(n => Number.isFinite(n) && n > 0);
+  }
+
   function _isOverlayActive(overlayId) {
     if (!overlayId) return true;
     const active = window.TW.mapOverlays?.getActiveOverlayIds?.();
     return Boolean(active && active.has(Number(overlayId)));
   }
 
+  function _isAnnMatchingOverlays(ann) {
+    const ovIds = _getAnnOverlayIds(ann);
+    const active = window.TW.mapOverlays?.getActiveOverlayIds?.();
+    if (activeMapOnly) {
+      return ovIds.length > 0 && Boolean(active && ovIds.some(id => active.has(id)));
+    }
+    if (!ovIds.length) return true;
+    return Boolean(active && ovIds.some(id => active.has(id)));
+  }
+
   function _isAnnotationVisible(ann) {
     if (!markupVisible) return false;
-    if (!_isOverlayActive(ann.overlay_id)) return false;
+    if (disabledAnnIds.has(Number(ann.id))) return false;
+    if (!_isAnnMatchingOverlays(ann)) return false;
     if (window.TW.state.syncMapToTimeline && window.TW.state.timelineWindowJdn) {
       const win = window.TW.state.timelineWindowJdn;
       if (ann.event_start_date_jdn !== null && ann.event_start_date_jdn !== undefined) {
@@ -103,8 +227,9 @@
   function _buildPopupHtml(ann, interactive) {
     const { escapeHtml } = window.TW.utils;
     const kindLabels = { pin: 'Pin / Label', photo: 'Photo / View', path: 'Path / Arrow', zone: 'Zone' };
-    const scopeLabel = ann.overlay_title
-      ? `<span class="tw-chip" style="font-size:10.5px;"><i class="fa-solid fa-layer-group" style="color:var(--accent);"></i> ${escapeHtml(ann.overlay_title)}</span>`
+    const annOverlays = _getAnnOverlays(ann);
+    const scopeLabel = annOverlays.length
+      ? annOverlays.map(o => `<span class="tw-chip" style="font-size:10.5px;"><i class="fa-solid fa-layer-group" style="color:var(--accent);"></i> ${escapeHtml(o.title)}</span>`).join('')
       : `<span class="tw-chip" style="font-size:10.5px;"><i class="fa-solid fa-globe" style="color:var(--emerald);"></i> Shared on Timeline</span>`;
 
     const bearing = ann.style && ann.style.bearing !== null && ann.style.bearing !== undefined
@@ -431,12 +556,340 @@
   }
 
   // -------------------------------------------------------------------------
-  // Floating Markup Layer Panel
+  // Floating Markup Layer Panel (Drawers, Map Badges, Bulk Organize)
   // -------------------------------------------------------------------------
+  function _buildDrawerTree(items) {
+    const root = {
+      name: '',
+      path: '',
+      children: new Map(),
+      items: [],
+      totalCount: 0,
+      enabledCount: 0,
+      allIds: [],
+      editableIds: [],
+    };
+    const unfiled = [];
+
+    items.forEach(ann => {
+      const norm = _normalizeFolderPath(ann.folder_path);
+      if (!norm) {
+        unfiled.push(ann);
+        return;
+      }
+      const parts = norm.split('/');
+      let node = root;
+      let acc = '';
+      parts.forEach(part => {
+        acc = acc ? `${acc}/${part}` : part;
+        if (!node.children.has(part)) {
+          node.children.set(part, {
+            name: part,
+            path: acc,
+            children: new Map(),
+            items: [],
+            totalCount: 0,
+            enabledCount: 0,
+            allIds: [],
+            editableIds: [],
+          });
+        }
+        node = node.children.get(part);
+      });
+      node.items.push(ann);
+    });
+
+    function finalize(node) {
+      let total = node.items.length;
+      let enabled = 0;
+      const allIds = [];
+      const editableIds = [];
+
+      node.items.forEach(ann => {
+        const aid = Number(ann.id);
+        allIds.push(aid);
+        if (ann.can_edit) editableIds.push(aid);
+        if (!disabledAnnIds.has(aid)) enabled += 1;
+      });
+
+      const sortedChildren = Array.from(node.children.values()).sort((a, b) =>
+        a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+      );
+      sortedChildren.forEach(child => {
+        finalize(child);
+        total += child.totalCount;
+        enabled += child.enabledCount;
+        allIds.push(...child.allIds);
+        editableIds.push(...child.editableIds);
+      });
+
+      node.sortedChildren = sortedChildren;
+      node.totalCount = total;
+      node.enabledCount = enabled;
+      node.allIds = allIds;
+      node.editableIds = editableIds;
+    }
+
+    finalize(root);
+    return { root, unfiled };
+  }
+
+  function _findDrawerNode(treeRoot, targetPath) {
+    if (!targetPath) return null;
+    const parts = targetPath.split('/');
+    let cur = treeRoot;
+    for (const part of parts) {
+      if (!cur.children.has(part)) return null;
+      cur = cur.children.get(part);
+    }
+    return cur;
+  }
+
+  function _renderMapPickerHtml(selectedIds, attrName) {
+    const { escapeHtml } = window.TW.utils;
+    const allOvs = window.TW.mapOverlays?.getOverlays?.() || [];
+    if (!allOvs.length) {
+      return `<div style="font-size:11px;color:var(--text-muted);font-style:italic;padding:3px 2px;">No historical map overlays for this timeline yet. Markup will be shared across all maps.</div>`;
+    }
+    const selSet = selectedIds instanceof Set ? selectedIds : new Set((selectedIds || []).map(Number));
+    const groups = new Map();
+    allOvs.forEach(ov => {
+      const key = _normalizeFolderPath(ov.folder_path) || '';
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(ov);
+    });
+    const keys = Array.from(groups.keys()).sort((a, b) => {
+      if (!a && b) return 1;
+      if (a && !b) return -1;
+      return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+    });
+
+    return keys.map(fp => {
+      const groupLabel = fp || 'Unfiled';
+      const itemsHtml = groups.get(fp).map(ov => {
+        const oid = Number(ov.id);
+        const label = ov.map_date_label ? `${ov.map_date_label} · ${ov.title}` : ov.title;
+        return `
+          <label class="tw-mk-map-picker-item">
+            <input type="checkbox" ${attrName}="${oid}" value="${oid}" ${selSet.has(oid) ? 'checked' : ''}>
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(label)}">${escapeHtml(label)}</span>
+          </label>`;
+      }).join('');
+      return `
+        <div class="tw-mk-map-picker-group">
+          <div class="tw-mk-map-picker-group-label"><i class="fa-solid fa-folder" style="color:var(--accent);font-size:9.5px;"></i> ${escapeHtml(groupLabel)}</div>
+          ${itemsHtml}
+        </div>`;
+    }).join('');
+  }
+
+  async function _organizeAnnotations(payload, toastMsg) {
+    const url = window.TIMEWRIT_CONFIG?.urls?.organizeMapAnnotations || '/api/map-annotations/organize/';
+    try {
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRFToken': window.TW.utils.getCsrfToken(),
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Could not update map markup');
+
+      const updatedById = new Map((data.annotations || []).map(a => [Number(a.id), a]));
+      annotations = annotations.map(a => updatedById.get(Number(a.id)) || a);
+
+      if ('folder_path' in payload) {
+        const fp = _normalizeFolderPath(payload.folder_path);
+        if (fp) _openAncestors(fp);
+        else activeDrawerPath = '__unfiled__';
+        _saveDrawerState();
+      }
+
+      quickMoveAnnId = null;
+      quickMapsAnnId = null;
+      bulkMapsOpen = false;
+      selectedBulkIds.clear();
+      bulkSelectMode = false;
+      syncVisibility();
+      if (toastMsg) window.TW.editor?.showToast(toastMsg);
+      return true;
+    } catch (err) {
+      window.TW.editor?.showToast(err.message || 'Update failed', true);
+      return false;
+    }
+  }
+
+  function _renderAnnotationRowHtml(ann, folderChoices) {
+    const { escapeHtml } = window.TW.utils;
+    const aid = Number(ann.id);
+    const kindIcon = { pin: 'fa-map-pin', photo: 'fa-camera', path: 'fa-route', zone: 'fa-draw-polygon' };
+    const annOverlays = _getAnnOverlays(ann);
+    const activeSet = window.TW.mapOverlays?.getActiveOverlayIds?.() || new Set();
+    const anyOverlayActive = !annOverlays.length || annOverlays.some(o => activeSet.has(Number(o.id)));
+    const enabled = !disabledAnnIds.has(aid);
+    const dimmed = !enabled || (annOverlays.length > 0 && !anyOverlayActive);
+    const selectedForBulk = selectedBulkIds.has(aid);
+
+    const linkCount = (ann.people?.length || 0) + (ann.event_id ? 1 : 0) + (ann.location_id ? 1 : 0) + (ann.source_id ? 1 : 0);
+    const linkHint = linkCount ? `${linkCount} link${linkCount === 1 ? '' : 's'}` : '';
+    const bearing = ann.style && ann.style.bearing !== null && ann.style.bearing !== undefined
+      ? Number(ann.style.bearing)
+      : null;
+    const bearingHint = (ann.kind === 'photo' && bearing !== null && !Number.isNaN(bearing))
+      ? `Looking ${_bearingCompassLabel(bearing)}`
+      : '';
+    const metaHint = [bearingHint, linkHint].filter(Boolean).join(' · ');
+
+    const mapPillsHtml = annOverlays.length
+      ? annOverlays.map(o => {
+          const isAct = activeSet.has(Number(o.id));
+          return `<span class="tw-mk-map-pill ${isAct ? 'active' : ''}" title="${escapeHtml(o.title)}">${escapeHtml(o.title)}</span>`;
+        }).join('')
+      : `<span class="tw-mk-map-pill shared">Shared</span>`;
+
+    const thumbOrIcon = (ann.kind === 'photo' && ann.image)
+      ? `<img class="tw-ann-panel-thumb" src="${escapeHtml(ann.image)}" alt="">`
+      : `<span style="width:10px;height:10px;border-radius:999px;background:${escapeHtml(ann.color)};flex-shrink:0;"></span>
+         <i class="fa-solid ${kindIcon[ann.kind] || 'fa-map-pin'}" style="font-size:11px;color:var(--text-muted);flex-shrink:0;"></i>`;
+
+    const showQuickMove = quickMoveAnnId === aid && ann.can_edit;
+    const quickChips = showQuickMove
+      ? folderChoices
+          .filter(p => p !== _normalizeFolderPath(ann.folder_path))
+          .slice(0, 6)
+          .map(p => `<button type="button" class="tw-ov-qm-chip" data-mk-qm-chip="${aid}" data-mk-qm-path="${escapeHtml(p)}">${escapeHtml(p)}</button>`)
+          .join('')
+      : '';
+
+    const showQuickMaps = quickMapsAnnId === aid && ann.can_edit;
+
+    return `
+      <div class="tw-ov-item" data-mk-id="${aid}" style="${dimmed ? 'opacity:.65;' : ''}">
+        <div class="tw-ov-row">
+          ${bulkSelectMode && ann.can_edit ? `
+            <input type="checkbox" class="tw-ov-select-cb" data-mk-select="${aid}" ${selectedForBulk ? 'checked' : ''} title="Select for bulk organize">
+          ` : ''}
+          <input type="checkbox" class="tw-ov-select-cb" data-mk-toggle="${aid}" ${enabled ? 'checked' : ''} style="accent-color:var(--emerald);" title="Show/hide this markup">
+          <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;">
+            ${thumbOrIcon}
+            <div style="min-width:0;flex:1;">
+              <div style="font-size:12px;font-weight:600;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(ann.label)}</div>
+              ${metaHint ? `<div style="font-size:10px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(metaHint)}</div>` : ''}
+            </div>
+          </div>
+          <div class="tw-ov-actions">
+            <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon" data-mk-focus="${aid}" title="Focus on Map"><i class="fa-solid fa-crosshairs"></i></button>
+            ${ann.can_edit ? `
+              <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon" data-mk-maps="${aid}" title="Associate Historical Maps"><i class="fa-solid fa-layer-group"></i></button>
+              <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon" data-mk-move="${aid}" title="Move to Drawer / Folder"><i class="fa-solid fa-folder-open"></i></button>
+              <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon" data-mk-reshape="${aid}" title="Move / Reshape"><i class="fa-solid fa-up-down-left-right"></i></button>
+              <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon" data-mk-edit="${aid}" title="Edit Details &amp; Links"><i class="fa-solid fa-pen"></i></button>
+            ` : ''}
+          </div>
+        </div>
+        <div class="tw-mk-map-pills">${mapPillsHtml}</div>
+        ${showQuickMove ? `
+          <div class="tw-ov-quickmove" data-mk-qm-wrap="${aid}">
+            <div class="tw-ov-bulk-row">
+              <input type="text" class="tw-input m-mk-quickmove-input" data-mk-qm-input="${aid}" list="m-mk-folder-list" value="${escapeHtml(ann.folder_path || '')}" placeholder="e.g. Bisbee/1902 (blank = Unfiled)" style="flex:1;padding:3px 7px;font-size:11px;" autocomplete="off">
+              <button type="button" class="tw-btn tw-btn-primary" data-mk-qm-submit="${aid}" style="padding:3px 8px;font-size:11px;">Move</button>
+              <button type="button" class="tw-btn tw-btn-ghost" data-mk-qm-cancel="${aid}" style="padding:3px 6px;font-size:11px;">Cancel</button>
+            </div>
+            ${quickChips ? `<div class="tw-ov-quickmove-chips">${quickChips}</div>` : ''}
+          </div>
+        ` : ''}
+        ${showQuickMaps ? `
+          <div class="tw-mk-quickmaps" data-mk-qmaps-wrap="${aid}">
+            <div class="tw-mk-map-picker">${_renderMapPickerHtml(new Set(_getAnnOverlayIds(ann)), `data-mk-qmaps-cb="${aid}" data-ov-id`)}</div>
+            <div style="display:flex;justify-content:flex-end;gap:5px;">
+              <button type="button" class="tw-btn tw-btn-ghost" data-mk-qmaps-cancel="${aid}" style="padding:2px 7px;font-size:11px;">Cancel</button>
+              <button type="button" class="tw-btn tw-btn-primary" data-mk-qmaps-save="${aid}" style="padding:2px 9px;font-size:11px;">Save Maps</button>
+            </div>
+          </div>
+        ` : ''}
+      </div>`;
+  }
+
+  function _renderDrawerNodeHtml(node, depth, forceOpen, folderChoices) {
+    const { escapeHtml } = window.TW.utils;
+    const isOpen = forceOpen || openDrawers.has(node.path);
+    const isCurrent = activeDrawerPath === node.path;
+    const allEditableSelected =
+      bulkSelectMode &&
+      node.editableIds.length > 0 &&
+      node.editableIds.every(id => selectedBulkIds.has(id));
+    const visLabel = node.enabledCount > 0 ? 'Hide all' : 'Show all';
+
+    const childrenHtml = isOpen
+      ? [
+          ...node.sortedChildren.map(child => _renderDrawerNodeHtml(child, depth + 1, forceOpen, folderChoices)),
+          ...node.items.map(ann => _renderAnnotationRowHtml(ann, folderChoices)),
+        ].join('')
+      : '';
+
+    return `
+      <div class="tw-ov-drawer ${isOpen ? 'open' : ''} ${isCurrent ? 'current' : ''}" data-mk-drawer-path="${escapeHtml(node.path)}">
+        <div class="tw-ov-drawer-header">
+          ${bulkSelectMode && node.editableIds.length ? `
+            <input type="checkbox" class="tw-ov-select-cb" data-mk-drawer-select="${escapeHtml(node.path)}" ${allEditableSelected ? 'checked' : ''} title="Select all in drawer">
+          ` : ''}
+          <button type="button" class="tw-ov-drawer-toggle" data-mk-drawer-toggle="${escapeHtml(node.path)}">
+            <i class="fa-solid fa-chevron-${isOpen ? 'down' : 'right'} tw-ov-drawer-chevron"></i>
+            <i class="fa-solid fa-folder${isOpen ? '-open' : ''}" style="color:var(--emerald);font-size:11.5px;"></i>
+            <span class="tw-ov-drawer-name" title="${escapeHtml(node.path)}">${escapeHtml(node.name)}</span>
+            <span class="tw-ov-drawer-count">${node.totalCount}</span>
+          </button>
+          <button type="button" class="tw-btn tw-btn-ghost tw-mk-drawer-vis-btn" data-mk-drawer-vis="${escapeHtml(node.path)}" title="${visLabel} markup in this drawer">
+            ${visLabel}
+          </button>
+        </div>
+        ${isOpen ? `<div class="tw-ov-drawer-body">${childrenHtml}</div>` : ''}
+      </div>`;
+  }
+
+  function _updateBulkBarUI() {
+    const selectBtn = document.getElementById('m-markup-select-btn');
+    const bulkBar = document.getElementById('m-markup-bulk-bar');
+    const bulkCount = document.getElementById('m-markup-bulk-count');
+    const bulkMapsWrap = document.getElementById('m-markup-bulk-maps-wrap');
+    const hasEditable = annotations.some(a => Boolean(a.can_edit));
+
+    if (selectBtn) {
+      selectBtn.classList.toggle('hidden', !hasEditable);
+      selectBtn.classList.toggle('active', bulkSelectMode);
+    }
+    if (bulkBar) {
+      bulkBar.classList.toggle('hidden', !bulkSelectMode || !hasEditable);
+    }
+    if (bulkCount) {
+      bulkCount.textContent = `${selectedBulkIds.size} selected`;
+    }
+    if (bulkMapsWrap) {
+      bulkMapsWrap.classList.toggle('hidden', !bulkMapsOpen || !bulkSelectMode);
+      if (bulkMapsOpen && bulkSelectMode) {
+        bulkMapsWrap.innerHTML = `
+          <div class="tw-mk-map-picker" style="margin-top:4px;">${_renderMapPickerHtml(new Set(), 'data-mk-bulk-ov-cb')}</div>
+          <div style="display:flex;justify-content:flex-end;gap:4px;margin-top:4px;flex-wrap:wrap;">
+            <button type="button" class="tw-btn tw-btn-ghost" id="m-markup-bulk-maps-cancel" style="padding:2px 6px;font-size:10.5px;">Cancel</button>
+            <button type="button" class="tw-btn" id="m-markup-bulk-maps-remove" style="padding:2px 7px;font-size:10.5px;">Remove Checked</button>
+            <button type="button" class="tw-btn" id="m-markup-bulk-maps-add" style="padding:2px 7px;font-size:10.5px;">Add Checked</button>
+            <button type="button" class="tw-btn tw-btn-primary" id="m-markup-bulk-maps-set" style="padding:2px 8px;font-size:10.5px;">Set Exactly</button>
+          </div>`;
+      } else {
+        bulkMapsWrap.innerHTML = '';
+      }
+    }
+  }
+
   function _renderPanel() {
     const wrap = document.getElementById('m-markup-wrap');
     const countEl = document.getElementById('m-markup-count');
     const visCb = document.getElementById('m-markup-visible-cb');
+    const scopeBtn = document.getElementById('m-markup-scope-toggle');
+    const searchWrap = document.getElementById('m-markup-search-wrap');
+    const searchInp = document.getElementById('m-markup-search');
     const listEl = document.getElementById('m-markup-list');
     if (!wrap || !listEl) return;
 
@@ -447,12 +900,29 @@
     }
     wrap.classList.remove('hidden');
 
+    _populateFolderDatalist();
+    _updateBulkBarUI();
+
     if (visCb) visCb.checked = markupVisible;
+    if (scopeBtn) {
+      scopeBtn.textContent = activeMapOnly ? 'Active Map Only' : 'All Markup';
+      scopeBtn.classList.toggle('active', activeMapOnly);
+    }
+
     const visibleCount = annotations.filter(_isAnnotationVisible).length;
     if (countEl) {
       countEl.textContent = annotations.length
         ? `${visibleCount}/${annotations.length}`
         : '0';
+    }
+
+    if (searchWrap) {
+      const showSearch = annotations.length >= 6;
+      searchWrap.classList.toggle('hidden', !showSearch);
+      if (!showSearch && markupFilterText) {
+        markupFilterText = '';
+        if (searchInp) searchInp.value = '';
+      }
     }
 
     if (!annotations.length) {
@@ -463,58 +933,72 @@
     }
 
     const { escapeHtml } = window.TW.utils;
-    const kindIcon = { pin: 'fa-map-pin', photo: 'fa-camera', path: 'fa-route', zone: 'fa-draw-polygon' };
+    const activeSet = window.TW.mapOverlays?.getActiveOverlayIds?.() || new Set();
+    const scopedAnns = activeMapOnly
+      ? annotations.filter(ann => {
+          const ovIds = _getAnnOverlayIds(ann);
+          return ovIds.length > 0 && ovIds.some(id => activeSet.has(id));
+        })
+      : annotations;
 
-    listEl.innerHTML = annotations.map(ann => {
-      const overlayOn = _isOverlayActive(ann.overlay_id);
-      const dimmed = ann.overlay_id && !overlayOn;
-      const scopeHint = ann.overlay_title
-        ? `${ann.overlay_title}${overlayOn ? '' : ' (Overlay off)'}`
-        : 'Shared on Timeline';
+    if (!scopedAnns.length) {
+      listEl.innerHTML = `<div style="padding:14px;font-size:12px;color:var(--text-muted);line-height:1.45;">
+        No markup associated with the currently active historical map${activeSet.size ? 's' : ''}. Switch to <strong>All Markup</strong> to view shared or unlinked items.
+      </div>`;
+      return;
+    }
 
-      const linkCount = (ann.people?.length || 0) + (ann.event_id ? 1 : 0) + (ann.location_id ? 1 : 0) + (ann.source_id ? 1 : 0);
-      const linkHint = linkCount ? ` · ${linkCount} link${linkCount === 1 ? '' : 's'}` : '';
-      const bearing = ann.style && ann.style.bearing !== null && ann.style.bearing !== undefined
-        ? Number(ann.style.bearing)
-        : null;
-      const bearingHint = (ann.kind === 'photo' && bearing !== null && !Number.isNaN(bearing))
-        ? ` · Looking ${_bearingCompassLabel(bearing)}`
-        : '';
+    const q = markupFilterText.trim().toLowerCase();
+    const filteredAnns = q
+      ? scopedAnns.filter(ann => {
+          const mapNames = _getAnnOverlays(ann).map(o => o.title).join(' ');
+          const hay = `${ann.folder_path || ''} ${ann.label || ''} ${mapNames}`.toLowerCase();
+          return hay.includes(q);
+        })
+      : scopedAnns;
 
-      const thumbOrIcon = (ann.kind === 'photo' && ann.image)
-        ? `<img class="tw-ann-panel-thumb" src="${escapeHtml(ann.image)}" alt="">`
-        : `<span style="width:10px;height:10px;border-radius:999px;background:${escapeHtml(ann.color)};flex-shrink:0;"></span>
-           <i class="fa-solid ${kindIcon[ann.kind] || 'fa-map-pin'}" style="font-size:11px;color:var(--text-muted);flex-shrink:0;"></i>`;
+    if (!filteredAnns.length) {
+      listEl.innerHTML = `<div style="padding:14px;font-size:12px;color:var(--text-muted);font-style:italic;">No markup matching "${escapeHtml(markupFilterText.trim())}".</div>`;
+      return;
+    }
 
-      return `
-        <div class="tw-ov-item" style="${dimmed ? 'opacity:.65;' : ''}">
-          <div class="tw-ov-row">
-            <div style="display:flex;align-items:center;gap:7px;min-width:0;flex:1;">
-              ${thumbOrIcon}
-              <div style="min-width:0;flex:1;">
-                <div style="font-size:12px;font-weight:600;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(ann.label)}</div>
-                <div style="font-size:10.5px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(scopeHint + bearingHint + linkHint)}</div>
-              </div>
-            </div>
-            <div class="tw-ov-actions">
-              <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon" data-mk-focus="${ann.id}" title="Focus on Map"><i class="fa-solid fa-crosshairs"></i></button>
-              ${ann.can_edit ? `
-                <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon" data-mk-reshape="${ann.id}" title="Move / Reshape"><i class="fa-solid fa-up-down-left-right"></i></button>
-                <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon" data-mk-edit="${ann.id}" title="Edit Details &amp; Links"><i class="fa-solid fa-pen"></i></button>
-              ` : ''}
-            </div>
-          </div>
-        </div>`;
-    }).join('');
+    const folderChoices = _getAllFolderPaths();
+    const { root, unfiled } = _buildDrawerTree(filteredAnns);
+    const hasFolders = root.sortedChildren.length > 0;
+
+    if (!hasFolders) {
+      listEl.innerHTML = unfiled.map(ann => _renderAnnotationRowHtml(ann, folderChoices)).join('');
+      return;
+    }
+
+    const forceOpen = Boolean(q);
+    const parts = root.sortedChildren.map(child => _renderDrawerNodeHtml(child, 0, forceOpen, folderChoices));
+    if (unfiled.length) {
+      const unfiledNode = {
+        name: 'Unfiled',
+        path: '__unfiled__',
+        children: new Map(),
+        sortedChildren: [],
+        items: unfiled,
+        totalCount: unfiled.length,
+        enabledCount: unfiled.filter(a => !disabledAnnIds.has(Number(a.id))).length,
+        allIds: unfiled.map(a => Number(a.id)),
+        editableIds: unfiled.filter(a => a.can_edit).map(a => Number(a.id)),
+      };
+      parts.push(_renderDrawerNodeHtml(unfiledNode, 0, forceOpen, folderChoices));
+    }
+    listEl.innerHTML = parts.join('');
   }
 
   function _focusAnnotation(annId) {
     const ann = annotations.find(a => Number(a.id) === Number(annId));
     if (!ann) return;
 
+    disabledAnnIds.delete(Number(ann.id));
     if (!markupVisible) markupVisible = true;
-    if (ann.overlay_id && !_isOverlayActive(ann.overlay_id)) {
-      window.TW.mapOverlays?.activateOverlay?.(ann.overlay_id);
+    const ovIds = _getAnnOverlayIds(ann);
+    if (ovIds.length > 0 && !ovIds.some(id => _isOverlayActive(id))) {
+      window.TW.mapOverlays?.activateOverlay?.(ovIds[0]);
     }
     syncVisibility();
 
@@ -539,6 +1023,14 @@
     const toggleBtn = document.getElementById('m-markup-toggle');
     const panel = document.getElementById('m-markup-panel');
     const visCb = document.getElementById('m-markup-visible-cb');
+    const scopeBtn = document.getElementById('m-markup-scope-toggle');
+    const selectBtn = document.getElementById('m-markup-select-btn');
+    const bulkClearBtn = document.getElementById('m-markup-bulk-clear-btn');
+    const bulkFolderInp = document.getElementById('m-markup-bulk-folder');
+    const bulkMoveBtn = document.getElementById('m-markup-bulk-move-btn');
+    const bulkMapsBtn = document.getElementById('m-markup-bulk-maps-btn');
+    const bulkMapsWrap = document.getElementById('m-markup-bulk-maps-wrap');
+    const searchInp = document.getElementById('m-markup-search');
     const listEl = document.getElementById('m-markup-list');
 
     toggleBtn?.addEventListener('click', (e) => {
@@ -552,18 +1044,252 @@
       syncVisibility();
     });
 
+    scopeBtn?.addEventListener('click', () => {
+      activeMapOnly = !activeMapOnly;
+      _saveScopeState();
+      syncVisibility();
+    });
+
+    selectBtn?.addEventListener('click', () => {
+      bulkSelectMode = !bulkSelectMode;
+      if (!bulkSelectMode) {
+        selectedBulkIds.clear();
+        bulkMapsOpen = false;
+      }
+      _renderPanel();
+    });
+
+    bulkClearBtn?.addEventListener('click', () => {
+      bulkSelectMode = false;
+      bulkMapsOpen = false;
+      selectedBulkIds.clear();
+      _renderPanel();
+    });
+
+    bulkMoveBtn?.addEventListener('click', () => {
+      const ids = Array.from(selectedBulkIds);
+      if (!ids.length) {
+        window.TW.editor?.showToast('Select at least one markup item.', true);
+        return;
+      }
+      const fp = _normalizeFolderPath(bulkFolderInp?.value || '');
+      _organizeAnnotations(
+        { annotation_ids: ids, folder_path: fp },
+        `Moved ${ids.length} markup item${ids.length === 1 ? '' : 's'} to "${fp || 'Unfiled'}".`
+      );
+    });
+
+    bulkFolderInp?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        bulkMoveBtn?.click();
+      }
+    });
+
+    bulkMapsBtn?.addEventListener('click', () => {
+      if (!selectedBulkIds.size) {
+        window.TW.editor?.showToast('Select at least one markup item first.', true);
+        return;
+      }
+      bulkMapsOpen = !bulkMapsOpen;
+      _updateBulkBarUI();
+    });
+
+    bulkMapsWrap?.addEventListener('click', (e) => {
+      if (e.target.closest('#m-markup-bulk-maps-cancel')) {
+        bulkMapsOpen = false;
+        _updateBulkBarUI();
+        return;
+      }
+      const isSet = Boolean(e.target.closest('#m-markup-bulk-maps-set'));
+      const isAdd = Boolean(e.target.closest('#m-markup-bulk-maps-add'));
+      const isRem = Boolean(e.target.closest('#m-markup-bulk-maps-remove'));
+      if (!isSet && !isAdd && !isRem) return;
+
+      const ids = Array.from(selectedBulkIds);
+      if (!ids.length) return;
+      const checkedOvIds = Array.from(bulkMapsWrap.querySelectorAll('[data-mk-bulk-ov-cb]:checked'))
+        .map(cb => Number(cb.value))
+        .filter(n => Number.isFinite(n) && n > 0);
+      const payload = { annotation_ids: ids };
+      if (isSet) payload.set_map_overlay_ids = checkedOvIds;
+      else if (isAdd) payload.add_map_overlay_ids = checkedOvIds;
+      else if (isRem) payload.remove_map_overlay_ids = checkedOvIds;
+      _organizeAnnotations(payload, `Updated map associations for ${ids.length} markup item${ids.length === 1 ? '' : 's'}.`);
+    });
+
+    searchInp?.addEventListener('input', () => {
+      markupFilterText = searchInp.value || '';
+      _renderPanel();
+    });
+
     document.getElementById('m-draw-pin-btn')?.addEventListener('click', () => startDraw('pin'));
     document.getElementById('m-draw-photo-btn')?.addEventListener('click', () => startDraw('photo'));
     document.getElementById('m-draw-path-btn')?.addEventListener('click', () => startDraw('path'));
     document.getElementById('m-draw-zone-btn')?.addEventListener('click', () => startDraw('zone'));
 
+    listEl?.addEventListener('change', (e) => {
+      const toggleCb = e.target.closest('[data-mk-toggle]');
+      if (toggleCb) {
+        const aid = Number(toggleCb.dataset.mkToggle);
+        if (toggleCb.checked) {
+          disabledAnnIds.delete(aid);
+          if (!markupVisible) markupVisible = true;
+        } else {
+          disabledAnnIds.add(aid);
+        }
+        syncVisibility();
+        return;
+      }
+
+      const selCb = e.target.closest('[data-mk-select]');
+      if (selCb) {
+        const aid = Number(selCb.dataset.mkSelect);
+        if (selCb.checked) selectedBulkIds.add(aid);
+        else selectedBulkIds.delete(aid);
+        _updateBulkBarUI();
+        return;
+      }
+
+      const drawerSelCb = e.target.closest('[data-mk-drawer-select]');
+      if (drawerSelCb) {
+        const path = drawerSelCb.dataset.mkDrawerSelect;
+        const { root, unfiled } = _buildDrawerTree(annotations);
+        const node = path === '__unfiled__'
+          ? { editableIds: unfiled.filter(a => a.can_edit).map(a => Number(a.id)) }
+          : _findDrawerNode(root, path);
+        if (node) {
+          node.editableIds.forEach(id => {
+            if (drawerSelCb.checked) selectedBulkIds.add(id);
+            else selectedBulkIds.delete(id);
+          });
+          _renderPanel();
+        }
+      }
+    });
+
     listEl?.addEventListener('click', (e) => {
+      const drawerToggle = e.target.closest('[data-mk-drawer-toggle]');
+      if (drawerToggle) {
+        const path = drawerToggle.dataset.mkDrawerToggle;
+        if (openDrawers.has(path)) openDrawers.delete(path);
+        else openDrawers.add(path);
+        activeDrawerPath = path;
+        _saveDrawerState();
+        _renderPanel();
+        return;
+      }
+
+      const drawerVisBtn = e.target.closest('[data-mk-drawer-vis]');
+      if (drawerVisBtn) {
+        const path = drawerVisBtn.dataset.mkDrawerVis;
+        const { root, unfiled } = _buildDrawerTree(annotations);
+        const node = path === '__unfiled__'
+          ? { allIds: unfiled.map(a => Number(a.id)), enabledCount: unfiled.filter(a => !disabledAnnIds.has(Number(a.id))).length }
+          : _findDrawerNode(root, path);
+        if (node) {
+          if (node.enabledCount > 0) {
+            node.allIds.forEach(id => disabledAnnIds.add(id));
+          } else {
+            node.allIds.forEach(id => disabledAnnIds.delete(id));
+            if (!markupVisible) markupVisible = true;
+          }
+          syncVisibility();
+        }
+        return;
+      }
+
       const fBtn = e.target.closest('[data-mk-focus]');
       if (fBtn) { _focusAnnotation(Number(fBtn.dataset.mkFocus)); return; }
+
+      const mapsBtn = e.target.closest('[data-mk-maps]');
+      if (mapsBtn) {
+        const aid = Number(mapsBtn.dataset.mkMaps);
+        quickMapsAnnId = quickMapsAnnId === aid ? null : aid;
+        quickMoveAnnId = null;
+        _renderPanel();
+        return;
+      }
+
+      const qmapsCancel = e.target.closest('[data-mk-qmaps-cancel]');
+      if (qmapsCancel) {
+        quickMapsAnnId = null;
+        _renderPanel();
+        return;
+      }
+
+      const qmapsSave = e.target.closest('[data-mk-qmaps-save]');
+      if (qmapsSave) {
+        const aid = Number(qmapsSave.dataset.mkQmapsSave);
+        const wrapEl = listEl.querySelector(`[data-mk-qmaps-wrap="${aid}"]`);
+        const checkedOvIds = wrapEl
+          ? Array.from(wrapEl.querySelectorAll(`[data-mk-qmaps-cb="${aid}"]:checked`)).map(cb => Number(cb.value))
+          : [];
+        _organizeAnnotations(
+          { annotation_ids: [aid], set_map_overlay_ids: checkedOvIds },
+          'Updated associated maps.'
+        );
+        return;
+      }
+
+      const moveBtn = e.target.closest('[data-mk-move]');
+      if (moveBtn) {
+        const aid = Number(moveBtn.dataset.mkMove);
+        quickMoveAnnId = quickMoveAnnId === aid ? null : aid;
+        quickMapsAnnId = null;
+        _renderPanel();
+        if (quickMoveAnnId) {
+          listEl.querySelector(`[data-mk-qm-input="${aid}"]`)?.focus();
+        }
+        return;
+      }
+
+      const qmCancel = e.target.closest('[data-mk-qm-cancel]');
+      if (qmCancel) {
+        quickMoveAnnId = null;
+        _renderPanel();
+        return;
+      }
+
+      const qmChip = e.target.closest('[data-mk-qm-chip]');
+      if (qmChip) {
+        const aid = Number(qmChip.dataset.mkQmChip);
+        const fp = _normalizeFolderPath(qmChip.dataset.mkQmPath || '');
+        _organizeAnnotations(
+          { annotation_ids: [aid], folder_path: fp },
+          `Moved markup to "${fp || 'Unfiled'}".`
+        );
+        return;
+      }
+
+      const qmSubmit = e.target.closest('[data-mk-qm-submit]');
+      if (qmSubmit) {
+        const aid = Number(qmSubmit.dataset.mkQmSubmit);
+        const inp = listEl.querySelector(`[data-mk-qm-input="${aid}"]`);
+        const fp = _normalizeFolderPath(inp?.value || '');
+        _organizeAnnotations(
+          { annotation_ids: [aid], folder_path: fp },
+          `Moved markup to "${fp || 'Unfiled'}".`
+        );
+        return;
+      }
+
       const rBtn = e.target.closest('[data-mk-reshape]');
       if (rBtn) { panel?.classList.add('hidden'); startReshape(Number(rBtn.dataset.mkReshape)); return; }
       const eBtn = e.target.closest('[data-mk-edit]');
       if (eBtn) { panel?.classList.add('hidden'); openEditModal(Number(eBtn.dataset.mkEdit)); }
+    });
+
+    listEl?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && e.target.matches('[data-mk-qm-input]')) {
+        e.preventDefault();
+        const aid = Number(e.target.dataset.mkQmInput);
+        const fp = _normalizeFolderPath(e.target.value || '');
+        _organizeAnnotations(
+          { annotation_ids: [aid], folder_path: fp },
+          `Moved markup to "${fp || 'Unfiled'}".`
+        );
+      }
     });
   }
 
@@ -917,9 +1643,11 @@
     if (window.TW.state.activeView !== 'map' && window.TW.app?.switchView) {
       window.TW.app.switchView('map');
     }
+    disabledAnnIds.delete(Number(ann.id));
     if (!markupVisible) markupVisible = true;
-    if (ann.overlay_id && !_isOverlayActive(ann.overlay_id)) {
-      window.TW.mapOverlays?.activateOverlay?.(ann.overlay_id);
+    const ovIds = _getAnnOverlayIds(ann);
+    if (ovIds.length > 0 && !ovIds.some(id => _isOverlayActive(id))) {
+      window.TW.mapOverlays?.activateOverlay?.(ovIds[0]);
     }
 
     const map = registeredMaps['m-map-canvas'];
@@ -1056,11 +1784,17 @@
     _revokePreviewUrl();
     const isNew = !annotationObj;
     const effKind = annotationObj ? annotationObj.kind : kind;
+    const activeOvsSet = window.TW.mapOverlays?.getActiveOverlayIds?.() || new Set();
+    const initialOverlayIds = isNew
+      ? new Set(Array.from(activeOvsSet).map(Number))
+      : new Set(_getAnnOverlayIds(annotationObj));
+
     modalState = {
       annotationId: annotationObj ? Number(annotationObj.id) : null,
       kind: effKind,
       geometry: annotationObj ? annotationObj.geometry : geometry,
       selectedPeople: annotationObj ? (annotationObj.people || []).map(p => ({ id: Number(p.id), name: p.name })) : [],
+      selectedOverlayIds: initialOverlayIds,
       pendingCancelCleanup: isNewFromDraw,
       existingImageUrl: annotationObj?.image || null,
       previewObjectUrl: null,
@@ -1082,7 +1816,8 @@
     const defaultTl = annotationObj ? annotationObj.timeline_id : (activeTls.length ? Number(activeTls[0]) : null);
 
     const tlSel = document.getElementById('m-ann-timeline');
-    const ovSel = document.getElementById('m-ann-overlay');
+    const folderInp = document.getElementById('m-ann-folder');
+    const ovPicker = document.getElementById('m-ann-overlays-picker');
     const personSel = document.getElementById('m-ann-person-add');
     const evSel = document.getElementById('m-ann-event');
     const locSel = document.getElementById('m-ann-location');
@@ -1096,19 +1831,18 @@
       wireQuickCreateSelect(tlSel, 'timeline');
     }
 
-    if (ovSel) {
-      const ovList = (window.TW.mapOverlays?.getOverlays?.() || []).map(o => ({
-        id: o.id,
-        name: o.map_date_label ? `${o.map_date_label} · ${o.title}` : o.title,
-      }));
-      let defaultOvId = annotationObj ? annotationObj.overlay_id : null;
-      if (isNew) {
-        const activeOvs = window.TW.mapOverlays?.getActiveOverlayIds?.();
-        if (activeOvs && activeOvs.size === 1) {
-          defaultOvId = Array.from(activeOvs)[0];
-        }
+    if (folderInp) {
+      if (annotationObj) {
+        folderInp.value = annotationObj.folder_path || '';
+      } else {
+        const allOvs = window.TW.mapOverlays?.getOverlays?.() || [];
+        const activeOvWithFolder = allOvs.find(o => activeOvsSet.has(Number(o.id)) && _normalizeFolderPath(o.folder_path));
+        folderInp.value = activeOvWithFolder ? _normalizeFolderPath(activeOvWithFolder.folder_path) : '';
       }
-      ovSel.innerHTML = buildEntityOptionsHtml(ovList, defaultOvId, '— Show on all maps (Shared) —', null);
+    }
+
+    if (ovPicker) {
+      ovPicker.innerHTML = _renderMapPickerHtml(modalState.selectedOverlayIds, 'data-ann-ov-cb');
     }
 
     if (personSel) {
@@ -1221,6 +1955,25 @@
     });
     document.getElementById('m-ann-bearing')?.addEventListener('input', _syncBearingPresetFromInput);
 
+    document.getElementById('m-ann-overlays-picker')?.addEventListener('change', (e) => {
+      const cb = e.target.closest('[data-ann-ov-cb]');
+      if (!cb) return;
+      const oid = Number(cb.value);
+      if (cb.checked) modalState.selectedOverlayIds.add(oid);
+      else modalState.selectedOverlayIds.delete(oid);
+    });
+    document.getElementById('m-ann-ov-use-active')?.addEventListener('click', () => {
+      const activeOvsSet = window.TW.mapOverlays?.getActiveOverlayIds?.() || new Set();
+      modalState.selectedOverlayIds = new Set(Array.from(activeOvsSet).map(Number));
+      const ovPicker = document.getElementById('m-ann-overlays-picker');
+      if (ovPicker) ovPicker.innerHTML = _renderMapPickerHtml(modalState.selectedOverlayIds, 'data-ann-ov-cb');
+    });
+    document.getElementById('m-ann-ov-clear')?.addEventListener('click', () => {
+      modalState.selectedOverlayIds.clear();
+      const ovPicker = document.getElementById('m-ann-overlays-picker');
+      if (ovPicker) ovPicker.innerHTML = _renderMapPickerHtml(modalState.selectedOverlayIds, 'data-ann-ov-cb');
+    });
+
     personSel?.addEventListener('change', () => {
       const val = personSel.value;
       if (val === '__new__') {
@@ -1331,9 +2084,11 @@
         }
       }
 
+      const selectedOvIds = Array.from(modalState.selectedOverlayIds || []).filter(n => Number.isFinite(n) && n > 0);
       const payload = {
         kind: modalState.kind,
         label,
+        folder_path: _normalizeFolderPath(document.getElementById('m-ann-folder')?.value || ''),
         geometry: modalState.geometry,
         color: colorInp?.value || '#2563eb',
         style: {
@@ -1346,9 +2101,8 @@
         timeline_id: document.getElementById('m-ann-timeline').value
           ? Number(document.getElementById('m-ann-timeline').value)
           : null,
-        overlay_id: document.getElementById('m-ann-overlay').value
-          ? Number(document.getElementById('m-ann-overlay').value)
-          : null,
+        map_overlay_ids: selectedOvIds,
+        overlay_id: selectedOvIds[0] || null,
         person_ids: modalState.selectedPeople.map(p => Number(p.id)),
         event_id: (evSel?.value && evSel.value !== '__new__') ? Number(evSel.value) : null,
         location_id: (locSel?.value && locSel.value !== '__new__') ? Number(locSel.value) : null,
@@ -1387,9 +2141,15 @@
         if (idx >= 0) annotations[idx] = saved;
         else annotations.push(saved);
 
+        disabledAnnIds.delete(Number(saved.id));
         if (!markupVisible) markupVisible = true;
-        if (saved.overlay_id && !_isOverlayActive(saved.overlay_id)) {
-          window.TW.mapOverlays?.activateOverlay?.(saved.overlay_id);
+        if (saved.folder_path) {
+          _openAncestors(saved.folder_path);
+          _saveDrawerState();
+        }
+        const savedOvIds = _getAnnOverlayIds(saved);
+        if (savedOvIds.length > 0 && !savedOvIds.some(id => _isOverlayActive(id))) {
+          window.TW.mapOverlays?.activateOverlay?.(savedOvIds[0]);
         }
 
         modalState.pendingCancelCleanup = false;
@@ -1432,7 +2192,8 @@
       : new Set((activeOverlayIds || []).map(Number));
     const list = Array.isArray(annotationsList) ? annotationsList : annotations;
     list.forEach(ann => {
-      if (ann.overlay_id && !activeSet.has(Number(ann.overlay_id))) return;
+      const ovIds = _getAnnOverlayIds(ann);
+      if (ovIds.length > 0 && !ovIds.some(id => activeSet.has(id))) return;
       _renderAnnotationIntoGroup(ann, layerGroup, leafletMap, cid || 'm-tour-map', false);
     });
   }

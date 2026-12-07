@@ -53,6 +53,7 @@ urlpatterns = [
     path('api/map-overlays/<int:overlay_id>/delete/', views.delete_map_overlay_json, name='delete_map_overlay_json'),
     path('api/map-annotations/', views.map_annotations_json, name='map_annotations_json'),
     path('api/map-annotations/save/', views.save_map_annotation_json, name='save_map_annotation_json'),
+    path('api/map-annotations/organize/', views.organize_map_annotations_json, name='organize_map_annotations_json'),
     path('api/map-annotations/<int:annotation_id>/delete/', views.delete_map_annotation_json, name='delete_map_annotation_json'),
     path('api/preferences/default-timelines/', views.save_default_timelines_json, name='save_default_timelines_json'),
     path('api/editor-options/', views.editor_options_json, name='editor_options_json'),

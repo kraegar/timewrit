@@ -243,13 +243,15 @@ def export_workspace_bundle(user=None, timeline_ids=None):
     # MapAnnotations
     annotations_qs = (
         MapAnnotation.objects.select_related("timeline", "overlay", "event", "location", "source", "owner")
-        .prefetch_related("people")
+        .prefetch_related("people", "map_overlays")
         .all()
     )
     if scoped_tl_ids is not None:
         if scoped_tl_ids or overlay_map:
             annotations_qs = annotations_qs.filter(
-                Q(timeline_id__in=scoped_tl_ids) | Q(overlay_id__in=overlay_map.keys())
+                Q(timeline_id__in=scoped_tl_ids)
+                | Q(overlay_id__in=overlay_map.keys())
+                | Q(map_overlays__id__in=overlay_map.keys())
             ).distinct()
         else:
             annotations_qs = annotations_qs.none()
@@ -862,11 +864,26 @@ def export_workspace_bundle(user=None, timeline_ids=None):
         ev_ok = ann.event_id and ann.event_id in event_map
         loc_ok = ann.location_id and ann.location_id in location_map
         src_ok = ann.source_id and ann.source_id in source_map
+        m2m_ov_uids = []
+        seen_ov_uids = set()
+        for mo in ann.map_overlays.all():
+            if mo.id in overlay_map:
+                uid = export_uid("map_overlay", mo.id)
+                if uid not in seen_ov_uids:
+                    seen_ov_uids.add(uid)
+                    m2m_ov_uids.append(uid)
+        if ov_ok:
+            legacy_uid = export_uid("map_overlay", ann.overlay_id)
+            if legacy_uid not in seen_ov_uids:
+                seen_ov_uids.add(legacy_uid)
+                m2m_ov_uids.insert(0, legacy_uid)
         annotations_out.append({
             "export_uid": export_uid("map_annotation", ann.id),
             "id": ann.id,
             "timeline_export_uid": export_uid("timeline", ann.timeline_id) if tl_ok else None,
             "overlay_export_uid": export_uid("map_overlay", ann.overlay_id) if ov_ok else None,
+            "map_overlay_export_uids": m2m_ov_uids,
+            "folder_path": ann.folder_path or "",
             "kind": ann.kind,
             "label": ann.label,
             "notes": ann.notes or "",
