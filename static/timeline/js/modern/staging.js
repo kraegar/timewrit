@@ -5,10 +5,11 @@
 
   const SESSION_KEY_STORAGE = 'tw_gemini_api_key_session';
   const LOCAL_KEY_STORAGE = 'tw_gemini_api_key_local';
+  const MODEL_STORAGE = 'tw_gemini_model';
+  const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 
   let currentBatch = null;
   let lastReconcileUsage = null;
-  let cachedSchemaPrompt = null;
   let availableSources = [];
   let activeFilter = 'all';
   let activeTypeFilter = 'all';
@@ -144,6 +145,18 @@
     const typed = (apiKeyInput?.value || '').trim();
     if (typed) return typed;
     return (localStorage.getItem(LOCAL_KEY_STORAGE) || sessionStorage.getItem(SESSION_KEY_STORAGE) || '').trim();
+  }
+
+  function _loadSavedModel() {
+    const { modelSelect } = _els();
+    if (!modelSelect) return;
+    let saved = (localStorage.getItem(MODEL_STORAGE) || '').trim();
+    if (/^gemini-2\.5-/i.test(saved)) {
+      saved = DEFAULT_GEMINI_MODEL;
+      localStorage.setItem(MODEL_STORAGE, saved);
+    }
+    const hasOption = Array.from(modelSelect.options || []).some(opt => opt.value === saved);
+    modelSelect.value = hasOption ? saved : DEFAULT_GEMINI_MODEL;
   }
 
   async function _populateContextOptions() {
@@ -851,21 +864,6 @@
     });
   }
 
-  async function _copyPromptAndSchema() {
-    _showError('');
-    try {
-      if (!cachedSchemaPrompt) {
-        const schemaUrl = _urls().stagingSchema || '/api/staging/schema/';
-        const data = await _apiFetch(schemaUrl, { method: 'GET' });
-        cachedSchemaPrompt = data.prompt;
-      }
-      await navigator.clipboard.writeText(cachedSchemaPrompt);
-      _showSuccess('LLM Extraction Prompt & Schema copied to clipboard!');
-    } catch (err) {
-      _showError(err.message || 'Could not copy prompt.');
-    }
-  }
-
   async function _stageJson() {
     const { jsonInput, titleInput, tlSelect, srcSelect } = _els();
     _showError('');
@@ -922,7 +920,7 @@
         body: JSON.stringify({
           source_text: sourceText,
           api_key: apiKey,
-          model: modelSelect?.value || 'gemini-2.5-flash',
+          model: modelSelect?.value || DEFAULT_GEMINI_MODEL,
           title: titleInput?.value?.trim() || null,
           timeline_id: tlSelect?.value || null,
           source_id: srcSelect?.value || null,
@@ -1042,7 +1040,7 @@
         method: 'POST',
         body: JSON.stringify({
           api_key: _getSavedApiKey(),
-          model: modelSelect?.value || '',
+          model: modelSelect?.value || DEFAULT_GEMINI_MODEL,
         }),
       });
       lastReconcileUsage = res.usage || (res.summary && res.summary.usage) || null;
@@ -1134,6 +1132,7 @@
     _showError('');
     _showSuccess('');
     _loadSavedApiKey();
+    _loadSavedModel();
     _showSetupView();
     modal.classList.remove('hidden');
   }
@@ -1149,7 +1148,9 @@
     document.querySelectorAll('[data-stg-tab]').forEach(btn => {
       btn.addEventListener('click', () => _switchTab(btn.dataset.stgTab));
     });
-    document.getElementById('m-stg-copy-prompt-btn')?.addEventListener('click', _copyPromptAndSchema);
+    document.getElementById('m-stg-gemini-model')?.addEventListener('change', (e) => {
+      if (e.target.value) localStorage.setItem(MODEL_STORAGE, e.target.value);
+    });
     document.getElementById('m-stg-stage-json-btn')?.addEventListener('click', _stageJson);
     document.getElementById('m-stg-extract-btn')?.addEventListener('click', _extractWithGemini);
     document.getElementById('m-stg-resume-btn')?.addEventListener('click', _resumeBatch);
