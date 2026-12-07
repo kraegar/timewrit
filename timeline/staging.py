@@ -609,7 +609,40 @@ def create_staging_batch(user, raw_data, title=None, timeline_id=None, source_id
 def _can_access_batch(user, batch):
     if not can_use_workspace_editor(user):
         return False
-    return bool(is_global_researcher(user) or batch.owner_id == user.id)
+    if is_global_researcher(user) or batch.owner_id == user.id:
+        return True
+    if batch.timeline_id and batch.timeline and can_edit_timeline(user, batch.timeline):
+        return True
+    return False
+
+
+def recheck_batch_matches(batch, user, record_ids=None, overwrite=False):
+    """
+    Re-runs canonical entity matching against current Person, Location, and
+    TimelineEvent records for uncommitted staged rows in `batch`.
+    """
+    entity_pool = _build_entity_pool(user)
+    valid_ids = {
+        etype: {obj.id for obj in objs}
+        for etype, objs in entity_pool.items()
+    }
+    qs = batch.records.exclude(review_status='committed').filter(
+        record_type__in=('person', 'location', 'event')
+    )
+    if record_ids:
+        qs = qs.filter(id__in=record_ids)
+
+    updated_count = 0
+    for rec in qs:
+        cands = find_match_candidates(rec.record_type, rec.payload, entity_pool, limit=1)
+        best_id = cands[0]['id'] if cands and cands[0]['score'] >= 0.70 else None
+        current_valid = rec.matched_entity_id in valid_ids.get(rec.record_type, set())
+        if overwrite or rec.matched_entity_id is None or not current_valid:
+            if rec.matched_entity_id != best_id:
+                rec.matched_entity_id = best_id
+                rec.save(update_fields=['matched_entity_id'])
+                updated_count += 1
+    return updated_count
 
 
 def serialize_batch_summary(batch):
@@ -1096,7 +1129,9 @@ def commit_batch(batch, user):
         batch.status = 'committed' if remaining_open == 0 else 'draft'
         batch.save(update_fields=['status', 'updated_at'])
 
-        skipped_count = batch.records.filter(review_status__in=['pending', 'rejected']).count()
+        rejected_count = batch.records.filter(review_status='rejected').count()
+        pending_count = batch.records.filter(review_status='pending').count()
+        skipped_count = pending_count + rejected_count
 
     if approved_records:
         cache.clear()
@@ -1107,6 +1142,8 @@ def commit_batch(batch, user):
         'enriched': enriched_count,
         'sourced_notes_attached': notes_attached,
         'skipped_count': skipped_count,
+        'rejected_count': rejected_count,
+        'pending_count': pending_count,
         'batch_status': batch.status,
     }
 

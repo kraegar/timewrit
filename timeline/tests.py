@@ -6764,6 +6764,257 @@ class StagingWorkflowTests(TestCase):
             self.assertNotIn('href="#" data-quick-add="staging"', html)
             self.assertNotIn('href="#" data-quick-add="map_overlay"', html)
 
+    def test_ingestion_batch_registered_in_admin(self):
+        from django.contrib import admin
+        self.assertIn(IngestionBatch, admin.site._registry)
+
+    def test_delete_draft_batch_permissions_and_committed_protection(self):
+        from django.contrib.auth.models import User
+        from .models import StagedRecord, TimelineCollaborator
+        from .staging import commit_batch, create_staging_batch
+
+        collab_user = User.objects.create_user(username='staging_collab', password='pw', is_staff=False)
+        TimelineCollaborator.objects.create(timeline=self.tl, user=collab_user, role='editor')
+        superuser = User.objects.create_superuser(username='staging_super', password='pw', email='s@example.com')
+
+        raw = {
+            'title': 'Draft To Delete',
+            'records': [{'record_type': 'person', 'verbatim_quote': 'A', 'citation_detail': '', 'is_inferred': False, 'payload': {'name': 'Person One'}}],
+        }
+        batch = create_staging_batch(self.user, raw, timeline_id=self.tl.id)
+        rec_id = batch.records.first().id
+
+        # Viewer and unrelated staff cannot delete
+        self.client.force_login(self.viewer)
+        self.assertEqual(self.client.post(f'/api/staging/batches/{batch.id}/delete/', data='{}', content_type='application/json').status_code, 403)
+        self.client.force_login(self.other)
+        self.assertEqual(self.client.post(f'/api/staging/batches/{batch.id}/delete/', data='{}', content_type='application/json').status_code, 403)
+        self.assertTrue(IngestionBatch.objects.filter(pk=batch.id).exists())
+
+        # Timeline editor collaborator can delete
+        self.client.force_login(collab_user)
+        resp = self.client.post(f'/api/staging/batches/{batch.id}/delete/', data='{}', content_type='application/json')
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()['deleted_records'], 1)
+        self.assertFalse(IngestionBatch.objects.filter(pk=batch.id).exists())
+        self.assertFalse(StagedRecord.objects.filter(pk=rec_id).exists())
+
+        # Owner can delete
+        batch2 = create_staging_batch(self.user, raw, timeline_id=self.tl.id)
+        self.client.force_login(self.user)
+        self.assertEqual(self.client.post(f'/api/staging/batches/{batch2.id}/delete/', data='{}', content_type='application/json').status_code, 200)
+        self.assertFalse(IngestionBatch.objects.filter(pk=batch2.id).exists())
+
+        # Global researcher (superuser) can delete
+        batch3 = create_staging_batch(self.user, raw, timeline_id=self.tl.id)
+        self.client.force_login(superuser)
+        self.assertEqual(self.client.post(f'/api/staging/batches/{batch3.id}/delete/', data='{}', content_type='application/json').status_code, 200)
+        self.assertFalse(IngestionBatch.objects.filter(pk=batch3.id).exists())
+
+        # Committed batch cannot be deleted
+        committed_batch = create_staging_batch(self.user, raw, timeline_id=self.tl.id)
+        committed_batch.records.update(review_status='approved')
+        commit_batch(committed_batch, self.user)
+        committed_batch.refresh_from_db()
+        self.assertEqual(committed_batch.status, 'committed')
+
+        self.client.force_login(self.user)
+        del_resp = self.client.post(f'/api/staging/batches/{committed_batch.id}/delete/', data='{}', content_type='application/json')
+        self.assertEqual(del_resp.status_code, 400)
+        self.assertIn('Committed batches cannot be deleted', del_resp.json()['error'])
+        self.assertTrue(IngestionBatch.objects.filter(pk=committed_batch.id).exists())
+
+        # Partially committed batch (draft with a committed record) also cannot be deleted
+        partial_raw = {
+            'title': 'Partial Committed Batch',
+            'records': [
+                {'record_type': 'person', 'verbatim_quote': 'A', 'citation_detail': '', 'is_inferred': False, 'payload': {'name': 'Person Two'}},
+                {'record_type': 'person', 'verbatim_quote': 'B', 'citation_detail': '', 'is_inferred': True, 'payload': {'name': 'Person Three'}},
+            ],
+        }
+        partial_batch = create_staging_batch(self.user, partial_raw, timeline_id=self.tl.id)
+        first_rec = partial_batch.records.first()
+        first_rec.review_status = 'approved'
+        first_rec.save()
+        commit_batch(partial_batch, self.user)
+        partial_batch.refresh_from_db()
+        self.assertEqual(partial_batch.status, 'draft')
+        partial_del = self.client.post(f'/api/staging/batches/{partial_batch.id}/delete/', data='{}', content_type='application/json')
+        self.assertEqual(partial_del.status_code, 400)
+        self.assertTrue(IngestionBatch.objects.filter(pk=partial_batch.id).exists())
+
+    def test_update_draft_batch_metadata(self):
+        from .models import Source
+        from .staging import commit_batch, create_staging_batch
+
+        src2 = Source.objects.create(title='Cochise County Records', owner=self.user)
+        batch = create_staging_batch(
+            self.user,
+            {'title': 'Initial Title', 'records': [{'record_type': 'person', 'verbatim_quote': '', 'citation_detail': '', 'is_inferred': False, 'payload': {'name': 'Morgan Earp'}}]},
+            timeline_id=self.tl.id,
+            source_id=self.source.id,
+        )
+
+        # Unauthorized user blocked
+        self.client.force_login(self.other)
+        self.assertEqual(
+            self.client.post(f'/api/staging/batches/{batch.id}/update/', data=json.dumps({'title': 'Hacked'}), content_type='application/json').status_code,
+            403,
+        )
+
+        # Owner updates title and source_id
+        self.client.force_login(self.user)
+        resp = self.client.post(
+            f'/api/staging/batches/{batch.id}/update/',
+            data=json.dumps({'title': 'Updated Epitaph Batch', 'source_id': src2.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        batch.refresh_from_db()
+        self.assertEqual(batch.title, 'Updated Epitaph Batch')
+        self.assertEqual(batch.source_id, src2.id)
+
+        # Clearing source_id works
+        resp_clear = self.client.post(
+            f'/api/staging/batches/{batch.id}/update/',
+            data=json.dumps({'source_id': None}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_clear.status_code, 200)
+        batch.refresh_from_db()
+        self.assertIsNone(batch.source_id)
+
+        # Empty title rejected
+        resp_empty = self.client.post(
+            f'/api/staging/batches/{batch.id}/update/',
+            data=json.dumps({'title': '   '}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_empty.status_code, 400)
+
+        # Committed batch cannot be updated
+        batch.records.update(review_status='approved')
+        commit_batch(batch, self.user)
+        self.assertEqual(
+            self.client.post(f'/api/staging/batches/{batch.id}/update/', data=json.dumps({'title': 'Too Late'}), content_type='application/json').status_code,
+            400,
+        )
+
+    def test_bulk_record_triage_and_commit_skips_rejected(self):
+        from .models import StagedRecord
+        from .staging import create_staging_batch
+
+        batch = create_staging_batch(
+            self.user,
+            {
+                'title': 'Bulk Triage Batch',
+                'records': [
+                    {'record_type': 'person', 'verbatim_quote': 'Keep', 'citation_detail': 'p. 1', 'is_inferred': False, 'payload': {'name': 'Keep Person'}},
+                    {'record_type': 'person', 'verbatim_quote': 'Reject', 'citation_detail': 'p. 2', 'is_inferred': True, 'payload': {'name': 'Reject Person'}},
+                    {'record_type': 'person', 'verbatim_quote': 'Delete', 'citation_detail': 'p. 3', 'is_inferred': True, 'payload': {'name': 'Delete Person'}},
+                ],
+            },
+            timeline_id=self.tl.id,
+        )
+        r_keep, r_reject, r_delete = list(batch.records.order_by('id'))
+
+        self.client.force_login(self.user)
+        # Bulk approve
+        resp = self.client.post(
+            f'/api/staging/batches/{batch.id}/records/bulk-action/',
+            data=json.dumps({'action': 'approve', 'record_ids': [r_keep.id]}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()['updated_count'], 1)
+
+        # Bulk reject then restore then reject again
+        resp_rej = self.client.post(
+            f'/api/staging/batches/{batch.id}/records/bulk-action/',
+            data=json.dumps({'action': 'reject', 'record_ids': [r_reject.id]}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_rej.status_code, 200)
+        r_reject.refresh_from_db()
+        self.assertEqual(r_reject.review_status, 'rejected')
+
+        resp_res = self.client.post(
+            f'/api/staging/batches/{batch.id}/records/bulk-action/',
+            data=json.dumps({'action': 'restore', 'record_ids': [r_reject.id]}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_res.status_code, 200)
+        r_reject.refresh_from_db()
+        self.assertEqual(r_reject.review_status, 'pending')
+
+        self.client.post(
+            f'/api/staging/batches/{batch.id}/records/bulk-action/',
+            data=json.dumps({'action': 'reject', 'record_ids': [r_reject.id]}),
+            content_type='application/json',
+        )
+
+        # Bulk delete
+        resp_del = self.client.post(
+            f'/api/staging/batches/{batch.id}/records/bulk-action/',
+            data=json.dumps({'action': 'delete', 'record_ids': [r_delete.id]}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_del.status_code, 200)
+        self.assertFalse(StagedRecord.objects.filter(pk=r_delete.id).exists())
+
+        # Commit skips rejected row and reports counts
+        commit_resp = self.client.post(
+            f'/api/staging/batches/{batch.id}/commit/',
+            data=json.dumps({}),
+            content_type='application/json',
+        )
+        self.assertEqual(commit_resp.status_code, 200)
+        summary = commit_resp.json()['summary']
+        self.assertEqual(summary['committed_count'], 1)
+        self.assertEqual(summary['rejected_count'], 1)
+        self.assertEqual(summary['skipped_count'], 1)
+        self.assertTrue(Person.objects.filter(name='Keep Person').exists())
+        self.assertFalse(Person.objects.filter(name='Reject Person').exists())
+
+    def test_bulk_recheck_matches_detects_new_canonical_entities(self):
+        import datetime
+        from .staging import create_staging_batch
+
+        batch = create_staging_batch(
+            self.user,
+            {
+                'title': 'Stale Draft Batch',
+                'records': [
+                    {'record_type': 'person', 'verbatim_quote': 'P', 'citation_detail': '', 'is_inferred': False, 'payload': {'name': 'Virgil Earp'}},
+                    {'record_type': 'location', 'verbatim_quote': 'L', 'citation_detail': '', 'is_inferred': False, 'payload': {'name': 'Oriental Saloon'}},
+                    {'record_type': 'event', 'verbatim_quote': 'E', 'citation_detail': '', 'is_inferred': False, 'payload': {'title': 'Fremont Street Ambush', 'start_date': '1881-12-28'}},
+                ],
+            },
+            timeline_id=self.tl.id,
+        )
+        recs = list(batch.records.order_by('id'))
+        self.assertTrue(all(r.matched_entity_id is None for r in recs))
+
+        # Canonical entities are created later (e.g. from another committed batch)
+        p = Person.objects.create(name='Virgil Earp', owner=self.user)
+        loc = Location.objects.create(name='Oriental Saloon', owner=self.user)
+        ev = TimelineEvent.objects.create(title='Fremont Street Ambush', start_date=datetime.date(1881, 12, 28), owner=self.user)
+        ev.timelines.add(self.tl)
+
+        self.client.force_login(self.user)
+        resp = self.client.post(
+            f'/api/staging/batches/{batch.id}/records/bulk-action/',
+            data=json.dumps({'action': 'recheck_matches'}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()['updated_count'], 3)
+        for r in recs:
+            r.refresh_from_db()
+        self.assertEqual(recs[0].matched_entity_id, p.id)
+        self.assertEqual(recs[1].matched_entity_id, loc.id)
+        self.assertEqual(recs[2].matched_entity_id, ev.id)
+
 
 class Batch3BInterchangeTests(TestCase):
     def setUp(self):

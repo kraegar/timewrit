@@ -125,21 +125,71 @@
 
     <!-- Review Stage View -->
     <div id="m-stg-review-view" class="hidden" style="flex:1;display:flex;flex-direction:column;min-height:0;">
-      <div style="padding:10px 18px;border-bottom:1px solid var(--border-subtle);background:var(--bg-subtle);display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;">
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <button type="button" id="m-stg-back-btn" class="tw-btn tw-btn-soft">
-            <i class="fa-solid fa-arrow-left"></i><span>Back</span>
-          </button>
-          <strong id="m-stg-batch-title" style="font-size:13.5px;color:var(--text-primary);"></strong>
-          <span id="m-stg-counts-bar" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;"></span>
+      <div style="padding:10px 18px;border-bottom:1px solid var(--border-subtle);background:var(--bg-subtle);display:flex;flex-direction:column;gap:8px;">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;">
+          <div class="tw-stg-header-meta">
+            <button type="button" id="m-stg-back-btn" class="tw-btn tw-btn-soft">
+              <i class="fa-solid fa-arrow-left"></i><span>Back</span>
+            </button>
+            <input type="text" id="m-stg-edit-title" class="tw-input" style="min-width:200px;max-width:300px;font-size:13px;font-weight:700;" placeholder="Batch title">
+            <select id="m-stg-edit-source" class="tw-select" style="min-width:170px;max-width:260px;font-size:12px;" title="Linked Source">
+              <option value="">— No Source —</option>
+            </select>
+            <button type="button" id="m-stg-save-meta-btn" class="tw-btn tw-btn-soft" title="Save batch title and source">
+              <i class="fa-solid fa-floppy-disk"></i><span>Save</span>
+            </button>
+            <span id="m-stg-batch-status" class="tw-chip" style="text-transform:uppercase;font-size:10.5px;font-weight:700;"></span>
+            <span id="m-stg-counts-bar" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;"></span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <button type="button" id="m-stg-recheck-matches-btn" class="tw-btn tw-btn-soft" title="Re-run canonical entity matching against current database records">
+              <i class="fa-solid fa-arrows-rotate" style="color:var(--accent);"></i><span>Re-check Matches</span>
+            </button>
+            <button type="button" id="m-stg-approve-non-inferred-btn" class="tw-btn tw-btn-soft" title="Approve all pending records where is_inferred is false">
+              <i class="fa-solid fa-check-double" style="color:var(--emerald);"></i><span>Approve All Non-Inferred</span>
+            </button>
+            <button type="button" id="m-stg-delete-batch-btn" class="tw-btn tw-btn-soft" style="color:var(--rose);" title="Delete this draft batch">
+              <i class="fa-solid fa-trash"></i><span>Delete Batch</span>
+            </button>
+            <button type="button" id="m-stg-commit-btn" class="tw-btn tw-btn-primary">
+              <i class="fa-solid fa-database"></i><span id="m-stg-commit-label">Commit Approved Records (0)</span>
+            </button>
+          </div>
         </div>
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <button type="button" id="m-stg-approve-non-inferred-btn" class="tw-btn tw-btn-soft" title="Approve all pending records where is_inferred is false">
-            <i class="fa-solid fa-check-double" style="color:var(--emerald);"></i><span>Approve All Non-Inferred</span>
-          </button>
-          <button type="button" id="m-stg-commit-btn" class="tw-btn tw-btn-primary">
-            <i class="fa-solid fa-database"></i><span id="m-stg-commit-label">Commit Approved Records (0)</span>
-          </button>
+
+        <!-- Triage Filter & Bulk Action Bar -->
+        <div id="m-stg-triage-bar" class="tw-stg-triage-bar">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="tw-stg-filter-pill active" data-stg-filter="all">All</button>
+            <button type="button" class="tw-stg-filter-pill" data-stg-filter="inferred">Inferred / Needs Review</button>
+            <button type="button" class="tw-stg-filter-pill" data-stg-filter="unmatched">Unmatched / New</button>
+            <button type="button" class="tw-stg-filter-pill" data-stg-filter="rejected">Rejected</button>
+            <select id="m-stg-type-filter" class="tw-select" style="font-size:12px;min-width:135px;">
+              <option value="all">All Types</option>
+              <option value="person">Person</option>
+              <option value="location">Location</option>
+              <option value="event">Event</option>
+              <option value="sourced_note">Sourced Note</option>
+              <option value="relationship">Relationship</option>
+              <option value="dispute">Disputed Fact</option>
+            </select>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <label style="display:flex;align-items:center;gap:5px;font-size:12px;font-weight:600;color:var(--text-secondary);cursor:pointer;">
+              <input type="checkbox" id="m-stg-select-all" style="accent-color:var(--accent);">
+              <span>Select Visible</span>
+            </label>
+            <span id="m-stg-selected-count" style="font-size:11.5px;color:var(--text-muted);">0 selected</span>
+            <button type="button" id="m-stg-bulk-approve-btn" class="tw-btn tw-btn-soft" style="color:var(--emerald);" disabled>
+              <i class="fa-solid fa-check"></i><span>Approve Selected</span>
+            </button>
+            <button type="button" id="m-stg-bulk-reject-btn" class="tw-btn tw-btn-soft" style="color:var(--rose);" disabled>
+              <i class="fa-solid fa-xmark"></i><span>Reject Selected</span>
+            </button>
+            <button type="button" id="m-stg-bulk-restore-btn" class="tw-btn tw-btn-soft" disabled>
+              <i class="fa-solid fa-rotate-left"></i><span>Restore Selected</span>
+            </button>
+          </div>
         </div>
       </div>
 

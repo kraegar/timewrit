@@ -6869,7 +6869,8 @@ def staging_batches_json(request):
     if request.method == 'GET':
         qs = IngestionBatch.objects.select_related('timeline', 'source', 'owner').prefetch_related('records')
         if not is_global_researcher(request.user):
-            qs = qs.filter(owner=request.user)
+            editable_tl_ids = get_editable_timeline_ids(request.user)
+            qs = qs.filter(Q(owner=request.user) | Q(timeline_id__in=editable_tl_ids)).distinct()
         status_filter = (request.GET.get('status') or '').strip().lower()
         if status_filter in ('draft', 'committed', 'archived'):
             qs = qs.filter(status=status_filter)
@@ -6937,6 +6938,9 @@ def staging_batch_detail_json(request, batch_id):
     if request.method != 'PATCH':
         return JsonResponse({'error': 'GET or PATCH required'}, status=405)
 
+    if batch.status == 'committed':
+        return JsonResponse({'error': 'Committed batches cannot be modified'}, status=400)
+
     try:
         data = json.loads(request.body.decode('utf-8'))
     except Exception:
@@ -6970,9 +6974,170 @@ def staging_batch_detail_json(request, batch_id):
         updated.extend(['timeline', 'source'])
 
     if updated:
+        from django.core.cache import cache
         batch.save(update_fields=list(dict.fromkeys(updated + ['updated_at'])))
+        cache.clear()
 
     return JsonResponse({'status': 'ok', 'batch': serialize_batch(batch, request.user)})
+
+
+def staging_batch_update_json(request, batch_id):
+    """Updates title, source_id, or timeline_id on an uncommitted IngestionBatch."""
+    from django.core.cache import cache
+    from .staging import _can_access_batch, _resolve_batch_relations, serialize_batch
+
+    if request.method not in ('POST', 'PATCH'):
+        return JsonResponse({'error': 'POST or PATCH required'}, status=405)
+    if not can_use_workspace_editor(request.user):
+        return JsonResponse({'error': 'Editor access required'}, status=403)
+
+    batch = IngestionBatch.objects.select_related('timeline', 'source', 'owner').prefetch_related('records').filter(pk=batch_id).first()
+    if not batch:
+        return JsonResponse({'error': 'Staging batch not found'}, status=404)
+    if not _can_access_batch(request.user, batch):
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+    if batch.status == 'committed':
+        return JsonResponse({'error': 'Committed batches cannot be modified'}, status=400)
+
+    try:
+        data = json.loads(request.body.decode('utf-8'))
+    except Exception:
+        return JsonResponse({'error': 'Invalid JSON payload'}, status=400)
+
+    if not isinstance(data, dict):
+        return JsonResponse({'error': 'JSON object required'}, status=400)
+
+    updated = []
+    if 'title' in data:
+        clean_title = str(data.get('title') or '').strip()[:255]
+        if not clean_title:
+            return JsonResponse({'error': 'Batch title cannot be empty.'}, status=400)
+        batch.title = clean_title
+        updated.append('title')
+
+    if 'timeline_id' in data or 'source_id' in data:
+        try:
+            tl, src = _resolve_batch_relations(
+                request.user,
+                timeline_id=data.get('timeline_id') if 'timeline_id' in data else batch.timeline_id,
+                source_id=data.get('source_id') if 'source_id' in data else batch.source_id,
+            )
+        except PermissionError as exc:
+            return JsonResponse({'error': str(exc)}, status=403)
+        except LookupError as exc:
+            return JsonResponse({'error': str(exc)}, status=404)
+        except ValueError as exc:
+            return JsonResponse({'error': str(exc)}, status=400)
+        batch.timeline = tl
+        batch.source = src
+        updated.extend(['timeline', 'source'])
+
+    if updated:
+        batch.save(update_fields=list(dict.fromkeys(updated + ['updated_at'])))
+        cache.clear()
+
+    return JsonResponse({'status': 'ok', 'batch': serialize_batch(batch, request.user)})
+
+
+def staging_batch_delete_json(request, batch_id):
+    """Deletes an uncommitted IngestionBatch (cascading to StagedRecord rows)."""
+    from django.core.cache import cache
+    from .staging import _can_access_batch
+
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not can_use_workspace_editor(request.user):
+        return JsonResponse({'error': 'Editor access required'}, status=403)
+
+    batch = IngestionBatch.objects.select_related('timeline', 'source', 'owner').filter(pk=batch_id).first()
+    if not batch:
+        return JsonResponse({'error': 'Staging batch not found'}, status=404)
+    if not _can_access_batch(request.user, batch):
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+    if batch.status == 'committed' or batch.records.filter(review_status='committed').exists():
+        return JsonResponse({'error': 'Committed batches cannot be deleted'}, status=400)
+
+    deleted_records = batch.records.count()
+    batch.delete()
+    cache.clear()
+    return JsonResponse({
+        'status': 'ok',
+        'deleted_batch_id': batch_id,
+        'deleted_records': deleted_records,
+    })
+
+
+def staging_batch_records_bulk_action_json(request, batch_id):
+    """Applies bulk triage actions (approve, reject, restore, delete, recheck_matches) to StagedRecords."""
+    from django.core.cache import cache
+    from .staging import _can_access_batch, recheck_batch_matches, serialize_batch
+
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not can_use_workspace_editor(request.user):
+        return JsonResponse({'error': 'Editor access required'}, status=403)
+
+    batch = IngestionBatch.objects.select_related('timeline', 'source', 'owner').prefetch_related('records').filter(pk=batch_id).first()
+    if not batch:
+        return JsonResponse({'error': 'Staging batch not found'}, status=404)
+    if not _can_access_batch(request.user, batch):
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+    if batch.status == 'committed':
+        return JsonResponse({'error': 'Committed batches cannot be modified'}, status=400)
+
+    try:
+        data = json.loads(request.body.decode('utf-8'))
+    except Exception:
+        return JsonResponse({'error': 'Invalid JSON payload'}, status=400)
+
+    if not isinstance(data, dict):
+        return JsonResponse({'error': 'JSON object required'}, status=400)
+
+    action = str(data.get('action') or '').strip().lower()
+    if action not in ('approve', 'reject', 'restore', 'delete', 'recheck_matches'):
+        return JsonResponse({'error': 'Unsupported bulk action.'}, status=400)
+
+    raw_ids = data.get('record_ids')
+    clean_ids = None
+    if raw_ids is not None:
+        if not isinstance(raw_ids, list):
+            return JsonResponse({'error': 'record_ids must be a list of integers.'}, status=400)
+        try:
+            clean_ids = [int(rid) for rid in raw_ids]
+        except (TypeError, ValueError):
+            return JsonResponse({'error': 'record_ids must contain valid integers.'}, status=400)
+
+    if action == 'recheck_matches':
+        updated_count = recheck_batch_matches(
+            batch,
+            request.user,
+            record_ids=clean_ids or None,
+            overwrite=bool(data.get('overwrite', False)),
+        )
+    else:
+        if not clean_ids:
+            return JsonResponse({'error': 'record_ids must be a non-empty list for this action.'}, status=400)
+        qs = batch.records.filter(id__in=clean_ids).exclude(review_status='committed')
+        if action == 'approve':
+            updated_count = qs.update(review_status='approved')
+        elif action == 'reject':
+            updated_count = qs.update(review_status='rejected')
+        elif action == 'restore':
+            updated_count = qs.update(review_status='pending')
+        else:  # delete
+            updated_count = qs.count()
+            qs.delete()
+
+    if updated_count > 0:
+        cache.clear()
+
+    batch = IngestionBatch.objects.select_related('timeline', 'source', 'owner').prefetch_related('records').get(pk=batch.pk)
+    return JsonResponse({
+        'status': 'ok',
+        'action': action,
+        'updated_count': updated_count,
+        'batch': serialize_batch(batch, request.user),
+    })
 
 
 def staging_record_patch_json(request, record_id):

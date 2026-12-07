@@ -8,6 +8,10 @@
 
   let currentBatch = null;
   let cachedSchemaPrompt = null;
+  let availableSources = [];
+  let activeFilter = 'all';
+  let activeTypeFilter = 'all';
+  let selectedRecordIds = new Set();
 
   function _urls() {
     return (window.TIMEWRIT_CONFIG && window.TIMEWRIT_CONFIG.urls) || {};
@@ -34,7 +38,19 @@
       modelSelect: document.getElementById('m-stg-gemini-model'),
       rememberLocal: document.getElementById('m-stg-remember-local'),
       sourceTextInput: document.getElementById('m-stg-source-text'),
-      batchTitleEl: document.getElementById('m-stg-batch-title'),
+      editTitleInput: document.getElementById('m-stg-edit-title'),
+      editSourceSelect: document.getElementById('m-stg-edit-source'),
+      saveMetaBtn: document.getElementById('m-stg-save-meta-btn'),
+      batchStatusEl: document.getElementById('m-stg-batch-status'),
+      deleteBatchBtn: document.getElementById('m-stg-delete-batch-btn'),
+      recheckMatchesBtn: document.getElementById('m-stg-recheck-matches-btn'),
+      approveNonInferredBtn: document.getElementById('m-stg-approve-non-inferred-btn'),
+      typeFilterSelect: document.getElementById('m-stg-type-filter'),
+      selectAllCheckbox: document.getElementById('m-stg-select-all'),
+      selectedCountEl: document.getElementById('m-stg-selected-count'),
+      bulkApproveBtn: document.getElementById('m-stg-bulk-approve-btn'),
+      bulkRejectBtn: document.getElementById('m-stg-bulk-reject-btn'),
+      bulkRestoreBtn: document.getElementById('m-stg-bulk-restore-btn'),
       countsBar: document.getElementById('m-stg-counts-bar'),
       recordsList: document.getElementById('m-stg-records-list'),
       commitBtn: document.getElementById('m-stg-commit-btn'),
@@ -132,9 +148,10 @@
         if (prev) tlSelect.value = prev;
       }
       if (srcSelect) {
+        availableSources = opts.sources || [];
         const prev = srcSelect.value;
         srcSelect.innerHTML = '<option value="">— None —</option>' +
-          (opts.sources || []).map(s => `<option value="${s.id}">${escapeHtml(s.name)}</option>`).join('');
+          availableSources.map(s => `<option value="${s.id}">${escapeHtml(s.name)}</option>`).join('');
         if (prev) srcSelect.value = prev;
       }
     } catch {
@@ -178,6 +195,13 @@
   }
 
   function _showReviewView(batch) {
+    if (!currentBatch || !batch || Number(currentBatch.id) !== Number(batch.id)) {
+      selectedRecordIds.clear();
+      activeFilter = 'all';
+      activeTypeFilter = 'all';
+      const { typeFilterSelect } = _els();
+      if (typeFilterSelect) typeFilterSelect.value = 'all';
+    }
     currentBatch = batch;
     const { setupView, reviewView } = _els();
     if (setupView) setupView.classList.add('hidden');
@@ -335,19 +359,32 @@
 
     const actionsHtml = isCommitted
       ? `<span style="font-size:11.5px;color:var(--accent-text);font-weight:600;"><i class="fa-solid fa-check-circle"></i> Committed</span>`
-      : `
-        <button type="button" class="tw-btn tw-btn-soft m-stg-approve-btn" data-rec-id="${rec.id}" style="color:var(--emerald);">
-          <i class="fa-solid fa-check"></i><span>Approve</span>
-        </button>
-        <button type="button" class="tw-btn tw-btn-soft m-stg-reject-btn" data-rec-id="${rec.id}" style="color:var(--rose);">
-          <i class="fa-solid fa-xmark"></i><span>Reject</span>
-        </button>
-      `;
+      : rec.review_status === 'rejected'
+        ? `
+          <button type="button" class="tw-btn tw-btn-soft m-stg-approve-btn" data-rec-id="${rec.id}" style="color:var(--emerald);">
+            <i class="fa-solid fa-check"></i><span>Approve</span>
+          </button>
+          <button type="button" class="tw-btn tw-btn-soft m-stg-restore-btn" data-rec-id="${rec.id}">
+            <i class="fa-solid fa-rotate-left"></i><span>Restore</span>
+          </button>
+        `
+        : `
+          <button type="button" class="tw-btn tw-btn-soft m-stg-approve-btn" data-rec-id="${rec.id}" style="color:var(--emerald);">
+            <i class="fa-solid fa-check"></i><span>Approve</span>
+          </button>
+          <button type="button" class="tw-btn tw-btn-soft m-stg-reject-btn" data-rec-id="${rec.id}" style="color:var(--rose);">
+            <i class="fa-solid fa-xmark"></i><span>Reject</span>
+          </button>
+        `;
+
+    const isSelected = selectedRecordIds.has(Number(rec.id));
+    const rejectedClass = rec.review_status === 'rejected' ? ' tw-stg-card-rejected' : '';
 
     return `
-      <div class="tw-card" data-stg-card="${rec.id}" style="padding:12px 14px;display:flex;flex-direction:column;gap:10px;border:1px solid var(--border-subtle);">
+      <div class="tw-card${rejectedClass}" data-stg-card="${rec.id}" style="padding:12px 14px;display:flex;flex-direction:column;gap:10px;border:1px solid var(--border-subtle);">
         <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <input type="checkbox" class="m-stg-row-check" data-rec-id="${rec.id}" style="accent-color:var(--accent);cursor:pointer;" ${isSelected ? 'checked' : ''} ${isCommitted ? 'disabled' : ''}>
             <span class="tw-chip" style="text-transform:uppercase;font-size:10.5px;font-weight:700;">${escapeHtml(rec.record_type.replace('_', ' '))}</span>
             <span class="tw-chip m-stg-status-pill" style="border-color:transparent;font-weight:600;${statusColors[rec.review_status] || ''}">${escapeHtml(rec.review_status)}</span>
             ${inferredPill}
@@ -373,13 +410,95 @@
     `;
   }
 
+  function _getVisibleRecords() {
+    const records = (currentBatch && currentBatch.records) || [];
+    return records.filter(rec => {
+      if (activeFilter === 'inferred' && !rec.is_inferred) return false;
+      if (activeFilter === 'unmatched' && rec.matched_entity_id) return false;
+      if (activeFilter === 'rejected' && rec.review_status !== 'rejected') return false;
+      if (activeTypeFilter !== 'all' && rec.record_type !== activeTypeFilter) return false;
+      return true;
+    });
+  }
+
+  function _updateSelectionControls(visibleRecords) {
+    const { selectAllCheckbox, selectedCountEl, bulkApproveBtn, bulkRejectBtn, bulkRestoreBtn } = _els();
+    const isBatchCommitted = currentBatch && currentBatch.status === 'committed';
+    const selectableVisible = (visibleRecords || []).filter(r => r.review_status !== 'committed');
+    const selectedCount = selectedRecordIds.size;
+
+    if (selectedCountEl) selectedCountEl.textContent = `${selectedCount} selected`;
+    if (selectAllCheckbox) {
+      selectAllCheckbox.disabled = isBatchCommitted || selectableVisible.length === 0;
+      selectAllCheckbox.checked = selectableVisible.length > 0 && selectableVisible.every(r => selectedRecordIds.has(Number(r.id)));
+    }
+    const disableBulk = isBatchCommitted || selectedCount === 0;
+    if (bulkApproveBtn) bulkApproveBtn.disabled = disableBulk;
+    if (bulkRejectBtn) bulkRejectBtn.disabled = disableBulk;
+    if (bulkRestoreBtn) bulkRestoreBtn.disabled = disableBulk;
+  }
+
   function _renderBatchReview() {
     if (!currentBatch) return;
-    const { batchTitleEl, recordsList } = _els();
-    if (batchTitleEl) batchTitleEl.textContent = currentBatch.title;
+    const {
+      editTitleInput,
+      editSourceSelect,
+      saveMetaBtn,
+      batchStatusEl,
+      deleteBatchBtn,
+      recheckMatchesBtn,
+      approveNonInferredBtn,
+      recordsList,
+    } = _els();
+    const { escapeHtml } = window.TW.utils;
+    const records = currentBatch.records || [];
+    const isBatchCommitted = currentBatch.status === 'committed';
+    const hasCommittedRecords = records.some(r => r.review_status === 'committed');
+
+    if (editTitleInput) {
+      editTitleInput.value = currentBatch.title || '';
+      editTitleInput.disabled = isBatchCommitted;
+    }
+    if (editSourceSelect) {
+      const sourceOpts = availableSources.length
+        ? availableSources
+        : (currentBatch.source_id ? [{ id: currentBatch.source_id, name: currentBatch.source_title || `Source #${currentBatch.source_id}` }] : []);
+      editSourceSelect.innerHTML = '<option value="">— No Source —</option>' +
+        sourceOpts.map(s => `<option value="${s.id}">${escapeHtml(s.name)}</option>`).join('');
+      editSourceSelect.value = currentBatch.source_id ? String(currentBatch.source_id) : '';
+      editSourceSelect.disabled = isBatchCommitted;
+    }
+    if (saveMetaBtn) saveMetaBtn.classList.toggle('hidden', isBatchCommitted);
+    if (batchStatusEl) {
+      batchStatusEl.textContent = currentBatch.status || 'draft';
+      batchStatusEl.style.background = isBatchCommitted ? 'var(--accent-soft)' : 'var(--bg-surface)';
+      batchStatusEl.style.color = isBatchCommitted ? 'var(--accent-text)' : 'var(--text-secondary)';
+    }
+    if (deleteBatchBtn) {
+      const hideDelete = isBatchCommitted || hasCommittedRecords;
+      deleteBatchBtn.classList.toggle('hidden', hideDelete);
+      deleteBatchBtn.disabled = hideDelete;
+    }
+    if (recheckMatchesBtn) recheckMatchesBtn.disabled = isBatchCommitted;
+    if (approveNonInferredBtn) approveNonInferredBtn.disabled = isBatchCommitted;
+
+    document.querySelectorAll('[data-stg-filter]').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.stgFilter === activeFilter);
+    });
+
+    const validRecordIds = new Set(records.filter(r => r.review_status !== 'committed').map(r => Number(r.id)));
+    Array.from(selectedRecordIds).forEach(id => {
+      if (!validRecordIds.has(id)) selectedRecordIds.delete(id);
+    });
+
     _renderCountsBar(currentBatch.counts);
+    const visibleRecords = _getVisibleRecords();
+    _updateSelectionControls(visibleRecords);
+
     if (recordsList) {
-      recordsList.innerHTML = (currentBatch.records || []).map(_renderRecordCard).join('');
+      recordsList.innerHTML = visibleRecords.length
+        ? visibleRecords.map(_renderRecordCard).join('')
+        : '<div style="padding:24px;text-align:center;color:var(--text-muted);font-size:13px;">No staged records match the active filter.</div>';
       _bindReviewEvents();
     }
   }
@@ -410,6 +529,18 @@
     const { recordsList } = _els();
     if (!recordsList) return;
 
+    recordsList.querySelectorAll('.m-stg-row-check').forEach(chk => {
+      chk.addEventListener('change', () => {
+        const rid = Number(chk.dataset.recId);
+        if (chk.checked) {
+          selectedRecordIds.add(rid);
+        } else {
+          selectedRecordIds.delete(rid);
+        }
+        _updateSelectionControls(_getVisibleRecords());
+      });
+    });
+
     recordsList.querySelectorAll('.m-stg-approve-btn').forEach(btn => {
       btn.addEventListener('click', async () => {
         try {
@@ -425,6 +556,17 @@
       btn.addEventListener('click', async () => {
         try {
           await _patchRecord(btn.dataset.recId, { review_status: 'rejected' });
+          _renderBatchReview();
+        } catch (err) {
+          _showError(err.message);
+        }
+      });
+    });
+
+    recordsList.querySelectorAll('.m-stg-restore-btn').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        try {
+          await _patchRecord(btn.dataset.recId, { review_status: 'pending' });
           _renderBatchReview();
         } catch (err) {
           _showError(err.message);
@@ -568,6 +710,82 @@
     }
   }
 
+  async function _saveBatchMetadata() {
+    if (!currentBatch) return;
+    const { editTitleInput, editSourceSelect } = _els();
+    const title = (editTitleInput?.value || '').trim();
+    if (!title) {
+      _showError('Batch title cannot be empty.');
+      return;
+    }
+    const sourceId = editSourceSelect?.value ? Number(editSourceSelect.value) : null;
+    _showError('');
+    try {
+      const base = _urls().stagingBatches || '/api/staging/batches/';
+      const res = await _apiFetch(`${base}${currentBatch.id}/update/`, {
+        method: 'POST',
+        body: JSON.stringify({ title, source_id: sourceId }),
+      });
+      _showReviewView(res.batch);
+      _showSuccess('Batch metadata updated.');
+    } catch (err) {
+      _showError(err.message);
+    }
+  }
+
+  async function _deleteCurrentBatch() {
+    if (!currentBatch) return;
+    const total = (currentBatch.counts && currentBatch.counts.total) || (currentBatch.records || []).length;
+    const ok = window.confirm(
+      `Delete draft batch "${currentBatch.title}" (${total} staged record(s))?\n\n` +
+      'This deletes only the uncommitted staging batch and its staged rows. Canonical committed records and audit history are unaffected.'
+    );
+    if (!ok) return;
+    _showError('');
+    try {
+      const base = _urls().stagingBatches || '/api/staging/batches/';
+      await _apiFetch(`${base}${currentBatch.id}/delete/`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      const deletedTitle = currentBatch.title;
+      currentBatch = null;
+      selectedRecordIds.clear();
+      _showSetupView();
+      _showSuccess(`Deleted draft batch "${deletedTitle}".`);
+    } catch (err) {
+      _showError(err.message);
+    }
+  }
+
+  async function _runBulkAction(action) {
+    if (!currentBatch) return;
+    if (action !== 'recheck_matches' && selectedRecordIds.size === 0) return;
+    _showError('');
+    try {
+      const base = _urls().stagingBatches || '/api/staging/batches/';
+      const payload = { action };
+      if (selectedRecordIds.size > 0) {
+        payload.record_ids = Array.from(selectedRecordIds);
+      }
+      const res = await _apiFetch(`${base}${currentBatch.id}/records/bulk-action/`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      if (action !== 'recheck_matches') {
+        selectedRecordIds.clear();
+      }
+      _showReviewView(res.batch);
+      if (action === 'recheck_matches') {
+        _showSuccess(`Re-checked matches: updated ${res.updated_count || 0} staged record(s).`);
+      } else {
+        _showSuccess(`Updated ${res.updated_count || 0} selected record(s) (${action}).`);
+      }
+    } catch (err) {
+      _showError(err.message);
+    }
+  }
+
   async function _approveAllNonInferred() {
     if (!currentBatch) return;
     _showError('');
@@ -595,8 +813,11 @@
       });
       _showReviewView(res.batch);
       const s = res.summary || {};
+      const skippedPart = s.skipped_count
+        ? `, ${s.skipped_count} skipped (${s.rejected_count || 0} rejected, ${s.pending_count || 0} pending)`
+        : '';
       _showSuccess(
-        `Committed ${s.committed_count || 0} record(s) (${s.created || 0} created, ${s.enriched || 0} linked, ${s.sourced_notes_attached || 0} quote note(s) attached).`
+        `Committed ${s.committed_count || 0} record(s) (${s.created || 0} created, ${s.enriched || 0} linked, ${s.sourced_notes_attached || 0} quote note(s) attached${skippedPart}).`
       );
       if (window.TW.app && typeof window.TW.app.refresh === 'function') {
         window.TW.app.refresh();
@@ -636,6 +857,38 @@
       _showError('');
       _showSuccess('');
       _showSetupView();
+    });
+    document.getElementById('m-stg-save-meta-btn')?.addEventListener('click', _saveBatchMetadata);
+    document.getElementById('m-stg-edit-source')?.addEventListener('change', _saveBatchMetadata);
+    document.getElementById('m-stg-edit-title')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        _saveBatchMetadata();
+      }
+    });
+    document.getElementById('m-stg-delete-batch-btn')?.addEventListener('click', _deleteCurrentBatch);
+    document.getElementById('m-stg-recheck-matches-btn')?.addEventListener('click', () => _runBulkAction('recheck_matches'));
+    document.getElementById('m-stg-bulk-approve-btn')?.addEventListener('click', () => _runBulkAction('approve'));
+    document.getElementById('m-stg-bulk-reject-btn')?.addEventListener('click', () => _runBulkAction('reject'));
+    document.getElementById('m-stg-bulk-restore-btn')?.addEventListener('click', () => _runBulkAction('restore'));
+    document.querySelectorAll('[data-stg-filter]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        activeFilter = btn.dataset.stgFilter || 'all';
+        _renderBatchReview();
+      });
+    });
+    document.getElementById('m-stg-type-filter')?.addEventListener('change', (e) => {
+      activeTypeFilter = e.target.value || 'all';
+      _renderBatchReview();
+    });
+    document.getElementById('m-stg-select-all')?.addEventListener('change', (e) => {
+      const visible = _getVisibleRecords().filter(r => r.review_status !== 'committed');
+      if (e.target.checked) {
+        visible.forEach(r => selectedRecordIds.add(Number(r.id)));
+      } else {
+        visible.forEach(r => selectedRecordIds.delete(Number(r.id)));
+      }
+      _renderBatchReview();
     });
     document.getElementById('m-stg-approve-non-inferred-btn')?.addEventListener('click', _approveAllNonInferred);
     document.getElementById('m-stg-commit-btn')?.addEventListener('click', _commitApproved);
