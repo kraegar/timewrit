@@ -8069,6 +8069,30 @@ class StagingWorkflowTests(TestCase):
         )
         self.assertEqual(rel_notes.count(), 1)
 
+    def test_staging_ai_banner_labels_and_batch_accept_ui(self):
+        from pathlib import Path
+        from django.conf import settings
+
+        self.client.force_login(self.user)
+        resp = self.client.get('/')
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode('utf-8')
+        self.assertIn('id="m-stg-accept-ai-btn"', html)
+        self.assertIn('Accept AI Suggestions', html)
+
+        js_path = Path(settings.BASE_DIR) / 'static' / 'timeline' / 'js' / 'modern' / 'staging.js'
+        js_src = js_path.read_text(encoding='utf-8')
+        for expected in (
+            'Apply Link &amp; Approve',
+            'Merge &amp; Approve',
+            'Upgrade &amp; Approve',
+            'Reject Duplicate',
+            'Use Suggested Name &amp; Approve',
+            '_acceptAiSuggestions',
+            '_getPendingAiSuggestionBuckets',
+        ):
+            self.assertIn(expected, js_src)
+
 
 
 class Batch3BInterchangeTests(TestCase):
