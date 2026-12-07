@@ -6177,6 +6177,221 @@ class EntityMergeTestCase(TestCase):
         self.assertFalse(Person.objects.filter(pk=p2.id).exists())
         self.assertTrue(MergeAuditLog.objects.filter(survivor_id=p1.id, absorbed_id=p2.id).exists())
 
+    def test_event_merge_transfers_all_relations_and_audit_log(self):
+        from django.contrib.contenttypes.models import ContentType
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from .merge import preview_merge
+        from .models import (
+            DisputedFact,
+            EntityCitation,
+            EventImage,
+            EventParticipant,
+            MapAnnotation,
+            MergeAuditLog,
+            ResearchQuestion,
+            SourcedNote,
+            Story,
+            StoryEvent,
+            TimelineCollaborator,
+        )
+
+        tl2 = Timeline.objects.create(name='Secondary Merge TL', owner=self.owner)
+        loc_start = Location.objects.create(name='Tombstone', owner=self.owner)
+        loc_end = Location.objects.create(name='Tucson', owner=self.owner)
+
+        p_shared = Person.objects.create(name='Wyatt Earp', owner=self.owner)
+        p_extra = Person.objects.create(name='Doc Holliday', owner=self.owner)
+
+        ev_surv = TimelineEvent.objects.create(
+            title='Gunfight at the O.K. Corral',
+            description='Primary shootout description.',
+            start_date_jdn=2408380,
+            owner=self.owner,
+        )
+        ev_surv.timelines.add(self.tl)
+        ev_surv.tags.add(self.tag1)
+
+        ev_abs = TimelineEvent.objects.create(
+            title='O.K. Corral Street Fight',
+            description='Alternate account of the Fremont Street shootout.',
+            start_date_jdn=2408380,
+            location=loc_start,
+            end_location=loc_end,
+            link='https://example.com/ok-corral',
+            wikipedia_url='https://en.wikipedia.org/wiki/Gunfight_at_the_O.K._Corral',
+            image=SimpleUploadedFile('abs_ev.png', b'PNGDATA', content_type='image/png'),
+            owner=self.owner,
+        )
+        ev_abs.timelines.add(self.tl, tl2)
+        ev_abs.tags.add(self.tag1, self.tag2)
+
+        ev_child = TimelineEvent.objects.create(
+            title='Aftermath Inquest',
+            parent=ev_abs,
+            start_date_jdn=2408381,
+            owner=self.owner,
+        )
+        ev_child.timelines.add(self.tl)
+
+        # Participants: shared person + distinct person
+        EventParticipant.objects.create(event=ev_surv, person=p_shared, role='Deputy')
+        EventParticipant.objects.create(event=ev_abs, person=p_shared, role='Eyewitness', source=self.src1)
+        EventParticipant.objects.create(event=ev_abs, person=p_extra, role='Participant', source=self.src2)
+
+        ev_ct = ContentType.objects.get_for_model(TimelineEvent)
+        SourcedNote.objects.create(
+            content_type=ev_ct,
+            object_id=ev_abs.id,
+            note_type='quote',
+            text='Thirty seconds of gunfire.',
+            source=self.src1,
+            owner=self.owner,
+        )
+        EntityCitation.objects.create(
+            content_type=ev_ct,
+            object_id=ev_surv.id,
+            field_name='description',
+            source=self.src1,
+            citation_detail='',
+        )
+        EntityCitation.objects.create(
+            content_type=ev_ct,
+            object_id=ev_abs.id,
+            field_name='description',
+            source=self.src1,
+            citation_detail='p. 12',
+        )
+        EntityCitation.objects.create(
+            content_type=ev_ct,
+            object_id=ev_abs.id,
+            field_name='start_date',
+            source=self.src2,
+            citation_detail='col. 2',
+        )
+        DisputedFact.objects.create(
+            content_type=ev_ct,
+            object_id=ev_abs.id,
+            field_name='start_date',
+            alternative_value='Oct 26, 1881',
+            source=self.src2,
+        )
+        ResearchQuestion.objects.create(
+            content_type=ev_ct,
+            object_id=ev_abs.id,
+            question='Who fired the first shot?',
+            owner=self.owner,
+        )
+        EventImage.objects.create(
+            event=ev_abs,
+            image=SimpleUploadedFile('gallery.png', b'PNGDATA2', content_type='image/png'),
+            caption='Fremont Street',
+        )
+        story = Story.objects.create(title='Tombstone Tour', timeline=self.tl, owner=self.owner)
+        StoryEvent.objects.create(story=story, event=ev_abs, sequence=1)
+        ann = MapAnnotation.objects.create(
+            label='Corral Marker',
+            timeline=self.tl,
+            event=ev_abs,
+            geometry={'point': [31.713, -110.067]},
+            owner=self.owner,
+        )
+
+        # Preview check
+        preview = preview_merge('event', ev_surv, ev_abs, user=self.owner)
+        self.assertEqual(preview['summary']['participants'], 2)
+        self.assertEqual(preview['summary']['notes'], 1)
+        self.assertEqual(preview['summary']['citations'], 2)
+        self.assertEqual(preview['summary']['disputes'], 1)
+        self.assertEqual(preview['summary']['research_questions'], 1)
+
+        # Execute via dedicated /api/events/<survivor_id>/merge/ endpoint
+        self.client.force_login(self.owner)
+        resp = self.client.post(
+            f'/api/events/{ev_surv.id}/merge/',
+            data=json.dumps({'absorbed_id': ev_abs.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertEqual(data['status'], 'ok')
+        self.assertEqual(data['entity_type'], 'event')
+        self.assertEqual(data['survivor_id'], ev_surv.id)
+        self.assertEqual(data['audit_log']['entity_type'], 'event')
+
+        self.assertFalse(TimelineEvent.objects.filter(pk=ev_abs.id).exists())
+        ev_surv.refresh_from_db()
+        self.assertEqual(ev_surv.description, 'Primary shootout description.')
+        self.assertEqual(ev_surv.location_id, loc_start.id)
+        self.assertEqual(ev_surv.end_location_id, loc_end.id)
+        self.assertEqual(ev_surv.link, 'https://example.com/ok-corral')
+        self.assertEqual(ev_surv.wikipedia_url, 'https://en.wikipedia.org/wiki/Gunfight_at_the_O.K._Corral')
+        self.assertTrue(bool(ev_surv.image))
+
+        # Participants merged cleanly without duplicating (event, person)
+        eps = {ep.person_id: ep for ep in EventParticipant.objects.filter(event=ev_surv)}
+        self.assertEqual(set(eps.keys()), {p_shared.id, p_extra.id})
+        self.assertIn('Deputy', eps[p_shared.id].role)
+        self.assertIn('Eyewitness', eps[p_shared.id].role)
+        self.assertEqual(eps[p_shared.id].source_id, self.src1.id)
+
+        # Generic relations, tags, timelines, images, children, stories, map annotations
+        notes = list(SourcedNote.objects.filter(content_type=ev_ct, object_id=ev_surv.id))
+        self.assertEqual(len(notes), 2)
+        self.assertTrue(any('Thirty seconds of gunfire.' in n.text for n in notes))
+        self.assertTrue(any('O.K. Corral Street Fight' in n.text and n.is_private for n in notes))
+        self.assertEqual(EntityCitation.objects.filter(content_type=ev_ct, object_id=ev_surv.id).count(), 2)
+        self.assertEqual(DisputedFact.objects.filter(content_type=ev_ct, object_id=ev_surv.id).count(), 1)
+        self.assertEqual(ResearchQuestion.objects.filter(content_type=ev_ct, object_id=ev_surv.id).count(), 1)
+        self.assertEqual(set(ev_surv.tags.values_list('id', flat=True)), {self.tag1.id, self.tag2.id})
+        self.assertEqual(set(ev_surv.timelines.values_list('id', flat=True)), {self.tl.id, tl2.id})
+        self.assertEqual(EventImage.objects.filter(event=ev_surv).count(), 1)
+        self.assertEqual(StoryEvent.objects.filter(story=story, event=ev_surv).count(), 1)
+
+        ev_child.refresh_from_db()
+        self.assertEqual(ev_child.parent_id, ev_surv.id)
+        ann.refresh_from_db()
+        self.assertEqual(ann.event_id, ev_surv.id)
+
+        log = MergeAuditLog.objects.filter(entity_type='event', survivor_id=ev_surv.id, absorbed_id=ev_abs.id).first()
+        self.assertIsNotNone(log)
+
+        # History endpoint interleaves event merge audit log
+        hist_resp = self.client.get(f'/api/history/event/{ev_surv.id}/')
+        self.assertEqual(hist_resp.status_code, 200)
+        hist_items = hist_resp.json().get('history', [])
+        self.assertTrue(any(item.get('change_type') == 'merge' for item in hist_items))
+
+        # Permissions & self-merge checks
+        ev_other = TimelineEvent.objects.create(title='Other Event', start_date_jdn=2408390, owner=self.other)
+        other_tl = Timeline.objects.create(name='Other TL', owner=self.other)
+        ev_other.timelines.add(other_tl)
+
+        # Self-merge -> 400
+        self_resp = self.client.post(
+            f'/api/events/{ev_surv.id}/merge/',
+            data=json.dumps({'absorbed_id': ev_surv.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(self_resp.status_code, 400)
+
+        # Unrelated event -> 403
+        perm_resp = self.client.post(
+            f'/api/events/{ev_surv.id}/merge/',
+            data=json.dumps({'absorbed_id': ev_other.id}),
+            content_type='application/json',
+        )
+        self.assertEqual(perm_resp.status_code, 403)
+
+        # Timeline editor collaborator can merge via form POST
+        collab_user = self.other
+        TimelineCollaborator.objects.create(timeline=self.tl, user=collab_user, role='editor')
+        ev_dup2 = TimelineEvent.objects.create(title='Dup Two', start_date_jdn=2408382, owner=self.owner)
+        ev_dup2.timelines.add(self.tl)
+        self.client.force_login(collab_user)
+        form_resp = self.client.post(f'/api/events/{ev_surv.id}/merge/', data={'absorbed_id': ev_dup2.id})
+        self.assertEqual(form_resp.status_code, 200)
+        self.assertFalse(TimelineEvent.objects.filter(pk=ev_dup2.id).exists())
+
 
 class DuplicateDetectionTestCase(TestCase):
     def setUp(self):

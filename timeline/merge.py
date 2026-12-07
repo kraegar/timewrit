@@ -6,6 +6,7 @@ from django.db.models import Q
 from .models import (
     DisputedFact,
     EntityCitation,
+    EventImage,
     EventParticipant,
     Location,
     LocationAlias,
@@ -18,6 +19,7 @@ from .models import (
     ResearchQuestion,
     Source,
     SourcedNote,
+    StoryEvent,
     Tag,
     TimelineEvent,
 )
@@ -26,13 +28,14 @@ from .permissions import can_edit_entity, can_use_workspace_editor
 ENTITY_MODEL_MAP = {
     'person': Person,
     'location': Location,
+    'event': TimelineEvent,
     'source': Source,
     'tag': Tag,
 }
 
 
 def _entity_label(entity_type, obj):
-    if entity_type == 'source':
+    if entity_type in ('source', 'event'):
         return obj.title
     return obj.name
 
@@ -320,6 +323,55 @@ def preview_merge(entity_type, survivor, absorbed, user=None):
         if not survivor.image and absorbed.image:
             fields_to_fill.append('image')
 
+    elif etype == 'event':
+        surv_ep_pids = set(EventParticipant.objects.filter(event=survivor).values_list('person_id', flat=True))
+        abs_ep_pids = list(EventParticipant.objects.filter(event=absorbed).values_list('person_id', flat=True))
+        ep_dups = sum(1 for pid in abs_ep_pids if pid in surv_ep_pids)
+        summary['participants'] = len(abs_ep_pids)
+        if ep_dups:
+            warnings.append(f"{ep_dups} shared participant(s) will merge roles/sources cleanly.")
+
+        summary['children'] = TimelineEvent.objects.filter(parent=absorbed).exclude(id=survivor.id).count()
+        summary['map_annotations'] = MapAnnotation.objects.filter(event=absorbed).count()
+        summary['attachments'] = absorbed.attachments.count()
+        extra_img = 1 if (survivor.image and absorbed.image and survivor.image.name != absorbed.image.name) else 0
+        summary['images'] = EventImage.objects.filter(event=absorbed).count() + extra_img
+
+        surv_story_ids = set(StoryEvent.objects.filter(event=survivor).values_list('story_id', flat=True))
+        abs_story_ids = list(StoryEvent.objects.filter(event=absorbed).values_list('story_id', flat=True))
+        story_dups = sum(1 for sid in abs_story_ids if sid in surv_story_ids)
+        summary['stories'] = len(abs_story_ids)
+        if story_dups:
+            warnings.append(f"{story_dups} shared story stop(s) will be deduplicated cleanly.")
+
+        summary['tags'] = absorbed.tags.exclude(id__in=survivor.tags.values_list('id', flat=True)).count()
+        summary['timelines'] = absorbed.timelines.exclude(id__in=survivor.timelines.values_list('id', flat=True)).count()
+
+        for fname in ('description', 'link', 'wikipedia_url', 'start_time', 'end_time', 'day_order'):
+            if getattr(survivor, fname, None) in (None, '') and getattr(absorbed, fname, None) not in (None, ''):
+                fields_to_fill.append(fname)
+        if survivor.location_id is None and absorbed.location_id is not None:
+            fields_to_fill.append('location')
+        if survivor.end_location_id is None and absorbed.end_location_id is not None:
+            fields_to_fill.append('end_location')
+        if survivor.get_historical_jdn('start_date') is None and absorbed.get_historical_jdn('start_date') is not None:
+            fields_to_fill.append('start_date')
+        if survivor.get_historical_jdn('end_date') is None and absorbed.get_historical_jdn('end_date') is not None:
+            fields_to_fill.append('end_date')
+        if not survivor.image and absorbed.image:
+            fields_to_fill.append('image')
+
+        abs_title_clean = (absorbed.title or '').strip()
+        surv_title_clean = (survivor.title or '').strip()
+        abs_desc_clean = (absorbed.description or '').strip()
+        surv_desc_clean = (survivor.description or '').strip()
+        if (abs_title_clean and abs_title_clean.lower() != surv_title_clean.lower()) or (
+            abs_desc_clean and surv_desc_clean and abs_desc_clean != surv_desc_clean
+        ):
+            warnings.append(
+                "Distinct absorbed title/description will be preserved as a private note on the surviving event."
+            )
+
     elif etype == 'source':
         surv_keys = set(
             EntityCitation.objects.filter(source=survivor).values_list('content_type_id', 'object_id', 'field_name')
@@ -399,6 +451,24 @@ def _snapshot_absorbed(etype, absorbed):
             'link': absorbed.link or '',
             'is_private': bool(absorbed.is_private),
             'alias_names': list(absorbed.aliases.values_list('name', flat=True)),
+            'tag_ids': list(absorbed.tags.values_list('id', flat=True)),
+        }
+    if etype == 'event':
+        return {
+            'id': absorbed.id,
+            'title': absorbed.title,
+            'parent_id': absorbed.parent_id,
+            'description': absorbed.description or '',
+            'start_date': absorbed.get_historical_iso('start_date'),
+            'end_date': absorbed.get_historical_iso('end_date'),
+            'location_id': absorbed.location_id,
+            'end_location_id': absorbed.end_location_id,
+            'link': absorbed.link or '',
+            'wikipedia_url': absorbed.wikipedia_url or '',
+            'is_private': bool(absorbed.is_private),
+            'is_era_band': bool(absorbed.is_era_band),
+            'participant_person_ids': list(EventParticipant.objects.filter(event=absorbed).values_list('person_id', flat=True)),
+            'timeline_ids': list(absorbed.timelines.values_list('id', flat=True)),
             'tag_ids': list(absorbed.tags.values_list('id', flat=True)),
         }
     if etype == 'source':
@@ -592,6 +662,132 @@ def execute_merge(entity_type, survivor, absorbed, user=None):
         if not survivor.image and absorbed.image:
             survivor.image = absorbed.image
         survivor.save()
+
+    elif etype == 'event':
+        # 1. EventParticipant (handle unique_event_participant collisions)
+        surv_eps = {ep.person_id: ep for ep in EventParticipant.objects.filter(event=survivor)}
+        ep_count = 0
+        ep_person_ids = []
+        for ep in EventParticipant.objects.filter(event=absorbed):
+            ep_person_ids.append(ep.person_id)
+            if ep.person_id in surv_eps:
+                surv_ep = surv_eps[ep.person_id]
+                changed = []
+                abs_role = (ep.role or '').strip()
+                surv_role = (surv_ep.role or '').strip()
+                if not surv_role and abs_role:
+                    surv_ep.role = abs_role[:100]
+                    changed.append('role')
+                elif surv_role and abs_role and abs_role.lower() not in surv_role.lower():
+                    surv_ep.role = f"{surv_role}; {abs_role}"[:100]
+                    changed.append('role')
+                if surv_ep.source_id is None and ep.source_id is not None:
+                    surv_ep.source_id = ep.source_id
+                    changed.append('source')
+                if changed:
+                    surv_ep.save(update_fields=changed)
+                ep.delete()
+            else:
+                ep.event = survivor
+                ep.save(update_fields=['event'])
+                surv_eps[ep.person_id] = ep
+            ep_count += 1
+        summary['participants'] = ep_count
+        snapshot['transferred_ids']['participant_person_ids'] = ep_person_ids
+
+        # 2. Hierarchy (re-parent child events without cycles)
+        summary['children'] = TimelineEvent.objects.filter(parent=absorbed).exclude(id=survivor.id).count()
+        _repoint_hierarchy_children(TimelineEvent, survivor, absorbed)
+
+        # 3. Map annotations
+        summary['map_annotations'] = MapAnnotation.objects.filter(event=absorbed).update(event=survivor)
+
+        # 4. EventImage gallery + primary image
+        img_count = EventImage.objects.filter(event=absorbed).update(event=survivor)
+        if not survivor.image and absorbed.image:
+            survivor.image = absorbed.image
+        elif survivor.image and absorbed.image and survivor.image.name != absorbed.image.name:
+            EventImage.objects.create(
+                event=survivor,
+                image=absorbed.image,
+                caption=(absorbed.title or '')[:255],
+            )
+            img_count += 1
+        summary['images'] = img_count
+
+        # 5. StoryEvent stops (handle unique_story_event_when_linked)
+        surv_stories = {se.story_id: se for se in StoryEvent.objects.filter(event=survivor)}
+        story_count = 0
+        for se in StoryEvent.objects.filter(event=absorbed):
+            if se.story_id in surv_stories:
+                surv_se = surv_stories[se.story_id]
+                changed = []
+                if not (surv_se.heading or '').strip() and (se.heading or '').strip():
+                    surv_se.heading = se.heading
+                    changed.append('heading')
+                if not (surv_se.narrative or '').strip() and (se.narrative or '').strip():
+                    surv_se.narrative = se.narrative
+                    changed.append('narrative')
+                if changed:
+                    surv_se.save(update_fields=changed)
+                se.delete()
+            else:
+                se.event = survivor
+                se.save(update_fields=['event'])
+                surv_stories[se.story_id] = se
+            story_count += 1
+        summary['stories'] = story_count
+
+        # 6. M2Ms (Attachments, Tags, Timelines)
+        att_count = 0
+        for att in absorbed.attachments.all():
+            att.events.add(survivor)
+            att.events.remove(absorbed)
+            att_count += 1
+        summary['attachments'] = att_count
+
+        new_tags = list(absorbed.tags.exclude(id__in=survivor.tags.values_list('id', flat=True)))
+        if new_tags:
+            survivor.tags.add(*new_tags)
+        summary['tags'] = len(new_tags)
+
+        new_timelines = list(absorbed.timelines.exclude(id__in=survivor.timelines.values_list('id', flat=True)))
+        if new_timelines:
+            survivor.timelines.add(*new_timelines)
+        summary['timelines'] = len(new_timelines)
+
+        # 7. Fill blank scalar & historical date fields
+        surv_desc_before = (survivor.description or '').strip()
+        for fname in ('description', 'link', 'wikipedia_url', 'start_time', 'end_time', 'day_order'):
+            _copy_scalar_if_blank(survivor, absorbed, fname)
+        _copy_historical_date_if_blank(survivor, absorbed, 'start_date')
+        _copy_historical_date_if_blank(survivor, absorbed, 'end_date')
+        if survivor.location_id is None and absorbed.location_id is not None:
+            survivor.location_id = absorbed.location_id
+        if survivor.end_location_id is None and absorbed.end_location_id is not None:
+            survivor.end_location_id = absorbed.end_location_id
+        survivor.save()
+
+        # 8. Preserve distinct absorbed title/description as a private SourcedNote
+        abs_title = (absorbed.title or '').strip()
+        surv_title = (survivor.title or '').strip()
+        abs_desc = (absorbed.description or '').strip()
+        note_lines = []
+        if abs_title and abs_title.lower() != surv_title.lower():
+            note_lines.append(f"**Merged Event Title:** {abs_title}")
+        if abs_desc and surv_desc_before and abs_desc != surv_desc_before:
+            note_lines.append(f"**Merged Event Description:**\n{abs_desc}")
+        if note_lines:
+            SourcedNote.objects.create(
+                content_type=ContentType.objects.get_for_model(TimelineEvent),
+                object_id=survivor.pk,
+                note_type='note',
+                label='Merged Event Record',
+                text='\n\n'.join(note_lines),
+                is_private=True,
+                owner=user if (user and getattr(user, 'is_authenticated', False)) else survivor.owner,
+            )
+            summary['notes'] += 1
 
     elif etype == 'source':
         # 1. Hierarchy

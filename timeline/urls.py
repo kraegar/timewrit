@@ -8,6 +8,7 @@ urlpatterns = [
     path('api/events/<int:event_id>/', views.event_detail_json, name='event_detail_json'),
     path('api/events/save/', views.save_event_json, name='save_event_json'),
     path('api/events/<int:event_id>/delete/', views.delete_event_json, name='delete_event_json'),
+    path('api/events/<int:survivor_id>/merge/', views.event_merge_json, name='event_merge_json'),
     path('api/events/bulk-save/', views.bulk_save_events_json, name='bulk_save_events_json'),
     path('api/events/<int:event_id>/gallery/add/', views.add_event_gallery_image_json, name='add_event_gallery_image_json'),
     path('api/events/gallery/<int:image_id>/delete/', views.delete_event_gallery_image_json, name='delete_event_gallery_image_json'),

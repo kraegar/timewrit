@@ -1223,6 +1223,11 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
   flex-direction: column;
   gap: 18px;
 }
+.tw-inspector-body.is-editing,
+.tw-inspector-body:has(.tw-edit-form) {
+  padding: 18px 20px 0;
+  scroll-padding-bottom: 72px;
+}
 
 .tw-section-label {
   font-size: 10.5px;
@@ -1320,7 +1325,7 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
   align-items: center;
   justify-content: space-between;
 }
-.tw-modal-body { padding: 18px; overflow-y: auto; flex: 1; }
+.tw-modal-body { padding: 18px; overflow-y: auto; flex: 1; min-height: 0; }
 .tw-modal-footer {
   padding: 12px 18px;
   border-top: 1px solid var(--border-subtle);
@@ -1328,6 +1333,7 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 /* Form Inputs */
@@ -1351,6 +1357,7 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-height: 100%;
 }
 .tw-form-field {
   display: flex;
@@ -1378,7 +1385,8 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
 .tw-edit-footer {
   position: sticky;
   bottom: 0;
-  margin: 8px -20px -40px;
+  z-index: 10;
+  margin: 16px -20px 0;
   padding: 12px 20px;
   background: var(--bg-surface);
   border-top: 1px solid var(--border-subtle);
@@ -1386,6 +1394,7 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  flex-shrink: 0;
 }
 
 /* Primary Image Picker in Inline Editor */

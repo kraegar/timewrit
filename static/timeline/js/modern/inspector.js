@@ -15,6 +15,8 @@
 
     eyebrowEl.textContent = eyebrow;
     titleEl.textContent = title;
+    bodyEl.classList.remove('is-editing');
+    bodyEl.scrollTop = 0;
     bodyEl.innerHTML = bodyHtml;
 
     const allowEdit = editTarget && (
@@ -38,7 +40,7 @@
     }
 
     if (mergeBtn) {
-      if (allowEdit && (editTarget.type === 'person' || editTarget.type === 'location') && window.TW.editor?.openMergeModal) {
+      if (allowEdit && (editTarget.type === 'person' || editTarget.type === 'location' || editTarget.type === 'event') && window.TW.editor?.openMergeModal) {
         mergeBtn.classList.remove('hidden');
         mergeBtn.onclick = () => window.TW.editor.openMergeModal(editTarget.type, editTarget.id);
       } else {
