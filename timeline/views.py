@@ -7392,7 +7392,7 @@ def staging_extract_gemini_json(request):
             title=data.get('title'),
             timeline_id=data.get('timeline_id'),
             source_id=data.get('source_id'),
-            model=data.get('model') or 'gemini-2.5-flash',
+            model=data.get('model'),
         )
     except PermissionError as exc:
         return JsonResponse({'error': str(exc)}, status=403)

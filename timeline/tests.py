@@ -7576,7 +7576,7 @@ class StagingWorkflowTests(TestCase):
         with patch('timeline.staging.requests.post', return_value=mock_resp):
             parsed, direct_usage = _call_gemini_json(
                 api_key='AIza-telemetry-test',
-                model='gemini-2.5-flash',
+                model='gemini-3.5-flash-lite',
                 system_prompt='sys',
                 user_text='usr',
             )
@@ -7591,7 +7591,7 @@ class StagingWorkflowTests(TestCase):
             self.client.force_login(self.user)
             resp = self.client.post(
                 f'/api/staging/batches/{batch.id}/reconcile/',
-                data=json.dumps({'api_key': 'AIza-telemetry-test', 'model': 'gemini-2.5-flash'}),
+                data=json.dumps({'api_key': 'AIza-telemetry-test', 'model': 'gemini-3.5-flash-lite'}),
                 content_type='application/json',
             )
         self.assertEqual(resp.status_code, 200)
@@ -7599,6 +7599,82 @@ class StagingWorkflowTests(TestCase):
         self.assertEqual(body['usage']['input_tokens'], 9420)
         self.assertEqual(body['usage']['output_tokens'], 1850)
         self.assertEqual(body['usage']['estimated_cost_usd'], 0.007951)
+
+    def test_gemini_model_defaults_deprecated_mapping_and_pricing(self):
+        from unittest.mock import MagicMock, patch
+        from .staging import _resolve_llm_credentials, estimate_gemini_usage
+
+        _, default_model = _resolve_llm_credentials(api_key='AIza-test', model=None)
+        self.assertEqual(default_model, 'gemini-3.5-flash-lite')
+
+        _, mapped_flash = _resolve_llm_credentials(api_key='AIza-test', model='gemini-2.5-flash')
+        self.assertEqual(mapped_flash, 'gemini-3.5-flash-lite')
+
+        _, mapped_pro = _resolve_llm_credentials(api_key='AIza-test', model='gemini-2.5-pro')
+        self.assertEqual(mapped_pro, 'gemini-3.8-flash')
+
+        usage_lite = estimate_gemini_usage(
+            'gemini-3.5-flash-lite',
+            {'promptTokenCount': 1_000_000, 'candidatesTokenCount': 1_000_000},
+        )
+        self.assertEqual(usage_lite['estimated_cost_usd'], 2.8)
+
+        usage_flash = estimate_gemini_usage(
+            'gemini-3.8-flash',
+            {'promptTokenCount': 1_000_000, 'candidatesTokenCount': 1_000_000},
+        )
+        self.assertEqual(usage_flash['estimated_cost_usd'], 4.5)
+
+        usage_hydrogen = estimate_gemini_usage(
+            'gemini-4-hydrogen',
+            {'promptTokenCount': 1_000_000, 'candidatesTokenCount': 1_000_000},
+        )
+        self.assertEqual(usage_hydrogen['estimated_cost_usd'], 4.5)
+
+        fake_payload = {
+            'title': 'Model Mapping Test',
+            'records': [
+                {
+                    'record_type': 'person',
+                    'verbatim_quote': 'Wyatt Earp arrived.',
+                    'citation_detail': 'p. 1',
+                    'is_inferred': False,
+                    'payload': {'name': 'Wyatt Earp'},
+                }
+            ],
+        }
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            'candidates': [{'content': {'parts': [{'text': json.dumps(fake_payload)}]}}]
+        }
+
+        self.client.force_login(self.user)
+        with patch('timeline.staging.requests.post', return_value=mock_resp) as mock_post:
+            resp_default = self.client.post(
+                '/api/staging/extract/',
+                data=json.dumps({
+                    'source_text': 'Wyatt Earp arrived.',
+                    'api_key': 'AIza-test-model-map',
+                    'timeline_id': self.tl.id,
+                }),
+                content_type='application/json',
+            )
+            self.assertEqual(resp_default.status_code, 201)
+            self.assertIn('/models/gemini-3.5-flash-lite:generateContent', mock_post.call_args[0][0])
+
+            resp_deprecated = self.client.post(
+                '/api/staging/extract/',
+                data=json.dumps({
+                    'source_text': 'Wyatt Earp arrived.',
+                    'api_key': 'AIza-test-model-map',
+                    'model': 'gemini-2.5-flash',
+                    'timeline_id': self.tl.id,
+                }),
+                content_type='application/json',
+            )
+            self.assertEqual(resp_deprecated.status_code, 201)
+            self.assertIn('/models/gemini-3.5-flash-lite:generateContent', mock_post.call_args[0][0])
 
     def test_commit_graph_aware_enrichment_aliases_parent_and_relationship_upgrade(self):
         from unittest.mock import MagicMock, patch

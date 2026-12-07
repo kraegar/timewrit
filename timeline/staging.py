@@ -83,6 +83,12 @@ _RECORD_ORDER = {
 }
 
 _GEMINI_MODEL_RE = re.compile(r'^[a-zA-Z0-9._-]{1,80}$')
+DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite'
+_DEPRECATED_GEMINI_MODEL_MAP = {
+    'gemini-2.5-flash': 'gemini-3.5-flash-lite',
+    'gemini-2.5-pro': 'gemini-3.8-flash',
+    'gemini-2.5-flash-lite': 'gemini-3.5-flash-lite',
+}
 _CODE_FENCE_RE = re.compile(r'^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$', re.DOTALL | re.IGNORECASE)
 
 STAGING_JSON_SCHEMA = {
@@ -1541,6 +1547,18 @@ def _strip_json_fences(raw_text):
     return text
 
 
+def _normalize_gemini_model(model=None):
+    clean_model = (model or '').strip()
+    if not clean_model:
+        clean_model = (
+            getattr(settings, 'GEMINI_MODEL', '') or os.environ.get('GEMINI_MODEL', '') or DEFAULT_GEMINI_MODEL
+        ).strip()
+    clean_model = _DEPRECATED_GEMINI_MODEL_MAP.get(clean_model.lower(), clean_model)
+    if not _GEMINI_MODEL_RE.fullmatch(clean_model):
+        raise ValueError("Invalid Gemini model identifier.")
+    return clean_model
+
+
 def _resolve_llm_credentials(api_key=None, model=None):
     clean_key = (api_key or '').strip()
     if not clean_key:
@@ -1553,24 +1571,21 @@ def _resolve_llm_credentials(api_key=None, model=None):
             "'Extract with Gemini API Key' tab (or set GEMINI_API_KEY on the server) to run AI Reconcile."
         )
 
-    clean_model = (model or '').strip()
-    if not clean_model:
-        clean_model = (
-            getattr(settings, 'GEMINI_MODEL', '') or os.environ.get('GEMINI_MODEL', '') or 'gemini-2.5-flash'
-        ).strip()
-    if not _GEMINI_MODEL_RE.fullmatch(clean_model):
-        raise ValueError("Invalid Gemini model identifier.")
+    clean_model = _normalize_gemini_model(model)
     return clean_key, clean_model
 
 
 _GEMINI_PRICING_PER_1M = {
+    'gemini-3.5-flash-lite': (0.30, 2.50),
+    'gemini-3.8-flash': (0.75, 3.75),
+    'gemini-4-hydrogen': (0.75, 3.75),
     'gemini-2.5-flash-lite': (0.10, 0.40),
     'gemini-2.5-flash': (0.30, 2.50),
     'gemini-2.5-pro': (1.25, 10.00),
     'gemini-2.0-flash': (0.10, 0.40),
     'gemini-1.5-flash': (0.075, 0.30),
     'gemini-1.5-pro': (1.25, 5.00),
-    'hydrogen': (0.30, 2.50),
+    'hydrogen': (0.75, 3.75),
 }
 _DEFAULT_GEMINI_RATES = (0.30, 2.50)
 
@@ -1665,7 +1680,7 @@ def _call_gemini_json(api_key, model, system_prompt, user_text, timeout=60):
     return parsed, usage
 
 
-def extract_with_gemini_byok(user, source_text, api_key, title=None, timeline_id=None, source_id=None, model='gemini-2.5-flash'):
+def extract_with_gemini_byok(user, source_text, api_key, title=None, timeline_id=None, source_id=None, model=None):
     """
     Calls the Gemini REST API using a transient user-supplied API key (BYOK),
     validates the structured JSON response, and stages an IngestionBatch.
@@ -1682,9 +1697,7 @@ def extract_with_gemini_byok(user, source_text, api_key, title=None, timeline_id
     if not clean_key:
         raise ValueError("A Google AI Studio API key is required.")
 
-    clean_model = (model or 'gemini-2.5-flash').strip()
-    if not _GEMINI_MODEL_RE.fullmatch(clean_model):
-        raise ValueError("Invalid Gemini model identifier.")
+    clean_model = _normalize_gemini_model(model)
 
     # Validate permissions/relations before making external API call
     _resolve_batch_relations(user, timeline_id=timeline_id, source_id=source_id)
