@@ -49,6 +49,7 @@ urlpatterns = [
     path('api/timelines/create/', views.create_timeline_json, name='create_timeline_json'),
     path('api/map-overlays/', views.map_overlays_json, name='map_overlays_json'),
     path('api/map-overlays/save/', views.save_map_overlay_json, name='save_map_overlay_json'),
+    path('api/map-overlays/move/', views.move_map_overlays_json, name='move_map_overlays_json'),
     path('api/map-overlays/<int:overlay_id>/delete/', views.delete_map_overlay_json, name='delete_map_overlay_json'),
     path('api/map-annotations/', views.map_annotations_json, name='map_annotations_json'),
     path('api/map-annotations/save/', views.save_map_annotation_json, name='save_map_annotation_json'),

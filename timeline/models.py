@@ -1696,10 +1696,31 @@ class MapOverlay(HistoricalDateSyncMixin, models.Model):
     )
     default_opacity = models.FloatField(default=0.75)
     z_order = models.IntegerField(default=0)
+    folder_path = models.CharField(
+        max_length=255,
+        blank=True,
+        default="",
+        help_text="Optional slash-separated drawer path, e.g. 'Bisbee/1902' or 'Tombstone'",
+    )
     owner = models.ForeignKey(User, on_delete=models.CASCADE, related_name='map_overlays', null=True, blank=True)
     is_private = models.BooleanField(default=False, help_text="Check to hide this map overlay from public view")
     created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
+
+    @staticmethod
+    def normalize_folder_path(raw_path):
+        if raw_path is None:
+            return ""
+        parts = [seg.strip() for seg in str(raw_path).replace('\\', '/').split('/')]
+        return '/'.join(seg for seg in parts if seg)
+
+    def clean(self):
+        super().clean()
+        self.folder_path = self.normalize_folder_path(self.folder_path)
+
+    def save(self, *args, **kwargs):
+        self.folder_path = self.normalize_folder_path(self.folder_path)
+        super().save(*args, **kwargs)
 
     def format_map_date(self, calendar_config=None):
         jdn = self.get_historical_jdn('map_date')

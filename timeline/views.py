@@ -300,7 +300,7 @@ def editor_options_json(request):
             }
             for e in TimelineEvent.objects.order_by('-start_date_jdn', 'title')
         ],
-        'map_overlays': [{'id': o.id, 'name': str(o)} for o in sorted(ov_qs, key=_map_overlay_sort_key)],
+        'map_overlays': [{'id': o.id, 'name': str(o), 'folder_path': o.folder_path or ''} for o in sorted(ov_qs, key=_map_overlay_sort_key)],
         'attachments': [{'id': a.id, 'title': a.title, 'type': a.file_type} for a in Attachment.objects.order_by('title')],
     })
 
@@ -1989,6 +1989,7 @@ def _serialize_map_overlay(ov, user):
         'corners': ov.corners or {},
         'default_opacity': ov.default_opacity,
         'z_order': ov.z_order,
+        'folder_path': ov.folder_path or '',
         'is_private': ov.is_private,
         'can_edit': _can_edit_entity(user, ov),
     }
@@ -2114,6 +2115,12 @@ def save_map_overlay_json(request):
     if creating or 'is_private' in payload:
         ov.is_private = bool(payload.get('is_private'))
 
+    if creating or 'folder_path' in payload:
+        folder_path = MapOverlay.normalize_folder_path(payload.get('folder_path', ''))
+        if len(folder_path) > 255:
+            return JsonResponse({'error': 'Folder path must be 255 characters or fewer.'}, status=400)
+        ov.folder_path = folder_path
+
     if 'corners' in payload and payload.get('corners'):
         try:
             ov.corners = _validate_overlay_corners(payload['corners'])
@@ -2137,6 +2144,61 @@ def delete_map_overlay_json(request, overlay_id):
     from django.core.cache import cache
     cache.clear()
     return JsonResponse({'status': 'ok'})
+
+
+def move_map_overlays_json(request):
+    """Lightweight single or bulk move endpoint updating only MapOverlay.folder_path."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not _can_edit_entity(request.user):
+        return JsonResponse({'error': 'Editor access required'}, status=403)
+
+    try:
+        payload = _parse_save_payload(request)
+    except Exception:
+        return JsonResponse({'error': 'Invalid request payload'}, status=400)
+
+    raw_ids = payload.get('overlay_ids')
+    if not isinstance(raw_ids, list) or not raw_ids:
+        return JsonResponse({'error': 'overlay_ids must be a non-empty list.'}, status=400)
+
+    overlay_ids = []
+    seen_ids = set()
+    for raw_id in raw_ids:
+        if isinstance(raw_id, bool) or not str(raw_id).isdigit():
+            return JsonResponse({'error': 'Invalid overlay_id in overlay_ids.'}, status=400)
+        oid = int(raw_id)
+        if oid <= 0:
+            return JsonResponse({'error': 'Invalid overlay_id in overlay_ids.'}, status=400)
+        if oid not in seen_ids:
+            seen_ids.add(oid)
+            overlay_ids.append(oid)
+
+    folder_path = MapOverlay.normalize_folder_path(payload.get('folder_path', ''))
+    if len(folder_path) > 255:
+        return JsonResponse({'error': 'Folder path must be 255 characters or fewer.'}, status=400)
+
+    overlays = list(MapOverlay.objects.select_related('timeline', 'source').filter(pk__in=overlay_ids))
+    if len(overlays) != len(overlay_ids):
+        return JsonResponse({'error': 'One or more map overlays were not found.'}, status=404)
+
+    for ov in overlays:
+        if not _can_edit_entity(request.user, ov):
+            return JsonResponse({'error': f'Permission denied for overlay "{ov.title}".'}, status=403)
+
+    from django.core.cache import cache
+    from django.utils import timezone
+
+    MapOverlay.objects.filter(pk__in=overlay_ids).update(folder_path=folder_path, updated_at=timezone.now())
+    for ov in overlays:
+        ov.folder_path = folder_path
+    cache.clear()
+    return JsonResponse({
+        'status': 'ok',
+        'moved_count': len(overlays),
+        'folder_path': folder_path,
+        'overlays': [_serialize_map_overlay(o, request.user) for o in overlays],
+    })
 
 
 def _validate_lat_lng_pair(pt, label='point'):

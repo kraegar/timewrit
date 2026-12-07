@@ -165,12 +165,30 @@
   // -------------------------------------------------------------------------
   // State & Storage
   // -------------------------------------------------------------------------
+  const OPEN_DRAWERS_KEY = 'tw_map_overlay_open_drawers_v1';
+  const ACTIVE_DRAWER_KEY = 'tw_map_overlay_active_drawer_v1';
+
   let overlays = [];
   let overlayFilterText = '';
   const activeIds = new Set();
   const opacities = {}; // overlayId -> 0.05..1.0
   const zOrders = {};   // overlayId -> int
   let maxZ = 10;
+
+  let openDrawers = new Set();
+  let activeDrawerPath = '';
+  try {
+    const rawOpen = localStorage.getItem(OPEN_DRAWERS_KEY);
+    if (rawOpen) {
+      const parsed = JSON.parse(rawOpen);
+      if (Array.isArray(parsed)) openDrawers = new Set(parsed.map(String));
+    }
+    activeDrawerPath = localStorage.getItem(ACTIVE_DRAWER_KEY) || '';
+  } catch { /* ignore storage errors */ }
+
+  let bulkSelectMode = false;
+  const selectedMoveIds = new Set();
+  let quickMoveOverlayId = null;
 
   const registeredMaps = {}; // elementId -> L.Map
   const mapLayers = {
@@ -190,6 +208,59 @@
   let currentFileMime = '';
 
   let calState = null;
+
+  function _normalizeFolderPath(raw) {
+    if (!raw) return '';
+    return String(raw)
+      .replace(/\\/g, '/')
+      .split('/')
+      .map(s => s.trim())
+      .filter(Boolean)
+      .join('/');
+  }
+
+  function _saveDrawerState() {
+    try {
+      localStorage.setItem(OPEN_DRAWERS_KEY, JSON.stringify(Array.from(openDrawers)));
+      localStorage.setItem(ACTIVE_DRAWER_KEY, activeDrawerPath || '');
+    } catch { /* ignore storage errors */ }
+  }
+
+  function _openAncestors(folderPath) {
+    const norm = _normalizeFolderPath(folderPath);
+    if (!norm) return;
+    const parts = norm.split('/');
+    let acc = '';
+    parts.forEach(part => {
+      acc = acc ? `${acc}/${part}` : part;
+      openDrawers.add(acc);
+    });
+    activeDrawerPath = norm;
+    _saveDrawerState();
+  }
+
+  function _getAllFolderPaths() {
+    const set = new Set();
+    overlays.forEach(ov => {
+      const norm = _normalizeFolderPath(ov.folder_path);
+      if (!norm) return;
+      let acc = '';
+      norm.split('/').forEach(part => {
+        acc = acc ? `${acc}/${part}` : part;
+        set.add(acc);
+      });
+    });
+    return Array.from(set).sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+  }
+
+  function _populateFolderDatalist() {
+    const dl = document.getElementById('m-ov-folder-list');
+    if (!dl) return;
+    const { escapeHtml } = window.TW.utils;
+    dl.innerHTML = _getAllFolderPaths()
+      .map(p => `<option value="${escapeHtml(p)}"></option>`)
+      .join('');
+  }
 
   // -------------------------------------------------------------------------
   // Projected Geometry Helpers (Web Mercator pixel space at REF_ZOOM)
@@ -508,11 +579,142 @@
     window.TW.editor?.showToast('Moved map overlay to front of stack.');
   }
 
+  function _buildDrawerTree(items) {
+    const root = {
+      name: '',
+      path: '',
+      children: new Map(),
+      items: [],
+      totalCount: 0,
+      activeCount: 0,
+      allIds: [],
+      editableIds: [],
+    };
+    const unfiled = [];
+
+    items.forEach(ov => {
+      const norm = _normalizeFolderPath(ov.folder_path);
+      if (!norm) {
+        unfiled.push(ov);
+        return;
+      }
+      const parts = norm.split('/');
+      let node = root;
+      let acc = '';
+      parts.forEach(part => {
+        acc = acc ? `${acc}/${part}` : part;
+        if (!node.children.has(part)) {
+          node.children.set(part, {
+            name: part,
+            path: acc,
+            children: new Map(),
+            items: [],
+            totalCount: 0,
+            activeCount: 0,
+            allIds: [],
+            editableIds: [],
+          });
+        }
+        node = node.children.get(part);
+      });
+      node.items.push(ov);
+    });
+
+    function finalize(node) {
+      let total = node.items.length;
+      let active = 0;
+      const allIds = [];
+      const editableIds = [];
+
+      node.items.forEach(ov => {
+        const oid = Number(ov.id);
+        allIds.push(oid);
+        if (ov.can_edit) editableIds.push(oid);
+        if (activeIds.has(oid)) active += 1;
+      });
+
+      const sortedChildren = Array.from(node.children.values()).sort((a, b) =>
+        a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+      );
+      sortedChildren.forEach(child => {
+        finalize(child);
+        total += child.totalCount;
+        active += child.activeCount;
+        allIds.push(...child.allIds);
+        editableIds.push(...child.editableIds);
+      });
+
+      node.sortedChildren = sortedChildren;
+      node.totalCount = total;
+      node.activeCount = active;
+      node.allIds = allIds;
+      node.editableIds = editableIds;
+    }
+
+    finalize(root);
+    return { root, unfiled };
+  }
+
+  function _findDrawerNode(treeRoot, targetPath) {
+    if (!targetPath) return null;
+    const parts = targetPath.split('/');
+    let cur = treeRoot;
+    for (const part of parts) {
+      if (!cur.children.has(part)) return null;
+      cur = cur.children.get(part);
+    }
+    return cur;
+  }
+
+  function _getOverlaysForStrip(windowOverlays) {
+    if (!windowOverlays.length) return { items: [], contextLabel: '' };
+    const hasFolders = overlays.some(ov => Boolean(_normalizeFolderPath(ov.folder_path)));
+
+    if (activeIds.size > 0) {
+      const activeInWin = windowOverlays.filter(ov => activeIds.has(Number(ov.id)));
+      const folderSet = new Set(activeInWin.map(ov => _normalizeFolderPath(ov.folder_path)));
+      if (folderSet.size === 1) {
+        const fp = Array.from(folderSet)[0];
+        if (fp) {
+          return {
+            items: windowOverlays.filter(ov => _normalizeFolderPath(ov.folder_path) === fp),
+            contextLabel: fp,
+          };
+        }
+      }
+      if (hasFolders || windowOverlays.length > 8) {
+        return { items: activeInWin, contextLabel: 'Active' };
+      }
+      return { items: windowOverlays, contextLabel: '' };
+    }
+
+    if (activeDrawerPath) {
+      const drawerItems = activeDrawerPath === '__unfiled__'
+        ? windowOverlays.filter(ov => !_normalizeFolderPath(ov.folder_path))
+        : windowOverlays.filter(ov => {
+            const fp = _normalizeFolderPath(ov.folder_path);
+            return fp === activeDrawerPath || fp.startsWith(`${activeDrawerPath}/`);
+          });
+      if (drawerItems.length >= 2) {
+        return {
+          items: drawerItems,
+          contextLabel: activeDrawerPath === '__unfiled__' ? 'Unfiled' : activeDrawerPath,
+        };
+      }
+    }
+
+    if (hasFolders || windowOverlays.length > 8) {
+      return { items: [], contextLabel: '' };
+    }
+    return { items: windowOverlays, contextLabel: '' };
+  }
+
   function _renderCompareStrip() {
     const strip = document.getElementById('m-overlays-strip');
     if (!strip) return;
     const windowOverlays = overlays.filter(_overlayInTimelineWindow);
-    if (windowOverlays.length < 2 || calState) {
+    const { items: stripOverlays, contextLabel } = _getOverlaysForStrip(windowOverlays);
+    if (stripOverlays.length < 2 || calState) {
       strip.classList.add('hidden');
       strip.innerHTML = '';
       return;
@@ -520,9 +722,13 @@
 
     const { escapeHtml, formatDate } = window.TW.utils;
     const allOff = activeIds.size === 0;
+    const ctxChip = contextLabel
+      ? `<span class="tw-strip-context" title="Current drawer">${escapeHtml(contextLabel)}</span>`
+      : '';
     const pills = [
+      ctxChip,
       `<button type="button" class="tw-strip-btn ${allOff ? 'active' : ''}" data-strip-id="none">Base Only</button>`,
-      ...windowOverlays.map(ov => {
+      ...stripOverlays.map(ov => {
         const oid = Number(ov.id);
         const dateStr = ov.map_date ? formatDate(ov.map_date, 'exact', ov.map_date_granularity || 'year') : (ov.map_date_label || '');
         const label = dateStr
@@ -532,10 +738,183 @@
         const isSoloActive = activeIds.has(oid) && activeIds.size === 1;
         return `<button type="button" class="tw-strip-btn ${isSoloActive ? 'active' : ''}" data-strip-id="${oid}" title="${escapeHtml(label)}">${escapeHtml(shortLabel)}</button>`;
       }),
-    ];
+    ].filter(Boolean);
 
     strip.innerHTML = pills.join('');
     strip.classList.remove('hidden');
+  }
+
+  async function _moveOverlaysToFolder(overlayIds, rawFolderPath) {
+    const ids = (overlayIds || []).map(Number).filter(n => Number.isFinite(n) && n > 0);
+    if (!ids.length) {
+      window.TW.editor?.showToast('Select at least one map to move.', true);
+      return false;
+    }
+    const moveUrl = window.TIMEWRIT_CONFIG?.urls?.moveMapOverlays || '/api/map-overlays/move/';
+    const folderPath = _normalizeFolderPath(rawFolderPath);
+
+    try {
+      const resp = await fetch(moveUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRFToken': window.TW.utils.getCsrfToken(),
+        },
+        body: JSON.stringify({ overlay_ids: ids, folder_path: folderPath }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Could not move map overlays');
+
+      const updatedById = new Map((data.overlays || []).map(o => [Number(o.id), o]));
+      overlays = overlays.map(o => updatedById.get(Number(o.id)) || o);
+      _sortOverlays();
+
+      if (folderPath) _openAncestors(folderPath);
+      else activeDrawerPath = '__unfiled__';
+
+      quickMoveOverlayId = null;
+      selectedMoveIds.clear();
+      bulkSelectMode = false;
+      _saveDrawerState();
+      _renderPanel();
+      _renderCompareStrip();
+
+      const label = folderPath || 'Unfiled';
+      window.TW.editor?.showToast(`Moved ${ids.length} map${ids.length === 1 ? '' : 's'} to "${label}".`);
+      return true;
+    } catch (err) {
+      window.TW.editor?.showToast(err.message || 'Move failed', true);
+      return false;
+    }
+  }
+
+  function _renderOverlayRowHtml(ov, folderChoices) {
+    const { escapeHtml, formatDate } = window.TW.utils;
+    const oid = Number(ov.id);
+    const checked = activeIds.has(oid);
+    const selectedForMove = selectedMoveIds.has(oid);
+    const opPct = Math.round((opacities[oid] ?? ov.default_opacity ?? 0.75) * 100);
+    const dateStr = ov.map_date ? formatDate(ov.map_date, 'exact', ov.map_date_granularity || 'year') : (ov.map_date_label || '');
+    const yearBadge = dateStr ? `<span class="tw-ov-year">${escapeHtml(dateStr)}</span>` : '';
+    const sketchBadge = ov.map_type === 'sketch' ? `<span class="tw-ov-sketch">Sketch</span>` : '';
+    const privIcon = ov.is_private
+      ? `<i class="fa-solid fa-lock" title="Private overlay" style="font-size:10px;color:var(--rose);"></i>`
+      : '';
+    const srcLink = ov.source_id
+      ? `<a href="/sources/${ov.source_id}/" target="_blank" rel="noopener" class="tw-ov-src-link" title="${escapeHtml(ov.source_title)}"><i class="fa-solid fa-book-open"></i> ${escapeHtml(ov.source_title)}</a>`
+      : '';
+
+    const showQuickMove = quickMoveOverlayId === oid && ov.can_edit;
+    const quickChips = showQuickMove
+      ? folderChoices
+          .filter(p => p !== _normalizeFolderPath(ov.folder_path))
+          .slice(0, 6)
+          .map(p => `<button type="button" class="tw-ov-qm-chip" data-qm-chip="${oid}" data-qm-path="${escapeHtml(p)}">${escapeHtml(p)}</button>`)
+          .join('')
+      : '';
+
+    return `
+      <div class="tw-ov-item ${checked ? 'active' : ''}" data-ov-id="${oid}">
+        <div class="tw-ov-row">
+          ${bulkSelectMode && ov.can_edit ? `
+            <input type="checkbox" class="tw-ov-select-cb m-ov-select-cb" data-ov-select="${oid}" ${selectedForMove ? 'checked' : ''} title="Select for bulk move">
+          ` : ''}
+          <label class="tw-ov-check">
+            <input type="checkbox" class="m-ov-toggle-cb" data-ov-toggle="${oid}" ${checked ? 'checked' : ''}>
+            <span class="tw-ov-title-wrap">
+              ${yearBadge}
+              <span class="tw-ov-title" title="${escapeHtml(ov.title)}">${escapeHtml(ov.title)}</span>
+              ${sketchBadge}
+              ${privIcon}
+            </span>
+          </label>
+          <div class="tw-ov-actions">
+            <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon m-ov-act" data-ov-focus="${oid}" title="Focus / Zoom to Map"><i class="fa-solid fa-crosshairs"></i></button>
+            <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon m-ov-act" data-ov-front="${oid}" title="Bring to Front"><i class="fa-solid fa-arrow-up-from-bracket"></i></button>
+            ${ov.can_edit ? `
+              <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon m-ov-act" data-ov-move="${oid}" title="Move to Drawer / Folder"><i class="fa-solid fa-folder-open"></i></button>
+              <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon m-ov-act" data-ov-calibrate="${oid}" title="Calibrate Alignment on Map"><i class="fa-solid fa-compass-drafting"></i></button>
+              <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon m-ov-act" data-ov-edit="${oid}" title="Edit Details / Replace Image"><i class="fa-solid fa-pen"></i></button>
+            ` : ''}
+          </div>
+        </div>
+        ${showQuickMove ? `
+          <div class="tw-ov-quickmove" data-qm-wrap="${oid}">
+            <div class="tw-ov-bulk-row">
+              <input type="text" class="tw-input m-ov-quickmove-input" data-qm-input="${oid}" list="m-ov-folder-list" value="${escapeHtml(ov.folder_path || '')}" placeholder="e.g. Bisbee/1902 (blank = Unfiled)" style="flex:1;padding:3px 7px;font-size:11px;" autocomplete="off">
+              <button type="button" class="tw-btn tw-btn-primary" data-qm-submit="${oid}" style="padding:3px 8px;font-size:11px;">Move</button>
+              <button type="button" class="tw-btn tw-btn-ghost" data-qm-cancel="${oid}" style="padding:3px 6px;font-size:11px;">Cancel</button>
+            </div>
+            ${quickChips ? `<div class="tw-ov-quickmove-chips">${quickChips}</div>` : ''}
+          </div>
+        ` : ''}
+        ${checked ? `
+          <div class="tw-ov-details">
+            <div class="tw-ov-slider-row">
+              <i class="fa-solid fa-droplet" style="font-size:10px;color:var(--text-muted);"></i>
+              <input type="range" class="m-ov-opacity-slider" data-ov-opacity="${oid}" min="5" max="100" value="${opPct}" style="flex:1;accent-color:var(--accent);">
+              <span class="tw-cal-mono" style="min-width:34px;text-align:right;">${opPct}%</span>
+            </div>
+            ${srcLink}
+          </div>
+        ` : ''}
+      </div>`;
+  }
+
+  function _renderDrawerNodeHtml(node, depth, forceOpen, folderChoices) {
+    const { escapeHtml } = window.TW.utils;
+    const isOpen = forceOpen || openDrawers.has(node.path);
+    const isCurrent = activeDrawerPath === node.path;
+    const allEditableSelected =
+      bulkSelectMode &&
+      node.editableIds.length > 0 &&
+      node.editableIds.every(id => selectedMoveIds.has(id));
+
+    const childrenHtml = isOpen
+      ? [
+          ...node.sortedChildren.map(child => _renderDrawerNodeHtml(child, depth + 1, forceOpen, folderChoices)),
+          ...node.items.map(ov => _renderOverlayRowHtml(ov, folderChoices)),
+        ].join('')
+      : '';
+
+    return `
+      <div class="tw-ov-drawer ${isOpen ? 'open' : ''} ${isCurrent ? 'current' : ''}" data-drawer-path="${escapeHtml(node.path)}">
+        <div class="tw-ov-drawer-header">
+          ${bulkSelectMode && node.editableIds.length ? `
+            <input type="checkbox" class="tw-ov-select-cb" data-drawer-select="${escapeHtml(node.path)}" ${allEditableSelected ? 'checked' : ''} title="Select all in drawer">
+          ` : ''}
+          <button type="button" class="tw-ov-drawer-toggle" data-drawer-toggle="${escapeHtml(node.path)}">
+            <i class="fa-solid fa-chevron-${isOpen ? 'down' : 'right'} tw-ov-drawer-chevron"></i>
+            <i class="fa-solid fa-folder${isOpen ? '-open' : ''}" style="color:var(--accent);font-size:11.5px;"></i>
+            <span class="tw-ov-drawer-name" title="${escapeHtml(node.path)}">${escapeHtml(node.name)}</span>
+            <span class="tw-ov-drawer-count">${node.totalCount}</span>
+          </button>
+          ${node.activeCount > 0 ? `
+            <button type="button" class="tw-btn tw-btn-ghost tw-ov-drawer-hide-btn" data-drawer-hide="${escapeHtml(node.path)}" title="Hide all active overlays in this drawer">
+              Hide (${node.activeCount})
+            </button>
+          ` : ''}
+        </div>
+        ${isOpen ? `<div class="tw-ov-drawer-body">${childrenHtml}</div>` : ''}
+      </div>`;
+  }
+
+  function _updateBulkBarUI() {
+    const selectBtn = document.getElementById('m-overlays-select-btn');
+    const bulkBar = document.getElementById('m-overlays-bulk-bar');
+    const bulkCount = document.getElementById('m-overlays-bulk-count');
+    const hasEditable = overlays.some(o => Boolean(o.can_edit));
+
+    if (selectBtn) {
+      selectBtn.classList.toggle('hidden', !hasEditable);
+      selectBtn.classList.toggle('active', bulkSelectMode);
+    }
+    if (bulkBar) {
+      bulkBar.classList.toggle('hidden', !bulkSelectMode || !hasEditable);
+    }
+    if (bulkCount) {
+      bulkCount.textContent = `${selectedMoveIds.size} selected`;
+    }
   }
 
   function _renderPanel() {
@@ -552,6 +931,9 @@
       return;
     }
     wrap.classList.remove('hidden');
+
+    _populateFolderDatalist();
+    _updateBulkBarUI();
 
     if (countEl) {
       countEl.textContent = activeIds.size
@@ -581,7 +963,7 @@
     const visibleOverlays = q
       ? inWinOverlays.filter(ov => {
           const dateStr = ov.map_date ? formatDate(ov.map_date, 'exact', ov.map_date_granularity || 'year') : (ov.map_date_label || '');
-          const hay = `${ov.title || ''} ${dateStr} ${ov.map_date || ''}`.toLowerCase();
+          const hay = `${ov.folder_path || ''} ${ov.title || ''} ${dateStr} ${ov.map_date || ''}`.toLowerCase();
           return hay.includes(q);
         })
       : inWinOverlays;
@@ -591,57 +973,32 @@
       return;
     }
 
-    listEl.innerHTML = visibleOverlays.map(ov => {
-      const oid = Number(ov.id);
-      const checked = activeIds.has(oid);
-      const opPct = Math.round((opacities[oid] ?? ov.default_opacity ?? 0.75) * 100);
-      const dateStr = ov.map_date ? formatDate(ov.map_date, 'exact', ov.map_date_granularity || 'year') : (ov.map_date_label || '');
-      const yearBadge = dateStr
-        ? `<span class="tw-ov-year">${escapeHtml(dateStr)}</span>`
-        : '';
-      const sketchBadge = ov.map_type === 'sketch'
-        ? `<span class="tw-ov-sketch">Sketch</span>`
-        : '';
-      const privIcon = ov.is_private
-        ? `<i class="fa-solid fa-lock" title="Private overlay" style="font-size:10px;color:var(--rose);"></i>`
-        : '';
-      const srcLink = ov.source_id
-        ? `<a href="/sources/${ov.source_id}/" target="_blank" rel="noopener" class="tw-ov-src-link" title="${escapeHtml(ov.source_title)}"><i class="fa-solid fa-book-open"></i> ${escapeHtml(ov.source_title)}</a>`
-        : '';
+    const folderChoices = _getAllFolderPaths();
+    const { root, unfiled } = _buildDrawerTree(visibleOverlays);
+    const hasFolders = root.sortedChildren.length > 0;
 
-      return `
-        <div class="tw-ov-item ${checked ? 'active' : ''}" data-ov-id="${oid}">
-          <div class="tw-ov-row">
-            <label class="tw-ov-check">
-              <input type="checkbox" class="m-ov-toggle-cb" data-ov-toggle="${oid}" ${checked ? 'checked' : ''}>
-              <span class="tw-ov-title-wrap">
-                ${yearBadge}
-                <span class="tw-ov-title">${escapeHtml(ov.title)}</span>
-                ${sketchBadge}
-                ${privIcon}
-              </span>
-            </label>
-            <div class="tw-ov-actions">
-              <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon m-ov-act" data-ov-focus="${oid}" title="Focus / Zoom to Map"><i class="fa-solid fa-crosshairs"></i></button>
-              <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon m-ov-act" data-ov-front="${oid}" title="Bring to Front"><i class="fa-solid fa-arrow-up-from-bracket"></i></button>
-              ${ov.can_edit ? `
-                <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon m-ov-act" data-ov-calibrate="${oid}" title="Calibrate Alignment on Map"><i class="fa-solid fa-compass-drafting"></i></button>
-                <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon m-ov-act" data-ov-edit="${oid}" title="Edit Details / Replace Image"><i class="fa-solid fa-pen"></i></button>
-              ` : ''}
-            </div>
-          </div>
-          ${checked ? `
-            <div class="tw-ov-details">
-              <div class="tw-ov-slider-row">
-                <i class="fa-solid fa-droplet" style="font-size:10px;color:var(--text-muted);"></i>
-                <input type="range" class="m-ov-opacity-slider" data-ov-opacity="${oid}" min="5" max="100" value="${opPct}" style="flex:1;accent-color:var(--accent);">
-                <span class="tw-cal-mono" style="min-width:34px;text-align:right;">${opPct}%</span>
-              </div>
-              ${srcLink}
-            </div>
-          ` : ''}
-        </div>`;
-    }).join('');
+    if (!hasFolders) {
+      listEl.innerHTML = unfiled.map(ov => _renderOverlayRowHtml(ov, folderChoices)).join('');
+      return;
+    }
+
+    const forceOpen = Boolean(q);
+    const parts = root.sortedChildren.map(child => _renderDrawerNodeHtml(child, 0, forceOpen, folderChoices));
+    if (unfiled.length) {
+      const unfiledNode = {
+        name: 'Unfiled',
+        path: '__unfiled__',
+        children: new Map(),
+        sortedChildren: [],
+        items: unfiled,
+        totalCount: unfiled.length,
+        activeCount: unfiled.filter(ov => activeIds.has(Number(ov.id))).length,
+        allIds: unfiled.map(ov => Number(ov.id)),
+        editableIds: unfiled.filter(ov => ov.can_edit).map(ov => Number(ov.id)),
+      };
+      parts.push(_renderDrawerNodeHtml(unfiledNode, 0, forceOpen, folderChoices));
+    }
+    listEl.innerHTML = parts.join('');
   }
 
   function _wirePanelUI() {
@@ -651,6 +1008,10 @@
     const toggleBtn = document.getElementById('m-overlays-toggle');
     const panel = document.getElementById('m-overlays-panel');
     const addBtn = document.getElementById('m-overlays-add-btn');
+    const selectBtn = document.getElementById('m-overlays-select-btn');
+    const bulkFolderInp = document.getElementById('m-overlays-bulk-folder');
+    const bulkMoveBtn = document.getElementById('m-overlays-bulk-move-btn');
+    const bulkClearBtn = document.getElementById('m-overlays-bulk-clear-btn');
     const searchInp = document.getElementById('m-overlays-search');
     const listEl = document.getElementById('m-overlays-list');
     const stripEl = document.getElementById('m-overlays-strip');
@@ -666,12 +1027,64 @@
       openCreateModal();
     });
 
+    selectBtn?.addEventListener('click', () => {
+      bulkSelectMode = !bulkSelectMode;
+      if (!bulkSelectMode) selectedMoveIds.clear();
+      _renderPanel();
+    });
+
+    bulkClearBtn?.addEventListener('click', () => {
+      bulkSelectMode = false;
+      selectedMoveIds.clear();
+      _renderPanel();
+    });
+
+    bulkMoveBtn?.addEventListener('click', () => {
+      _moveOverlaysToFolder(Array.from(selectedMoveIds), bulkFolderInp?.value || '');
+    });
+
+    bulkFolderInp?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        _moveOverlaysToFolder(Array.from(selectedMoveIds), bulkFolderInp.value || '');
+      }
+    });
+
     searchInp?.addEventListener('input', () => {
       overlayFilterText = searchInp.value || '';
       _renderPanel();
     });
 
     listEl?.addEventListener('change', (e) => {
+      const drawerSelCb = e.target.closest('[data-drawer-select]');
+      if (drawerSelCb) {
+        const dPath = drawerSelCb.dataset.drawerSelect;
+        const inWin = overlays.filter(_overlayInTimelineWindow);
+        const { root, unfiled } = _buildDrawerTree(inWin);
+        let ids = [];
+        if (dPath === '__unfiled__') {
+          ids = unfiled.filter(ov => ov.can_edit).map(ov => Number(ov.id));
+        } else {
+          const node = _findDrawerNode(root, dPath);
+          if (node) ids = node.editableIds;
+        }
+        ids.forEach(id => {
+          if (drawerSelCb.checked) selectedMoveIds.add(id);
+          else selectedMoveIds.delete(id);
+        });
+        _renderPanel();
+        return;
+      }
+
+      const selCb = e.target.closest('.m-ov-select-cb');
+      if (selCb) {
+        const oid = Number(selCb.dataset.ovSelect);
+        if (selCb.checked) selectedMoveIds.add(oid);
+        else selectedMoveIds.delete(oid);
+        _updateBulkBarUI();
+        return;
+      }
+
       const cb = e.target.closest('.m-ov-toggle-cb');
       if (cb) {
         const oid = Number(cb.dataset.ovToggle);
@@ -709,7 +1122,97 @@
       }
     });
 
+    listEl?.addEventListener('keydown', (e) => {
+      const qmInput = e.target.closest('.m-ov-quickmove-input');
+      if (qmInput && e.key === 'Enter') {
+        e.preventDefault();
+        const oid = Number(qmInput.dataset.qmInput);
+        _moveOverlaysToFolder([oid], qmInput.value || '');
+      } else if (qmInput && e.key === 'Escape') {
+        e.preventDefault();
+        quickMoveOverlayId = null;
+        _renderPanel();
+      }
+    });
+
     listEl?.addEventListener('click', (e) => {
+      const drawerHideBtn = e.target.closest('[data-drawer-hide]');
+      if (drawerHideBtn) {
+        const dPath = drawerHideBtn.dataset.drawerHide;
+        const inWin = overlays.filter(_overlayInTimelineWindow);
+        const { root, unfiled } = _buildDrawerTree(inWin);
+        let ids = [];
+        if (dPath === '__unfiled__') {
+          ids = unfiled.map(ov => Number(ov.id));
+        } else {
+          const node = _findDrawerNode(root, dPath);
+          if (node) ids = node.allIds;
+        }
+        ids.forEach(id => {
+          activeIds.delete(id);
+          if (calState && Number(calState.overlayId) === id) {
+            cancelCalibration();
+          }
+        });
+        _renderPanel();
+        _renderCompareStrip();
+        syncAllMaps();
+        window.TW.mapMarkup?.syncVisibility();
+        return;
+      }
+
+      const drawerToggle = e.target.closest('[data-drawer-toggle]');
+      if (drawerToggle) {
+        const dPath = drawerToggle.dataset.drawerToggle;
+        if (openDrawers.has(dPath)) {
+          openDrawers.delete(dPath);
+          if (activeDrawerPath === dPath) activeDrawerPath = '';
+        } else {
+          openDrawers.add(dPath);
+          activeDrawerPath = dPath;
+        }
+        _saveDrawerState();
+        _renderPanel();
+        _renderCompareStrip();
+        return;
+      }
+
+      const qmChip = e.target.closest('[data-qm-chip]');
+      if (qmChip) {
+        const oid = Number(qmChip.dataset.qmChip);
+        const targetPath = qmChip.dataset.qmPath || '';
+        _moveOverlaysToFolder([oid], targetPath);
+        return;
+      }
+
+      const qmSubmit = e.target.closest('[data-qm-submit]');
+      if (qmSubmit) {
+        const oid = Number(qmSubmit.dataset.qmSubmit);
+        const inp = listEl.querySelector(`.m-ov-quickmove-input[data-qm-input="${oid}"]`);
+        _moveOverlaysToFolder([oid], inp?.value || '');
+        return;
+      }
+
+      const qmCancel = e.target.closest('[data-qm-cancel]');
+      if (qmCancel) {
+        quickMoveOverlayId = null;
+        _renderPanel();
+        return;
+      }
+
+      const moveBtn = e.target.closest('[data-ov-move]');
+      if (moveBtn) {
+        const oid = Number(moveBtn.dataset.ovMove);
+        quickMoveOverlayId = quickMoveOverlayId === oid ? null : oid;
+        _renderPanel();
+        if (quickMoveOverlayId !== null) {
+          const inp = listEl.querySelector(`.m-ov-quickmove-input[data-qm-input="${oid}"]`);
+          inp?.focus();
+          inp?.select();
+        }
+        return;
+      }
+
       const focusBtn = e.target.closest('[data-ov-focus]');
       if (focusBtn) {
         _zoomToOverlay(Number(focusBtn.dataset.ovFocus));
@@ -928,7 +1431,10 @@
       window.TW.editor.wireQuickCreateSelect(srcSel, 'source');
     }
 
+    _populateFolderDatalist();
     document.getElementById('m-ov-title').value = overlayObj ? (overlayObj.title || '') : '';
+    const folderInp = document.getElementById('m-ov-folder');
+    if (folderInp) folderInp.value = overlayObj ? (overlayObj.folder_path || '') : '';
     document.getElementById('m-ov-type').value = overlayObj ? (overlayObj.map_type || 'survey') : 'survey';
     document.getElementById('m-ov-desc').value = overlayObj ? (overlayObj.description || '') : '';
     document.getElementById('m-ov-private').checked = Boolean(overlayObj?.is_private);
@@ -1151,6 +1657,7 @@
         const cropped = await _exportCroppedBlob();
         const payload = {
           title: document.getElementById('m-ov-title').value.trim(),
+          folder_path: _normalizeFolderPath(document.getElementById('m-ov-folder')?.value || ''),
           timeline_id: document.getElementById('m-ov-timeline').value
             ? Number(document.getElementById('m-ov-timeline').value)
             : null,
@@ -1205,6 +1712,7 @@
         _sortOverlays();
 
         opacities[oid] = saved.default_opacity ?? 0.75;
+        if (saved.folder_path) _openAncestors(saved.folder_path);
         closeModal();
         _renderPanel();
         _renderCompareStrip();
