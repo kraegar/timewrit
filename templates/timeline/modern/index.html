@@ -992,6 +992,23 @@
               <label id="m-ann-photo-label" for="m-ann-photo-file">Photo Image *</label>
               <input type="file" id="m-ann-photo-file" accept="image/*" style="font-size:12px;">
               <div id="m-ann-photo-preview" style="margin-top:6px;"></div>
+              <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">
+                <input type="url" id="m-ann-image-source-url" class="tw-input" placeholder="Source URL (paste Wikimedia Commons File:... URL to auto-fill)" style="font-size:11.5px;padding:5px 8px;">
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                  <input type="text" id="m-ann-image-attribution" class="tw-input" placeholder="Attribution / Credit" style="flex:2;min-width:140px;font-size:11.5px;padding:5px 8px;">
+                  <input type="text" id="m-ann-image-license" list="m-ann-lic-list" class="tw-input" placeholder="License (e.g. Public Domain)" style="flex:1;min-width:110px;font-size:11.5px;padding:5px 8px;">
+                  <datalist id="m-ann-lic-list">
+                    <option value="Public Domain">
+                    <option value="CC0">
+                    <option value="CC BY 2.0">
+                    <option value="CC BY 4.0">
+                    <option value="CC BY-SA 3.0">
+                    <option value="CC BY-SA 4.0">
+                    <option value="Fair Use / Local Archive">
+                  </datalist>
+                </div>
+                <div id="m-ann-wm-status" style="font-size:10.5px;color:var(--text-muted);display:none;"></div>
+              </div>
             </div>
             <div class="tw-form-row">
               <div class="tw-form-field">
@@ -1257,8 +1274,9 @@
   </div>
 
   <!-- Image Lightbox -->
-  <div id="m-lightbox" class="tw-modal-overlay hidden" style="z-index:120;cursor:zoom-out;">
-    <img id="m-lightbox-img" src="" alt="" style="max-width:92vw;max-height:88vh;border-radius:var(--radius-md);box-shadow:var(--shadow-lg);">
+  <div id="m-lightbox" class="tw-modal-overlay hidden" style="z-index:120;cursor:zoom-out;flex-direction:column;gap:10px;padding:24px;">
+    <img id="m-lightbox-img" src="" alt="" style="max-width:92vw;max-height:82vh;border-radius:var(--radius-md);box-shadow:var(--shadow-lg);">
+    <div id="m-lightbox-caption" class="hidden" style="max-width:720px;text-align:center;color:#fff;font-size:12.5px;cursor:default;"></div>
   </div>
 
   <!-- First-Visit Welcome Modal -->

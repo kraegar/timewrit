@@ -74,17 +74,34 @@
     }
   }
 
-  function openLightbox(src) {
+  function openLightbox(src, meta = {}) {
     const lb = document.getElementById('m-lightbox');
     const img = document.getElementById('m-lightbox-img');
+    const capEl = document.getElementById('m-lightbox-caption');
     if (lb && img) {
       img.src = src;
+      if (capEl) {
+        const { escapeHtml, renderImageCreditHtml } = window.TW.utils;
+        const captionTxt = (meta.caption || '').trim();
+        const creditHtml = renderImageCreditHtml({
+          attribution: meta.attribution || '',
+          sourceUrl: meta.sourceUrl || '',
+          license: meta.license || '',
+        }, { light: true });
+        if (captionTxt || creditHtml) {
+          capEl.innerHTML = `${captionTxt ? `<div style="font-weight:600;margin-bottom:2px;">${escapeHtml(captionTxt)}</div>` : ''}${creditHtml}`;
+          capEl.classList.remove('hidden');
+        } else {
+          capEl.innerHTML = '';
+          capEl.classList.add('hidden');
+        }
+      }
       lb.classList.remove('hidden');
     }
   }
 
   function _renderTagsAndAttachments(tags, attachments) {
-    const { escapeHtml } = window.TW.utils;
+    const { escapeHtml, renderImageCreditHtml } = window.TW.utils;
     let html = '';
     if (tags && tags.length) {
       html += `
@@ -100,12 +117,22 @@
         <div>
           <div class="tw-section-label">Attachments</div>
           <div style="display:flex;flex-direction:column;gap:6px;">
-            ${attachments.map(a => `
-              <a href="${escapeHtml(a.url || '#')}" target="_blank" rel="noopener" class="tw-card" style="padding:8px 12px;display:flex;align-items:center;gap:10px;font-size:12.5px;">
-                <i class="fa-solid fa-paperclip" style="color:var(--accent);"></i>
-                <span style="font-weight:600;flex:1;">${escapeHtml(a.title)}</span>
-                <span class="tw-chip" style="font-size:10px;">${escapeHtml(a.type || 'file')}</span>
-              </a>`).join('')}
+            ${attachments.map(a => {
+              const creditHtml = renderImageCreditHtml({
+                attribution: a.image_attribution,
+                sourceUrl: a.image_source_url,
+                license: a.image_license,
+              });
+              return `
+                <div class="tw-card" style="padding:8px 12px;display:flex;flex-direction:column;gap:3px;font-size:12.5px;">
+                  <a href="${escapeHtml(a.url || '#')}" target="_blank" rel="noopener" style="display:flex;align-items:center;gap:10px;color:inherit;text-decoration:none;">
+                    <i class="fa-solid fa-paperclip" style="color:var(--accent);"></i>
+                    <span style="font-weight:600;flex:1;">${escapeHtml(a.title)}</span>
+                    <span class="tw-chip" style="font-size:10px;">${escapeHtml(a.type || 'file')}</span>
+                  </a>
+                  ${creditHtml}
+                </div>`;
+            }).join('')}
           </div>
         </div>`;
     }
@@ -776,7 +803,18 @@
       <div>
         <div class="tw-section-label">Gallery</div>
         <div class="tw-gallery">
-          ${ev.images.map(img => `<img src="${escapeHtml(img.url)}" alt="${escapeHtml(img.caption || '')}" title="${escapeHtml(img.caption || '')}" data-lightbox-src="${escapeHtml(img.url)}">`).join('')}
+          ${ev.images.map(img => {
+            const creditHtml = window.TW.utils.renderImageCreditHtml({
+              attribution: img.image_attribution,
+              sourceUrl: img.image_source_url,
+              license: img.image_license,
+            });
+            return `
+              <figure style="margin:0;display:flex;flex-direction:column;gap:3px;">
+                <img src="${escapeHtml(img.url)}" alt="${escapeHtml(img.caption || '')}" title="${escapeHtml(img.caption || '')}" data-lightbox-src="${escapeHtml(img.url)}" data-lightbox-caption="${escapeHtml(img.caption || '')}" data-lightbox-attribution="${escapeHtml(img.image_attribution || '')}" data-lightbox-source-url="${escapeHtml(img.image_source_url || '')}" data-lightbox-license="${escapeHtml(img.image_license || '')}">
+                ${creditHtml}
+              </figure>`;
+          }).join('')}
         </div>
       </div>` : '';
 
@@ -1220,7 +1258,16 @@
           </div>
         </div>` : '';
 
-      const portrait = p.image ? `<img src="${escapeHtml(p.image)}" alt="${escapeHtml(p.name)}" data-lightbox-src="${escapeHtml(p.image)}" style="width:96px;height:96px;object-fit:cover;border-radius:12px;border:1px solid var(--border-subtle);cursor:zoom-in;flex-shrink:0;">` : '';
+      const portraitCredit = p.image ? window.TW.utils.renderImageCreditHtml({
+        attribution: p.image_attribution,
+        sourceUrl: p.image_source_url,
+        license: p.image_license,
+      }) : '';
+      const portrait = p.image ? `
+        <div style="display:flex;flex-direction:column;max-width:110px;flex-shrink:0;">
+          <img src="${escapeHtml(p.image)}" alt="${escapeHtml(p.name)}" data-lightbox-src="${escapeHtml(p.image)}" data-lightbox-caption="${escapeHtml(p.name || '')}" data-lightbox-attribution="${escapeHtml(p.image_attribution || '')}" data-lightbox-source-url="${escapeHtml(p.image_source_url || '')}" data-lightbox-license="${escapeHtml(p.image_license || '')}" style="width:96px;height:96px;object-fit:cover;border-radius:12px;border:1px solid var(--border-subtle);cursor:zoom-in;">
+          ${portraitCredit}
+        </div>` : '';
 
       const hasPersonCitations = sourceRefs.length > 0;
       const hasPersonNotes = Boolean(p.sourced_notes && p.sourced_notes.length);
@@ -1482,7 +1529,16 @@
         ? loc.can_edit
         : Boolean(window.TIMEWRIT_CONFIG.canEditWorkspace || window.TIMEWRIT_CONFIG.isStaff);
 
-      const photo = loc.image ? `<img src="${escapeHtml(loc.image)}" alt="${escapeHtml(loc.name)}" data-lightbox-src="${escapeHtml(loc.image)}" style="width:100%;max-height:190px;object-fit:cover;border-radius:10px;border:1px solid var(--border-subtle);cursor:zoom-in;">` : '';
+      const photoCredit = loc.image ? window.TW.utils.renderImageCreditHtml({
+        attribution: loc.image_attribution,
+        sourceUrl: loc.image_source_url,
+        license: loc.image_license,
+      }) : '';
+      const photo = loc.image ? `
+        <div>
+          <img src="${escapeHtml(loc.image)}" alt="${escapeHtml(loc.name)}" data-lightbox-src="${escapeHtml(loc.image)}" data-lightbox-caption="${escapeHtml(loc.name || '')}" data-lightbox-attribution="${escapeHtml(loc.image_attribution || '')}" data-lightbox-source-url="${escapeHtml(loc.image_source_url || '')}" data-lightbox-license="${escapeHtml(loc.image_license || '')}" style="width:100%;max-height:190px;object-fit:cover;border-radius:10px;border:1px solid var(--border-subtle);cursor:zoom-in;display:block;">
+          ${photoCredit}
+        </div>` : '';
 
       const hasLocCitations = sourceRefs.length > 0;
       const hasLocNotes = Boolean(loc.sourced_notes && loc.sourced_notes.length);
@@ -1720,7 +1776,15 @@
         const eBtn = e.target.closest('[data-open-event]');
         if (eBtn) { openEvent(Number(eBtn.dataset.openEvent)); return; }
         const lbImg = e.target.closest('[data-lightbox-src]');
-        if (lbImg) { openLightbox(lbImg.dataset.lightboxSrc); return; }
+        if (lbImg) {
+          openLightbox(lbImg.dataset.lightboxSrc, {
+            caption: lbImg.dataset.lightboxCaption || '',
+            attribution: lbImg.dataset.lightboxAttribution || '',
+            sourceUrl: lbImg.dataset.lightboxSourceUrl || '',
+            license: lbImg.dataset.lightboxLicense || '',
+          });
+          return;
+        }
         const hBtn = e.target.closest('[data-open-history]');
         if (hBtn) {
           const [model, id] = hBtn.dataset.openHistory.split(':');
@@ -1734,7 +1798,8 @@
     document.getElementById('m-inspector-expand')?.addEventListener('click', () => {
       document.getElementById('m-inspector')?.classList.toggle('expanded');
     });
-    document.getElementById('m-lightbox')?.addEventListener('click', () => {
+    document.getElementById('m-lightbox')?.addEventListener('click', (e) => {
+      if (e.target.closest('#m-lightbox-caption a')) return;
       document.getElementById('m-lightbox').classList.add('hidden');
     });
     document.querySelectorAll('[data-close-modal]').forEach(btn => {

@@ -655,6 +655,170 @@
       </div>`;
   }
 
+  const LICENSE_PRESETS = [
+    'Public Domain',
+    'CC0',
+    'CC BY 2.0',
+    'CC BY 4.0',
+    'CC BY-SA 3.0',
+    'CC BY-SA 4.0',
+    'Fair Use / Local Archive',
+  ];
+
+  function getLicenseDeedUrl(licenseStr) {
+    const raw = (licenseStr || '').trim();
+    if (!raw) return null;
+    const norm = raw.toLowerCase().replace(/\s+/g, ' ');
+    if (norm === 'public domain' || norm === 'public domain mark' || norm === 'pdm') {
+      return 'https://creativecommons.org/publicdomain/mark/1.0/';
+    }
+    if (norm === 'cc0' || norm === 'cc0 1.0' || norm === 'cc-0') {
+      return 'https://creativecommons.org/publicdomain/zero/1.0/';
+    }
+    const ccMatch = norm.match(/^cc[\s-]+(by(?:-sa|-nc|-nd|-nc-sa|-nc-nd)?)\s+(\d+\.\d+)$/i);
+    if (ccMatch) {
+      return `https://creativecommons.org/licenses/${ccMatch[1].toLowerCase()}/${ccMatch[2]}/`;
+    }
+    return null;
+  }
+
+  function _safeHttpUrl(url) {
+    const raw = (url || '').trim();
+    if (!raw) return null;
+    try {
+      const parsed = new URL(raw, window.location.origin);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.href;
+      }
+    } catch (_) {
+      return null;
+    }
+    return null;
+  }
+
+  function renderImageCreditHtml({ attribution, sourceUrl, license } = {}, opts = {}) {
+    const attr = (attribution || '').trim();
+    const safeSrc = _safeHttpUrl(sourceUrl);
+    const lic = (license || '').trim();
+    if (!attr && !safeSrc && !lic) return '';
+
+    const light = Boolean(opts.light);
+    const textColor = light ? 'rgba(255,255,255,0.85)' : 'var(--text-muted)';
+    const linkColor = light ? '#93c5fd' : 'var(--accent-text)';
+    const borderColor = light ? 'rgba(255,255,255,0.25)' : 'var(--border-subtle)';
+
+    const parts = [];
+    if (attr && safeSrc) {
+      parts.push(`<a href="${escapeHtml(safeSrc)}" target="_blank" rel="noopener" style="color:${linkColor};text-decoration:underline;text-underline-offset:2px;">${escapeHtml(attr)}</a>`);
+    } else if (attr) {
+      parts.push(`<span>${escapeHtml(attr)}</span>`);
+    } else if (safeSrc) {
+      parts.push(`<a href="${escapeHtml(safeSrc)}" target="_blank" rel="noopener" style="color:${linkColor};text-decoration:underline;text-underline-offset:2px;">Source</a>`);
+    }
+
+    if (lic) {
+      const deedUrl = getLicenseDeedUrl(lic);
+      if (deedUrl) {
+        parts.push(`<a href="${escapeHtml(deedUrl)}" target="_blank" rel="noopener" style="color:${linkColor};border:1px solid ${borderColor};border-radius:4px;padding:0 4px;font-size:10px;text-decoration:none;white-space:nowrap;">${escapeHtml(lic)}</a>`);
+      } else {
+        parts.push(`<span style="border:1px solid ${borderColor};border-radius:4px;padding:0 4px;font-size:10px;white-space:nowrap;">${escapeHtml(lic)}</span>`);
+      }
+    }
+
+    return `<div class="tw-img-credit" style="font-size:11px;line-height:1.35;color:${textColor};display:flex;flex-wrap:wrap;align-items:center;gap:5px;margin-top:4px;">${parts.join(' <span aria-hidden="true">·</span> ')}</div>`;
+  }
+
+  function extractWikimediaFileTitle(url) {
+    const raw = (url || '').trim();
+    if (!raw) return null;
+    try {
+      const parsed = new URL(raw);
+      if (!/commons\.wikimedia\.org$/i.test(parsed.hostname)) return null;
+      const match = parsed.pathname.match(/\/wiki\/(File:[^#?]+)/i);
+      if (!match) return null;
+      return decodeURIComponent(match[1]).replace(/_/g, ' ');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function _stripHtmlText(html) {
+    if (!html) return '';
+    const tmp = document.createElement('div');
+    tmp.innerHTML = String(html);
+    return (tmp.textContent || tmp.innerText || '').replace(/\s+/g, ' ').trim();
+  }
+
+  async function fetchWikimediaCommonsAttribution(url) {
+    const fileTitle = extractWikimediaFileTitle(url);
+    if (!fileTitle) return null;
+    const apiUrl = `https://commons.wikimedia.org/w/api.php?action=query&prop=imageinfo&iiprop=extmetadata&format=json&origin=*&titles=${encodeURIComponent(fileTitle)}`;
+    try {
+      const resp = await fetch(apiUrl);
+      if (!resp.ok) return null;
+      const data = await resp.json();
+      const pages = data?.query?.pages;
+      if (!pages) return null;
+      const page = Object.values(pages)[0];
+      const meta = page?.imageinfo?.[0]?.extmetadata;
+      if (!meta) return null;
+      const artist = _stripHtmlText(meta.Artist?.value);
+      const credit = _stripHtmlText(meta.Credit?.value);
+      const license = _stripHtmlText(meta.LicenseShortName?.value);
+      let attribution = '';
+      if (artist && credit && !credit.toLowerCase().includes(artist.toLowerCase())) {
+        attribution = `${artist} (${credit})`;
+      } else {
+        attribution = artist || credit || '';
+      }
+      if (attribution && !/wikimedia/i.test(attribution)) {
+        attribution = `${attribution}, via Wikimedia Commons`;
+      }
+      return {
+        attribution: attribution.slice(0, 300),
+        license: license.slice(0, 100),
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function wireWikimediaAutofill(urlInput, attrInput, licInput, statusEl) {
+    if (!urlInput) return;
+    let lastChecked = '';
+    const runLookup = async () => {
+      const url = (urlInput.value || '').trim();
+      if (!url || url === lastChecked) return;
+      if (!extractWikimediaFileTitle(url)) return;
+      lastChecked = url;
+      if (statusEl) {
+        statusEl.textContent = 'Looking up Wikimedia Commons metadata…';
+        statusEl.style.display = 'block';
+      }
+      const res = await fetchWikimediaCommonsAttribution(url);
+      if (!res) {
+        if (statusEl) statusEl.textContent = 'Could not auto-fill Wikimedia metadata.';
+        return;
+      }
+      let filled = false;
+      if (attrInput && !attrInput.value.trim() && res.attribution) {
+        attrInput.value = res.attribution;
+        filled = true;
+      }
+      if (licInput && !licInput.value.trim() && res.license) {
+        licInput.value = res.license;
+        filled = true;
+      }
+      if (statusEl) {
+        statusEl.textContent = filled
+          ? 'Auto-filled credit/license from Wikimedia Commons.'
+          : 'Wikimedia Commons metadata checked (existing fields kept).';
+      }
+    };
+    urlInput.addEventListener('paste', () => setTimeout(runLookup, 0));
+    urlInput.addEventListener('change', runLookup);
+  }
+
   function getCsrfToken() {
     const match = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/);
     if (match) return decodeURIComponent(match[1]);
@@ -663,6 +827,7 @@
 
   window.TW.utils = {
     CALENDAR_PRESETS,
+    LICENSE_PRESETS,
     escapeHtml,
     renderMarkdown,
     getActiveCalendarConfig,
@@ -688,6 +853,11 @@
     renderSourceTierBadge,
     renderDisputedFacts,
     renderSourcesList,
+    getLicenseDeedUrl,
+    renderImageCreditHtml,
+    extractWikimediaFileTitle,
+    fetchWikimediaCommonsAttribution,
+    wireWikimediaAutofill,
     getCsrfToken,
   };
 })();

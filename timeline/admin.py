@@ -366,7 +366,7 @@ class LocationAdmin(SimpleHistoryAdmin, OwnedAdmin):
 
     fieldsets = (
         ('Basic Information', {
-            'fields': ('name', 'parent', 'is_private', 'image', 'link', 'wikipedia_url', 'description', 'tags')
+            'fields': ('name', 'parent', 'is_private', 'image', 'image_attribution', 'image_source_url', 'image_license', 'link', 'wikipedia_url', 'description', 'tags')
         }),
         ('Geography', {
             'fields': ('coordinates',)
@@ -414,7 +414,7 @@ class PersonAdmin(SimpleHistoryAdmin, OwnedAdmin):
 
     fieldsets = (
         ('Basic Information', {
-            'fields': (('name', 'gender', 'gender_custom'), 'is_private', 'disambiguation', 'image', 'link', 'wikipedia_url', 'description', 'tags')
+            'fields': (('name', 'gender', 'gender_custom'), 'is_private', 'disambiguation', 'image', 'image_attribution', 'image_source_url', 'image_license', 'link', 'wikipedia_url', 'description', 'tags')
         }),
         ('Birth', {
             'fields': (

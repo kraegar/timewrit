@@ -443,6 +443,9 @@ def export_workspace_bundle(user=None, timeline_ids=None):
                 "relative_path": _safe_image_url(att.file, relative=True),
                 "type": att.file_type,
                 "description": att.description or "",
+                "image_attribution": att.image_attribution or "",
+                "image_source_url": att.image_source_url or "",
+                "image_license": att.image_license or "",
             })
         return items
 
@@ -626,6 +629,9 @@ def export_workspace_bundle(user=None, timeline_ids=None):
             "coordinates": loc.coordinates or "",
             "description": loc.description or "",
             "image_path": _safe_image_url(loc.image, relative=True),
+            "image_attribution": loc.image_attribution or "",
+            "image_source_url": loc.image_source_url or "",
+            "image_license": loc.image_license or "",
             "link": loc.link or "",
             "wikipedia_url": loc.wikipedia_url or "",
             "established_date": loc.get_historical_iso("established_date"),
@@ -694,6 +700,9 @@ def export_workspace_bundle(user=None, timeline_ids=None):
             "gender_custom": p.gender_custom or "",
             "description": p.description or "",
             "image_path": _safe_image_url(p.image, relative=True),
+            "image_attribution": p.image_attribution or "",
+            "image_source_url": p.image_source_url or "",
+            "image_license": p.image_license or "",
             "link": p.link or "",
             "wikipedia_url": p.wikipedia_url or "",
             "birth_date": p.get_historical_iso("birth_date"),
@@ -759,7 +768,13 @@ def export_workspace_bundle(user=None, timeline_ids=None):
 
         vis_timelines = [tl for tl in ev.timelines.all() if tl.id in tl_map]
         images_out = [
-            {"path": _safe_image_url(img.image, relative=True), "caption": img.caption or ""}
+            {
+                "path": _safe_image_url(img.image, relative=True),
+                "caption": img.caption or "",
+                "image_attribution": img.image_attribution or "",
+                "image_source_url": img.image_source_url or "",
+                "image_license": img.image_license or "",
+            }
             for img in ev.additional_images.all()
             if img.image
         ]
@@ -904,6 +919,9 @@ def export_workspace_bundle(user=None, timeline_ids=None):
             "label": ann.label,
             "notes": ann.notes or "",
             "image_path": _safe_image_url(ann.image, relative=True),
+            "image_attribution": ann.image_attribution or "",
+            "image_source_url": ann.image_source_url or "",
+            "image_license": ann.image_license or "",
             "color": ann.color or "#2563eb",
             "style": ann.style or {},
             "geometry": ann.geometry or {},

@@ -314,6 +314,24 @@ class Location(HistoricalDateSyncMixin, models.Model):
     coordinates = models.CharField(max_length=255, blank=True, null=True, help_text="e.g. '31.7126,-110.0676'")
     description = models.TextField(blank=True, null=True, help_text=MARKDOWN_HELP_TEXT)
     image = models.ImageField(upload_to='location_images/', blank=True, null=True)
+    image_attribution = models.CharField(
+        max_length=300,
+        blank=True,
+        default="",
+        help_text="Credit line for the image/file (e.g. 'Photo by Jane Smith, via Wikimedia Commons' or 'Library of Congress')",
+    )
+    image_source_url = models.URLField(
+        max_length=500,
+        blank=True,
+        default="",
+        help_text="Direct URL to the source page (e.g. Wikimedia Commons File:... page or archive record)",
+    )
+    image_license = models.CharField(
+        max_length=100,
+        blank=True,
+        default="",
+        help_text="License or rights statement (e.g. 'Public Domain', 'CC0', 'CC BY 2.0', 'CC BY-SA 4.0', 'Fair Use / Local Archive')",
+    )
     link = models.URLField(blank=True, null=True, help_text="Optional external link")
     wikipedia_url = models.URLField(blank=True, null=True, help_text="Optional Wikipedia article URL for background reading")
     established_date = models.DateField(blank=True, null=True, help_text="When this location was founded or built")
@@ -410,6 +428,24 @@ class Person(HistoricalDateSyncMixin, models.Model):
     disambiguation = models.CharField(max_length=255, blank=True, null=True, help_text="e.g. 'The Younger' or 'Farmer' to distinguish from others with the same name")
     description = models.TextField(blank=True, null=True, help_text=MARKDOWN_HELP_TEXT)
     image = models.ImageField(upload_to='person_images/', blank=True, null=True)
+    image_attribution = models.CharField(
+        max_length=300,
+        blank=True,
+        default="",
+        help_text="Credit line for the image/file (e.g. 'Photo by Jane Smith, via Wikimedia Commons' or 'Library of Congress')",
+    )
+    image_source_url = models.URLField(
+        max_length=500,
+        blank=True,
+        default="",
+        help_text="Direct URL to the source page (e.g. Wikimedia Commons File:... page or archive record)",
+    )
+    image_license = models.CharField(
+        max_length=100,
+        blank=True,
+        default="",
+        help_text="License or rights statement (e.g. 'Public Domain', 'CC0', 'CC BY 2.0', 'CC BY-SA 4.0', 'Fair Use / Local Archive')",
+    )
     link = models.URLField(blank=True, null=True, help_text="Optional external link")
     wikipedia_url = models.URLField(blank=True, null=True, help_text="Optional Wikipedia article URL for background reading")
     birth_date = models.DateField(blank=True, null=True)
@@ -1314,6 +1350,24 @@ class EventImage(models.Model):
     """
     event = models.ForeignKey(TimelineEvent, on_delete=models.CASCADE, related_name='additional_images')
     image = models.ImageField(upload_to='event_images/')
+    image_attribution = models.CharField(
+        max_length=300,
+        blank=True,
+        default="",
+        help_text="Credit line for the image/file (e.g. 'Photo by Jane Smith, via Wikimedia Commons' or 'Library of Congress')",
+    )
+    image_source_url = models.URLField(
+        max_length=500,
+        blank=True,
+        default="",
+        help_text="Direct URL to the source page (e.g. Wikimedia Commons File:... page or archive record)",
+    )
+    image_license = models.CharField(
+        max_length=100,
+        blank=True,
+        default="",
+        help_text="License or rights statement (e.g. 'Public Domain', 'CC0', 'CC BY 2.0', 'CC BY-SA 4.0', 'Fair Use / Local Archive')",
+    )
     caption = models.CharField(max_length=255, blank=True, null=True)
 
     def __str__(self):
@@ -1339,6 +1393,24 @@ class Attachment(models.Model):
     file = models.FileField(upload_to='attachments/')
     file_type = models.CharField(max_length=20, choices=FILE_TYPES)
     description = models.TextField(blank=True, null=True, help_text=MARKDOWN_HELP_TEXT)
+    image_attribution = models.CharField(
+        max_length=300,
+        blank=True,
+        default="",
+        help_text="Credit line for the image/file (e.g. 'Photo by Jane Smith, via Wikimedia Commons' or 'Library of Congress')",
+    )
+    image_source_url = models.URLField(
+        max_length=500,
+        blank=True,
+        default="",
+        help_text="Direct URL to the source page (e.g. Wikimedia Commons File:... page or archive record)",
+    )
+    image_license = models.CharField(
+        max_length=100,
+        blank=True,
+        default="",
+        help_text="License or rights statement (e.g. 'Public Domain', 'CC0', 'CC BY 2.0', 'CC BY-SA 4.0', 'Fair Use / Local Archive')",
+    )
 
     events = models.ManyToManyField(TimelineEvent, blank=True, related_name='attachments')
     people = models.ManyToManyField(Person, blank=True, related_name='attachments')
@@ -1781,6 +1853,24 @@ class MapAnnotation(models.Model):
         blank=True,
         null=True,
         help_text="Optional photograph attached to a Photo / View map pin",
+    )
+    image_attribution = models.CharField(
+        max_length=300,
+        blank=True,
+        default="",
+        help_text="Credit line for the image/file (e.g. 'Photo by Jane Smith, via Wikimedia Commons' or 'Library of Congress')",
+    )
+    image_source_url = models.URLField(
+        max_length=500,
+        blank=True,
+        default="",
+        help_text="Direct URL to the source page (e.g. Wikimedia Commons File:... page or archive record)",
+    )
+    image_license = models.CharField(
+        max_length=100,
+        blank=True,
+        default="",
+        help_text="License or rights statement (e.g. 'Public Domain', 'CC0', 'CC BY 2.0', 'CC BY-SA 4.0', 'Fair Use / Local Archive')",
     )
     color = models.CharField(max_length=32, default='#2563eb')
     style = models.JSONField(

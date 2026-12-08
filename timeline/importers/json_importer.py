@@ -180,6 +180,9 @@ class JsonEventImporter:
                     'coordinates': loc_data.get('coordinates'),
                     'description': loc_data.get('description', ''),
                     'image': self._safe_relative_image(loc_data),
+                    'image_attribution': (loc_data.get('image_attribution') or '')[:300],
+                    'image_source_url': (loc_data.get('image_source_url') or '')[:500],
+                    'image_license': (loc_data.get('image_license') or '')[:100],
                     'link': loc_data.get('link'),
                     'wikipedia_url': loc_data.get('wikipedia_url'),
                     'established_date': parse_date(loc_data['established_date']) if loc_data.get('established_date') else None,
@@ -252,6 +255,9 @@ class JsonEventImporter:
                     'gender_custom': p.get('gender_custom'),
                     'description': p.get('description', ''),
                     'image': self._safe_relative_image(p),
+                    'image_attribution': (p.get('image_attribution') or '')[:300],
+                    'image_source_url': (p.get('image_source_url') or '')[:500],
+                    'image_license': (p.get('image_license') or '')[:100],
                     'link': p.get('link'),
                     'wikipedia_url': p.get('wikipedia_url'),
                     'birth_date': parse_date(p['birth_date']) if p.get('birth_date') else None,
@@ -407,7 +413,16 @@ class JsonEventImporter:
                 for img in e.get('images', []):
                     img_p = img.get('path')
                     if img_p and not str(img_p).startswith(('http://', 'https://')) and img_p != primary_img_path:
-                        EventImage.objects.get_or_create(event=event, image=img_p, defaults={'caption': img.get('caption', '')})
+                        EventImage.objects.update_or_create(
+                            event=event,
+                            image=img_p,
+                            defaults={
+                                'caption': img.get('caption', ''),
+                                'image_attribution': (img.get('image_attribution') or '')[:300],
+                                'image_source_url': (img.get('image_source_url') or '')[:500],
+                                'image_license': (img.get('image_license') or '')[:100],
+                            },
+                        )
 
                 count += 1
                 self.stats['events'] += 1
@@ -437,10 +452,20 @@ class JsonEventImporter:
                         'title': a.get('title', 'Imported'),
                         'file_type': a.get('type', 'other'),
                         'description': a.get('description', ''),
+                        'image_attribution': (a.get('image_attribution') or '')[:300],
+                        'image_source_url': (a.get('image_source_url') or '')[:500],
+                        'image_license': (a.get('image_license') or '')[:100],
                     }
                 )
                 self.stats['attachments'] += 1
-                if type_name == 'event': attachment.events.add(obj)
+                if type_name == 'event':
+                    attachment.events.add(obj)
+                elif type_name == 'person':
+                    attachment.people.add(obj)
+                elif type_name == 'location':
+                    attachment.locations.add(obj)
+                elif type_name == 'source':
+                    attachment.sources.add(obj)
 
     def _import_generic_relations(self, entities: Dict):
         """
@@ -955,6 +980,7 @@ class JsonEventImporter:
                         obj.save(update_fields=["original_date", "original_date_jdn"])
                     if s.get("tags"):
                         obj.tags.set(_resolve_tags(s.get("tags")))
+                    self._import_attachments(obj, s.get("attachments") or [], "source")
                     _reg("source", s, obj)
                     _bump("sources", created)
 
@@ -971,6 +997,9 @@ class JsonEventImporter:
                             "coordinates": loc.get("coordinates") or "",
                             "description": loc.get("description") or "",
                             "image": self._safe_relative_image(loc),
+                            "image_attribution": (loc.get("image_attribution") or "")[:300],
+                            "image_source_url": (loc.get("image_source_url") or "")[:500],
+                            "image_license": (loc.get("image_license") or "")[:100],
                             "link": loc.get("link") or None,
                             "wikipedia_url": loc.get("wikipedia_url") or None,
                             "established_date_precision": loc.get("established_date_precision") or "exact",
@@ -988,6 +1017,7 @@ class JsonEventImporter:
                     obj.save(update_fields=["established_date", "established_date_jdn", "ceased_date", "ceased_date_jdn"])
                     if loc.get("tags"):
                         obj.tags.set(_resolve_tags(loc.get("tags")))
+                    self._import_attachments(obj, loc.get("attachments") or [], "location")
                     for al in loc.get("aliases") or []:
                         if not isinstance(al, dict) or not al.get("name"):
                             continue
@@ -1025,6 +1055,9 @@ class JsonEventImporter:
                     obj.description = p.get("description") or ""
                     if self._safe_relative_image(p):
                         obj.image = self._safe_relative_image(p)
+                    obj.image_attribution = (p.get("image_attribution") or "")[:300]
+                    obj.image_source_url = (p.get("image_source_url") or "")[:500]
+                    obj.image_license = (p.get("image_license") or "")[:100]
                     obj.link = p.get("link") or None
                     obj.wikipedia_url = p.get("wikipedia_url") or None
                     obj.birth_location = b_loc
@@ -1042,6 +1075,7 @@ class JsonEventImporter:
 
                     if p.get("tags"):
                         obj.tags.set(_resolve_tags(p.get("tags")))
+                    self._import_attachments(obj, p.get("attachments") or [], "person")
 
                     for al in p.get("aliases") or []:
                         if not isinstance(al, dict) or not al.get("name"):
@@ -1203,8 +1237,15 @@ class JsonEventImporter:
                     for img in e.get("images") or []:
                         img_p = self._safe_relative_image({"image_path": img.get("path")})
                         if img_p and img_p != primary_img_path:
-                            EventImage.objects.get_or_create(
-                                event=ev_obj, image=img_p, defaults={"caption": img.get("caption") or ""}
+                            EventImage.objects.update_or_create(
+                                event=ev_obj,
+                                image=img_p,
+                                defaults={
+                                    "caption": img.get("caption") or "",
+                                    "image_attribution": (img.get("image_attribution") or "")[:300],
+                                    "image_source_url": (img.get("image_source_url") or "")[:500],
+                                    "image_license": (img.get("image_license") or "")[:100],
+                                },
                             )
 
                     _reg("event", e, ev_obj)
@@ -1310,6 +1351,9 @@ class JsonEventImporter:
                             "overlay": primary_ov,
                             "folder_path": MapAnnotation.normalize_folder_path(ann.get("folder_path") or ""),
                             "notes": ann.get("notes") or "",
+                            "image_attribution": (ann.get("image_attribution") or "")[:300],
+                            "image_source_url": (ann.get("image_source_url") or "")[:500],
+                            "image_license": (ann.get("image_license") or "")[:100],
                             "color": ann.get("color") or "#2563eb",
                             "style": ann.get("style") or {},
                             "geometry": ann.get("geometry") or {},

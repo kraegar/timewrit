@@ -108,7 +108,39 @@
     });
   }
 
-  function _imageFieldHtml(currentUrl) {
+  function _imageAttributionHtml(data = {}, opts = {}) {
+    const { escapeHtml, LICENSE_PRESETS } = window.TW.utils;
+    const prefix = opts.prefix || 'm-img';
+    const datalistId = `${prefix}-lic-list`;
+    const names = opts.names || {
+      sourceUrl: 'image_source_url',
+      attribution: 'image_attribution',
+      license: 'image_license',
+    };
+    const cls = opts.classPrefix || '';
+    const urlCls = cls ? ` ${cls}-source-url` : '';
+    const attrCls = cls ? ` ${cls}-attribution` : '';
+    const licCls = cls ? ` ${cls}-license` : '';
+    const statusCls = cls ? ` ${cls}-wm-status` : '';
+
+    return `
+      <div class="tw-img-attr-fields" style="display:flex;flex-direction:column;gap:6px;margin-top:8px;padding:8px;background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:6px;">
+        <div style="font-size:10.5px;font-weight:700;color:var(--text-muted);text-transform:uppercase;letter-spacing:.03em;">Image Attribution &amp; License (TASL)</div>
+        <div class="tw-form-field" style="margin:0;">
+          <input type="url" name="${escapeHtml(names.sourceUrl)}" id="${prefix}-source-url" class="tw-input${urlCls}" value="${escapeHtml(data.sourceUrl || '')}" placeholder="Source URL (paste Wikimedia Commons File:... URL to auto-fill)" style="padding:5px 8px;font-size:11.5px;">
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <input type="text" name="${escapeHtml(names.attribution)}" id="${prefix}-attribution" class="tw-input${attrCls}" value="${escapeHtml(data.attribution || '')}" placeholder="Attribution / Credit (e.g. Photo by Jane Smith, via Wikimedia Commons)" style="flex:2;min-width:160px;padding:5px 8px;font-size:11.5px;">
+          <input type="text" name="${escapeHtml(names.license)}" id="${prefix}-license" list="${datalistId}" class="tw-input${licCls}" value="${escapeHtml(data.license || '')}" placeholder="License (e.g. CC BY-SA 4.0)" style="flex:1;min-width:120px;padding:5px 8px;font-size:11.5px;">
+          <datalist id="${datalistId}">
+            ${(LICENSE_PRESETS || []).map(l => `<option value="${escapeHtml(l)}">`).join('')}
+          </datalist>
+        </div>
+        <div id="${prefix}-wm-status" class="${statusCls.trim()}" style="font-size:10.5px;color:var(--text-muted);display:none;"></div>
+      </div>`;
+  }
+
+  function _imageFieldHtml(currentUrl, attrOpts = null) {
     const { escapeHtml } = window.TW.utils;
     return `
       <div class="tw-form-field">
@@ -123,6 +155,7 @@
             ${currentUrl ? `<label class="tw-check-row" style="padding:0;font-size:11.5px;color:var(--rose);"><input type="checkbox" name="clear_image" id="m-img-clear"> Remove current image</label>` : ''}
           </div>
         </div>
+        ${attrOpts ? _imageAttributionHtml(attrOpts, { prefix: 'm-img' }) : ''}
       </div>`;
   }
 
@@ -131,6 +164,14 @@
     const preview = container.querySelector('#m-img-preview');
     const placeholder = container.querySelector('#m-img-placeholder');
     const clearCb = container.querySelector('#m-img-clear');
+
+    window.TW.utils.wireWikimediaAutofill(
+      container.querySelector('#m-img-source-url'),
+      container.querySelector('#m-img-attribution'),
+      container.querySelector('#m-img-license'),
+      container.querySelector('#m-img-wm-status'),
+    );
+
     if (!input || !preview || !placeholder) return;
 
     input.addEventListener('change', () => {
@@ -667,6 +708,7 @@
             </select>
             <button type="button" class="tw-btn tw-btn-soft m-att-upload-btn" style="padding:4px 9px;font-size:11.5px;"><i class="fa-solid fa-upload"></i> Upload</button>
           </div>
+          ${_imageAttributionHtml({}, { prefix: 'm-att', classPrefix: 'm-att', names: { sourceUrl: '_att_source_url', attribution: '_att_attribution', license: '_att_license' } })}
           ${(existingAttachments && existingAttachments.length) ? `
           <div style="display:flex;gap:6px;align-items:center;padding-top:6px;border-top:1px solid var(--border-subtle);">
             <select class="tw-select m-att-existing-sel" style="flex:1;font-size:11.5px;">${existingOpts}</select>
@@ -684,6 +726,11 @@
     const uploadBtn = container.querySelector('.m-att-upload-btn');
     const existingSel = container.querySelector('.m-att-existing-sel');
     const linkBtn = container.querySelector('.m-att-link-btn');
+    const attUrlInp = container.querySelector('.m-att-source-url');
+    const attAttrInp = container.querySelector('.m-att-attribution');
+    const attLicInp = container.querySelector('.m-att-license');
+    const attStatusEl = container.querySelector('.m-att-wm-status');
+    window.TW.utils.wireWikimediaAutofill(attUrlInp, attAttrInp, attLicInp, attStatusEl);
     if (!listEl) return;
     const { escapeHtml } = window.TW.utils;
 
@@ -740,6 +787,9 @@
           fd.append('file', file);
           fd.append('title', titleInp ? titleInp.value.trim() : '');
           fd.append('file_type', typeSel ? typeSel.value : '');
+          fd.append('image_source_url', attUrlInp ? attUrlInp.value.trim() : '');
+          fd.append('image_attribution', attAttrInp ? attAttrInp.value.trim() : '');
+          fd.append('image_license', attLicInp ? attLicInp.value.trim() : '');
           const r = await fetch(window.TIMEWRIT_CONFIG.urls.saveAttachment, {
             method: 'POST',
             headers: { 'X-CSRFToken': window.TW.utils.getCsrfToken() },
@@ -750,6 +800,10 @@
           appendRow(data.attachment);
           fileInp.value = '';
           if (titleInp) titleInp.value = '';
+          if (attUrlInp) attUrlInp.value = '';
+          if (attAttrInp) attAttrInp.value = '';
+          if (attLicInp) attLicInp.value = '';
+          if (attStatusEl) attStatusEl.style.display = 'none';
           optionsCache = null;
           showToast('Attachment uploaded!');
           window.TW.app?.refresh?.({ preserveWindow: true });
@@ -1007,10 +1061,13 @@
                   ${g.caption ? `<div style="font-size:9.5px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;">${escapeHtml(g.caption)}</div>` : ''}
                 </div>`).join('')}
             </div>
-            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:8px;background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:6px;">
-              <input type="file" id="m-gal-file" accept="image/*" style="font-size:11.5px;flex:1;min-width:140px;">
-              <input type="text" id="m-gal-caption" class="tw-input" placeholder="Caption (optional)" style="padding:4px 8px;font-size:11.5px;width:150px;">
-              <button type="button" id="m-gal-upload-btn" class="tw-btn tw-btn-soft" style="padding:4px 9px;font-size:11.5px;"><i class="fa-solid fa-plus"></i> Add Photo</button>
+            <div style="display:flex;flex-direction:column;gap:6px;padding:8px;background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:6px;">
+              <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                <input type="file" id="m-gal-file" accept="image/*" style="font-size:11.5px;flex:1;min-width:140px;">
+                <input type="text" id="m-gal-caption" class="tw-input" placeholder="Caption (optional)" style="padding:4px 8px;font-size:11.5px;width:150px;">
+                <button type="button" id="m-gal-upload-btn" class="tw-btn tw-btn-soft" style="padding:4px 9px;font-size:11.5px;"><i class="fa-solid fa-plus"></i> Add Photo</button>
+              </div>
+              ${_imageAttributionHtml({}, { prefix: 'm-gal', names: { sourceUrl: '_gal_source_url', attribution: '_gal_attribution', license: '_gal_license' } })}
             </div>
           </div>
           ${_attachmentsEditorHtml(ev.attachments, opts.attachments)}
@@ -1141,6 +1198,11 @@
         const galBtn = body.querySelector('#m-gal-upload-btn');
         const galFile = body.querySelector('#m-gal-file');
         const galCap = body.querySelector('#m-gal-caption');
+        const galUrl = body.querySelector('#m-gal-source-url');
+        const galAttr = body.querySelector('#m-gal-attribution');
+        const galLic = body.querySelector('#m-gal-license');
+        const galStatus = body.querySelector('#m-gal-wm-status');
+        window.TW.utils.wireWikimediaAutofill(galUrl, galAttr, galLic, galStatus);
 
         const bindGalDelete = (btn) => {
           btn.onclick = async () => {
@@ -1171,6 +1233,9 @@
               const fd = new FormData();
               fd.append('image', file);
               fd.append('caption', galCap ? galCap.value.trim() : '');
+              fd.append('image_source_url', galUrl ? galUrl.value.trim() : '');
+              fd.append('image_attribution', galAttr ? galAttr.value.trim() : '');
+              fd.append('image_license', galLic ? galLic.value.trim() : '');
               const r = await fetch(`/api/events/${eventId}/gallery/add/`, {
                 method: 'POST',
                 headers: { 'X-CSRFToken': window.TW.utils.getCsrfToken() },
@@ -1191,6 +1256,10 @@
               bindGalDelete(div.querySelector('[data-del-gal]'));
               galFile.value = '';
               if (galCap) galCap.value = '';
+              if (galUrl) galUrl.value = '';
+              if (galAttr) galAttr.value = '';
+              if (galLic) galLic.value = '';
+              if (galStatus) galStatus.style.display = 'none';
               showToast('Gallery photo added!');
               window.TW.app.refresh({ preserveWindow: true });
             } catch (err) {
@@ -1358,7 +1427,11 @@
             </div>
           </div>
 
-          ${_imageFieldHtml(p.image)}
+          ${_imageFieldHtml(p.image, {
+            attribution: p.image_attribution || '',
+            sourceUrl: p.image_source_url || '',
+            license: p.image_license || '',
+          })}
 
           ${_personAliasesEditorHtml(p.aliases)}
 
@@ -1454,6 +1527,9 @@
           sourced_notes: _collectSourcedNotesPayload(form),
           link: form.link.value,
           wikipedia_url: form.wikipedia_url.value,
+          image_attribution: form.image_attribution ? form.image_attribution.value : '',
+          image_source_url: form.image_source_url ? form.image_source_url.value : '',
+          image_license: form.image_license ? form.image_license.value : '',
           tag_ids: Array.from(form.querySelectorAll('input[name="tag_ids"]:checked')).map(c => Number(c.value)),
           citations: _collectCitationsPayload(form),
         };
@@ -1556,7 +1632,11 @@
             </div>
           </div>
 
-          ${_imageFieldHtml(loc.image)}
+          ${_imageFieldHtml(loc.image, {
+            attribution: loc.image_attribution || '',
+            sourceUrl: loc.image_source_url || '',
+            license: loc.image_license || '',
+          })}
 
           ${!isNew ? _attachmentsEditorHtml(loc.attachments, opts.attachments) : ''}
 
@@ -1652,6 +1732,9 @@
           aliases: _collectLocationAliasesPayload(form),
           link: form.link.value,
           wikipedia_url: form.wikipedia_url.value,
+          image_attribution: form.image_attribution ? form.image_attribution.value : '',
+          image_source_url: form.image_source_url ? form.image_source_url.value : '',
+          image_license: form.image_license ? form.image_license.value : '',
           tag_ids: Array.from(form.querySelectorAll('input[name="tag_ids"]:checked')).map(c => Number(c.value)),
           citations: _collectCitationsPayload(form),
         };
