@@ -1097,32 +1097,72 @@ def _attach_citation(obj, field_name, source, citation_detail):
         cit.save(update_fields=['citation_detail'])
 
 
+def _normalize_note_whitespace(text):
+    return ' '.join((text or '').split())
+
+
+def _find_duplicate_sourced_note(obj, source, citation_detail, text):
+    norm_text = _normalize_note_whitespace(text)
+    if not norm_text or not obj or not obj.pk:
+        return None
+    norm_detail = _normalize_note_whitespace(citation_detail)
+    ct = ContentType.objects.get_for_model(obj.__class__)
+    for existing in SourcedNote.objects.filter(
+        content_type=ct,
+        object_id=obj.pk,
+        source=source,
+    ).order_by('id'):
+        if (
+            _normalize_note_whitespace(existing.text) == norm_text
+            and _normalize_note_whitespace(existing.citation_detail) == norm_detail
+        ):
+            return existing
+    return None
+
+
+def _get_or_create_deduped_sourced_note(
+    obj,
+    *,
+    source,
+    citation_detail,
+    text,
+    note_type='quote',
+    label=None,
+    date_context=None,
+    owner=None,
+):
+    clean_text = (text or '').strip()
+    if not clean_text or not obj or not obj.pk:
+        return None, False
+    existing = _find_duplicate_sourced_note(obj, source, citation_detail, clean_text)
+    if existing is not None:
+        return existing, False
+    ct = ContentType.objects.get_for_model(obj.__class__)
+    note = SourcedNote.objects.create(
+        content_type=ct,
+        object_id=obj.pk,
+        note_type=note_type,
+        label=_clean_str(label, 100) or None,
+        date_context=_clean_str(date_context, 100) or None,
+        text=clean_text,
+        source=source,
+        citation_detail=_clean_str(citation_detail, 255) or None,
+        owner=owner,
+    )
+    return note, True
+
+
 def _attach_verbatim_quote_note(obj, rec, batch, user):
     quote = (rec.verbatim_quote or '').strip()
     if not quote or not obj or not obj.pk:
-        return None
-    ct = ContentType.objects.get_for_model(obj.__class__)
-    detail = _clean_str(rec.citation_detail, 255) or None
-    dup_qs = SourcedNote.objects.filter(
-        content_type=ct,
-        object_id=obj.pk,
+        return None, False
+    return _get_or_create_deduped_sourced_note(
+        obj,
         source=batch.source,
+        citation_detail=rec.citation_detail,
         text=quote,
-    )
-    if detail:
-        dup_qs = dup_qs.filter(citation_detail=detail)
-    else:
-        dup_qs = dup_qs.filter(Q(citation_detail__isnull=True) | Q(citation_detail=''))
-    if dup_qs.exists():
-        return None
-    return SourcedNote.objects.create(
-        content_type=ct,
-        object_id=obj.pk,
         note_type='quote',
         label=f"Staged {rec.get_record_type_display()}",
-        text=quote,
-        source=batch.source,
-        citation_detail=detail,
         owner=user,
     )
 
@@ -1321,17 +1361,14 @@ def _commit_location(rec, batch, user, resolved_map, cal_cfg):
             LocationAlias.objects.get_or_create(location=loc, name=clean_al)
         elif cls == 'misspelling':
             if clean_al.lower() not in quote_lower:
-                SourcedNote.objects.get_or_create(
-                    content_type=loc_ct,
-                    object_id=loc.pk,
+                _get_or_create_deduped_sourced_note(
+                    loc,
+                    source=batch.source,
+                    citation_detail=rec.citation_detail,
+                    text=f'Source spelling variant: "{clean_al}"',
                     note_type='quote',
                     label='Source Spelling Variant',
-                    text=f'Source spelling variant: "{clean_al}"',
-                    source=batch.source,
-                    defaults={
-                        'citation_detail': _clean_str(rec.citation_detail, 255) or None,
-                        'owner': user,
-                    },
+                    owner=user,
                 )
 
     _attach_citation(loc, 'description', batch.source, rec.citation_detail)
@@ -1421,23 +1458,109 @@ def _commit_person(rec, batch, user, resolved_map, cal_cfg):
                 assigned_keys.add(norm_k)
         elif cls == 'misspelling':
             if clean_al.lower() not in quote_lower:
-                SourcedNote.objects.get_or_create(
-                    content_type=person_ct,
-                    object_id=person.pk,
+                _get_or_create_deduped_sourced_note(
+                    person,
+                    source=batch.source,
+                    citation_detail=rec.citation_detail,
+                    text=f'Source spelling variant: "{clean_al}"',
                     note_type='quote',
                     label='Source Spelling Variant',
-                    text=f'Source spelling variant: "{clean_al}"',
-                    source=batch.source,
-                    defaults={
-                        'citation_detail': _clean_str(rec.citation_detail, 255) or None,
-                        'owner': user,
-                    },
+                    owner=user,
                 )
 
     _attach_citation(person, 'description', batch.source, rec.citation_detail)
     resolved_map['person'][_strip_accents_and_punct(name)] = person
     resolved_map['person'][_strip_accents_and_punct(person.name)] = person
     return person, created_new
+
+
+_GRANULARITY_RANK = {'year': 1, 'month': 2, 'day': 3}
+_PRECISION_RANK = {'decade': 1, 'circa': 2, 'before': 2, 'after': 2, 'year': 2, 'month': 2, 'exact': 3}
+
+
+def _should_upgrade_date(existing_jdn, existing_gran, existing_prec, incoming_jdn, incoming_gran, incoming_prec):
+    if incoming_jdn is None:
+        return False
+    if existing_jdn is None:
+        return True
+    inc_g = _GRANULARITY_RANK.get(incoming_gran or 'day', 3)
+    ex_g = _GRANULARITY_RANK.get(existing_gran or 'day', 3)
+    if inc_g > ex_g:
+        return True
+    if inc_g < ex_g:
+        return False
+    inc_p = _PRECISION_RANK.get(incoming_prec or 'exact', 3)
+    ex_p = _PRECISION_RANK.get(existing_prec or 'exact', 3)
+    return inc_p > ex_p
+
+
+def _maybe_upgrade_event_dates(ev, payload, cal_cfg, source=None, citation_detail=None):
+    """Upgrades start_date / end_date on `ev` when blank or incoming has finer granularity or higher precision."""
+    if not ev or not isinstance(payload, dict):
+        return False
+    updated_fields = []
+    raw_start = payload.get('start_date')
+    if raw_start:
+        inc_jdn, inc_gran = parse_historical_date(raw_start, calendar_config=cal_cfg)
+        if inc_jdn is not None:
+            eff_gran = inc_gran or 'day'
+            raw_prec = _clean_str(payload.get('start_date_precision')).lower()
+            if raw_prec in ('circa', 'before', 'after', 'decade'):
+                eff_prec = raw_prec
+            elif eff_gran in ('year', 'month'):
+                eff_prec = eff_gran
+            elif raw_prec in VALID_PRECISIONS:
+                eff_prec = raw_prec
+            else:
+                eff_prec = 'exact'
+            if _should_upgrade_date(
+                ev.get_historical_jdn('start_date'),
+                ev.start_date_granularity,
+                ev.start_date_precision,
+                inc_jdn,
+                eff_gran,
+                eff_prec,
+            ):
+                ev.start_date_jdn = inc_jdn
+                ev.start_date = jdn_to_date_or_none(inc_jdn)
+                ev.start_date_granularity = eff_gran
+                ev.start_date_precision = eff_prec
+                updated_fields.extend(['start_date', 'start_date_jdn', 'start_date_granularity', 'start_date_precision'])
+                _attach_citation(ev, 'start_date', source, citation_detail)
+
+    raw_end = payload.get('end_date')
+    if raw_end and _clean_str(raw_end) != _clean_str(raw_start):
+        inc_end_jdn, inc_end_gran = parse_historical_date(raw_end, calendar_config=cal_cfg)
+        if inc_end_jdn is not None and inc_end_jdn != ev.get_historical_jdn('start_date'):
+            eff_end_gran = inc_end_gran or 'day'
+            raw_end_prec = _clean_str(payload.get('end_date_precision')).lower()
+            if raw_end_prec in ('circa', 'before', 'after', 'decade'):
+                eff_end_prec = raw_end_prec
+            elif eff_end_gran in ('year', 'month'):
+                eff_end_prec = eff_end_gran
+            elif raw_end_prec in VALID_PRECISIONS:
+                eff_end_prec = raw_end_prec
+            else:
+                eff_end_prec = 'exact'
+            if _should_upgrade_date(
+                ev.get_historical_jdn('end_date'),
+                ev.end_date_granularity,
+                ev.end_date_precision,
+                inc_end_jdn,
+                eff_end_gran,
+                eff_end_prec,
+            ):
+                ev.end_date_jdn = inc_end_jdn
+                ev.end_date = jdn_to_date_or_none(inc_end_jdn)
+                ev.end_date_granularity = eff_end_gran
+                ev.end_date_precision = eff_end_prec
+                updated_fields.extend(['end_date', 'end_date_jdn', 'end_date_granularity', 'end_date_precision'])
+                _attach_citation(ev, 'end_date', source, citation_detail)
+
+    if updated_fields:
+        ev.save(update_fields=list(dict.fromkeys(updated_fields)))
+        return True
+    return False
 
 
 def _commit_event(rec, batch, user, resolved_map, cal_cfg):
@@ -1450,6 +1573,8 @@ def _commit_event(rec, batch, user, resolved_map, cal_cfg):
             raise LookupError(f"Matched event #{rec.matched_entity_id} no longer exists.")
         if not can_edit_entity(user, ev):
             raise PermissionError(f"No permission to edit matched event #{ev.id}.")
+        if (rec.reconcile_meta or {}).get('action') == 'enrich_existing_event':
+            _maybe_upgrade_event_dates(ev, p, cal_cfg, source=batch.source, citation_detail=rec.citation_detail)
     else:
         loc_obj = None
         loc_name = _clean_str(p.get('location'), 255)
@@ -1518,7 +1643,7 @@ def _commit_event(rec, batch, user, resolved_map, cal_cfg):
     return ev, created_new
 
 
-def _commit_relationship(rec, batch, user, resolved_map, cal_cfg):
+def _commit_relationship(rec, batch, user, resolved_map, cal_cfg, rel_context=None):
     p = rec.payload or {}
     meta = rec.reconcile_meta or {}
     if meta.get('action') == 'upgrade_relationship' and rec.matched_entity_id and meta.get('apply_enrichment', True):
@@ -1552,6 +1677,8 @@ def _commit_relationship(rec, batch, user, resolved_map, cal_cfg):
             updated_fields.append('citation_detail')
         if updated_fields:
             rel.save(update_fields=list(dict.fromkeys(updated_fields)))
+        if rel_context is not None:
+            rel_context['person_ids'] = (rel.from_person_id, rel.to_person_id)
         return rel.from_person, False
 
     from_name = _clean_str(p.get('from_person'), 255)
@@ -1580,6 +1707,8 @@ def _commit_relationship(rec, batch, user, resolved_map, cal_cfg):
     _apply_parsed_date(rel, 'start_date', p.get('start_date'), p.get('start_date_precision'), cal_cfg)
     _apply_parsed_date(rel, 'end_date', p.get('end_date'), p.get('end_date_precision'), cal_cfg)
     rel.save()
+    if rel_context is not None:
+        rel_context['person_ids'] = (from_p.pk, to_p.pk)
     return from_p, True
 
 
@@ -1616,19 +1745,17 @@ def _commit_sourced_note(rec, batch, user, resolved_map):
     if note_type not in VALID_NOTE_TYPES:
         note_type = 'fact'
     text = _clean_str(p.get('text')) or (rec.verbatim_quote or '').strip()
-    ct = ContentType.objects.get_for_model(target.__class__)
-    note = SourcedNote.objects.create(
-        content_type=ct,
-        object_id=target.pk,
+    note, created = _get_or_create_deduped_sourced_note(
+        target,
+        source=batch.source,
+        citation_detail=rec.citation_detail,
+        text=text,
         note_type=note_type,
         label=_clean_str(p.get('label'), 100) or None,
         date_context=_clean_str(p.get('date_context'), 100) or None,
-        text=text,
-        source=batch.source,
-        citation_detail=_clean_str(rec.citation_detail, 255) or None,
         owner=user,
     )
-    return note, True
+    return note, created
 
 
 def _commit_dispute(rec, batch, user, resolved_map):
@@ -1654,7 +1781,7 @@ def _commit_dispute(rec, batch, user, resolved_map):
     return target, True
 
 
-def _enrich_existing_event(rec, batch, user, resolved_map):
+def _enrich_existing_event(rec, batch, user, resolved_map, cal_cfg=None):
     """Attaches a staged event's quote/citation or dispute to an existing TimelineEvent without duplicating it."""
     p = rec.payload or {}
     meta = rec.reconcile_meta or {}
@@ -1670,6 +1797,7 @@ def _enrich_existing_event(rec, batch, user, resolved_map):
     ev_ct = ContentType.objects.get_for_model(TimelineEvent)
     enrich_as = _clean_str(meta.get('enrich_as')).lower() or 'sourced_note'
     note_created_inline = False
+    handled_note_inline = False
 
     if enrich_as == 'dispute':
         field_name = _clean_str(meta.get('dispute_field')).lower()
@@ -1688,28 +1816,28 @@ def _enrich_existing_event(rec, batch, user, resolved_map):
             owner=user,
         )
     else:
+        _maybe_upgrade_event_dates(ev, p, cal_cfg, source=batch.source, citation_detail=rec.citation_detail)
         quote_text = (rec.verbatim_quote or '').strip()
         note_text = quote_text or _clean_str(p.get('description')) or _clean_str(p.get('title'))
         if note_text:
-            SourcedNote.objects.create(
-                content_type=ev_ct,
-                object_id=ev.pk,
+            _, note_created_inline = _get_or_create_deduped_sourced_note(
+                ev,
+                source=batch.source,
+                citation_detail=rec.citation_detail,
+                text=note_text,
                 note_type='quote' if quote_text else 'fact',
                 label=_clean_str(p.get('title'), 100) or 'Reconciled Event Account',
                 date_context=_clean_str(p.get('start_date'), 100) or None,
-                text=note_text,
-                source=batch.source,
-                citation_detail=_clean_str(rec.citation_detail, 255) or None,
                 owner=user,
             )
-            note_created_inline = True
+            handled_note_inline = True
 
     _attach_citation(ev, 'description', batch.source, rec.citation_detail)
     title = _clean_str(p.get('title'), 255)
     if title:
         resolved_map['event'][_strip_accents_and_punct(title)] = ev
     resolved_map['event'][_strip_accents_and_punct(ev.title)] = ev
-    return ev, note_created_inline
+    return ev, note_created_inline, handled_note_inline
 
 
 def _sort_location_records_parent_first(location_records):
@@ -1826,6 +1954,17 @@ def commit_batch(batch, user):
         notes_attached = 0
         committed_locations = []
         parent_pass_done = False
+        batch_event_quote_participants = []
+
+        for prev_ev_rec in batch.records.filter(review_status='committed', record_type='event').exclude(matched_entity_id__isnull=True):
+            eq = _normalize_note_whitespace(prev_ev_rec.verbatim_quote)
+            if eq:
+                ed = _normalize_note_whitespace(prev_ev_rec.citation_detail)
+                pids = set(
+                    EventParticipant.objects.filter(event_id=prev_ev_rec.matched_entity_id).values_list('person_id', flat=True)
+                )
+                if pids:
+                    batch_event_quote_participants.append((eq, ed, pids))
 
         for rec in approved_records:
             if not parent_pass_done and rec.record_type != 'location' and committed_locations:
@@ -1843,16 +1982,41 @@ def commit_batch(batch, user):
             elif rec.record_type == 'event':
                 rec_action = (rec.reconcile_meta or {}).get('action')
                 if rec_action == 'enrich_existing_event' and rec.matched_entity_id:
-                    target, note_created_inline = _enrich_existing_event(rec, batch, user, resolved_map)
+                    target, note_created_inline, handled_inline = _enrich_existing_event(
+                        rec, batch, user, resolved_map, cal_cfg=cal_cfg
+                    )
                     is_new = False
                     if note_created_inline:
                         notes_attached += 1
+                    if handled_inline:
                         skip_auto_quote_note = True
                 else:
                     target, is_new = _commit_event(rec, batch, user, resolved_map, cal_cfg)
                 rec.matched_entity_id = target.pk
+                ev_q = _normalize_note_whitespace(rec.verbatim_quote)
+                if ev_q:
+                    ev_d = _normalize_note_whitespace(rec.citation_detail)
+                    part_ids = set(EventParticipant.objects.filter(event=target).values_list('person_id', flat=True))
+                    for part in ((rec.payload or {}).get('participants') or []):
+                        pname = _clean_str(part.get('name') if isinstance(part, dict) else part, 255)
+                        pobj = resolved_map.get('person', {}).get(_strip_accents_and_punct(pname)) if pname else None
+                        if pobj and pobj.pk:
+                            part_ids.add(pobj.pk)
+                    if part_ids:
+                        batch_event_quote_participants.append((ev_q, ev_d, part_ids))
             elif rec.record_type == 'relationship':
-                target, is_new = _commit_relationship(rec, batch, user, resolved_map, cal_cfg)
+                rel_ctx = {}
+                target, is_new = _commit_relationship(rec, batch, user, resolved_map, cal_cfg, rel_context=rel_ctx)
+                rel_pids = rel_ctx.get('person_ids')
+                rel_q = _normalize_note_whitespace(rec.verbatim_quote)
+                rel_d = _normalize_note_whitespace(rec.citation_detail)
+                if rel_q and rel_pids and len(rel_pids) == 2:
+                    from_pid, to_pid = rel_pids
+                    if any(
+                        eq == rel_q and ed == rel_d and from_pid in pids and to_pid in pids
+                        for eq, ed, pids in batch_event_quote_participants
+                    ):
+                        skip_auto_quote_note = True
             elif rec.record_type == 'sourced_note':
                 target, is_new = _commit_sourced_note(rec, batch, user, resolved_map)
             else:  # dispute
@@ -1864,7 +2028,8 @@ def commit_batch(batch, user):
                 enriched_count += 1
 
             if not skip_auto_quote_note and rec.record_type != 'sourced_note' and (rec.verbatim_quote or '').strip():
-                if _attach_verbatim_quote_note(target, rec, batch, user) is not None:
+                _, note_created = _attach_verbatim_quote_note(target, rec, batch, user)
+                if note_created:
                     notes_attached += 1
 
             rec.review_status = 'committed'
@@ -2655,3 +2820,134 @@ def reconcile_batch_with_llm(batch, user, api_key=None, model=None):
             summary[action] += 1
 
     return summary
+
+
+NOTE_SYNTHESIS_PROMPT = """You are a rigorous historical research assistant for TimeWrit.
+Given an entity (`person`, `location`, or `timelineevent`) and its existing `notes` (which may include overlapping raw staged quotes and existing facts), consolidate overlapping raw quotes into concise, chronological `fact` notes.
+
+RULES:
+1. Ground EVERY synthesized fact strictly in the supplied `notes`. Do NOT invent dates, names, places, or sources.
+2. Merge redundant or overlapping quotes covering the same event/fact into a single clear, concise factual statement, ordered chronologically where dates are known.
+3. Preserve provenance: for each synthesized fact, carry forward the primary supporting `source_id` (from the supplied notes, or null if unsourced) and `citation_detail` (e.g., `"p. 42"`, or `""` if none).
+4. Keep `label` short and topical (e.g., `"Career"`, `"Tombstone"`, `"Eyewitness Account"`, `"Residence"`), and `date_context` concise (e.g., `"1881"` or `"Oct. 26, 1881"`, or `""`).
+5. Return ONLY valid JSON (no markdown fences, no commentary):
+{
+  "synthesized_notes": [
+    {
+      "label": "Topic",
+      "date_context": "1881",
+      "text": "Concise factual statement.",
+      "source_id": 12,
+      "citation_detail": "p. 42"
+    }
+  ]
+}
+"""
+
+
+def synthesize_entity_notes_with_llm(entity_type, entity_id, user, api_key=None, model=None):
+    """
+    Calls Gemini (defaulting to `gemini-3.5-flash-lite`) to consolidate an entity's
+    SourcedNote entries into chronological `fact` previews without writing to the DB.
+    """
+    if not can_use_workspace_editor(user):
+        raise PermissionError("Editor access required.")
+
+    model_map = {
+        'person': Person,
+        'location': Location,
+        'timelineevent': TimelineEvent,
+        'event': TimelineEvent,
+    }
+    etype_clean = _clean_str(entity_type).lower()
+    model_cls = model_map.get(etype_clean)
+    if not model_cls:
+        raise ValueError("entity_type must be 'person', 'location', or 'timelineevent'.")
+
+    try:
+        eid = int(entity_id)
+    except (TypeError, ValueError):
+        raise ValueError("Invalid entity_id.")
+
+    obj = model_cls.objects.filter(pk=eid).first()
+    if not obj:
+        raise LookupError("Entity not found.")
+    if not can_edit_entity(user, obj):
+        raise PermissionError("You do not have permission to edit this entity.")
+
+    ct = ContentType.objects.get_for_model(model_cls)
+    notes = list(
+        SourcedNote.objects.filter(content_type=ct, object_id=obj.pk)
+        .select_related('source')
+        .order_by('sequence', 'id')
+    )
+    if not notes:
+        raise ValueError("No sourced notes available to synthesize.")
+
+    allowed_sources = {}
+    notes_payload = []
+    for n in notes:
+        if n.source_id and n.source:
+            allowed_sources[n.source_id] = n.source.title
+        notes_payload.append({
+            'id': n.id,
+            'note_type': n.note_type or 'fact',
+            'label': n.label or '',
+            'date_context': n.date_context or '',
+            'text': n.text or '',
+            'source_id': n.source_id,
+            'source_title': n.source.title if n.source_id and n.source else None,
+            'citation_detail': n.citation_detail or '',
+        })
+
+    clean_key, clean_model = _resolve_llm_credentials(api_key=api_key, model=model or DEFAULT_GEMINI_MODEL)
+    entity_name = getattr(obj, 'name', None) or getattr(obj, 'title', '') or str(obj)
+    user_payload = {
+        'entity_type': etype_clean,
+        'entity_name': entity_name,
+        'notes': notes_payload,
+    }
+
+    parsed, usage = _call_gemini_json(
+        api_key=clean_key,
+        model=clean_model,
+        system_prompt=NOTE_SYNTHESIS_PROMPT,
+        user_text=json.dumps(user_payload, ensure_ascii=False),
+        timeout=60,
+    )
+
+    raw_items = parsed.get('synthesized_notes') if isinstance(parsed, dict) else None
+    if not isinstance(raw_items, list):
+        raise ValueError("LLM synthesis response must include a 'synthesized_notes' list.")
+
+    cleaned = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        text = _clean_str(item.get('text'))
+        if not text:
+            continue
+        raw_sid = item.get('source_id')
+        sid = None
+        if raw_sid not in (None, '', 0, '0'):
+            try:
+                cand_sid = int(raw_sid)
+                if cand_sid in allowed_sources:
+                    sid = cand_sid
+            except (TypeError, ValueError):
+                sid = None
+        cleaned.append({
+            'note_type': 'fact',
+            'label': _clean_str(item.get('label'), 100),
+            'date_context': _clean_str(item.get('date_context'), 100),
+            'text': text,
+            'source_id': sid,
+            'source_title': allowed_sources.get(sid) if sid else None,
+            'citation_detail': _clean_str(item.get('citation_detail'), 255),
+        })
+
+    return {
+        'synthesized_notes': cleaned,
+        'usage': usage,
+        'model': clean_model,
+    }

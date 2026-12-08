@@ -249,8 +249,8 @@
     }
 
     (window.TW.state.events || []).forEach(ev => {
-      const startCoords = ev.location && _parseCoords(ev.location.coordinates);
-      const endCoords = ev.end_location && _parseCoords(ev.end_location.coordinates);
+      const startCoords = ev.location && _parseCoords(ev.location.coordinates || ev.location.effective_coordinates);
+      const endCoords = ev.end_location && _parseCoords(ev.end_location.coordinates || ev.end_location.effective_coordinates);
 
       if (startCoords) allBounds.push(startCoords);
       if (endCoords) allBounds.push(endCoords);
@@ -333,15 +333,32 @@
         return `<li style="margin:4px 0;"><a href="#" data-map-event="${ev.id}" style="color:#2563eb;font-weight:600;">${escapeHtml(ev.event_title || ev.content)}</a> <span style="color:#64748b;font-size:11px;">(${escapeHtml(tRange ? `${d} · ${tRange}` : d)})</span>${partChips ? `<div style="font-size:10.5px;color:#475569;">${escapeHtml(partChips)}</div>` : ''}</li>`;
       }).join('');
       const more = events.length > 8 ? `<div style="font-size:11px;color:#64748b;">+${events.length - 8} more events</div>` : '';
+      const isApproxLoc = Boolean(loc.coordinates_approximate || (!loc.coordinates && loc.effective_coordinates));
+      const approxBadge = isApproxLoc
+        ? `<div style="font-size:10.5px;color:#b45309;background:rgba(245,158,11,.14);border:1px solid rgba(245,158,11,.35);border-radius:5px;padding:2px 6px;margin-bottom:6px;display:inline-block;">
+            <i class="fa-solid fa-circle-dot" style="margin-right:3px;"></i>Approximate${loc.coordinates_source_name ? ` (via ${escapeHtml(loc.coordinates_source_name)})` : ' (city-level)'}
+          </div>`
+        : '';
       const popupHtml = `
         <div style="min-width:200px;max-width:280px;">
-          <div style="font-weight:700;font-size:14px;margin-bottom:6px;">
+          <div style="font-weight:700;font-size:14px;margin-bottom:4px;">
             <a href="#" data-map-loc="${loc.id}" title="${escapeHtml(locTip)}" style="color:#0f172a;text-decoration:underline;">${escapeHtml(displayLocName)}</a>
           </div>
+          ${approxBadge}
           <ul style="margin:0;padding-left:16px;font-size:12px;">${listHtml}</ul>
           ${more}
         </div>`;
-      L.marker(coords).bindPopup(popupHtml).addTo(entry.layerGroup);
+      if (isApproxLoc) {
+        const approxIcon = L.divIcon({
+          className: 'tw-approx-pin-icon',
+          html: `<div style="width:18px;height:18px;border-radius:50%;background:rgba(245,158,11,.25);border:2px dashed #d97706;display:flex;align-items:center;justify-content:center;" title="Approximate city-level pin"><div style="width:6px;height:6px;border-radius:50%;background:#d97706;"></div></div>`,
+          iconSize: [18, 18],
+          iconAnchor: [9, 9],
+        });
+        L.marker(coords, { icon: approxIcon }).bindPopup(popupHtml).addTo(entry.layerGroup);
+      } else {
+        L.marker(coords).bindPopup(popupHtml).addTo(entry.layerGroup);
+      }
     });
 
     if (!skipFit && !(elementId === 'm-map-canvas' && ((window.TW.mapOverlays && (window.TW.mapOverlays.isCalibrating() || window.TW.mapOverlays.isPickingCoords())) || (window.TW.mapMarkup && window.TW.mapMarkup.isDrawing())))) {
@@ -877,8 +894,8 @@
     tourDeck.forEach((d, deckIdx) => {
       const ev = d.slideKind === 'step' ? d.step?.event : null;
       if (!ev) return;
-      const c = ev.location && _parseCoords(ev.location.coordinates);
-      const endC = ev.end_location && _parseCoords(ev.end_location.coordinates);
+      const c = ev.location && _parseCoords(ev.location.coordinates || ev.location.effective_coordinates);
+      const endC = ev.end_location && _parseCoords(ev.end_location.coordinates || ev.end_location.effective_coordinates);
       if (c) allStopBounds.push(c);
       if (endC) allStopBounds.push(endC);
       if (!c) return;
@@ -901,8 +918,8 @@
     }
 
     const ev = slide?.slideKind === 'step' ? slide.step?.event : null;
-    const startCoords = ev && ev.location && _parseCoords(ev.location.coordinates);
-    const endCoords = ev && ev.end_location && _parseCoords(ev.end_location.coordinates);
+    const startCoords = ev && ev.location && _parseCoords(ev.location.coordinates || ev.location.effective_coordinates);
+    const endCoords = ev && ev.end_location && _parseCoords(ev.end_location.coordinates || ev.end_location.effective_coordinates);
     if (startCoords && endCoords) {
       L.polyline([startCoords, endCoords], { color: '#059669', weight: 3.5, opacity: 0.9 }).addTo(tourLayer);
     }
