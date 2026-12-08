@@ -974,9 +974,11 @@
     const folderChoices = _getAllFolderPaths();
     const { root, unfiled } = _buildDrawerTree(filteredAnns);
     const hasFolders = root.sortedChildren.length > 0;
+    const prevScrollTop = listEl.scrollTop;
 
     if (!hasFolders) {
       listEl.innerHTML = unfiled.map(ann => _renderAnnotationRowHtml(ann, folderChoices)).join('');
+      listEl.scrollTop = prevScrollTop;
       return;
     }
 
@@ -997,6 +999,7 @@
       parts.push(_renderDrawerNodeHtml(unfiledNode, 0, forceOpen, folderChoices));
     }
     listEl.innerHTML = parts.join('');
+    listEl.scrollTop = prevScrollTop;
   }
 
   function _focusAnnotation(annId) {
@@ -1041,6 +1044,15 @@
     const bulkMapsWrap = document.getElementById('m-markup-bulk-maps-wrap');
     const searchInp = document.getElementById('m-markup-search');
     const listEl = document.getElementById('m-markup-list');
+
+    if (panel) {
+      if (window.L?.DomEvent?.disableScrollPropagation) {
+        window.L.DomEvent.disableScrollPropagation(panel);
+      }
+      panel.addEventListener('wheel', (e) => {
+        e.stopPropagation();
+      }, { passive: true });
+    }
 
     toggleBtn?.addEventListener('click', (e) => {
       e.stopPropagation();
