@@ -979,9 +979,11 @@
     const folderChoices = _getAllFolderPaths();
     const { root, unfiled } = _buildDrawerTree(visibleOverlays);
     const hasFolders = root.sortedChildren.length > 0;
+    const prevScrollTop = listEl.scrollTop;
 
     if (!hasFolders) {
       listEl.innerHTML = unfiled.map(ov => _renderOverlayRowHtml(ov, folderChoices)).join('');
+      listEl.scrollTop = prevScrollTop;
       return;
     }
 
@@ -1002,6 +1004,7 @@
       parts.push(_renderDrawerNodeHtml(unfiledNode, 0, forceOpen, folderChoices));
     }
     listEl.innerHTML = parts.join('');
+    listEl.scrollTop = prevScrollTop;
   }
 
   function _wirePanelUI() {
@@ -1018,6 +1021,15 @@
     const searchInp = document.getElementById('m-overlays-search');
     const listEl = document.getElementById('m-overlays-list');
     const stripEl = document.getElementById('m-overlays-strip');
+
+    if (panel) {
+      if (window.L?.DomEvent?.disableScrollPropagation) {
+        window.L.DomEvent.disableScrollPropagation(panel);
+      }
+      panel.addEventListener('wheel', (e) => {
+        e.stopPropagation();
+      }, { passive: true });
+    }
 
     toggleBtn?.addEventListener('click', (e) => {
       e.stopPropagation();

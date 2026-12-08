@@ -1207,6 +1207,7 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
   justify-content: space-between;
   gap: 12px;
   background: var(--bg-surface);
+  flex-shrink: 0;
 }
 .tw-inspector-title {
   font-family: var(--font-serif);
@@ -1217,7 +1218,9 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
 }
 .tw-inspector-body {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 18px 20px 40px;
   display: flex;
   flex-direction: column;
@@ -1703,7 +1706,8 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
 .tw-map-overlays-card {
   width: 368px;
   max-width: calc(100vw - 74px);
-  max-height: 62vh;
+  max-height: calc(100vh - var(--topbar-h) - var(--subbar-h) - 116px);
+  max-height: calc(100dvh - var(--topbar-h) - var(--subbar-h) - 116px);
   margin-top: 6px;
   display: flex;
   flex-direction: column;
@@ -1712,6 +1716,10 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-lg);
   overflow: hidden;
+}
+
+.tw-map-overlays-card > :not(.tw-map-overlays-list) {
+  flex-shrink: 0;
 }
 
 .tw-map-overlays-header {
@@ -1723,14 +1731,27 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-subtle);
   font-size: 12.5px;
+  flex-shrink: 0;
+}
+
+.tw-map-overlays-search {
+  flex-shrink: 0;
 }
 
 .tw-map-overlays-list {
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
-  padding: 6px;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 6px 6px 4rem;
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.tw-map-overlays-list > * {
+  flex-shrink: 0;
 }
 
 .tw-ov-item {
@@ -1739,6 +1760,7 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
   padding: 7px 8px;
   background: var(--bg-surface);
   transition: border-color 0.12s, background 0.12s;
+  flex-shrink: 0;
 }
 .tw-ov-item.active {
   border-color: var(--accent-border);
@@ -1850,6 +1872,7 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
   border-radius: var(--radius-sm);
   background: var(--bg-surface);
   overflow: hidden;
+  flex-shrink: 0;
 }
 
 .tw-ov-drawer.current > .tw-ov-drawer-header {
@@ -1863,6 +1886,7 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
   padding: 5px 7px;
   background: var(--bg-subtle);
   border-bottom: 1px solid transparent;
+  flex-shrink: 0;
 }
 
 .tw-ov-drawer.open > .tw-ov-drawer-header {
@@ -1935,6 +1959,7 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
   display: flex;
   flex-direction: column;
   gap: 4px;
+  flex-shrink: 0;
 }
 
 .tw-ov-bulk-bar {
@@ -1944,6 +1969,7 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
   display: flex;
   flex-direction: column;
   gap: 5px;
+  flex-shrink: 0;
 }
 
 .tw-ov-bulk-row {
@@ -2051,6 +2077,7 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
 .tw-mk-map-picker {
   max-height: 168px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   background: var(--bg-surface);
@@ -2320,6 +2347,7 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
   padding: 8px 10px;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-surface);
+  flex-shrink: 0;
 }
 
 .tw-ann-pin-wrap,
