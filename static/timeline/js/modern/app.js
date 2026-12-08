@@ -188,30 +188,117 @@
     }).join('');
   }
 
+  const FACET_FILTER_CONFIG = {
+    locations: {
+      containerId: 'm-filter-locations',
+      searchId: 'm-filter-locations-search',
+      emptyMatchLabel: 'No matching locations',
+    },
+    people: {
+      containerId: 'm-filter-people',
+      searchId: 'm-filter-people-search',
+      emptyMatchLabel: 'No matching people',
+    },
+    tags: {
+      containerId: 'm-filter-tags',
+      searchId: 'm-filter-tags-search',
+      emptyMatchLabel: 'No matching tags',
+    },
+  };
+
+  function buildFacetSearchText(filterKey, item) {
+    const state = window.TW.state;
+    const parts = [item?.name];
+    if (filterKey === 'locations') {
+      const loc = state.locationsById?.[item.id];
+      if (loc?.parent_name) parts.push(loc.parent_name);
+      (loc?.aliases || []).forEach(a => {
+        if (a?.name) parts.push(a.name);
+      });
+    } else if (filterKey === 'people') {
+      const person = state.peopleById?.[item.id];
+      (person?.aliases || []).forEach(a => {
+        if (a?.name) parts.push(a.name);
+      });
+    }
+    return parts.filter(Boolean).join(' ').toLowerCase();
+  }
+
+  function applyFacetSearch(filterKey) {
+    const cfg = FACET_FILTER_CONFIG[filterKey];
+    if (!cfg) return;
+    const container = document.getElementById(cfg.containerId);
+    const searchInput = document.getElementById(cfg.searchId);
+    const clearBtn = document.querySelector(`[data-facet-search-clear="${filterKey}"]`);
+    const raw = searchInput ? searchInput.value : '';
+    const q = raw.trim().toLowerCase();
+
+    if (clearBtn) clearBtn.classList.toggle('hidden', !raw);
+    if (!container) return;
+
+    const rows = container.querySelectorAll('.tw-filter-facet-row');
+    let visibleCount = 0;
+    rows.forEach(row => {
+      const matches = !q || (row.dataset.searchText || '').includes(q);
+      row.classList.toggle('hidden', !matches);
+      if (matches) visibleCount += 1;
+    });
+
+    const emptyMatchEl = container.querySelector('[data-empty-kind="search"]');
+    if (emptyMatchEl) {
+      emptyMatchEl.classList.toggle('hidden', !(rows.length > 0 && visibleCount === 0));
+    }
+  }
+
   function renderFilterLists() {
     const avail = window.TW.state.availableEntities;
     const sel = window.TW.state.selectedFilters;
-    const { escapeHtml } = window.TW.utils;
 
-    function fill(containerId, items, setObj, filterKey) {
-      const el = document.getElementById(containerId);
+    Object.entries(FACET_FILTER_CONFIG).forEach(([filterKey, cfg]) => {
+      const el = document.getElementById(cfg.containerId);
       if (!el) return;
-      if (!items || !items.length) {
-        el.innerHTML = `<span style="font-size:11.5px;color:var(--text-muted);font-style:italic;">None in scope</span>`;
+      const items = avail[filterKey] || [];
+      const setObj = sel[filterKey];
+
+      if (!items.length) {
+        const emptyScope = document.createElement('span');
+        emptyScope.className = 'tw-filter-empty';
+        emptyScope.dataset.emptyKind = 'scope';
+        emptyScope.textContent = 'None in scope';
+        el.replaceChildren(emptyScope);
+        applyFacetSearch(filterKey);
         return;
       }
-      el.innerHTML = items.map(it => {
-        const checked = setObj.has(String(it.id)) ? 'checked' : '';
-        return `<label class="tw-check-row" style="padding:3px 4px;font-size:12px;">
-          <input type="checkbox" data-adv-filter="${filterKey}" value="${it.id}" ${checked}>
-          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(it.name)}</span>
-        </label>`;
-      }).join('');
-    }
 
-    fill('m-filter-locations', avail.locations, sel.locations, 'locations');
-    fill('m-filter-people', avail.people, sel.people, 'people');
-    fill('m-filter-tags', avail.tags, sel.tags, 'tags');
+      const nodes = items.map(it => {
+        const label = document.createElement('label');
+        label.className = 'tw-filter-facet-row';
+        label.title = String(it.name || '');
+        label.dataset.searchText = buildFacetSearchText(filterKey, it);
+
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.dataset.advFilter = filterKey;
+        cb.value = String(it.id);
+        cb.checked = Boolean(setObj && setObj.has(String(it.id)));
+
+        const textSpan = document.createElement('span');
+        textSpan.className = 'tw-filter-facet-label';
+        textSpan.textContent = String(it.name || '');
+
+        label.append(cb, textSpan);
+        return label;
+      });
+
+      const emptyMatch = document.createElement('span');
+      emptyMatch.className = 'tw-filter-empty hidden';
+      emptyMatch.dataset.emptyKind = 'search';
+      emptyMatch.textContent = cfg.emptyMatchLabel;
+      nodes.push(emptyMatch);
+
+      el.replaceChildren(...nodes);
+      applyFacetSearch(filterKey);
+    });
   }
 
   function renderActiveView(opts = {}) {
@@ -648,12 +735,41 @@
       filtersDrawer?.classList.add('hidden');
     });
     filtersDrawer?.addEventListener('change', (e) => {
+      if (e.target.closest('[data-facet-search]')) return;
       const key = e.target.dataset.advFilter;
       if (key) {
         if (e.target.checked) window.TW.state.selectedFilters[key].add(e.target.value);
         else window.TW.state.selectedFilters[key].delete(e.target.value);
       }
       refresh();
+    });
+    filtersDrawer?.addEventListener('input', (e) => {
+      const facetKey = e.target.dataset?.facetSearch;
+      if (facetKey) applyFacetSearch(facetKey);
+    });
+    filtersDrawer?.addEventListener('keydown', (e) => {
+      const facetKey = e.target.dataset?.facetSearch;
+      if (!facetKey) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.target.value = '';
+        applyFacetSearch(facetKey);
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+      }
+    });
+    filtersDrawer?.addEventListener('click', (e) => {
+      const clearBtn = e.target.closest('[data-facet-search-clear]');
+      if (!clearBtn) return;
+      const facetKey = clearBtn.dataset.facetSearchClear;
+      const cfg = FACET_FILTER_CONFIG[facetKey];
+      const inp = cfg ? document.getElementById(cfg.searchId) : null;
+      if (inp) {
+        inp.value = '';
+        applyFacetSearch(facetKey);
+        inp.focus();
+      }
     });
     document.getElementById('m-merge-tags-btn')?.addEventListener('click', () => {
       window.TW.editor?.openMergeModal?.('tag', null);
@@ -662,6 +778,11 @@
       window.TW.state.selectedFilters.locations.clear();
       window.TW.state.selectedFilters.people.clear();
       window.TW.state.selectedFilters.tags.clear();
+      Object.entries(FACET_FILTER_CONFIG).forEach(([facetKey, cfg]) => {
+        const inp = document.getElementById(cfg.searchId);
+        if (inp) inp.value = '';
+        applyFacetSearch(facetKey);
+      });
       if (document.getElementById('m-start-date')) document.getElementById('m-start-date').value = '';
       if (document.getElementById('m-end-date')) document.getElementById('m-end-date').value = '';
       if (document.getElementById('m-certainty-select')) document.getElementById('m-certainty-select').value = '';

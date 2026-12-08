@@ -366,8 +366,10 @@
     </div>
 
     <div class="tw-filter-grid">
-      <div class="tw-filter-card">
-        <h4>Date Range &amp; Certainty</h4>
+      <div class="tw-filter-card tw-filter-card--date">
+        <div class="tw-filter-card-head">
+          <h4>Date Range &amp; Certainty</h4>
+        </div>
         <div style="display:flex;flex-direction:column;gap:6px;">
           <input type="text" data-hist-date="1" id="m-start-date" class="tw-input" style="padding:5px 8px;font-size:12px;" placeholder="From (YYYY-MM-DD or 44 BCE)" title="From Date">
           <input type="text" data-hist-date="1" id="m-end-date" class="tw-input" style="padding:5px 8px;font-size:12px;" placeholder="To (YYYY-MM-DD or 1890)" title="To Date">
@@ -386,26 +388,45 @@
         </div>
       </div>
 
-      <div class="tw-filter-card">
-        <h4>Locations</h4>
-        <div id="m-filter-locations" class="tw-filter-scroll"></div>
+      <div class="tw-filter-card tw-filter-card--facet">
+        <div class="tw-filter-card-head">
+          <h4>Locations</h4>
+        </div>
+        <div class="tw-facet-search-wrap">
+          <i class="fa-solid fa-magnifying-glass tw-facet-search-icon" aria-hidden="true"></i>
+          <input type="text" id="m-filter-locations-search" class="tw-input tw-facet-search-input" data-facet-search="locations" placeholder="Filter locations…" aria-label="Filter locations" autocomplete="off" spellcheck="false">
+          <button type="button" class="tw-facet-search-clear hidden" data-facet-search-clear="locations" aria-label="Clear locations filter" title="Clear filter">&times;</button>
+        </div>
+        <div id="m-filter-locations" class="tw-filter-scroll tw-filter-facet-list"></div>
       </div>
 
-      <div class="tw-filter-card">
-        <h4>People</h4>
-        <div id="m-filter-people" class="tw-filter-scroll"></div>
+      <div class="tw-filter-card tw-filter-card--facet">
+        <div class="tw-filter-card-head">
+          <h4>People</h4>
+        </div>
+        <div class="tw-facet-search-wrap">
+          <i class="fa-solid fa-magnifying-glass tw-facet-search-icon" aria-hidden="true"></i>
+          <input type="text" id="m-filter-people-search" class="tw-input tw-facet-search-input" data-facet-search="people" placeholder="Filter people…" aria-label="Filter people" autocomplete="off" spellcheck="false">
+          <button type="button" class="tw-facet-search-clear hidden" data-facet-search-clear="people" aria-label="Clear people filter" title="Clear filter">&times;</button>
+        </div>
+        <div id="m-filter-people" class="tw-filter-scroll tw-filter-facet-list"></div>
       </div>
 
-      <div class="tw-filter-card">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
-          <h4 style="margin:0;">Tags</h4>
+      <div class="tw-filter-card tw-filter-card--facet">
+        <div class="tw-filter-card-head">
+          <h4>Tags</h4>
           {% if user.is_authenticated and user.is_staff or can_edit_workspace %}
           <button type="button" id="m-merge-tags-btn" class="tw-btn tw-btn-ghost" style="padding:1px 6px;font-size:10.5px;color:var(--accent-text);" title="Merge duplicate tags">
             <i class="fa-solid fa-code-merge"></i> Merge…
           </button>
           {% endif %}
         </div>
-        <div id="m-filter-tags" class="tw-filter-scroll"></div>
+        <div class="tw-facet-search-wrap">
+          <i class="fa-solid fa-magnifying-glass tw-facet-search-icon" aria-hidden="true"></i>
+          <input type="text" id="m-filter-tags-search" class="tw-input tw-facet-search-input" data-facet-search="tags" placeholder="Filter tags…" aria-label="Filter tags" autocomplete="off" spellcheck="false">
+          <button type="button" class="tw-facet-search-clear hidden" data-facet-search-clear="tags" aria-label="Clear tags filter" title="Clear filter">&times;</button>
+        </div>
+        <div id="m-filter-tags" class="tw-filter-scroll tw-filter-facet-list"></div>
       </div>
     </div>
   </div>
