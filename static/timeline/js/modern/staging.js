@@ -11,9 +11,11 @@
   let currentBatch = null;
   let lastReconcileUsage = null;
   let availableSources = [];
-  let activeFilter = 'all';
+  let availableTimelines = [];
+  let activeRelevanceFilter = 'all';
+  let activeMatchFilter = 'all';
   let activeTypeFilter = 'all';
-  let selectedRecordIds = new Set();
+  let searchQuery = '';
 
   function _urls() {
     return (window.TIMEWRIT_CONFIG && window.TIMEWRIT_CONFIG.urls) || {};
@@ -28,6 +30,7 @@
       modal: document.getElementById('m-staging-modal'),
       err: document.getElementById('m-stg-error'),
       ok: document.getElementById('m-stg-success'),
+      formatPanel: document.getElementById('m-stg-format-panel'),
       setupView: document.getElementById('m-stg-setup-view'),
       reviewView: document.getElementById('m-stg-review-view'),
       draftSelect: document.getElementById('m-stg-draft-select'),
@@ -39,8 +42,10 @@
       apiKeyInput: document.getElementById('m-stg-api-key'),
       modelSelect: document.getElementById('m-stg-gemini-model'),
       rememberLocal: document.getElementById('m-stg-remember-local'),
-      sourceTextInput: document.getElementById('m-stg-source-text'),
+      aiKeyPopover: document.getElementById('m-stg-ai-key-popover'),
       editTitleInput: document.getElementById('m-stg-edit-title'),
+      themeBadge: document.getElementById('m-stg-theme-badge'),
+      editTimelineSelect: document.getElementById('m-stg-edit-timeline'),
       editSourceSelect: document.getElementById('m-stg-edit-source'),
       saveMetaBtn: document.getElementById('m-stg-save-meta-btn'),
       batchStatusEl: document.getElementById('m-stg-batch-status'),
@@ -49,20 +54,33 @@
       aiReconcileBtn: document.getElementById('m-stg-ai-reconcile-btn'),
       acceptAiBtn: document.getElementById('m-stg-accept-ai-btn'),
       acceptAiLabel: document.getElementById('m-stg-accept-ai-label'),
-      guidePanel: document.getElementById('m-stg-guide-panel'),
-      approveNonInferredBtn: document.getElementById('m-stg-approve-non-inferred-btn'),
       typeFilterSelect: document.getElementById('m-stg-type-filter'),
-      selectAllCheckbox: document.getElementById('m-stg-select-all'),
-      selectedCountEl: document.getElementById('m-stg-selected-count'),
-      bulkApproveBtn: document.getElementById('m-stg-bulk-approve-btn'),
-      bulkRejectBtn: document.getElementById('m-stg-bulk-reject-btn'),
-      bulkRestoreBtn: document.getElementById('m-stg-bulk-restore-btn'),
+      searchInput: document.getElementById('m-stg-search-input'),
       countsBar: document.getElementById('m-stg-counts-bar'),
       usageBadge: document.getElementById('m-stg-usage-badge'),
-      recordsList: document.getElementById('m-stg-records-list'),
+      passagesList: document.getElementById('m-stg-passages-list'),
+      stickySummary: document.getElementById('m-stg-sticky-summary'),
       commitBtn: document.getElementById('m-stg-commit-btn'),
       commitLabel: document.getElementById('m-stg-commit-label'),
     };
+  }
+
+  function _el(tag, attrs, text) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      Object.entries(attrs).forEach(([k, v]) => {
+        if (v === null || v === undefined) return;
+        if (k === 'className') node.className = v;
+        else if (k === 'style') node.setAttribute('style', v);
+        else if (k.startsWith('data-')) node.setAttribute(k, String(v));
+        else if (k in node) node[k] = v;
+        else node.setAttribute(k, String(v));
+      });
+    }
+    if (text !== undefined && text !== null) {
+      node.textContent = String(text);
+    }
+    return node;
   }
 
   function _showError(msg) {
@@ -161,61 +179,53 @@
     modelSelect.value = hasOption ? saved : DEFAULT_GEMINI_MODEL;
   }
 
+  function _fillSelectOptions(selectEl, items, emptyLabel, currentVal) {
+    if (!selectEl) return;
+    selectEl.innerHTML = '';
+    selectEl.appendChild(_el('option', { value: '' }, emptyLabel));
+    (items || []).forEach(item => {
+      selectEl.appendChild(_el('option', { value: String(item.id) }, item.name));
+    });
+    if (currentVal !== undefined && currentVal !== null && currentVal !== '') {
+      selectEl.value = String(currentVal);
+    }
+  }
+
   async function _populateContextOptions() {
     const { tlSelect, srcSelect, draftSelect } = _els();
-    const { escapeHtml } = window.TW.utils;
     try {
       const edUrl = _urls().editorOptions || '/api/editor-options/';
       const opts = await _apiFetch(edUrl, { method: 'GET' });
-      if (tlSelect) {
-        const prev = tlSelect.value;
-        tlSelect.innerHTML = '<option value="">— None —</option>' +
-          (opts.timelines || []).map(t => `<option value="${t.id}">${escapeHtml(t.name)}</option>`).join('');
-        if (prev) {
-          tlSelect.value = prev;
-        } else {
-          const activeTls = window.TW.api?.getSelectedTimelines?.() || [];
-          if (activeTls.length) tlSelect.value = String(activeTls[0]);
-        }
-      }
-      if (srcSelect) {
-        availableSources = opts.sources || [];
-        const prev = srcSelect.value;
-        srcSelect.innerHTML = '<option value="">— None —</option>' +
-          availableSources.map(s => `<option value="${s.id}">${escapeHtml(s.name)}</option>`).join('');
-        if (prev) srcSelect.value = prev;
-      }
+      availableTimelines = opts.timelines || [];
+      availableSources = opts.sources || [];
+      const activeTls = window.TW.api?.getSelectedTimelines?.() || [];
+      const defaultTl = tlSelect?.value || (activeTls.length ? String(activeTls[0]) : '');
+      _fillSelectOptions(tlSelect, availableTimelines, '— None —', defaultTl);
+      _fillSelectOptions(srcSelect, availableSources, '— None —', srcSelect?.value || '');
     } catch {
-      // Fallback to timelinesMeta if editorOptions fails
       const metas = (window.TIMEWRIT_CONFIG && window.TIMEWRIT_CONFIG.timelinesMeta) || [];
-      if (tlSelect) {
-        tlSelect.innerHTML = '<option value="">— None —</option>' +
-          metas.map(t => `<option value="${t.id}">${escapeHtml(t.name)}</option>`).join('');
-      }
+      availableTimelines = metas;
+      _fillSelectOptions(tlSelect, metas, '— None —', tlSelect?.value || '');
     }
 
     try {
       const batchesUrl = (_urls().stagingBatches || '/api/staging/batches/') + '?status=draft';
       const res = await _apiFetch(batchesUrl, { method: 'GET' });
       if (draftSelect) {
-        draftSelect.innerHTML = '<option value="">— Select a draft batch —</option>' +
-          (res.batches || []).map(b =>
-            `<option value="${b.id}">${escapeHtml(b.title)} (${b.counts.pending} pending, ${b.counts.approved} approved)</option>`
-          ).join('');
+        draftSelect.innerHTML = '';
+        draftSelect.appendChild(_el('option', { value: '' }, '— Select a draft batch —'));
+        (res.batches || []).forEach(b => {
+          const pTotal = (b.counts && b.counts.passages_total) || 0;
+          const app = (b.counts && b.counts.approved) || 0;
+          const pend = (b.counts && b.counts.pending) || 0;
+          draftSelect.appendChild(
+            _el('option', { value: String(b.id) }, `${b.title} (${pTotal} passages · ${app} selected, ${pend} pending)`)
+          );
+        });
       }
     } catch {
       // Non-fatal
     }
-  }
-
-  function _switchTab(tab) {
-    document.querySelectorAll('[data-stg-tab]').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.stgTab === tab);
-    });
-    const jsonPanel = document.getElementById('m-stg-panel-json');
-    const geminiPanel = document.getElementById('m-stg-panel-gemini');
-    if (jsonPanel) jsonPanel.classList.toggle('hidden', tab !== 'json');
-    if (geminiPanel) geminiPanel.classList.toggle('hidden', tab !== 'gemini');
   }
 
   function _showSetupView() {
@@ -227,12 +237,16 @@
 
   function _showReviewView(batch) {
     if (!currentBatch || !batch || Number(currentBatch.id) !== Number(batch.id)) {
-      selectedRecordIds.clear();
-      activeFilter = 'all';
+      activeRelevanceFilter = 'all';
+      activeMatchFilter = 'all';
       activeTypeFilter = 'all';
-      lastReconcileUsage = null;
-      const { typeFilterSelect } = _els();
+      searchQuery = '';
+      lastReconcileUsage = (batch && batch.reconcile_meta && batch.reconcile_meta.last_usage) || null;
+      const { typeFilterSelect, searchInput } = _els();
       if (typeFilterSelect) typeFilterSelect.value = 'all';
+      if (searchInput) searchInput.value = '';
+    } else if (batch && batch.reconcile_meta && batch.reconcile_meta.last_usage) {
+      lastReconcileUsage = batch.reconcile_meta.last_usage;
     }
     currentBatch = batch;
     const { setupView, reviewView } = _els();
@@ -266,109 +280,50 @@
     usageBadge.classList.remove('hidden');
   }
 
+  function _getCheckedRecords() {
+    const records = (currentBatch && currentBatch.records) || [];
+    const passagesById = new Map(((currentBatch && currentBatch.passages) || []).map(p => [p.id, p]));
+    return records.filter(rec => {
+      if (rec.review_status !== 'approved') return false;
+      if (rec.passage_pk && passagesById.has(rec.passage_pk)) {
+        return passagesById.get(rec.passage_pk).included !== false;
+      }
+      return true;
+    });
+  }
+
   function _renderCountsBar(counts) {
-    const { countsBar, commitBtn, commitLabel } = _els();
+    const { countsBar, commitBtn, commitLabel, stickySummary } = _els();
     const c = counts || {};
+    const rel = c.relevance || {};
+    const checkedCount = _getCheckedRecords().length;
+
     if (countsBar) {
-      countsBar.innerHTML = `
-        <span class="tw-chip" style="background:var(--amber-soft);color:var(--amber);border-color:transparent;"><strong>${c.pending || 0}</strong>&nbsp;Pending</span>
-        <span class="tw-chip" style="background:var(--emerald-soft);color:var(--emerald);border-color:transparent;"><strong>${c.approved || 0}</strong>&nbsp;Approved</span>
-        <span class="tw-chip" style="background:var(--rose-soft);color:var(--rose);border-color:transparent;"><strong>${c.rejected || 0}</strong>&nbsp;Rejected</span>
-        <span class="tw-chip" style="background:var(--accent-soft);color:var(--accent-text);border-color:transparent;"><strong>${c.committed || 0}</strong>&nbsp;Committed</span>
-      `;
-    }
-    const appCount = c.approved || 0;
-    if (commitLabel) commitLabel.textContent = `Commit Approved Records (${appCount})`;
-    if (commitBtn) commitBtn.disabled = appCount === 0;
-  }
-
-  function _fieldSpecForType(rtype) {
-    if (rtype === 'person') {
-      return [
-        { key: 'name', label: 'Name', required: true },
-        { key: 'disambiguation', label: 'Disambiguation' },
-        { key: 'birth_date', label: 'Birth Date' },
-        { key: 'death_date', label: 'Death Date' },
-        { key: 'description', label: 'Description', multiline: true },
+      countsBar.innerHTML = '';
+      const chips = [
+        { label: `${c.passages_included ?? 0}/${c.passages_total ?? 0} Passages`, bg: 'var(--bg-surface)', fg: 'var(--text-primary)' },
+        { label: `High: ${rel.high || 0}`, bg: 'var(--emerald-soft)', fg: 'var(--emerald)' },
+        { label: `Med: ${rel.medium || 0}`, bg: 'var(--amber-soft)', fg: 'var(--amber)' },
+        { label: `Low: ${rel.low || 0}`, bg: 'var(--bg-surface)', fg: 'var(--text-muted)' },
+        { label: `Tracked: ${c.tracked_records || 0}`, bg: 'var(--accent-soft)', fg: 'var(--accent-text)' },
+        { label: `Text-only: ${c.text_only_records || 0}`, bg: 'var(--bg-surface)', fg: 'var(--text-secondary)' },
+        { label: `Existing Matches: ${c.existing_matches || 0}`, bg: 'var(--emerald-soft)', fg: 'var(--emerald)' },
+        { label: `Committed: ${c.committed || 0}`, bg: 'var(--accent-soft)', fg: 'var(--accent-text)' },
       ];
+      chips.forEach(ch => {
+        const span = _el('span', {
+          className: 'tw-chip',
+          style: `background:${ch.bg};color:${ch.fg};border-color:var(--border-subtle);font-size:11px;font-weight:600;`,
+        }, ch.label);
+        countsBar.appendChild(span);
+      });
     }
-    if (rtype === 'location') {
-      return [
-        { key: 'name', label: 'Name', required: true },
-        { key: 'parent_location', label: 'Parent Location' },
-        { key: 'coordinates', label: 'Coordinates (lat,lng)' },
-        { key: 'established_date', label: 'Established Date' },
-        { key: 'description', label: 'Description', multiline: true },
-      ];
-    }
-    if (rtype === 'event') {
-      return [
-        { key: 'title', label: 'Title', required: true },
-        { key: 'start_date', label: 'Start Date' },
-        { key: 'end_date', label: 'End Date' },
-        { key: 'location', label: 'Location' },
-        { key: 'description', label: 'Description', multiline: true },
-      ];
-    }
-    if (rtype === 'sourced_note') {
-      return [
-        { key: 'target_type', label: 'Target Type (person|location|event)' },
-        { key: 'target_name', label: 'Target Name' },
-        { key: 'label', label: 'Topic Label' },
-        { key: 'text', label: 'Note / Fact Text', multiline: true, required: true },
-      ];
-    }
-    if (rtype === 'relationship') {
-      return [
-        { key: 'from_person', label: 'From Person', required: true },
-        { key: 'relationship_type', label: 'Relationship Type' },
-        { key: 'to_person', label: 'To Person', required: true },
-        { key: 'start_date', label: 'Start Date' },
-        { key: 'notes', label: 'Notes', multiline: true },
-      ];
-    }
-    return [
-      { key: 'target_type', label: 'Target Type (person|location|event)' },
-      { key: 'target_name', label: 'Target Name' },
-      { key: 'field_name', label: 'Disputed Field' },
-      { key: 'alternative_value', label: 'Alternative Value', required: true },
-      { key: 'notes', label: 'Notes', multiline: true },
-    ];
-  }
 
-  function _renderMatchSelector(rec) {
-    if (!['person', 'location', 'event'].includes(rec.record_type)) return '';
-    const { escapeHtml } = window.TW.utils;
-    const cands = rec.match_candidates || [];
-    const candIds = new Set(cands.map(c => c.id));
-    const allOpts = ((currentBatch.existing_options && currentBatch.existing_options[rec.record_type]) || [])
-      .filter(o => !candIds.has(o.id));
-    const disabled = rec.review_status === 'committed' ? 'disabled' : '';
-
-    const candHtml = cands.length
-      ? `<optgroup label="Suggested Matches">` + cands.map(c => {
-          const sel = Number(rec.matched_entity_id) === Number(c.id) ? 'selected' : '';
-          return `<option value="${c.id}" ${sel}>Link to Existing: ${escapeHtml(c.label)} (${Math.round(c.score * 100)}%)</option>`;
-        }).join('') + `</optgroup>`
-      : '';
-
-    const allHtml = allOpts.length
-      ? `<optgroup label="All Existing">` + allOpts.map(o => {
-          const sel = Number(rec.matched_entity_id) === Number(o.id) ? 'selected' : '';
-          return `<option value="${o.id}" ${sel}>Link to Existing: ${escapeHtml(o.label)}</option>`;
-        }).join('') + `</optgroup>`
-      : '';
-
-    return `
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-        <span style="font-size:11.5px;font-weight:600;color:var(--text-secondary);">Resolution:</span>
-        <select class="tw-select m-stg-match-select" data-rec-id="${rec.id}" style="min-width:240px;max-width:420px;" ${disabled}>
-          <option value="" ${!rec.matched_entity_id ? 'selected' : ''}>Create New ${escapeHtml(rec.record_type)}</option>
-          ${candHtml}
-          ${allHtml}
-        </select>
-      </div>
-    `;
+    if (commitLabel) commitLabel.textContent = `Commit Selected (${checkedCount})`;
+    if (commitBtn) commitBtn.disabled = checkedCount === 0 || (currentBatch && currentBatch.status === 'committed');
+    if (stickySummary) {
+      stickySummary.textContent = `${checkedCount} derivation(s) selected for commit · Verbatim quotes preserved as Sourced Notes`;
+    }
   }
 
   function _getPendingAiSuggestionBuckets(records) {
@@ -391,294 +346,306 @@
     };
   }
 
-  function _renderReconcileBanner(rec) {
-    const meta = rec.reconcile_meta;
-    if (!meta || !meta.action) return '';
-    const { escapeHtml } = window.TW.utils;
-    const isCommitted = rec.review_status === 'committed';
-    const disabled = isCommitted ? 'disabled' : '';
-    const action = meta.action;
-    const targetLabel = meta.target_label || (meta.target_id ? `#${meta.target_id}` : '');
-    const confStr = meta.confidence != null ? ` (${Math.round(Number(meta.confidence) * 100)}%)` : '';
-
-    let badgeClass = 'tw-stg-reconcile-badge--new';
-    let badgeText = 'New Entity';
-    if (action === 'link_existing') {
-      badgeClass = 'tw-stg-reconcile-badge--link';
-      badgeText = `Link -> ${targetLabel}`;
-    } else if (action === 'enrich_existing_event') {
-      badgeClass = 'tw-stg-reconcile-badge--enrich';
-      badgeText = meta.enrich_as === 'dispute'
-        ? `Merge as Dispute -> ${targetLabel}`
-        : `Merge as Note -> ${targetLabel}`;
-    } else if (action === 'upgrade_relationship') {
-      badgeClass = 'tw-stg-reconcile-badge--upgrade';
-      const newRel = meta.upgraded_relationship_type ? ` (${meta.upgraded_relationship_type})` : '';
-      badgeText = `Upgrade Rel${newRel} -> ${targetLabel}`;
-    } else if (action === 'skip_duplicate') {
-      badgeClass = 'tw-stg-reconcile-badge--skip';
-      const typeLabel = rec.record_type === 'relationship' ? 'Relationship' : rec.record_type.replace('_', ' ');
-      badgeText = `Duplicate ${typeLabel}`;
-    } else if (action === 'create_new' && meta.suggested_name) {
-      badgeText = `New (Suggest: ${meta.suggested_name})`;
-    }
-
-    const suggestedName = String(meta.suggested_name || '').trim();
-    const nameKey = rec.record_type === 'event' ? 'title' : 'name';
-    const currentName = String((rec.payload && rec.payload[nameKey]) || '').trim();
-    const hasUnappliedSuggestedName = Boolean(suggestedName && suggestedName !== currentName);
-
-    let controlsHtml = '';
-    if (!isCommitted) {
-      if (action === 'enrich_existing_event') {
-        const modeVal = meta.enrich_as === 'dispute' ? 'enrich_dispute' : 'enrich_note';
-        controlsHtml += `
-          <select class="tw-select m-stg-reconcile-mode" data-rec-id="${rec.id}" style="font-size:11.5px;">
-            <option value="enrich_note" ${modeVal === 'enrich_note' ? 'selected' : ''}>Merge as Note</option>
-            <option value="enrich_dispute" ${modeVal === 'enrich_dispute' ? 'selected' : ''}>Merge as Dispute</option>
-            <option value="link_existing">Link &amp; Enrich Event</option>
-            <option value="create_new">Create New</option>
-          </select>
-        `;
-        if (rec.review_status === 'pending') {
-          controlsHtml += `
-            <button type="button" class="tw-btn tw-btn-soft m-stg-approve-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;color:var(--emerald);" ${disabled}>
-              <i class="fa-solid fa-check"></i><span>Merge &amp; Approve</span>
-            </button>
-          `;
-        }
-      } else if (action === 'link_existing') {
-        controlsHtml += `
-          <button type="button" class="tw-btn tw-btn-soft m-stg-reconcile-new-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;">
-            Create New
-          </button>
-        `;
-        if (rec.review_status === 'pending') {
-          controlsHtml += `
-            <button type="button" class="tw-btn tw-btn-soft m-stg-approve-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;color:var(--emerald);" ${disabled}>
-              <i class="fa-solid fa-check"></i><span>Apply Link &amp; Approve</span>
-            </button>
-          `;
-        }
-      } else if (action === 'upgrade_relationship') {
-        controlsHtml += `
-          <button type="button" class="tw-btn tw-btn-soft m-stg-reconcile-new-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;">
-            Create New
-          </button>
-        `;
-        if (rec.review_status === 'pending') {
-          controlsHtml += `
-            <button type="button" class="tw-btn tw-btn-soft m-stg-approve-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;color:var(--emerald);" ${disabled}>
-              <i class="fa-solid fa-check"></i><span>Upgrade &amp; Approve</span>
-            </button>
-          `;
-        }
-      } else if (action === 'skip_duplicate') {
-        if (rec.review_status !== 'rejected') {
-          controlsHtml += `
-            <button type="button" class="tw-btn tw-btn-soft m-stg-reject-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;color:var(--rose);">
-              <i class="fa-solid fa-xmark"></i><span>Reject Duplicate</span>
-            </button>
-          `;
-        }
-        controlsHtml += `
-          <button type="button" class="tw-btn tw-btn-soft m-stg-reconcile-new-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;">
-            Keep as New
-          </button>
-        `;
-      } else if (action === 'create_new' && hasUnappliedSuggestedName) {
-        if (rec.review_status === 'pending') {
-          controlsHtml += `
-            <button type="button" class="tw-btn tw-btn-soft m-stg-apply-name-approve-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;color:var(--emerald);" title="Apply &quot;${escapeHtml(suggestedName)}&quot; and approve">
-              <i class="fa-solid fa-check"></i><span>Use Suggested Name &amp; Approve</span>
-            </button>
-          `;
-        } else {
-          controlsHtml += `
-            <button type="button" class="tw-btn tw-btn-soft m-stg-apply-name-btn" data-rec-id="${rec.id}" style="font-size:11px;padding:3px 8px;">
-              Use "${escapeHtml(suggestedName)}"
-            </button>
-          `;
-        }
-      }
-    }
-
-    const enrichChips = [];
-    if (meta.enrich_fields && typeof meta.enrich_fields === 'object') {
-      Object.entries(meta.enrich_fields).forEach(([k, v]) => {
-        if (v != null && String(v).trim() !== '') {
-          enrichChips.push(`<span class="tw-stg-enrich-chip"><strong>+${escapeHtml(k)}:</strong> ${escapeHtml(String(v).slice(0, 60))}</span>`);
-        }
-      });
-    }
-    if (Array.isArray(meta.add_aliases) && meta.add_aliases.length) {
-      enrichChips.push(`<span class="tw-stg-enrich-chip"><strong>+Aliases:</strong> ${escapeHtml(meta.add_aliases.join(', '))}</span>`);
-    }
-    if (meta.parent_location_id && meta.parent_location_label) {
-      enrichChips.push(`<span class="tw-stg-enrich-chip"><strong>Parent:</strong> ${escapeHtml(meta.parent_location_label)}</span>`);
-    }
-    if (action === 'upgrade_relationship' && meta.upgraded_relationship_type) {
-      enrichChips.push(`<span class="tw-stg-enrich-chip"><strong>Type -></strong> ${escapeHtml(meta.upgraded_relationship_type)}</span>`);
-    }
-
-    const enrichChecked = meta.apply_enrichment !== false;
-    const enrichStripHtml = enrichChips.length
-      ? `
-        <div class="tw-stg-enrich-strip">
-          <div class="tw-stg-enrich-chips">${enrichChips.join('')}</div>
-          <label style="display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:600;color:var(--text-secondary);cursor:pointer;">
-            <input type="checkbox" class="m-stg-toggle-enrich" data-rec-id="${rec.id}" style="accent-color:var(--accent);" ${enrichChecked ? 'checked' : ''} ${disabled}>
-            <span>Apply enrichment on commit</span>
-          </label>
-        </div>
-      `
-      : '';
-
-    return `
-      <div class="tw-stg-reconcile-bar">
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;min-width:200px;">
-          <span class="tw-stg-reconcile-badge ${badgeClass}">
-            <i class="fa-solid fa-wand-magic-sparkles"></i>
-            <span>${escapeHtml(badgeText)}${escapeHtml(confStr)}</span>
-          </span>
-          ${meta.reason ? `<span class="tw-stg-reconcile-reason">${escapeHtml(meta.reason)}</span>` : ''}
-        </div>
-        ${controlsHtml ? `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">${controlsHtml}</div>` : ''}
-        ${enrichStripHtml}
-      </div>
-    `;
+  function _derivationPrimaryLabel(rec) {
+    const p = rec.payload || {};
+    if (rec.record_type === 'person' || rec.record_type === 'location') return p.name || '(Unnamed)';
+    if (rec.record_type === 'event') return p.title || '(Untitled Event)';
+    if (rec.record_type === 'relationship') return `${p.from_person || '?'} —[${p.relationship_type || 'associate'}]→ ${p.to_person || '?'}`;
+    if (rec.record_type === 'dispute') return `${p.target_name || '?'} · ${p.field_name || 'claim'}: ${p.alternative_value || ''}`;
+    if (rec.record_type === 'sourced_note') return `${p.target_name || '?'} (${p.label || p.note_type || 'note'})`;
+    return rec.record_type;
   }
 
-  function _renderRecordCard(rec) {
-    const { escapeHtml } = window.TW.utils;
-    const isCommitted = rec.review_status === 'committed';
-    const statusColors = {
-      pending: 'background:var(--amber-soft);color:var(--amber);',
-      approved: 'background:var(--emerald-soft);color:var(--emerald);',
-      rejected: 'background:var(--rose-soft);color:var(--rose);',
-      committed: 'background:var(--accent-soft);color:var(--accent-text);',
-    };
-    const inferredPill = rec.is_inferred
-      ? `<span class="tw-chip" style="background:var(--amber-soft);color:var(--amber);border-color:var(--amber);font-weight:700;"><i class="fa-solid fa-triangle-exclamation" style="margin-right:4px;"></i>Inferred</span>`
-      : '';
-
-    const fieldsHtml = _fieldSpecForType(rec.record_type).map(spec => {
-      const val = rec.payload && rec.payload[spec.key] != null ? String(rec.payload[spec.key]) : '';
-      const disabled = isCommitted ? 'disabled' : '';
-      if (spec.multiline) {
-        return `
-          <div style="grid-column:1 / -1;">
-            <label style="display:block;font-size:11px;font-weight:600;color:var(--text-muted);margin-bottom:3px;">${escapeHtml(spec.label)}</label>
-            <textarea class="tw-input m-stg-field" data-rec-id="${rec.id}" data-field-key="${spec.key}" rows="2" style="width:100%;font-size:12px;" ${disabled}>${escapeHtml(val)}</textarea>
-          </div>
-        `;
+  function _derivationDetailText(rec) {
+    const p = rec.payload || {};
+    const parts = [];
+    if (rec.record_type === 'person') {
+      if (p.disambiguation) parts.push(p.disambiguation);
+      if (p.birth_date || p.death_date) parts.push(`${p.birth_date || '?'} – ${p.death_date || '?'}`);
+      if (Array.isArray(p.roles) && p.roles.length) parts.push(`Roles: ${p.roles.join(', ')}`);
+      if (Array.isArray(p.aliases) && p.aliases.length) {
+        const alNames = p.aliases.map(a => (typeof a === 'object' ? a.name : a)).filter(Boolean);
+        if (alNames.length) parts.push(`Aliases: ${alNames.join(', ')}`);
       }
-      return `
-        <div>
-          <label style="display:block;font-size:11px;font-weight:600;color:var(--text-muted);margin-bottom:3px;">${escapeHtml(spec.label)}</label>
-          <input type="text" class="tw-input m-stg-field" data-rec-id="${rec.id}" data-field-key="${spec.key}" value="${escapeHtml(val)}" style="width:100%;font-size:12px;" ${disabled}>
-        </div>
-      `;
-    }).join('');
-
-    const quoteHtml = (rec.verbatim_quote || rec.citation_detail)
-      ? `
-        <details style="border:1px solid var(--border-subtle);border-radius:6px;padding:6px 10px;background:var(--bg-subtle);">
-          <summary style="cursor:pointer;font-size:11.5px;font-weight:600;color:var(--text-secondary);">
-            <i class="fa-solid fa-quote-left" style="color:var(--accent);margin-right:5px;"></i>
-            Source Passage ${rec.citation_detail ? `(${escapeHtml(rec.citation_detail)})` : ''}
-          </summary>
-          <blockquote style="margin:6px 0 0;padding-left:10px;border-left:2px solid var(--accent);font-size:12px;color:var(--text-primary);white-space:pre-wrap;">${escapeHtml(rec.verbatim_quote || 'No quote provided.')}</blockquote>
-        </details>
-      `
-      : '';
-
-    const actionsHtml = isCommitted
-      ? `<span style="font-size:11.5px;color:var(--accent-text);font-weight:600;"><i class="fa-solid fa-check-circle"></i> Committed</span>`
-      : rec.review_status === 'rejected'
-        ? `
-          <button type="button" class="tw-btn tw-btn-soft m-stg-approve-btn" data-rec-id="${rec.id}" style="color:var(--emerald);">
-            <i class="fa-solid fa-check"></i><span>Approve</span>
-          </button>
-          <button type="button" class="tw-btn tw-btn-soft m-stg-restore-btn" data-rec-id="${rec.id}">
-            <i class="fa-solid fa-rotate-left"></i><span>Restore</span>
-          </button>
-        `
-        : `
-          <button type="button" class="tw-btn tw-btn-soft m-stg-approve-btn" data-rec-id="${rec.id}" style="color:var(--emerald);">
-            <i class="fa-solid fa-check"></i><span>Approve</span>
-          </button>
-          <button type="button" class="tw-btn tw-btn-soft m-stg-reject-btn" data-rec-id="${rec.id}" style="color:var(--rose);">
-            <i class="fa-solid fa-xmark"></i><span>Reject</span>
-          </button>
-        `;
-
-    const isSelected = selectedRecordIds.has(Number(rec.id));
-    const rejectedClass = rec.review_status === 'rejected' ? ' tw-stg-card-rejected' : '';
-
-    return `
-      <div class="tw-card${rejectedClass}" data-stg-card="${rec.id}" style="padding:12px 14px;display:flex;flex-direction:column;gap:10px;border:1px solid var(--border-subtle);">
-        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-            <input type="checkbox" class="m-stg-row-check" data-rec-id="${rec.id}" style="accent-color:var(--accent);cursor:pointer;" ${isSelected ? 'checked' : ''} ${isCommitted ? 'disabled' : ''}>
-            <span class="tw-chip" style="text-transform:uppercase;font-size:10.5px;font-weight:700;">${escapeHtml(rec.record_type.replace('_', ' '))}</span>
-            <span class="tw-chip m-stg-status-pill" style="border-color:transparent;font-weight:600;${statusColors[rec.review_status] || ''}">${escapeHtml(rec.review_status)}</span>
-            ${inferredPill}
-          </div>
-          <div style="display:flex;align-items:center;gap:6px;">
-            ${actionsHtml}
-          </div>
-        </div>
-
-        ${_renderReconcileBanner(rec)}
-        ${_renderMatchSelector(rec)}
-
-        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px;">
-          ${fieldsHtml}
-        </div>
-
-        <div>
-          <label style="display:block;font-size:11px;font-weight:600;color:var(--text-muted);margin-bottom:3px;">Reviewer Notes</label>
-          <input type="text" class="tw-input m-stg-notes" data-rec-id="${rec.id}" value="${escapeHtml(rec.reviewer_notes || '')}" placeholder="Optional fact-check note..." style="width:100%;font-size:12px;" ${isCommitted ? 'disabled' : ''}>
-        </div>
-
-        ${quoteHtml}
-      </div>
-    `;
+      if (p.description) parts.push(p.description);
+      if (p.notes) parts.push(p.notes);
+    } else if (rec.record_type === 'location') {
+      if (p.location_type) parts.push(`[${p.location_type}]`);
+      if (p.parent_location) parts.push(`Parent: ${p.parent_location}`);
+      if (p.established_date) parts.push(`Est: ${p.established_date}`);
+      if (p.description) parts.push(p.description);
+    } else if (rec.record_type === 'event') {
+      if (p.date_text || p.start_date) {
+        const dt = p.date_text || p.start_date;
+        const end = p.end_date ? ` → ${p.end_date}` : '';
+        parts.push(`Date: ${dt}${end}`);
+      }
+      if (p.location) {
+        parts.push(p.end_location ? `Route: ${p.location} → ${p.end_location}` : `At: ${p.location}`);
+      }
+      if (Array.isArray(p.participants) && p.participants.length) {
+        parts.push(`Participants: ${p.participants.map(pt => pt.role ? `${pt.name} (${pt.role})` : pt.name).join(', ')}`);
+      }
+      if (p.description) parts.push(p.description);
+    } else if (rec.record_type === 'relationship') {
+      if (p.date_text || p.start_date) parts.push(`Date: ${p.date_text || p.start_date}`);
+      if (p.notes) parts.push(p.notes);
+    } else if (rec.record_type === 'dispute') {
+      if (p.claim_label) parts.push(p.claim_label);
+      if (p.notes) parts.push(p.notes);
+    } else if (rec.record_type === 'sourced_note') {
+      if (p.date_context) parts.push(`Date: ${p.date_context}`);
+      if (p.text) parts.push(p.text);
+    }
+    return parts.join(' · ');
   }
 
-  function _getVisibleRecords() {
-    const records = (currentBatch && currentBatch.records) || [];
-    return records.filter(rec => {
-      if (activeFilter === 'inferred' && !rec.is_inferred) return false;
-      if (activeFilter === 'unmatched' && rec.matched_entity_id) return false;
-      if (activeFilter === 'rejected' && rec.review_status !== 'rejected') return false;
-      if (activeTypeFilter !== 'all' && rec.record_type !== activeTypeFilter) return false;
+  function _matchesSearch(passage, rec, q) {
+    if (!q) return true;
+    const hay = [
+      passage.passage_id,
+      passage.citation_detail,
+      passage.page_range,
+      passage.quote,
+      passage.passage_summary,
+      rec ? rec.record_type : '',
+      rec ? _derivationPrimaryLabel(rec) : '',
+      rec ? _derivationDetailText(rec) : '',
+    ].join(' ').toLowerCase();
+    return hay.includes(q);
+  }
+
+  function _filterExtraction(passage, rec) {
+    if (activeMatchFilter === 'new' && rec.matched_entity_id) return false;
+    if (activeMatchFilter === 'existing_match' && !rec.matched_entity_id) return false;
+    if (activeMatchFilter === 'inferred' && !rec.is_inferred) return false;
+    if (activeTypeFilter !== 'all' && rec.record_type !== activeTypeFilter) return false;
+    if (searchQuery && !_matchesSearch(passage, rec, searchQuery)) return false;
+    return true;
+  }
+
+  function _getVisiblePassages() {
+    const passages = (currentBatch && currentBatch.passages) || [];
+    const q = searchQuery.trim().toLowerCase();
+    return passages.filter(p => {
+      if (activeRelevanceFilter !== 'all' && p.relevance !== activeRelevanceFilter) return false;
+      const exts = p.extractions || [];
+      if (activeMatchFilter !== 'all' || activeTypeFilter !== 'all' || q) {
+        const anyExtMatches = exts.some(rec => _filterExtraction(p, rec));
+        if (anyExtMatches) return true;
+        if (activeMatchFilter === 'all' && activeTypeFilter === 'all' && q) {
+          return _matchesSearch(p, null, q);
+        }
+        return false;
+      }
       return true;
     });
   }
 
-  function _updateSelectionControls(visibleRecords) {
-    const { selectAllCheckbox, selectedCountEl, bulkApproveBtn, bulkRejectBtn, bulkRestoreBtn } = _els();
-    const isBatchCommitted = currentBatch && currentBatch.status === 'committed';
-    const selectableVisible = (visibleRecords || []).filter(r => r.review_status !== 'committed');
-    const selectedCount = selectedRecordIds.size;
+  function _buildDerivationRow(rec, isBatchCommitted) {
+    const isCommitted = isBatchCommitted || rec.review_status === 'committed';
+    const isChecked = rec.review_status === 'approved' || rec.review_status === 'committed';
+    const row = _el('div', {
+      className: `tw-stg-derivation-row${rec.review_status === 'rejected' ? ' is-rejected' : ''}`,
+      'data-rec-id': rec.id,
+    });
 
-    if (selectedCountEl) selectedCountEl.textContent = `${selectedCount} selected`;
-    if (selectAllCheckbox) {
-      selectAllCheckbox.disabled = isBatchCommitted || selectableVisible.length === 0;
-      selectAllCheckbox.checked = selectableVisible.length > 0 && selectableVisible.every(r => selectedRecordIds.has(Number(r.id)));
+    // Left: checkbox + type chip + label + detail
+    const left = _el('div', { className: 'tw-stg-deriv-main' });
+    const chk = _el('input', {
+      type: 'checkbox',
+      className: 'm-stg-deriv-check',
+      checked: isChecked,
+      disabled: isCommitted,
+      title: isCommitted ? 'Committed' : 'Include this derivation in commit',
+    });
+    chk.style.accentColor = 'var(--accent)';
+    chk.addEventListener('change', async () => {
+      try {
+        await _patchRecord(rec.id, { review_status: chk.checked ? 'approved' : 'rejected' });
+        _renderBatchReview();
+      } catch (err) {
+        _showError(err.message);
+      }
+    });
+    left.appendChild(chk);
+
+    const typeChip = _el('span', {
+      className: 'tw-chip',
+      style: 'text-transform:uppercase;font-size:10px;font-weight:700;flex-shrink:0;',
+    }, rec.record_type.replace('_', ' '));
+    left.appendChild(typeChip);
+
+    const textCol = _el('div', { style: 'min-width:0;flex:1;' });
+    const titleRow = _el('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;' });
+    titleRow.appendChild(_el('strong', { style: 'font-size:12.5px;color:var(--text-primary);' }, _derivationPrimaryLabel(rec)));
+
+    if (rec.is_inferred) {
+      titleRow.appendChild(_el('span', { className: 'tw-stg-inferred-badge' }, 'Inferred'));
     }
-    const disableBulk = isBatchCommitted || selectedCount === 0;
-    if (bulkApproveBtn) bulkApproveBtn.disabled = disableBulk;
-    if (bulkRejectBtn) bulkRejectBtn.disabled = disableBulk;
-    if (bulkRestoreBtn) bulkRestoreBtn.disabled = disableBulk;
+    if (rec.review_status === 'committed') {
+      titleRow.appendChild(_el('span', { className: 'tw-chip', style: 'background:var(--accent-soft);color:var(--accent-text);border-color:transparent;font-size:10px;' }, 'Committed'));
+    }
+
+    textCol.appendChild(titleRow);
+    const detail = _derivationDetailText(rec);
+    if (detail) {
+      textCol.appendChild(_el('div', { style: 'font-size:11.5px;color:var(--text-secondary);margin-top:2px;line-height:1.4;' }, detail));
+    }
+
+    // Optional AI Semantic Review note
+    const rmeta = rec.reconcile_meta || {};
+    if (rmeta.action) {
+      const aiNote = _el('div', { className: 'tw-stg-ai-hint' });
+      const labelTxt = rmeta.target_label ? `${rmeta.action.replace(/_/g, ' ')} -> ${rmeta.target_label}` : rmeta.action.replace(/_/g, ' ');
+      aiNote.appendChild(_el('strong', null, `AI: ${labelTxt}`));
+      if (rmeta.reason) {
+        aiNote.appendChild(document.createTextNode(` — ${rmeta.reason}`));
+      }
+      textCol.appendChild(aiNote);
+    }
+
+    left.appendChild(textCol);
+    row.appendChild(left);
+
+    // Right: track_as_record pill + Match badge / override
+    const right = _el('div', { className: 'tw-stg-deriv-controls' });
+
+    if (rec.record_type === 'person' || rec.record_type === 'location') {
+      const tracked = rec.track_as_record !== false;
+      const trackBtn = _el('button', {
+        type: 'button',
+        className: `tw-stg-track-pill ${tracked ? 'is-tracked' : 'is-text-only'}`,
+        disabled: isCommitted,
+        title: tracked
+          ? 'Tracked as a standalone entity record. Click to keep in text/notes only.'
+          : 'Kept in event/note text only (no standalone record). Click to track as standalone entity.',
+      }, tracked ? 'Track as Record' : 'Text / Notes Only');
+      trackBtn.addEventListener('click', async () => {
+        try {
+          await _patchRecord(rec.id, { track_as_record: !tracked });
+          _renderBatchReview();
+        } catch (err) {
+          _showError(err.message);
+        }
+      });
+      right.appendChild(trackBtn);
+    }
+
+    if (['person', 'location', 'event'].includes(rec.record_type)) {
+      const isMatched = Boolean(rec.matched_entity_id);
+      const matchBadge = _el('span', {
+        className: `tw-stg-match-badge ${isMatched ? 'tw-stg-match-badge--existing' : 'tw-stg-match-badge--new'}`,
+      }, isMatched ? `Matches: ${rec.matched_entity_label || '#' + rec.matched_entity_id}` : 'New');
+      right.appendChild(matchBadge);
+
+      const sel = _el('select', {
+        className: 'tw-select',
+        style: 'font-size:11px;max-width:190px;',
+        disabled: isCommitted,
+        title: 'Override matched existing record',
+      });
+      sel.appendChild(_el('option', { value: '' }, `Create New ${rec.record_type}`));
+      const cands = rec.match_candidates || [];
+      const candIds = new Set(cands.map(c => c.id));
+      cands.forEach(c => {
+        const opt = _el('option', { value: String(c.id) }, `${c.label} (${Math.round(c.score * 100)}%)`);
+        if (Number(rec.matched_entity_id) === Number(c.id)) opt.selected = true;
+        sel.appendChild(opt);
+      });
+      const allOpts = ((currentBatch.existing_options && currentBatch.existing_options[rec.record_type]) || [])
+        .filter(o => !candIds.has(o.id));
+      allOpts.forEach(o => {
+        const opt = _el('option', { value: String(o.id) }, o.label);
+        if (Number(rec.matched_entity_id) === Number(o.id)) opt.selected = true;
+        sel.appendChild(opt);
+      });
+      sel.addEventListener('change', async () => {
+        try {
+          const val = sel.value ? Number(sel.value) : null;
+          await _patchRecord(rec.id, { matched_entity_id: val });
+          _renderBatchReview();
+        } catch (err) {
+          _showError(err.message);
+        }
+      });
+      right.appendChild(sel);
+    }
+
+    row.appendChild(right);
+    return row;
+  }
+
+  function _buildPassageCard(passage, isBatchCommitted) {
+    const card = _el('div', {
+      className: `tw-stg-passage-card${passage.included ? '' : ' tw-stg-passage-skipped'}`,
+      'data-passage-id': passage.id,
+    });
+
+    // Passage Header
+    const header = _el('div', { className: 'tw-stg-passage-header' });
+    const metaGroup = _el('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;' });
+    metaGroup.appendChild(_el('span', { className: 'tw-chip', style: 'font-weight:700;' }, passage.passage_id || 'Passage'));
+
+    const relClass = `tw-stg-rel-badge tw-stg-rel-badge--${passage.relevance || 'medium'}`;
+    metaGroup.appendChild(_el('span', { className: relClass }, `${(passage.relevance || 'medium').toUpperCase()} relevance`));
+
+    if (passage.page_range) {
+      metaGroup.appendChild(_el('span', { className: 'tw-chip', style: 'font-size:11px;' }, passage.page_range));
+    }
+    if (passage.citation_detail) {
+      metaGroup.appendChild(_el('span', { style: 'font-size:11.5px;color:var(--text-secondary);font-weight:600;' }, passage.citation_detail));
+    }
+    (passage.source_images || []).forEach(img => {
+      metaGroup.appendChild(_el('span', { className: 'tw-chip', style: 'font-size:10.5px;background:var(--bg-subtle);' }, img));
+    });
+    header.appendChild(metaGroup);
+
+    // Master Passage Toggle
+    const toggleBtn = _el('button', {
+      type: 'button',
+      className: `tw-btn ${passage.included ? 'tw-btn-soft' : ''}`,
+      style: passage.included ? 'color:var(--emerald);font-size:11.5px;padding:4px 10px;' : 'color:var(--rose);font-size:11.5px;padding:4px 10px;',
+      disabled: isBatchCommitted,
+    }, passage.included ? 'Include Passage' : 'Skipped Passage');
+    toggleBtn.addEventListener('click', async () => {
+      try {
+        await _patchPassage(passage.id, { included: !passage.included });
+      } catch (err) {
+        _showError(err.message);
+      }
+    });
+    header.appendChild(toggleBtn);
+    card.appendChild(header);
+
+    // Quote & Summary
+    if (passage.quote) {
+      card.appendChild(_el('blockquote', { className: 'tw-stg-passage-quote' }, passage.quote));
+    }
+    if (passage.passage_summary) {
+      card.appendChild(_el('div', { className: 'tw-stg-passage-summary' }, passage.passage_summary));
+    }
+
+    // Derived Records List
+    const exts = (passage.extractions || []).filter(rec => _filterExtraction(passage, rec));
+    const derivWrap = _el('div', { className: 'tw-stg-derivations-list' });
+    if (exts.length === 0) {
+      derivWrap.appendChild(_el('div', { style: 'font-size:11.5px;color:var(--text-muted);font-style:italic;padding:4px 0;' }, 'No derivations match active filters for this passage.'));
+    } else {
+      exts.forEach(rec => {
+        derivWrap.appendChild(_buildDerivationRow(rec, isBatchCommitted));
+      });
+    }
+    card.appendChild(derivWrap);
+    return card;
   }
 
   function _renderBatchReview() {
     if (!currentBatch) return;
     const {
       editTitleInput,
+      themeBadge,
+      editTimelineSelect,
       editSourceSelect,
       saveMetaBtn,
       batchStatusEl,
@@ -687,10 +654,8 @@
       aiReconcileBtn,
       acceptAiBtn,
       acceptAiLabel,
-      approveNonInferredBtn,
-      recordsList,
+      passagesList,
     } = _els();
-    const { escapeHtml } = window.TW.utils;
     const records = currentBatch.records || [];
     const isBatchCommitted = currentBatch.status === 'committed';
     const hasCommittedRecords = records.some(r => r.review_status === 'committed');
@@ -699,13 +664,26 @@
       editTitleInput.value = currentBatch.title || '';
       editTitleInput.disabled = isBatchCommitted;
     }
+    if (themeBadge) {
+      if (currentBatch.theme) {
+        themeBadge.textContent = `Theme: ${currentBatch.theme}`;
+        themeBadge.classList.remove('hidden');
+      } else {
+        themeBadge.classList.add('hidden');
+      }
+    }
+    if (editTimelineSelect) {
+      const tlOpts = availableTimelines.length
+        ? availableTimelines
+        : (currentBatch.timeline_id ? [{ id: currentBatch.timeline_id, name: currentBatch.timeline_name || `Timeline #${currentBatch.timeline_id}` }] : []);
+      _fillSelectOptions(editTimelineSelect, tlOpts, '— No Timeline —', currentBatch.timeline_id || '');
+      editTimelineSelect.disabled = isBatchCommitted;
+    }
     if (editSourceSelect) {
       const sourceOpts = availableSources.length
         ? availableSources
         : (currentBatch.source_id ? [{ id: currentBatch.source_id, name: currentBatch.source_title || `Source #${currentBatch.source_id}` }] : []);
-      editSourceSelect.innerHTML = '<option value="">— No Source —</option>' +
-        sourceOpts.map(s => `<option value="${s.id}">${escapeHtml(s.name)}</option>`).join('');
-      editSourceSelect.value = currentBatch.source_id ? String(currentBatch.source_id) : '';
+      _fillSelectOptions(editSourceSelect, sourceOpts, '— No Source —', currentBatch.source_id || '');
       editSourceSelect.disabled = isBatchCommitted;
     }
     if (saveMetaBtn) saveMetaBtn.classList.toggle('hidden', isBatchCommitted);
@@ -732,32 +710,46 @@
           : 'Accept AI Suggestions';
       }
     }
-    if (approveNonInferredBtn) approveNonInferredBtn.disabled = isBatchCommitted;
 
-    document.querySelectorAll('[data-stg-filter]').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.stgFilter === activeFilter);
+    document.querySelectorAll('[data-stg-rel]').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.stgRel === activeRelevanceFilter);
     });
-
-    const validRecordIds = new Set(records.filter(r => r.review_status !== 'committed').map(r => Number(r.id)));
-    Array.from(selectedRecordIds).forEach(id => {
-      if (!validRecordIds.has(id)) selectedRecordIds.delete(id);
+    document.querySelectorAll('[data-stg-match]').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.stgMatch === activeMatchFilter);
     });
 
     _renderCountsBar(currentBatch.counts);
-    const visibleRecords = _getVisibleRecords();
-    _updateSelectionControls(visibleRecords);
 
-    if (recordsList) {
-      recordsList.innerHTML = visibleRecords.length
-        ? visibleRecords.map(_renderRecordCard).join('')
-        : '<div style="padding:24px;text-align:center;color:var(--text-muted);font-size:13px;">No staged records match the active filter.</div>';
-      _bindReviewEvents();
+    if (passagesList) {
+      passagesList.innerHTML = '';
+      const visiblePassages = _getVisiblePassages();
+      if (!visiblePassages.length) {
+        passagesList.appendChild(
+          _el('div', { style: 'padding:28px;text-align:center;color:var(--text-muted);font-size:13px;' }, 'No passages match the active filter.')
+        );
+      } else {
+        visiblePassages.forEach(p => {
+          passagesList.appendChild(_buildPassageCard(p, isBatchCommitted));
+        });
+      }
     }
   }
 
   function _findRecord(recId) {
     if (!currentBatch || !currentBatch.records) return null;
     return currentBatch.records.find(r => Number(r.id) === Number(recId)) || null;
+  }
+
+  async function _patchPassage(passageId, body) {
+    _showError('');
+    const base = _urls().stagingPassagesBase || '/api/staging/passages/';
+    const res = await _apiFetch(`${base}${passageId}/`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+    if (res.batch) {
+      _showReviewView(res.batch);
+    }
   }
 
   async function _patchRecord(recId, body) {
@@ -770,187 +762,15 @@
     const localRec = _findRecord(recId);
     if (localRec && res.record) {
       Object.assign(localRec, res.record);
+      (currentBatch.passages || []).forEach(p => {
+        const pExt = (p.extractions || []).find(e => Number(e.id) === Number(recId));
+        if (pExt) Object.assign(pExt, res.record);
+      });
     }
     if (res.counts) {
       currentBatch.counts = res.counts;
       _renderCountsBar(res.counts);
     }
-  }
-
-  function _bindReviewEvents() {
-    const { recordsList } = _els();
-    if (!recordsList) return;
-
-    recordsList.querySelectorAll('.m-stg-row-check').forEach(chk => {
-      chk.addEventListener('change', () => {
-        const rid = Number(chk.dataset.recId);
-        if (chk.checked) {
-          selectedRecordIds.add(rid);
-        } else {
-          selectedRecordIds.delete(rid);
-        }
-        _updateSelectionControls(_getVisibleRecords());
-      });
-    });
-
-    recordsList.querySelectorAll('.m-stg-approve-btn').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        try {
-          await _patchRecord(btn.dataset.recId, { review_status: 'approved' });
-          _renderBatchReview();
-        } catch (err) {
-          _showError(err.message);
-        }
-      });
-    });
-
-    recordsList.querySelectorAll('.m-stg-reject-btn').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        try {
-          await _patchRecord(btn.dataset.recId, { review_status: 'rejected' });
-          _renderBatchReview();
-        } catch (err) {
-          _showError(err.message);
-        }
-      });
-    });
-
-    recordsList.querySelectorAll('.m-stg-restore-btn').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        try {
-          await _patchRecord(btn.dataset.recId, { review_status: 'pending' });
-          _renderBatchReview();
-        } catch (err) {
-          _showError(err.message);
-        }
-      });
-    });
-
-    recordsList.querySelectorAll('.m-stg-match-select').forEach(sel => {
-      sel.addEventListener('change', async () => {
-        try {
-          const val = sel.value ? Number(sel.value) : null;
-          await _patchRecord(sel.dataset.recId, { matched_entity_id: val });
-          _renderBatchReview();
-        } catch (err) {
-          _showError(err.message);
-        }
-      });
-    });
-
-    recordsList.querySelectorAll('.m-stg-reconcile-mode').forEach(sel => {
-      sel.addEventListener('change', async () => {
-        const rec = _findRecord(sel.dataset.recId);
-        if (!rec) return;
-        const mode = sel.value;
-        try {
-          if (mode === 'create_new') {
-            await _patchRecord(rec.id, {
-              matched_entity_id: null,
-              reconcile_meta: { action: 'create_new', target_id: null, target_label: null, enrich_as: null },
-            });
-          } else if (mode === 'link_existing') {
-            await _patchRecord(rec.id, {
-              reconcile_meta: { action: 'link_existing', enrich_as: null },
-            });
-          } else if (mode === 'enrich_dispute') {
-            await _patchRecord(rec.id, {
-              reconcile_meta: { action: 'enrich_existing_event', enrich_as: 'dispute' },
-            });
-          } else {
-            await _patchRecord(rec.id, {
-              reconcile_meta: { action: 'enrich_existing_event', enrich_as: 'sourced_note' },
-            });
-          }
-          _renderBatchReview();
-        } catch (err) {
-          _showError(err.message);
-        }
-      });
-    });
-
-    recordsList.querySelectorAll('.m-stg-reconcile-new-btn').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        try {
-          await _patchRecord(btn.dataset.recId, {
-            matched_entity_id: null,
-            reconcile_meta: { action: 'create_new', target_id: null, target_label: null, enrich_as: null },
-          });
-          _renderBatchReview();
-        } catch (err) {
-          _showError(err.message);
-        }
-      });
-    });
-
-    recordsList.querySelectorAll('.m-stg-toggle-enrich').forEach(chk => {
-      chk.addEventListener('change', async () => {
-        try {
-          await _patchRecord(chk.dataset.recId, {
-            reconcile_meta: { apply_enrichment: chk.checked },
-          });
-        } catch (err) {
-          _showError(err.message);
-        }
-      });
-    });
-
-    recordsList.querySelectorAll('.m-stg-apply-name-btn').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        const rec = _findRecord(btn.dataset.recId);
-        const suggested = rec?.reconcile_meta?.suggested_name;
-        if (!rec || !suggested) return;
-        const key = rec.record_type === 'event' ? 'title' : 'name';
-        const nextPayload = Object.assign({}, rec.payload || {}, { [key]: suggested });
-        try {
-          await _patchRecord(rec.id, { payload: nextPayload });
-          _renderBatchReview();
-        } catch (err) {
-          _showError(err.message);
-        }
-      });
-    });
-
-    recordsList.querySelectorAll('.m-stg-apply-name-approve-btn').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        const rec = _findRecord(btn.dataset.recId);
-        const suggested = rec?.reconcile_meta?.suggested_name;
-        if (!rec || !suggested) return;
-        const key = rec.record_type === 'event' ? 'title' : 'name';
-        const nextPayload = Object.assign({}, rec.payload || {}, { [key]: suggested });
-        try {
-          await _patchRecord(rec.id, { payload: nextPayload, review_status: 'approved' });
-          _renderBatchReview();
-        } catch (err) {
-          _showError(err.message);
-        }
-      });
-    });
-
-    recordsList.querySelectorAll('.m-stg-field').forEach(inp => {
-      inp.addEventListener('change', async () => {
-        const rec = _findRecord(inp.dataset.recId);
-        if (!rec) return;
-        const nextPayload = Object.assign({}, rec.payload || {});
-        const val = inp.value.trim();
-        nextPayload[inp.dataset.fieldKey] = val === '' ? null : val;
-        try {
-          await _patchRecord(rec.id, { payload: nextPayload });
-        } catch (err) {
-          _showError(err.message);
-        }
-      });
-    });
-
-    recordsList.querySelectorAll('.m-stg-notes').forEach(inp => {
-      inp.addEventListener('change', async () => {
-        try {
-          await _patchRecord(inp.dataset.recId, { reviewer_notes: inp.value });
-        } catch (err) {
-          _showError(err.message);
-        }
-      });
-    });
   }
 
   async function _stageJson() {
@@ -986,43 +806,6 @@
     }
   }
 
-  async function _extractWithGemini() {
-    const { sourceTextInput, apiKeyInput, modelSelect, titleInput, tlSelect, srcSelect } = _els();
-    _showError('');
-    _showSuccess('');
-    const sourceText = (sourceTextInput?.value || '').trim();
-    const apiKey = _persistApiKey() || (apiKeyInput?.value || '').trim();
-    if (!apiKey) {
-      _showError('Please enter your Google AI Studio API key.');
-      return;
-    }
-    if (!sourceText) {
-      _showError('Please paste a source passage to extract.');
-      return;
-    }
-    const btn = document.getElementById('m-stg-extract-btn');
-    if (btn) btn.disabled = true;
-    try {
-      const extractUrl = _urls().stagingExtract || '/api/staging/extract/';
-      const res = await _apiFetch(extractUrl, {
-        method: 'POST',
-        body: JSON.stringify({
-          source_text: sourceText,
-          api_key: apiKey,
-          model: modelSelect?.value || DEFAULT_GEMINI_MODEL,
-          title: titleInput?.value?.trim() || null,
-          timeline_id: tlSelect?.value || null,
-          source_id: srcSelect?.value || null,
-        }),
-      });
-      _showReviewView(res.batch);
-    } catch (err) {
-      _showError(err.message);
-    } finally {
-      if (btn) btn.disabled = false;
-    }
-  }
-
   async function _resumeBatch() {
     const { draftSelect } = _els();
     const bid = draftSelect?.value;
@@ -1039,19 +822,20 @@
 
   async function _saveBatchMetadata() {
     if (!currentBatch) return;
-    const { editTitleInput, editSourceSelect } = _els();
+    const { editTitleInput, editTimelineSelect, editSourceSelect } = _els();
     const title = (editTitleInput?.value || '').trim();
     if (!title) {
       _showError('Batch title cannot be empty.');
       return;
     }
+    const timelineId = editTimelineSelect?.value ? Number(editTimelineSelect.value) : null;
     const sourceId = editSourceSelect?.value ? Number(editSourceSelect.value) : null;
     _showError('');
     try {
       const base = _urls().stagingBatches || '/api/staging/batches/';
       const res = await _apiFetch(`${base}${currentBatch.id}/update/`, {
         method: 'POST',
-        body: JSON.stringify({ title, source_id: sourceId }),
+        body: JSON.stringify({ title, timeline_id: timelineId, source_id: sourceId }),
       });
       _showReviewView(res.batch);
       _showSuccess('Batch metadata updated.');
@@ -1077,7 +861,6 @@
       });
       const deletedTitle = currentBatch.title;
       currentBatch = null;
-      selectedRecordIds.clear();
       _showSetupView();
       _showSuccess(`Deleted draft batch "${deletedTitle}".`);
     } catch (err) {
@@ -1085,29 +868,17 @@
     }
   }
 
-  async function _runBulkAction(action) {
+  async function _recheckMatches() {
     if (!currentBatch) return;
-    if (action !== 'recheck_matches' && selectedRecordIds.size === 0) return;
     _showError('');
     try {
       const base = _urls().stagingBatches || '/api/staging/batches/';
-      const payload = { action };
-      if (selectedRecordIds.size > 0) {
-        payload.record_ids = Array.from(selectedRecordIds);
-      }
       const res = await _apiFetch(`${base}${currentBatch.id}/records/bulk-action/`, {
         method: 'POST',
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ action: 'recheck_matches' }),
       });
-      if (action !== 'recheck_matches') {
-        selectedRecordIds.clear();
-      }
       _showReviewView(res.batch);
-      if (action === 'recheck_matches') {
-        _showSuccess(`Re-checked matches: updated ${res.updated_count || 0} staged record(s).`);
-      } else {
-        _showSuccess(`Updated ${res.updated_count || 0} selected record(s) (${action}).`);
-      }
+      _showSuccess(`Re-checked matches: updated ${res.updated_count || 0} staged record(s).`);
     } catch (err) {
       _showError(err.message);
     }
@@ -1118,10 +889,11 @@
     const { aiReconcileBtn, modelSelect } = _els();
     _showError('');
     _showSuccess('');
-    const origHtml = aiReconcileBtn ? aiReconcileBtn.innerHTML : '';
+    _persistApiKey();
+    const origText = aiReconcileBtn ? aiReconcileBtn.textContent : 'Run AI Semantic Review';
     if (aiReconcileBtn) {
       aiReconcileBtn.disabled = true;
-      aiReconcileBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin" style="color:var(--accent);"></i><span>Reconciling...</span>';
+      aiReconcileBtn.textContent = 'Running AI Review...';
     }
     try {
       const base = _urls().stagingBatches || '/api/staging/batches/';
@@ -1137,7 +909,7 @@
       const s = res.summary || {};
       const costPart = lastReconcileUsage ? ` (~${_formatUsdCost(lastReconcileUsage.estimated_cost_usd)})` : '';
       _showSuccess(
-        `AI Reconcile evaluated ${s.reconciled_count || 0} record(s): ` +
+        `AI Semantic Review evaluated ${s.reconciled_count || 0} record(s): ` +
         `${s.link_existing || 0} link(s), ${s.enrich_existing_event || 0} event merge(s), ` +
         `${s.upgrade_relationship || 0} rel upgrade(s), ${s.skip_duplicate || 0} duplicate(s), ${s.create_new || 0} new${costPart}.`
       );
@@ -1145,7 +917,7 @@
       _showError(err.message);
     } finally {
       if (aiReconcileBtn) {
-        aiReconcileBtn.innerHTML = origHtml;
+        aiReconcileBtn.textContent = origText;
         aiReconcileBtn.disabled = Boolean(currentBatch && currentBatch.status === 'committed');
       }
     }
@@ -1173,7 +945,6 @@
         if (res.batch) latestBatch = res.batch;
         approvedCount = res.updated_count || approveIds.length;
       }
-
       if (rejectIds.length > 0) {
         const res = await _apiFetch(`${base}${currentBatch.id}/records/bulk-action/`, {
           method: 'POST',
@@ -1183,11 +954,9 @@
         rejectedCount = res.updated_count || rejectIds.length;
       }
 
-      approveIds.forEach(id => selectedRecordIds.delete(id));
-      rejectIds.forEach(id => selectedRecordIds.delete(id));
       _showReviewView(latestBatch);
       _showSuccess(
-        `Applied AI suggestions: approved ${approvedCount} link/merge/upgrade record(s) and rejected ${rejectedCount} duplicate(s).`
+        `Applied AI suggestions: selected ${approvedCount} link/merge/upgrade record(s) and skipped ${rejectedCount} duplicate(s).`
       );
     } catch (err) {
       _showError(err.message);
@@ -1199,53 +968,16 @@
     }
   }
 
-  function _toggleGuidePanel(forceState) {
-    const { guidePanel } = _els();
-    if (!guidePanel) return;
-    if (typeof forceState === 'boolean') {
-      guidePanel.classList.toggle('hidden', !forceState);
-    } else {
-      guidePanel.classList.toggle('hidden');
-    }
-  }
-
-  async function _copyGuidePrompt(preId, label) {
-    _showError('');
-    const pre = document.getElementById(preId);
-    const text = pre ? pre.textContent.trim() : '';
-    if (!text) return;
-    try {
-      await navigator.clipboard.writeText(text);
-      _showSuccess(`${label} copied to clipboard!`);
-    } catch (err) {
-      _showError(err.message || `Could not copy ${label}.`);
-    }
-  }
-
-  async function _approveAllNonInferred() {
+  async function _commitSelected() {
     if (!currentBatch) return;
-    _showError('');
-    try {
-      const base = _urls().stagingBatches || '/api/staging/batches/';
-      const res = await _apiFetch(`${base}${currentBatch.id}/bulk-review/`, {
-        method: 'POST',
-        body: JSON.stringify({ action: 'approve_non_inferred' }),
-      });
-      _showReviewView(res.batch);
-      _showSuccess(`Approved ${res.updated_count || 0} non-inferred record(s).`);
-    } catch (err) {
-      _showError(err.message);
-    }
-  }
-
-  async function _commitApproved() {
-    if (!currentBatch) return;
+    const checked = _getCheckedRecords();
+    if (!checked.length) return;
     _showError('');
     try {
       const base = _urls().stagingBatches || '/api/staging/batches/';
       const res = await _apiFetch(`${base}${currentBatch.id}/commit/`, {
         method: 'POST',
-        body: JSON.stringify({}),
+        body: JSON.stringify({ record_ids: checked.map(r => r.id) }),
       });
       _showReviewView(res.batch);
       const s = res.summary || {};
@@ -1282,14 +1014,19 @@
   function _init() {
     document.getElementById('m-stg-close')?.addEventListener('click', close);
     document.getElementById('m-stg-footer-close')?.addEventListener('click', close);
-    document.querySelectorAll('[data-stg-tab]').forEach(btn => {
-      btn.addEventListener('click', () => _switchTab(btn.dataset.stgTab));
+    document.getElementById('m-stg-format-toggle-btn')?.addEventListener('click', () => {
+      _els().formatPanel?.classList.toggle('hidden');
+    });
+    document.getElementById('m-stg-format-close-btn')?.addEventListener('click', () => {
+      _els().formatPanel?.classList.add('hidden');
+    });
+    document.getElementById('m-stg-ai-settings-btn')?.addEventListener('click', () => {
+      _els().aiKeyPopover?.classList.toggle('hidden');
     });
     document.getElementById('m-stg-gemini-model')?.addEventListener('change', (e) => {
       if (e.target.value) localStorage.setItem(MODEL_STORAGE, e.target.value);
     });
     document.getElementById('m-stg-stage-json-btn')?.addEventListener('click', _stageJson);
-    document.getElementById('m-stg-extract-btn')?.addEventListener('click', _extractWithGemini);
     document.getElementById('m-stg-resume-btn')?.addEventListener('click', _resumeBatch);
     document.getElementById('m-stg-clear-key-btn')?.addEventListener('click', _clearSavedApiKey);
     document.getElementById('m-stg-back-btn')?.addEventListener('click', () => {
@@ -1299,6 +1036,7 @@
     });
     document.getElementById('m-stg-save-meta-btn')?.addEventListener('click', _saveBatchMetadata);
     document.getElementById('m-stg-edit-source')?.addEventListener('change', _saveBatchMetadata);
+    document.getElementById('m-stg-edit-timeline')?.addEventListener('change', _saveBatchMetadata);
     document.getElementById('m-stg-edit-title')?.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
@@ -1306,27 +1044,18 @@
       }
     });
     document.getElementById('m-stg-delete-batch-btn')?.addEventListener('click', _deleteCurrentBatch);
-    document.getElementById('m-stg-recheck-matches-btn')?.addEventListener('click', () => _runBulkAction('recheck_matches'));
+    document.getElementById('m-stg-recheck-matches-btn')?.addEventListener('click', _recheckMatches);
     document.getElementById('m-stg-ai-reconcile-btn')?.addEventListener('click', _aiReconcileBatch);
     document.getElementById('m-stg-accept-ai-btn')?.addEventListener('click', _acceptAiSuggestions);
-    document.getElementById('m-stg-guide-toggle-btn')?.addEventListener('click', () => _toggleGuidePanel());
-    document.getElementById('m-stg-guide-close-btn')?.addEventListener('click', () => _toggleGuidePanel(false));
-    document.getElementById('m-stg-copy-photo-prompt-btn')?.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      _copyGuidePrompt('m-stg-photo-prompt-text', 'Photo Extractor Prompt');
-    });
-    document.getElementById('m-stg-copy-reviewer-prompt-btn')?.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      _copyGuidePrompt('m-stg-reviewer-prompt-text', 'JSON Reviewer Prompt');
-    });
-    document.getElementById('m-stg-bulk-approve-btn')?.addEventListener('click', () => _runBulkAction('approve'));
-    document.getElementById('m-stg-bulk-reject-btn')?.addEventListener('click', () => _runBulkAction('reject'));
-    document.getElementById('m-stg-bulk-restore-btn')?.addEventListener('click', () => _runBulkAction('restore'));
-    document.querySelectorAll('[data-stg-filter]').forEach(btn => {
+    document.querySelectorAll('[data-stg-rel]').forEach(btn => {
       btn.addEventListener('click', () => {
-        activeFilter = btn.dataset.stgFilter || 'all';
+        activeRelevanceFilter = btn.dataset.stgRel || 'all';
+        _renderBatchReview();
+      });
+    });
+    document.querySelectorAll('[data-stg-match]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        activeMatchFilter = btn.dataset.stgMatch || 'all';
         _renderBatchReview();
       });
     });
@@ -1334,17 +1063,11 @@
       activeTypeFilter = e.target.value || 'all';
       _renderBatchReview();
     });
-    document.getElementById('m-stg-select-all')?.addEventListener('change', (e) => {
-      const visible = _getVisibleRecords().filter(r => r.review_status !== 'committed');
-      if (e.target.checked) {
-        visible.forEach(r => selectedRecordIds.add(Number(r.id)));
-      } else {
-        visible.forEach(r => selectedRecordIds.delete(Number(r.id)));
-      }
+    document.getElementById('m-stg-search-input')?.addEventListener('input', (e) => {
+      searchQuery = e.target.value || '';
       _renderBatchReview();
     });
-    document.getElementById('m-stg-approve-non-inferred-btn')?.addEventListener('click', _approveAllNonInferred);
-    document.getElementById('m-stg-commit-btn')?.addEventListener('click', _commitApproved);
+    document.getElementById('m-stg-commit-btn')?.addEventListener('click', _commitSelected);
     document.getElementById('m-stg-file-input')?.addEventListener('change', (e) => {
       const file = e.target.files && e.target.files[0];
       if (!file) return;

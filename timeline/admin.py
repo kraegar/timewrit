@@ -3,7 +3,7 @@ from django.db.models import Q
 from django.utils.translation import gettext_lazy as _
 from simple_history.admin import SimpleHistoryAdmin
 from django.contrib.contenttypes.admin import GenericTabularInline
-from .models import IngestionBatch, Location, LocationAlias, MapAnnotation, MapOverlay, MergeAuditLog, Person, PersonAlias, StagedRecord, TimelineEvent, EventParticipant, Timeline, TimelineCollaborator, EventImage, PersonRelationship, Source, Tag, Attachment, Story, StoryEvent, DisputedFact, SourcedNote, EntityCitation, ResearchQuestion, HelpCategory, HelpTopic, HelpImage
+from .models import IngestionBatch, Location, LocationAlias, MapAnnotation, MapOverlay, MergeAuditLog, Person, PersonAlias, StagedPassage, StagedRecord, TimelineEvent, EventParticipant, Timeline, TimelineCollaborator, EventImage, PersonRelationship, Source, Tag, Attachment, Story, StoryEvent, DisputedFact, SourcedNote, EntityCitation, ResearchQuestion, HelpCategory, HelpTopic, HelpImage
 from .permissions import can_delete_entity, can_edit_entity, can_manage_timeline, get_editable_timeline_ids
 
 
@@ -656,22 +656,30 @@ class MergeAuditLogAdmin(admin.ModelAdmin):
 class StagedRecordInline(admin.TabularInline):
     model = StagedRecord
     extra = 0
-    fields = ('record_type', 'review_status', 'is_inferred', 'matched_entity_id', 'citation_detail')
+    fields = ('passage', 'record_type', 'review_status', 'track_as_record', 'is_inferred', 'matched_entity_id', 'citation_detail')
     readonly_fields = ('record_type', 'is_inferred')
 
 
 @admin.register(IngestionBatch)
 class IngestionBatchAdmin(admin.ModelAdmin):
     list_select_related = ('source', 'timeline', 'owner')
-    list_display = ('title', 'status', 'timeline', 'source', 'owner', 'created_at', 'updated_at')
+    list_display = ('title', 'theme', 'status', 'timeline', 'source', 'owner', 'created_at', 'updated_at')
     list_filter = ('status', 'timeline', 'owner')
-    search_fields = ('title', 'owner__username', 'source__title', 'timeline__name')
+    search_fields = ('title', 'theme', 'owner__username', 'source__title', 'timeline__name')
     inlines = [StagedRecordInline]
+
+
+@admin.register(StagedPassage)
+class StagedPassageAdmin(admin.ModelAdmin):
+    list_select_related = ('batch', 'batch__owner')
+    list_display = ('id', 'batch', 'passage_id', 'order', 'page_range', 'relevance', 'included')
+    list_filter = ('relevance', 'included')
+    search_fields = ('batch__title', 'passage_id', 'quote', 'passage_summary', 'citation_detail')
 
 
 @admin.register(StagedRecord)
 class StagedRecordAdmin(admin.ModelAdmin):
-    list_select_related = ('batch', 'batch__owner')
-    list_display = ('id', 'batch', 'record_type', 'review_status', 'is_inferred', 'matched_entity_id', 'citation_detail')
-    list_filter = ('record_type', 'review_status', 'is_inferred')
+    list_select_related = ('batch', 'passage', 'batch__owner')
+    list_display = ('id', 'batch', 'passage', 'record_type', 'review_status', 'track_as_record', 'is_inferred', 'matched_entity_id', 'citation_detail')
+    list_filter = ('record_type', 'review_status', 'track_as_record', 'is_inferred')
     search_fields = ('batch__title', 'verbatim_quote', 'citation_detail', 'reviewer_notes')
