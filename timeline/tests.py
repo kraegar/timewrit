@@ -12650,3 +12650,235 @@ class PassageGroupedIngestionTests(TestCase):
         self.assertEqual(bdata['reconcile_meta']['total_tokens'], 620)
         self.assertEqual(bdata['reconcile_meta']['timeline_suggestions'], ['Matches American Civil War scope.'])
         self.assertNotIn('AIza-secret-semantic-key', json.dumps(bdata))
+
+    def test_skill_json_outer_name_or_title_date_text_spans_related_entities_and_source_autocreate(self):
+        from .models import EventParticipant, PersonRelationship, SourcedNote, Source
+        from .ingestion_normalizer import normalize_ingestion_payload
+
+        skill_payload = {
+            'source': 'The Last Gunfight, Chapter Two: The Earps',
+            'theme': 'The Earps and early family/frontier history',
+            'passages': [
+                {
+                    'passage_id': 'p23-2',
+                    'page_range': '23',
+                    'source_images': ['PXL_20261207_160603741.MACRO_FOCUS.jpg'],
+                    'citation_detail': 'Chapter Two: THE EARPS, p. 23, paras. 1–2',
+                    'quote': 'The first Earps reached the New World in the early eighteenth century. Walter Earp farmed and neighbors called him "Judge" Earp.',
+                    'passage_summary': 'Traces early Earp origins and Walter Earp.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {
+                            'record_type': 'person',
+                            'name_or_title': 'Walter Earp',
+                            'track_as_record': True,
+                            'is_inferred': False,
+                            'payload': {
+                                'aliases': ['Judge Earp'],
+                                'roles': ['farmer', 'teacher'],
+                                'notes': 'Settled in Kentucky and later moved to Monmouth, Illinois in 1845.',
+                            },
+                        },
+                        {
+                            'record_type': 'person',
+                            'name_or_title': 'Daniel Boone',
+                            'track_as_record': False,
+                            'is_inferred': False,
+                            'payload': {'aliases': [], 'roles': ['frontiersman'], 'notes': 'Path reference.'},
+                        },
+                        {
+                            'record_type': 'location',
+                            'name_or_title': 'Kentucky',
+                            'track_as_record': True,
+                            'is_inferred': False,
+                            'payload': {'parent_location': None, 'location_type': 'state'},
+                        },
+                        {
+                            'record_type': 'event',
+                            'name_or_title': 'Arrival of the First Earps in the New World',
+                            'track_as_record': True,
+                            'is_inferred': False,
+                            'payload': {
+                                'date_text': 'early eighteenth century',
+                                'location': 'Kentucky',
+                                'end_location': None,
+                                'is_approximate_route': True,
+                                'participants': [],
+                                'summary': 'Earliest Earps reached the New World in the early eighteenth century.',
+                            },
+                        },
+                        {
+                            'record_type': 'sourced_note',
+                            'name_or_title': 'Earp Family Frontier Ambition',
+                            'track_as_record': False,
+                            'is_inferred': False,
+                            'payload': {
+                                'date_text': None,
+                                'title': 'Earp Family Frontier Ambition',
+                                'content': 'The text characterizes the Earps as wandering across much of the frontier.',
+                                'related_entities': ['Walter Earp', 'Kentucky'],
+                            },
+                        },
+                    ],
+                },
+                {
+                    'passage_id': 'p24-2',
+                    'page_range': '24',
+                    'citation_detail': 'Chapter Two: THE EARPS, p. 24',
+                    'quote': 'In 1846 Nicholas fought in Vera Cruz and returned by December 1847. Virgil eloped with Ellen Rysdam in the summer of 1862.',
+                    'passage_summary': 'Mexican War and Civil War marriage.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {
+                            'record_type': 'person',
+                            'name_or_title': 'Nicholas Earp',
+                            'track_as_record': True,
+                            'is_inferred': False,
+                            'payload': {'aliases': []},
+                        },
+                        {
+                            'record_type': 'person',
+                            'name_or_title': 'Virgil Earp',
+                            'track_as_record': True,
+                            'is_inferred': False,
+                            'payload': {'aliases': []},
+                        },
+                        {
+                            'record_type': 'person',
+                            'name_or_title': 'Ellen Rysdam',
+                            'track_as_record': True,
+                            'is_inferred': False,
+                            'payload': {'aliases': []},
+                        },
+                        {
+                            'record_type': 'event',
+                            'name_or_title': 'Mexican-American War Service of Nicholas Earp',
+                            'track_as_record': True,
+                            'is_inferred': False,
+                            'payload': {
+                                'date_text': '1846–December 1847',
+                                'location': 'Kentucky',
+                                'end_location': 'Vera Cruz',
+                                'is_approximate_route': True,
+                                'participants': [{'name': 'Nicholas Earp', 'role': 'third sergeant'}],
+                                'summary': 'Nicholas served in Vera Cruz and returned by December 1847.',
+                            },
+                        },
+                        {
+                            'record_type': 'relationship',
+                            'name_or_title': 'Virgil Earp and Ellen Rysdam (Spouse)',
+                            'track_as_record': True,
+                            'is_inferred': False,
+                            'payload': {
+                                'from_person': 'Virgil Earp',
+                                'to_person': 'Ellen Rysdam',
+                                'relationship_type': 'spouse',
+                                'start_date_text': 'summer of 1862',
+                                'end_date_text': '1865',
+                                'notes': 'Eloped in summer 1862.',
+                            },
+                        },
+                        {
+                            'record_type': 'event',
+                            'name_or_title': 'Return to Monmouth',
+                            'track_as_record': True,
+                            'is_inferred': True,
+                            'payload': {
+                                'date_text': 'six years after 1848 (circa 1854) to two years later (circa 1856)',
+                                'location': 'Kentucky',
+                                'summary': 'Returned for two years.',
+                            },
+                        },
+                        {
+                            'record_type': 'event',
+                            'name_or_title': 'Civil War Service',
+                            'track_as_record': True,
+                            'is_inferred': False,
+                            'payload': {
+                                'date_text': 'Civil War (1862–1865)',
+                                'location': 'Kentucky',
+                                'summary': 'Enlisted during the Civil War.',
+                            },
+                        },
+                        {
+                            'record_type': 'event',
+                            'name_or_title': 'Wagon Train Expedition',
+                            'track_as_record': True,
+                            'is_inferred': False,
+                            'payload': {
+                                'date_text': 'May 12, 1864–December 19, 1864',
+                                'location': 'Kentucky',
+                                'summary': 'Crossed the plains.',
+                            },
+                        },
+                        {
+                            'record_type': 'event',
+                            'name_or_title': 'Peoria Raids',
+                            'track_as_record': True,
+                            'is_inferred': False,
+                            'payload': {
+                                'date_text': 'February 24, 1872 and May 1872',
+                                'location': 'Kentucky',
+                                'summary': 'Two raids in 1872.',
+                            },
+                        },
+                    ],
+                },
+            ],
+        }
+
+        norm = normalize_ingestion_payload(skill_payload)
+        self.assertEqual(norm['source_meta']['title'], 'The Last Gunfight, Chapter Two: The Earps')
+        ev_arrival = next(r for r in norm['records'] if r['record_type'] == 'event' and 'Arrival' in r['payload']['title'])
+        self.assertEqual(ev_arrival['payload']['start_date_granularity'], 'century')
+        self.assertEqual(ev_arrival['payload']['start_date_precision'], 'circa')
+        self.assertEqual(ev_arrival['payload']['description'], 'Earliest Earps reached the New World in the early eighteenth century.')
+
+        ev_mex = next(r for r in norm['records'] if r['record_type'] == 'event' and 'Mexican-American' in r['payload']['title'])
+        self.assertEqual(ev_mex['payload']['start_date'], '1846')
+        self.assertEqual(ev_mex['payload']['start_date_granularity'], 'year')
+        self.assertNotEqual(ev_mex['payload']['start_date_precision'], 'exact')
+        self.assertEqual(ev_mex['payload']['end_date'], '1847-12')
+        self.assertEqual(ev_mex['payload']['end_date_granularity'], 'month')
+
+        ev_wagon = next(r for r in norm['records'] if r['record_type'] == 'event' and 'Wagon Train' in r['payload']['title'])
+        self.assertEqual(ev_wagon['payload']['start_date'], '1864-05-12')
+        self.assertEqual(ev_wagon['payload']['start_date_precision'], 'exact')
+        self.assertEqual(ev_wagon['payload']['end_date'], '1864-12-19')
+
+        sn = next(r for r in norm['records'] if r['record_type'] == 'sourced_note')
+        self.assertEqual(sn['payload']['target_type'], 'person')
+        self.assertEqual(sn['payload']['target_name'], 'Walter Earp')
+
+        self.client.force_login(self.editor)
+        post_resp = self.client.post(
+            '/api/staging/batches/',
+            data=json.dumps({'timeline_id': self.tl.id, 'raw_json': skill_payload}),
+            content_type='application/json',
+        )
+        self.assertEqual(post_resp.status_code, 201)
+        batch_data = post_resp.json()['batch']
+        rec_ids = [r['id'] for r in batch_data['records']]
+        self.assertTrue(rec_ids)
+
+        commit_resp = self.client.post(
+            f"/api/staging/batches/{batch_data['id']}/commit/",
+            data=json.dumps({'record_ids': rec_ids}),
+            content_type='application/json',
+        )
+        self.assertEqual(commit_resp.status_code, 200)
+
+        # Auto-created Source from top-level string
+        auto_src = Source.objects.filter(title='The Last Gunfight, Chapter Two: The Earps', owner=self.editor).first()
+        self.assertIsNotNone(auto_src)
+
+        # Tracked Walter Earp created with Extracted Note; untracked Daniel Boone omitted
+        walter = Person.objects.get(name='Walter Earp', owner=self.editor)
+        self.assertFalse(Person.objects.filter(name='Daniel Boone').exists())
+        p_ct = ContentType.objects.get_for_model(Person)
+        self.assertTrue(
+            SourcedNote.objects.filter(content_type=p_ct, object_id=walter.pk, source=auto_src, text__icontains='Monmouth, Illinois').exists()
+        )
+        self.assertTrue(
+            PersonRelationship.objects.filter(from_person__name='Virgil Earp', to_person__name='Ellen Rysdam', relationship_type='spouse').exists()
+        )

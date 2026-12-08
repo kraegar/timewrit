@@ -52,6 +52,7 @@ from .models import (
     Person,
     PersonAlias,
     PersonRelationship,
+    SOURCE_TIER_CHOICES,
     Source,
     SourcedNote,
     StagedPassage,
@@ -72,6 +73,7 @@ from .permissions import (
 
 VALID_REVIEW_STATUSES = ('pending', 'approved', 'rejected', 'committed')
 VALID_RECONCILE_ACTIONS = ('link_existing', 'enrich_existing_event', 'upgrade_relationship', 'skip_duplicate', 'create_new')
+VALID_SOURCE_TIERS = {c[0] for c in SOURCE_TIER_CHOICES}
 
 _RECORD_ORDER = {
     'location': 0,
@@ -647,6 +649,30 @@ def _resolve_target_timeline_fallback(user, raw_target):
     return tl if (tl and can_edit_timeline(user, tl)) else None
 
 
+def _resolve_source_from_meta(user, source_meta, create_if_missing=False):
+    """Matches an existing accessible Source by title or creates one when `create_if_missing=True`."""
+    if not isinstance(source_meta, dict):
+        return None
+    src_title = _clean_str(source_meta.get('title'), 255)
+    if not src_title:
+        return None
+    for cand in Source.objects.filter(title__iexact=src_title).order_by('id'):
+        if can_view_private_record(cand, user):
+            return cand
+    if not create_if_missing:
+        return None
+    tier = _clean_str(source_meta.get('source_tier')).lower()
+    if tier not in VALID_SOURCE_TIERS:
+        tier = 'unspecified'
+    return Source.objects.create(
+        title=src_title,
+        author=_clean_str(source_meta.get('author'), 255) or None,
+        publication_date=_clean_str(source_meta.get('publication_date'), 255) or None,
+        source_tier=tier,
+        owner=user,
+    )
+
+
 def create_staging_batch(user, raw_data, title=None, timeline_id=None, source_id=None):
     """
     Normalizes passage-grouped or legacy v2 JSON, creates an IngestionBatch +
@@ -666,6 +692,8 @@ def create_staging_batch(user, raw_data, title=None, timeline_id=None, source_id
     )
     if timeline is None and normalized.get('target_timeline') not in (None, ''):
         timeline = _resolve_target_timeline_fallback(user, normalized.get('target_timeline'))
+    if source is None and normalized.get('source_meta'):
+        source = _resolve_source_from_meta(user, normalized.get('source_meta'), create_if_missing=False)
 
     batch_title = _clean_str(title, 255) or normalized['title']
     is_passage_mode = normalized.get('input_mode') == 'passage_grouped'
@@ -1617,6 +1645,16 @@ def _commit_location(rec, batch, user, resolved_map, cal_cfg, extra_records=None
                         owner=user,
                     )
         _attach_citation(loc, 'description', batch.source, r_item.citation_detail)
+        if _clean_str(rp.get('notes')):
+            _get_or_create_deduped_sourced_note(
+                loc,
+                source=batch.source,
+                citation_detail=r_item.citation_detail,
+                text=_clean_str(rp.get('notes')),
+                note_type='fact',
+                label='Extracted Note',
+                owner=user,
+            )
         if r_item is not rec and rp.get('description') and not (loc.description or '').strip():
             loc.description = _clean_str(rp.get('description'))
             loc.save(update_fields=['description'])
@@ -1747,6 +1785,16 @@ def _commit_person(rec, batch, user, resolved_map, cal_cfg, extra_records=None):
                         owner=user,
                     )
         _attach_citation(person, 'description', batch.source, r_item.citation_detail)
+        if _clean_str(rp.get('notes')):
+            _get_or_create_deduped_sourced_note(
+                person,
+                source=batch.source,
+                citation_detail=r_item.citation_detail,
+                text=_clean_str(rp.get('notes')),
+                note_type='fact',
+                label='Extracted Note',
+                owner=user,
+            )
         if r_item is not rec and rp.get('description') and not (person.description or '').strip():
             person.description = _clean_str(rp.get('description'))
             person.save(update_fields=['description'])
@@ -1966,6 +2014,17 @@ def _commit_event(rec, batch, user, resolved_map, cal_cfg, untracked_keys=None):
         )
 
     _attach_citation(ev, 'description', batch.source, rec.citation_detail)
+    ev_notes = _clean_str(p.get('notes'))
+    if ev_notes and ev_notes != (ev.description or '').strip():
+        _get_or_create_deduped_sourced_note(
+            ev,
+            source=batch.source,
+            citation_detail=rec.citation_detail,
+            text=ev_notes,
+            note_type='fact',
+            label='Extracted Note',
+            owner=user,
+        )
     if before_snap is not None:
         _record_staging_merge_audit_log('event', ev, rec, batch, user, before_snap)
     resolved_map['event'][_strip_accents_and_punct(title)] = ev
@@ -2091,6 +2150,8 @@ def _resolve_target_entity(p, resolved_map, batch, user, untracked_keys=None, pa
         if batch.timeline_id:
             obj.timelines.add(batch.timeline)
         resolved_map['event'][_strip_accents_and_punct(tname)] = obj
+    if not obj and not tname and rec and rec.passage_id and passage_event_map and rec.passage_id in passage_event_map:
+        return passage_event_map[rec.passage_id]
     return obj
 
 
@@ -2363,6 +2424,12 @@ def commit_batch(batch, user, record_ids=None):
                 r for r in batch.records.select_related('passage').filter(review_status='approved')
                 if r.passage_id is None or r.passage.included
             ]
+
+        if raw_approved and batch.source_id is None and (batch.source_meta or {}).get('title'):
+            auto_src = _resolve_source_from_meta(user, batch.source_meta, create_if_missing=True)
+            if auto_src:
+                batch.source = auto_src
+                batch.save(update_fields=['source', 'updated_at'])
 
         loc_records = _sort_location_records_parent_first(
             [r for r in raw_approved if r.record_type == 'location']
