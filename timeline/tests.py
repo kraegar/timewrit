@@ -10970,6 +10970,408 @@ class HubEntityHardeningTests(TestCase):
         self.assertEqual(err_resp.status_code, 502)
 
 
+class ReliabilityPlacesAndV2HygieneTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user('arizona_owner', password='pw')
+        self.collab = User.objects.create_user('arizona_collab', password='pw')
+        self.outsider = User.objects.create_user('arizona_outsider', password='pw')
+        self.staff = User.objects.create_user('arizona_staff', password='pw', is_staff=True)
+        self.timeline = Timeline.objects.create(name='Arizona Old West', owner=self.owner)
+        TimelineCollaborator.objects.create(
+            timeline=self.timeline, user=self.collab, role='editor', added_by=self.owner
+        )
+        self.source_a = Source.objects.create(title='Tombstone Epitaph', owner=self.owner)
+        self.source_b = Source.objects.create(title='Nugget', owner=self.owner)
+
+    def test_full_v2_json_export_completeness_headers_and_error_handling(self):
+        from unittest.mock import patch
+        from .models import MergeAuditLog
+
+        territory = Location.objects.create(name='Arizona Territory', owner=self.owner)
+        tombstone = Location.objects.create(
+            name='Tombstone',
+            parent=territory,
+            coordinates='31.7126, -110.0676',
+            owner=self.owner,
+        )
+        wyatt = Person.objects.create(
+            name='Wyatt Earp',
+            birth_date=datetime.date(1848, 3, 19),
+            owner=self.owner,
+        )
+        ev = TimelineEvent.objects.create(
+            title='Gunfight at the O.K. Corral',
+            start_date=datetime.date(1881, 10, 26),
+            end_date=None,
+            location=tombstone,
+            owner=self.owner,
+        )
+        ev.timelines.add(self.timeline)
+        EventParticipant.objects.create(event=ev, person=wyatt, role='Deputy')
+
+        ev_ct = ContentType.objects.get_for_model(TimelineEvent)
+        SourcedNote.objects.create(
+            content_type=ev_ct,
+            object_id=ev.pk,
+            note_type='quote',
+            text='The firing lasted about thirty seconds.',
+            source=self.source_a,
+            citation_detail='Oct 27, 1881',
+            owner=self.owner,
+        )
+        DisputedFact.objects.create(
+            content_type=ev_ct,
+            object_id=ev.pk,
+            field_name='start_date',
+            alternative_value='1881-10-27',
+            source=self.source_b,
+            owner=self.owner,
+        )
+        MergeAuditLog.objects.create(
+            entity_type='person',
+            survivor_id=wyatt.pk,
+            survivor_label=wyatt.name,
+            absorbed_id=999999,
+            absorbed_label='W. Earp',
+            snapshot_json={'name': 'W. Earp'},
+            summary={'events_reassigned': 1},
+            merged_by=self.owner,
+        )
+
+        self.client.force_login(self.owner)
+        resp = self.client.get(reverse('export_full_json'), {'timeline_ids': str(self.timeline.id)})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(int(resp['Content-Length']), len(resp.content))
+        self.assertEqual(resp['Cache-Control'], 'no-store')
+        self.assertEqual(resp['X-Content-Type-Options'], 'nosniff')
+
+        raw_text = resp.content.decode('utf-8')
+        self.assertNotIn('api_key', raw_text)
+        self.assertNotIn('GEMINI_API_KEY', raw_text)
+        bundle = json.loads(raw_text)
+        self.assertEqual(bundle['schema_version'], '2.0')
+        self.assertEqual({l['name'] for l in bundle['locations']}, {'Arizona Territory', 'Tombstone'})
+        tomb_entry = next(l for l in bundle['locations'] if l['name'] == 'Tombstone')
+        self.assertEqual(tomb_entry['parent_export_uid'], f'location:{territory.id}')
+        ev_entry = bundle['events'][0]
+        self.assertIsNone(ev_entry['end_date'])
+        self.assertIsNone(ev_entry['end_date_jdn'])
+        self.assertEqual(len(bundle['merge_audit_logs']), 1)
+
+        # Compact mode
+        compact_resp = self.client.get(
+            reverse('export_full_json'), {'timeline_ids': str(self.timeline.id), 'compact': '1'}
+        )
+        self.assertEqual(compact_resp.status_code, 200)
+        self.assertEqual(int(compact_resp['Content-Length']), len(compact_resp.content))
+        self.assertEqual(json.loads(compact_resp.content.decode('utf-8'))['schema_version'], '2.0')
+
+        # Explicit JSON 500 error rather than partial JSON on failure
+        with patch('timeline.interchange.export_workspace_bundle', side_effect=RuntimeError('Simulated failure')):
+            err_resp = self.client.get(reverse('export_full_json'))
+        self.assertEqual(err_resp.status_code, 500)
+        self.assertIn('Simulated failure', err_resp.json()['error'])
+
+    def test_places_display_parity_and_privacy_permissions(self):
+        tombstone = Location.objects.create(name='Tombstone', owner=self.owner)
+        unlinked_venue = Location.objects.create(
+            name='Bird Cage Theatre',
+            parent=tombstone,
+            needs_research=True,
+            owner=self.owner,
+        )
+        standalone_admin_loc = Location.objects.create(
+            name='Bisbee',
+            coordinates='31.4482, -109.9284',
+            owner=self.owner,
+        )
+        private_loc = Location.objects.create(
+            name='Private Claim',
+            parent=tombstone,
+            is_private=True,
+            owner=self.owner,
+        )
+        ev = TimelineEvent.objects.create(
+            title='Tombstone Founding',
+            start_date=datetime.date(1879, 3, 5),
+            location=tombstone,
+            owner=self.owner,
+        )
+        ev.timelines.add(self.timeline)
+
+        # Public / outsider sees public standalone, child, and needs_research locations, not private
+        self.client.force_login(self.outsider)
+        out_resp = self.client.get(f'/api/events/?timeline={self.timeline.id}')
+        self.assertEqual(out_resp.status_code, 200)
+        out_names = {l['name'] for l in out_resp.json()['entities']['locations']}
+        self.assertIn('Tombstone', out_names)
+        self.assertIn('Bird Cage Theatre', out_names)
+        self.assertIn('Bisbee', out_names)
+        self.assertNotIn('Private Claim', out_names)
+
+        # Owner sees private location as well, plus needs_research flag
+        self.client.force_login(self.owner)
+        own_resp = self.client.get(f'/api/events/?timeline={self.timeline.id}')
+        self.assertEqual(own_resp.status_code, 200)
+        own_locs = {l['name']: l for l in own_resp.json()['entities']['locations']}
+        self.assertIn('Private Claim', own_locs)
+        self.assertTrue(own_locs['Bird Cage Theatre']['needs_research'])
+        self.assertEqual(unlinked_venue.parent_id, tombstone.id)
+        self.assertEqual(standalone_admin_loc.name, 'Bisbee')
+        self.assertEqual(private_loc.is_private, True)
+
+    def test_v2_import_two_pass_parent_location_cycle_rejection_and_dates(self):
+        from .importers.json_importer import JsonEventImporter
+
+        importer = JsonEventImporter(user=self.owner)
+
+        # Child listed BEFORE parent using parent_export_uid and parent_location
+        out_of_order_bundle = {
+            'schema_version': '2.0',
+            'locations': [
+                {
+                    'export_uid': 'location:venue',
+                    'name': 'Crystal Palace Saloon',
+                    'parent_export_uid': 'location:town',
+                    'established_date': '1880s',
+                    'established_date_precision': 'exact',
+                },
+                {
+                    'export_uid': 'location:district',
+                    'name': 'Allen Street',
+                    'parent_location': 'Tombstone',
+                },
+                {
+                    'export_uid': 'location:town',
+                    'name': 'Tombstone',
+                    'established_date': '19th century',
+                    'established_date_precision': 'exact',
+                },
+            ],
+            'events': [
+                {
+                    'export_uid': 'event:1',
+                    'title': 'Point Event',
+                    'start_date': '1881-10-26',
+                    'end_date': None,
+                    'location_export_uid': 'location:venue',
+                }
+            ],
+        }
+        res = importer.import_bundle(out_of_order_bundle, mode='commit')
+        self.assertTrue(res['ok'], res.get('errors'))
+        town = Location.objects.get(name='Tombstone', owner=self.owner)
+        venue = Location.objects.get(name='Crystal Palace Saloon', owner=self.owner)
+        district = Location.objects.get(name='Allen Street', owner=self.owner)
+        self.assertEqual(venue.parent_id, town.id)
+        self.assertEqual(district.parent_id, town.id)
+        # Coarse dates are not marked exact
+        self.assertEqual(venue.established_date_granularity, 'decade')
+        self.assertEqual(venue.established_date_precision, 'decade')
+        self.assertEqual(town.established_date_granularity, 'century')
+        self.assertEqual(town.established_date_precision, 'circa')
+        # Point event preserves end_date=None
+        ev = TimelineEvent.objects.get(title='Point Event', owner=self.owner)
+        self.assertIsNone(ev.end_date)
+        self.assertIsNone(ev.end_date_jdn)
+
+        # Self-loop / cycle is rejected
+        cycle_bundle = {
+            'schema_version': '2.0',
+            'locations': [
+                {'export_uid': 'location:a', 'name': 'Loc A', 'parent_export_uid': 'location:b'},
+                {'export_uid': 'location:b', 'name': 'Loc B', 'parent_location': 'Loc A'},
+            ],
+        }
+        cycle_res = importer.import_bundle(cycle_bundle, mode='dry_run')
+        self.assertFalse(cycle_res['ok'])
+        self.assertTrue(any('Circular parent hierarchy' in e for e in cycle_res['errors']))
+
+        # Mismatched ISO date and JDN is rejected
+        bad_jdn_bundle = {
+            'schema_version': '2.0',
+            'events': [
+                {
+                    'export_uid': 'event:bad',
+                    'title': 'Bad JDN',
+                    'start_date': '1881-10-26',
+                    'start_date_jdn': 12345,
+                }
+            ],
+        }
+        jdn_res = importer.import_bundle(bad_jdn_bundle, mode='dry_run')
+        self.assertFalse(jdn_res['ok'])
+        self.assertTrue(any('Mismatched' in e for e in jdn_res['errors']))
+
+    def test_v2_import_sourced_note_dedup_and_disputed_fact_preservation(self):
+        from .importers.json_importer import JsonEventImporter
+
+        importer = JsonEventImporter(user=self.owner)
+        bundle = {
+            'schema_version': '2.0',
+            'sources': [
+                {'export_uid': 'source:a', 'title': 'Tombstone Epitaph'},
+                {'export_uid': 'source:b', 'title': 'Nugget'},
+            ],
+            'people': [
+                {
+                    'export_uid': 'person:wyatt',
+                    'name': 'Wyatt Earp',
+                    'birth_date': None,
+                    'sourced_notes': [
+                        {
+                            'export_uid': 'note:1',
+                            'note_type': 'quote',
+                            'text': 'Wyatt   arrived   in  Tombstone.',
+                            'source_export_uid': 'source:a',
+                            'citation_detail': 'p.  1',
+                        }
+                    ],
+                    'disputed_facts': [
+                        {
+                            'field_name': 'birth_date',
+                            'alternative_value': '1848-03-19',
+                            'source_export_uid': 'source:a',
+                        },
+                        {
+                            'field_name': 'birth_date',
+                            'alternative_value': '1848-03-19',
+                            'source_export_uid': 'source:b',
+                        },
+                    ],
+                }
+            ],
+        }
+        res1 = importer.import_bundle(bundle, mode='commit')
+        self.assertTrue(res1['ok'], res1.get('errors'))
+        # Re-import with normalized whitespace differences
+        bundle['people'][0]['sourced_notes'][0]['text'] = 'Wyatt arrived in Tombstone.'
+        bundle['people'][0]['sourced_notes'][0]['citation_detail'] = 'p. 1'
+        res2 = importer.import_bundle(bundle, mode='commit')
+        self.assertTrue(res2['ok'], res2.get('errors'))
+
+        wyatt = Person.objects.get(name='Wyatt Earp', owner=self.owner)
+        self.assertIsNone(wyatt.birth_date)
+        self.assertIsNone(wyatt.birth_date_jdn)
+        p_ct = ContentType.objects.get_for_model(Person)
+        self.assertEqual(SourcedNote.objects.filter(content_type=p_ct, object_id=wyatt.pk).count(), 1)
+        # Both competing DisputedFact rows from distinct sources are preserved
+        self.assertEqual(DisputedFact.objects.filter(content_type=p_ct, object_id=wyatt.pk).count(), 2)
+
+    def test_staging_non_llm_parent_uid_dates_and_dispute_dedup(self):
+        from django.test import override_settings
+        from .staging import commit_batch, create_staging_batch
+
+        with override_settings(GEMINI_API_KEY=''):
+            # Self-loop in staging is rejected
+            with self.assertRaises(ValueError):
+                create_staging_batch(
+                    user=self.owner,
+                    raw_data={
+                        'records': [
+                            {
+                                'record_type': 'location',
+                                'verbatim_quote': 'Loop',
+                                'citation_detail': '',
+                                'is_inferred': False,
+                                'payload': {'name': 'LoopTown', 'parent_location': 'LoopTown'},
+                            }
+                        ]
+                    },
+                )
+
+            batch = create_staging_batch(
+                user=self.owner,
+                title='Non-LLM Staged Batch',
+                timeline_id=self.timeline.id,
+                source_id=self.source_a.id,
+                raw_data={
+                    'records': [
+                        {
+                            'record_type': 'location',
+                            'verbatim_quote': 'The O.K. Corral in Tombstone.',
+                            'citation_detail': 'p. 2',
+                            'is_inferred': False,
+                            'payload': {
+                                'export_uid': 'loc:corral',
+                                'name': 'O.K. Corral',
+                                'parent_export_uid': 'loc:tomb',
+                                'established_date': '1880s',
+                                'established_date_precision': 'exact',
+                            },
+                        },
+                        {
+                            'record_type': 'location',
+                            'verbatim_quote': 'Tombstone was founded in the 19th century.',
+                            'citation_detail': 'p. 1',
+                            'is_inferred': False,
+                            'payload': {
+                                'export_uid': 'loc:tomb',
+                                'name': 'Tombstone',
+                                'established_date': '19th century',
+                                'established_date_precision': 'exact',
+                            },
+                        },
+                        {
+                            'record_type': 'event',
+                            'verbatim_quote': 'The shooting occurred on Oct 26, 1881.',
+                            'citation_detail': 'p. 2',
+                            'is_inferred': False,
+                            'payload': {
+                                'title': 'O.K. Corral Shooting',
+                                'start_date': '1881-10-26',
+                                'end_date': None,
+                                'location': 'O.K. Corral',
+                            },
+                        },
+                        {
+                            'record_type': 'dispute',
+                            'verbatim_quote': 'Some claimed Oct 27.',
+                            'citation_detail': 'p. 4',
+                            'is_inferred': False,
+                            'payload': {
+                                'target_type': 'event',
+                                'target_name': 'O.K. Corral Shooting',
+                                'field_name': 'start_date',
+                                'alternative_value': '1881-10-27',
+                            },
+                        },
+                        {
+                            'record_type': 'dispute',
+                            'verbatim_quote': 'Some claimed Oct 27.',
+                            'citation_detail': 'p. 4',
+                            'is_inferred': False,
+                            'payload': {
+                                'target_type': 'event',
+                                'target_name': 'O.K. Corral Shooting',
+                                'field_name': 'start_date',
+                                'alternative_value': '1881-10-27',
+                            },
+                        },
+                    ]
+                },
+            )
+            batch.records.update(review_status='approved')
+            summary = commit_batch(batch, self.owner)
+            self.assertEqual(summary['batch_status'], 'committed')
+
+        tomb = Location.objects.get(name='Tombstone', owner=self.owner)
+        corral = Location.objects.get(name='O.K. Corral', owner=self.owner)
+        self.assertEqual(corral.parent_id, tomb.id)
+        self.assertEqual(corral.established_date_granularity, 'decade')
+        self.assertEqual(corral.established_date_precision, 'decade')
+        self.assertEqual(tomb.established_date_granularity, 'century')
+        self.assertEqual(tomb.established_date_precision, 'circa')
+
+        ev = TimelineEvent.objects.get(title='O.K. Corral Shooting', owner=self.owner)
+        self.assertIsNone(ev.end_date)
+        self.assertIsNone(ev.end_date_jdn)
+        ev_ct = ContentType.objects.get_for_model(TimelineEvent)
+        # Identical dispute from same source was deduplicated to 1
+        self.assertEqual(DisputedFact.objects.filter(content_type=ev_ct, object_id=ev.pk).count(), 1)
+
+
+
 
 
 

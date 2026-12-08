@@ -697,9 +697,13 @@
     if (!grid) return;
     const { escapeHtml } = window.TW.utils;
     const q = filterText.trim().toLowerCase();
-    const places = (window.TW.state.entities.locations || []).filter(l =>
-      !q || l.name.toLowerCase().includes(q) || (l.display_name || '').toLowerCase().includes(q)
-    );
+    const places = (window.TW.state.entities.locations || []).filter(l => {
+      if (!q) return true;
+      if ((l.name || '').toLowerCase().includes(q)) return true;
+      if ((l.display_name || '').toLowerCase().includes(q)) return true;
+      if ((l.parent_name || '').toLowerCase().includes(q)) return true;
+      return (l.aliases || []).some(a => String((a && a.name) || a || '').toLowerCase().includes(q));
+    });
 
     if (!places.length) {
       grid.innerHTML = `<div style="grid-column:1/-1;text-align:center;padding:40px;color:var(--text-muted);">No locations found.</div>`;
@@ -711,13 +715,15 @@
         ? `<img src="${escapeHtml(l.image)}" alt="" class="tw-avatar">`
         : `<div class="tw-avatar"><i class="fa-solid fa-location-dot"></i></div>`;
       return `
-        <div class="tw-entity-card" data-loc-card="${l.id}">
+        <div class="tw-entity-card" data-loc-card="${Number(l.id)}">
           ${avatar}
           <div style="min-width:0;flex:1;">
             <div style="font-weight:700;font-size:14px;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(l.name)}</div>
             ${l.parent_name ? `<div style="font-size:11.5px;color:var(--text-muted);"><i class="fa-solid fa-turn-up fa-rotate-90" style="margin-right:4px;"></i>${escapeHtml(l.parent_name)}</div>` : ''}
             <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
               ${l.coordinates ? `<span class="tw-chip" style="font-size:10px;"><i class="fa-solid fa-map-pin" style="color:var(--emerald);"></i> Mapped</span>` : ''}
+              ${l.is_private ? `<span class="tw-chip" style="font-size:10px;"><i class="fa-solid fa-lock" style="color:var(--amber);"></i> Private</span>` : ''}
+              ${l.needs_research ? `<span class="tw-chip" style="font-size:10px;"><i class="fa-solid fa-magnifying-glass" style="color:var(--rose);"></i> Needs Research</span>` : ''}
             </div>
           </div>
         </div>`;

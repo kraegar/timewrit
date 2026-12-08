@@ -366,6 +366,38 @@ def parse_historical_date(val, calendar_config=None) -> tuple[int | None, str | 
     # Strip leading uncertainty keywords if user typed "c. 44 BCE" into a date box
     clean_s = re.sub(r'^(?:c\.|ca\.|circa|bef\.|before|aft\.|after)\s+', '', s, flags=re.I).strip()
 
+    # Decade format: "1880s", "40s BCE"
+    m = re.fullmatch(r'(\d{1,6})s(?:\s+([A-Za-z][A-Za-z0-9.\s-]{0,30}))?', clean_s, flags=re.I)
+    if m:
+        y_raw = int(m.group(1))
+        y = _display_year_to_astro(y_raw, m.group(2), cal)
+        if y is not None:
+            try:
+                return astro_to_jdn(y, 1, 1), 'decade'
+            except ValueError:
+                return None, None
+
+    # Century format: "19th century", "19th c.", "5th century BCE", "5th c. BCE"
+    m = re.fullmatch(
+        r'(\d{1,3})(?:st|nd|rd|th)\s+(?:century|c\.?)(?:\s+([A-Za-z][A-Za-z0-9.\s-]{0,30}))?',
+        clean_s,
+        flags=re.I,
+    )
+    if m:
+        c_num = int(m.group(1))
+        if c_num >= 1:
+            era_tok = m.group(2)
+            tok_norm = re.sub(r'\.', '', (era_tok or '')).strip().lower()
+            if tok_norm in {'bce', 'bc'}:
+                y = _display_year_to_astro(c_num * 100, era_tok, cal)
+            else:
+                y = _display_year_to_astro((c_num - 1) * 100 + 1, era_tok, cal)
+            if y is not None:
+                try:
+                    return astro_to_jdn(y, 1, 1), 'century'
+                except ValueError:
+                    return None, None
+
     # Numeric date + era suffix: "44-03-15 BCE", "44-03 BCE", "44 BCE", "Year 3019 TA"
     clean_s_no_yr = re.sub(r'^year\s+', '', clean_s, flags=re.I).strip()
     m = re.fullmatch(r'(\d{1,6})(?:-(\d{1,2})(?:-(\d{1,2}))?)?\s+([A-Za-z][A-Za-z0-9.\s-]{0,30})', clean_s_no_yr)
@@ -480,14 +512,29 @@ def format_historical_date(val, precision='exact', granularity='day', calendar_c
     disp_y, suffix, is_before = _resolve_display_year(year, calendar_config)
     suffix_part = f" {suffix}" if suffix else ""
 
-    if precision == 'decade':
+    granularity = granularity or 'day'
+    if precision == 'decade' or granularity == 'decade':
         decade = (abs(disp_y) // 10) * 10
         if disp_y < 0 and not is_before:
-            return f"-{decade}s{suffix_part}"
-        return f"{decade}s{suffix_part}"
+            base = f"-{decade}s{suffix_part}"
+        else:
+            base = f"{decade}s{suffix_part}"
+        if precision == 'circa':
+            return f"c. {base}"
+        if precision == 'before':
+            return f"bef. {base}"
+        if precision == 'after':
+            return f"aft. {base}"
+        return base
 
-    granularity = granularity or 'day'
-    if granularity == 'year':
+    if granularity == 'century':
+        c_num = ((max(1, abs(disp_y)) - 1) // 100) + 1
+        if 11 <= (c_num % 100) <= 13:
+            ord_suf = 'th'
+        else:
+            ord_suf = {1: 'st', 2: 'nd', 3: 'rd'}.get(c_num % 10, 'th')
+        base = f"{c_num}{ord_suf} c.{suffix_part}"
+    elif granularity == 'year':
         base = f"{disp_y}{suffix_part}"
     elif granularity == 'month':
         m_name = _month_name(month, calendar_config)

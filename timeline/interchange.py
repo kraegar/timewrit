@@ -7,10 +7,12 @@ cross-references, full Batch 1 & Cleanup PR A/B field parity, strict privacy
 enforcement for non-editors, and bulk-prefetched queries.
 """
 
+import json
 from collections import defaultdict
 from datetime import datetime, timezone
 
 from django.contrib.contenttypes.models import ContentType
+from django.core.serializers.json import DjangoJSONEncoder
 from django.db.models import Q
 
 from .models import (
@@ -84,6 +86,37 @@ def _is_visible_entity(obj, user, is_editor):
     if not is_editor:
         return False
     return can_view_private_record(obj, user)
+
+
+def _pull_missing_ancestors(entity_map, model_cls, user, is_editor, select_fields=(), prefetch_fields=()):
+    """
+    Iteratively bulk-loads missing ancestor (`parent`) records into `entity_map`
+    with `select_related` and `prefetch_related` to avoid N+1 queries.
+    """
+    visited_missing = set()
+    while True:
+        missing_ids = {
+            obj.parent_id
+            for obj in entity_map.values()
+            if getattr(obj, "parent_id", None)
+            and obj.parent_id not in entity_map
+            and obj.parent_id not in visited_missing
+        }
+        if not missing_ids:
+            break
+        visited_missing.update(missing_ids)
+        qs = model_cls.objects.filter(id__in=missing_ids)
+        if select_fields:
+            qs = qs.select_related(*select_fields)
+        if prefetch_fields:
+            qs = qs.prefetch_related(*prefetch_fields)
+        added = False
+        for parent_obj in qs:
+            if _is_visible_entity(parent_obj, user, is_editor):
+                entity_map[parent_obj.id] = parent_obj
+                added = True
+        if not added:
+            break
 
 
 def _bulk_fetch_generic_records(model_cls, obj_ids):
@@ -162,18 +195,13 @@ def export_workspace_bundle(user=None, timeline_ids=None):
                     queue.append(child)
 
         # Also preserve ancestor parent links without pulling in sibling branches
-        parent_queue = [
-            tl.parent
-            for tl in tl_map.values()
-            if tl.parent and tl.parent_id not in tl_map and _is_visible_entity(tl.parent, user, is_editor)
-        ]
-        while parent_queue:
-            ptl = parent_queue.pop(0)
-            if ptl.id in tl_map:
-                continue
-            tl_map[ptl.id] = ptl
-            if ptl.parent and ptl.parent_id not in tl_map and _is_visible_entity(ptl.parent, user, is_editor):
-                parent_queue.append(ptl.parent)
+        _pull_missing_ancestors(
+            tl_map,
+            Timeline,
+            user,
+            is_editor,
+            select_fields=("parent", "owner"),
+        )
 
         scoped_tl_ids = set(tl_map.keys())
     else:
@@ -206,15 +234,21 @@ def export_workspace_bundle(user=None, timeline_ids=None):
 
     # Include visible parent events so hierarchies stay intact
     if scoped_tl_ids is not None:
-        parent_queue = [e.parent for e in event_map.values() if e.parent_id and e.parent_id not in event_map]
-        while parent_queue:
-            p_ev = parent_queue.pop(0)
-            if p_ev.id in event_map:
-                continue
-            if _is_visible_entity(p_ev, user, is_editor):
-                event_map[p_ev.id] = p_ev
-                if p_ev.parent_id and p_ev.parent_id not in event_map:
-                    parent_queue.append(p_ev.parent)
+        _pull_missing_ancestors(
+            event_map,
+            TimelineEvent,
+            user,
+            is_editor,
+            select_fields=("parent", "location", "end_location", "owner"),
+            prefetch_fields=(
+                "timelines",
+                "tags",
+                "attachments",
+                "additional_images",
+                "participants__person",
+                "participants__source",
+            ),
+        )
 
     # Stories
     stories_qs = Story.objects.select_related("timeline", "owner").prefetch_related("tags").all()
@@ -229,6 +263,7 @@ def export_workspace_bundle(user=None, timeline_ids=None):
 
     story_stops_by_story = defaultdict(list)
     overlay_ids_from_stories = set()
+    extra_story_event_ids = set()
     if story_map:
         for se in (
             StoryEvent.objects.filter(story_id__in=story_map.keys())
@@ -238,12 +273,43 @@ def export_workspace_bundle(user=None, timeline_ids=None):
             if se.event_id and se.event_id not in event_map:
                 # If story belongs to scoped timeline and references an extra visible event
                 if _is_visible_entity(se.event, user, is_editor):
-                    event_map[se.event_id] = se.event
+                    extra_story_event_ids.add(se.event_id)
                 else:
                     continue
             story_stops_by_story[se.story_id].append(se)
             if se.map_overlay_id:
                 overlay_ids_from_stories.add(se.map_overlay_id)
+
+        if extra_story_event_ids:
+            for extra_ev in (
+                TimelineEvent.objects.select_related("parent", "location", "end_location", "owner")
+                .prefetch_related(
+                    "timelines",
+                    "tags",
+                    "attachments",
+                    "additional_images",
+                    "participants__person",
+                    "participants__source",
+                )
+                .filter(id__in=extra_story_event_ids)
+            ):
+                if _is_visible_entity(extra_ev, user, is_editor):
+                    event_map[extra_ev.id] = extra_ev
+            _pull_missing_ancestors(
+                event_map,
+                TimelineEvent,
+                user,
+                is_editor,
+                select_fields=("parent", "location", "end_location", "owner"),
+                prefetch_fields=(
+                    "timelines",
+                    "tags",
+                    "attachments",
+                    "additional_images",
+                    "participants__person",
+                    "participants__source",
+                ),
+            )
 
     # MapOverlays
     overlays_qs = MapOverlay.objects.select_related("timeline", "source", "owner").all()
@@ -346,16 +412,15 @@ def export_workspace_bundle(user=None, timeline_ids=None):
             ).filter(id__in=seed_loc_ids):
                 if _is_visible_entity(loc, user, is_editor):
                     location_map[loc.id] = loc
-            # Pull visible ancestor locations
-            parent_queue = [loc.parent for loc in location_map.values() if loc.parent_id and loc.parent_id not in location_map]
-            while parent_queue:
-                pl = parent_queue.pop(0)
-                if pl.id in location_map:
-                    continue
-                if _is_visible_entity(pl, user, is_editor):
-                    location_map[pl.id] = pl
-                    if pl.parent_id and pl.parent_id not in location_map:
-                        parent_queue.append(pl.parent)
+            # Pull visible ancestor locations in bulk
+            _pull_missing_ancestors(
+                location_map,
+                Location,
+                user,
+                is_editor,
+                select_fields=("parent", "owner"),
+                prefetch_fields=("aliases", "tags", "attachments"),
+            )
 
     # Bulk-fetch GenericRelations for Timelines, Locations, People, Events, Stories
     tl_notes, _, _, tl_rqs = _bulk_fetch_generic_records(Timeline, list(tl_map.keys()))
@@ -406,15 +471,14 @@ def export_workspace_bundle(user=None, timeline_ids=None):
             ).filter(id__in=seed_src_ids):
                 if _is_visible_entity(s, user, is_editor):
                     source_map[s.id] = s
-            parent_queue = [s.parent for s in source_map.values() if s.parent_id and s.parent_id not in source_map]
-            while parent_queue:
-                ps = parent_queue.pop(0)
-                if ps.id in source_map:
-                    continue
-                if _is_visible_entity(ps, user, is_editor):
-                    source_map[ps.id] = ps
-                    if ps.parent_id and ps.parent_id not in source_map:
-                        parent_queue.append(ps.parent)
+            _pull_missing_ancestors(
+                source_map,
+                Source,
+                user,
+                is_editor,
+                select_fields=("parent", "owner"),
+                prefetch_fields=("tags", "attachments"),
+            )
 
     src_notes, _, _, src_rqs = _bulk_fetch_generic_records(Source, list(source_map.keys()))
 
@@ -956,3 +1020,20 @@ def export_workspace_bundle(user=None, timeline_ids=None):
         "research_questions": flat_research_questions if is_editor else [],
         "merge_audit_logs": merge_audit_logs_out,
     }
+
+
+def serialize_workspace_bundle_bytes(user=None, timeline_ids=None, compact=False) -> bytes:
+    """
+    Serializes `export_workspace_bundle` into validated UTF-8 JSON bytes.
+    Raises ValueError if serialization produces empty or incomplete JSON.
+    """
+    bundle = export_workspace_bundle(user=user, timeline_ids=timeline_ids)
+    if compact:
+        raw_text = json.dumps(bundle, cls=DjangoJSONEncoder, ensure_ascii=False, separators=(",", ":"))
+    else:
+        raw_text = json.dumps(bundle, cls=DjangoJSONEncoder, ensure_ascii=False, indent=2)
+    payload_bytes = raw_text.encode("utf-8")
+    stripped = payload_bytes.strip()
+    if not stripped.startswith(b"{") or not stripped.endswith(b"}"):
+        raise ValueError("Serialized JSON export failed completeness validation.")
+    return payload_bytes
