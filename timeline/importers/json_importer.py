@@ -699,48 +699,112 @@ class JsonEventImporter:
     # Schema v2.0 Authoritative Interchange (Dry-Run + Atomic Commit)
     # ------------------------------------------------------------------
 
+    _V2_VALID_GRANULARITIES = {"day", "month", "year", "decade", "century"}
+    _V2_VALID_PRECISIONS = {"exact", "circa", "before", "after", "decade", "month", "year"}
+
+    @staticmethod
+    def _v2_normalize_ws(text: Any) -> str:
+        return " ".join(str(text or "").split())
+
     @staticmethod
     def _v2_resolve_jdn(item: Dict[str, Any], field_name: str):
         jdn_val = item.get(f"{field_name}_jdn")
+        iso_val = item.get(field_name)
+        parsed_jdn = None
+        if iso_val not in (None, ""):
+            parsed_jdn, _ = parse_historical_date(iso_val)
+            if parsed_jdn is None:
+                raise ValueError(f"Unparseable historical date for '{field_name}': {iso_val!r}")
         if jdn_val is not None:
             if isinstance(jdn_val, bool) or not isinstance(jdn_val, int):
                 raise ValueError(f"Invalid integer JDN for '{field_name}_jdn': {jdn_val!r}")
+            if parsed_jdn is not None and parsed_jdn != jdn_val:
+                raise ValueError(
+                    f"Mismatched '{field_name}' ({iso_val!r} -> JDN {parsed_jdn}) and '{field_name}_jdn' ({jdn_val})."
+                )
             return jdn_val
+        return parsed_jdn
+
+    @classmethod
+    def _v2_resolve_date_meta(cls, item: Dict[str, Any], field_name: str, default_granularity: str = "day") -> Tuple[Any, str, str]:
+        jdn = cls._v2_resolve_jdn(item, field_name)
         iso_val = item.get(field_name)
-        if iso_val:
-            jdn, _ = parse_historical_date(iso_val)
-            if jdn is None:
-                raise ValueError(f"Unparseable historical date for '{field_name}': {iso_val!r}")
-            return jdn
-        return None
+        raw_gran = str(item.get(f"{field_name}_granularity") or "").strip().lower()
+        raw_prec = str(item.get(f"{field_name}_precision") or "").strip().lower()
+
+        if raw_gran and raw_gran not in cls._V2_VALID_GRANULARITIES:
+            raise ValueError(f"Invalid granularity for '{field_name}_granularity': {raw_gran!r}")
+        if raw_prec and raw_prec not in cls._V2_VALID_PRECISIONS:
+            raise ValueError(f"Invalid precision for '{field_name}_precision': {raw_prec!r}")
+
+        inferred_gran = None
+        if iso_val not in (None, ""):
+            _, inferred_gran = parse_historical_date(iso_val)
+
+        if raw_gran:
+            eff_gran = raw_gran
+        elif inferred_gran:
+            eff_gran = inferred_gran
+        else:
+            eff_gran = default_granularity
+
+        if raw_prec in ("circa", "before", "after", "decade"):
+            eff_prec = raw_prec
+        elif eff_gran == "decade":
+            eff_prec = "decade"
+        elif eff_gran == "century":
+            eff_prec = "circa"
+        elif eff_gran in ("year", "month"):
+            eff_prec = eff_gran
+        elif raw_prec in cls._V2_VALID_PRECISIONS:
+            eff_prec = raw_prec
+        else:
+            eff_prec = "exact"
+
+        return jdn, eff_gran, eff_prec
 
     @staticmethod
     def _v2_detect_parent_cycles(items: List[Dict[str, Any]], kind: str, name_key: str) -> List[str]:
         errors = []
-        by_key = {}
+        key_to_idx = {}
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                continue
+            uid = item.get("export_uid")
+            name_val = item.get(name_key)
+            if uid:
+                key_to_idx[f"uid:{uid}"] = idx
+            if name_val:
+                key_to_idx.setdefault(f"name:{str(name_val).strip().lower()}", idx)
+
         parent_of = {}
         for idx, item in enumerate(items):
             if not isinstance(item, dict):
                 continue
-            key = item.get("export_uid") or item.get(name_key) or f"#{idx}"
-            by_key[key] = item
-            p_key = item.get("parent_export_uid") or item.get(f"parent_{name_key}")
-            if p_key:
-                parent_of[key] = p_key
+            p_uid = item.get("parent_export_uid")
+            p_name = item.get(f"parent_{name_key}") or (item.get("parent_location") if kind == "locations" else None)
+            target_idx = None
+            if p_uid and f"uid:{p_uid}" in key_to_idx:
+                target_idx = key_to_idx[f"uid:{p_uid}"]
+            elif p_name:
+                target_idx = key_to_idx.get(f"name:{str(p_name).strip().lower()}")
+            if target_idx is not None:
+                if target_idx == idx:
+                    label = item.get("export_uid") or item.get(name_key) or f"#{idx}"
+                    errors.append(f"Self-parenting cycle detected in {kind} at '{label}'.")
+                else:
+                    parent_of[idx] = target_idx
 
-        for start_key in list(parent_of.keys()):
+        for start_idx in list(parent_of.keys()):
             seen = set()
-            curr = start_key
+            curr = start_idx
             while curr in parent_of:
                 if curr in seen:
-                    errors.append(f"Circular parent hierarchy detected in {kind} at '{start_key}'.")
+                    label = items[start_idx].get("export_uid") or items[start_idx].get(name_key) or f"#{start_idx}"
+                    errors.append(f"Circular parent hierarchy detected in {kind} at '{label}'.")
                     break
                 seen.add(curr)
-                nxt = parent_of[curr]
-                if nxt == curr:
-                    errors.append(f"Self-parenting cycle detected in {kind} at '{curr}'.")
-                    break
-                curr = nxt
+                curr = parent_of[curr]
         return errors
 
     @staticmethod
@@ -824,7 +888,7 @@ class JsonEventImporter:
                     continue
                 for f in fields:
                     try:
-                        self._v2_resolve_jdn(item, f)
+                        self._v2_resolve_date_meta(item, f)
                     except ValueError as exc:
                         errors.append(f"{section}[{idx}]: {exc}")
 
@@ -984,37 +1048,35 @@ class JsonEventImporter:
                     _reg("source", s, obj)
                     _bump("sources", created)
 
-                # 4. Locations (parent-first)
-                for loc in self._v2_toposort_parents(data.get("locations") or [], "name"):
-                    parent_obj = uid_map["location"].get(loc.get("parent_export_uid"))
-                    if not parent_obj and loc.get("parent_name"):
-                        parent_obj = Location.objects.filter(name=loc["parent_name"], owner=self.user).first()
-                    obj, created = Location.objects.update_or_create(
-                        name=loc["name"],
-                        parent=parent_obj,
-                        owner=self.user,
-                        defaults={
-                            "coordinates": loc.get("coordinates") or "",
-                            "description": loc.get("description") or "",
-                            "image": self._safe_relative_image(loc),
-                            "image_attribution": (loc.get("image_attribution") or "")[:300],
-                            "image_source_url": (loc.get("image_source_url") or "")[:500],
-                            "image_license": (loc.get("image_license") or "")[:100],
-                            "link": loc.get("link") or None,
-                            "wikipedia_url": loc.get("wikipedia_url") or None,
-                            "established_date_precision": loc.get("established_date_precision") or "exact",
-                            "established_date_granularity": loc.get("established_date_granularity") or "day",
-                            "ceased_date_precision": loc.get("ceased_date_precision") or "exact",
-                            "ceased_date_granularity": loc.get("ceased_date_granularity") or "day",
-                            "needs_research": bool(loc.get("needs_research", False)),
-                            "is_private": bool(loc.get("is_private", False)),
-                        },
-                    )
-                    est_jdn = self._v2_resolve_jdn(loc, "established_date")
-                    ceased_jdn = self._v2_resolve_jdn(loc, "ceased_date")
+                # 4. Locations (two-pass parent hierarchy resolution)
+                loc_items = data.get("locations") or []
+                loc_by_name = {}
+                loc_pass1 = []
+                for loc in loc_items:
+                    est_jdn, est_gran, est_prec = self._v2_resolve_date_meta(loc, "established_date")
+                    ceased_jdn, ceased_gran, ceased_prec = self._v2_resolve_date_meta(loc, "ceased_date")
+                    existing_loc = Location.objects.filter(name=loc["name"], owner=self.user).first()
+                    created = existing_loc is None
+                    obj = existing_loc or Location(name=loc["name"], owner=self.user)
+                    obj.coordinates = loc.get("coordinates") or ""
+                    obj.description = loc.get("description") or ""
+                    if self._safe_relative_image(loc):
+                        obj.image = self._safe_relative_image(loc)
+                    obj.image_attribution = (loc.get("image_attribution") or "")[:300]
+                    obj.image_source_url = (loc.get("image_source_url") or "")[:500]
+                    obj.image_license = (loc.get("image_license") or "")[:100]
+                    obj.link = loc.get("link") or None
+                    obj.wikipedia_url = loc.get("wikipedia_url") or None
+                    obj.established_date_precision = est_prec
+                    obj.established_date_granularity = est_gran
+                    obj.ceased_date_precision = ceased_prec
+                    obj.ceased_date_granularity = ceased_gran
+                    obj.needs_research = bool(loc.get("needs_research", False))
+                    obj.is_private = bool(loc.get("is_private", False))
                     obj.set_historical_date("established_date", est_jdn)
                     obj.set_historical_date("ceased_date", ceased_jdn)
-                    obj.save(update_fields=["established_date", "established_date_jdn", "ceased_date", "ceased_date_jdn"])
+                    obj.save()
+
                     if loc.get("tags"):
                         obj.tags.set(_resolve_tags(loc.get("tags")))
                     self._import_attachments(obj, loc.get("attachments") or [], "location")
@@ -1026,7 +1088,35 @@ class JsonEventImporter:
                         al_obj.set_historical_date("valid_to", self._v2_resolve_jdn(al, "valid_to"))
                         al_obj.save()
                     _reg("location", loc, obj)
+                    loc_by_name[loc["name"].strip().lower()] = obj
+                    loc_pass1.append((loc, obj))
                     _bump("locations", created)
+
+                # Second pass: resolve parent_export_uid / parent_name / parent_location
+                for loc, obj in loc_pass1:
+                    p_uid = loc.get("parent_export_uid")
+                    p_name = loc.get("parent_name") or loc.get("parent_location")
+                    if not p_uid and not p_name:
+                        continue
+                    parent_obj = uid_map["location"].get(p_uid) if p_uid else None
+                    if not parent_obj and p_name:
+                        parent_obj = loc_by_name.get(str(p_name).strip().lower())
+                        if not parent_obj:
+                            parent_obj = Location.objects.filter(name=str(p_name).strip(), owner=self.user).first()
+                    if not parent_obj:
+                        warnings.append(f"Location '{obj.name}': parent location ({p_uid or p_name}) not found.")
+                        continue
+                    if parent_obj.pk == obj.pk:
+                        warnings.append(f"Location '{obj.name}': ignored self-parent reference.")
+                        continue
+                    old_parent = obj.parent
+                    obj.parent = parent_obj
+                    try:
+                        obj.clean()
+                        obj.save(update_fields=["parent"])
+                    except Exception as exc:
+                        obj.parent = old_parent
+                        warnings.append(f"Location '{obj.name}': skipped invalid parent '{parent_obj.name}' ({exc}).")
 
                 # 5. People
                 for p in data.get("people") or []:
@@ -1063,14 +1153,16 @@ class JsonEventImporter:
                     obj.birth_location = b_loc
                     obj.death_location = d_loc
                     obj.burial_location = p.get("burial_location") or None
-                    obj.birth_date_precision = p.get("birth_date_precision") or "exact"
-                    obj.birth_date_granularity = p.get("birth_date_granularity") or "day"
-                    obj.death_date_precision = p.get("death_date_precision") or "exact"
-                    obj.death_date_granularity = p.get("death_date_granularity") or "day"
+                    b_jdn, b_gran, b_prec = self._v2_resolve_date_meta(p, "birth_date")
+                    d_jdn, d_gran, d_prec = self._v2_resolve_date_meta(p, "death_date")
+                    obj.birth_date_precision = b_prec
+                    obj.birth_date_granularity = b_gran
+                    obj.death_date_precision = d_prec
+                    obj.death_date_granularity = d_gran
                     obj.needs_research = bool(p.get("needs_research", False))
                     obj.is_private = bool(p.get("is_private", False))
-                    obj.set_historical_date("birth_date", self._v2_resolve_jdn(p, "birth_date"))
-                    obj.set_historical_date("death_date", self._v2_resolve_jdn(p, "death_date"))
+                    obj.set_historical_date("birth_date", b_jdn)
+                    obj.set_historical_date("death_date", d_jdn)
                     obj.save()
 
                     if p.get("tags"):
@@ -1165,8 +1257,8 @@ class JsonEventImporter:
                 events_list = data.get("events") or []
                 for e in events_list:
                     title = e.get("title") or e.get("event_title")
-                    start_jdn = self._v2_resolve_jdn(e, "start_date")
-                    end_jdn = self._v2_resolve_jdn(e, "end_date")
+                    start_jdn, start_gran, start_prec = self._v2_resolve_date_meta(e, "start_date")
+                    end_jdn, end_gran, end_prec = self._v2_resolve_date_meta(e, "end_date")
                     loc_obj = uid_map["location"].get(e.get("location_export_uid"))
                     if not loc_obj and e.get("location_name"):
                         loc_obj = Location.objects.filter(name=e["location_name"], owner=self.user).first()
@@ -1180,11 +1272,11 @@ class JsonEventImporter:
                     created = existing_ev is None
                     ev_obj = existing_ev or TimelineEvent(title=title, owner=self.user)
                     ev_obj.description = e.get("description") or ""
-                    ev_obj.start_date_precision = e.get("start_date_precision") or "exact"
-                    ev_obj.start_date_granularity = e.get("start_date_granularity") or "day"
+                    ev_obj.start_date_precision = start_prec
+                    ev_obj.start_date_granularity = start_gran
                     ev_obj.start_time = parse_time(e["start_time"]) if e.get("start_time") else None
-                    ev_obj.end_date_precision = e.get("end_date_precision") or "exact"
-                    ev_obj.end_date_granularity = e.get("end_date_granularity") or "day"
+                    ev_obj.end_date_precision = end_prec
+                    ev_obj.end_date_granularity = end_gran
                     ev_obj.end_time = parse_time(e["end_time"]) if e.get("end_time") else None
                     ev_obj.day_order = e.get("day_order")
                     ev_obj.is_era_band = bool(e.get("is_era_band", False))
@@ -1392,26 +1484,58 @@ class JsonEventImporter:
 
                         note_uid_map = {}
                         note_text_map = {}
+                        existing_notes = list(
+                            SourcedNote.objects.filter(content_type=ct, object_id=obj.id).order_by("id")
+                        )
                         for sn in item.get("sourced_notes") or []:
                             sn_src = uid_map["source"].get(sn.get("source_export_uid"))
                             if not sn_src and sn.get("source_title"):
                                 sn_src = Source.objects.filter(title=sn["source_title"], owner=self.user).first()
-                            note_obj, n_created = SourcedNote.objects.update_or_create(
-                                content_type=ct,
-                                object_id=obj.id,
-                                text=sn.get("text") or "",
-                                owner=self.user,
-                                defaults={
-                                    "note_type": sn.get("note_type") or "fact",
-                                    "label": sn.get("label") or "",
-                                    "date_context": sn.get("date_context") or "",
-                                    "source": sn_src,
-                                    "citation_detail": sn.get("citation_detail") or "",
-                                    "dispute_group": sn.get("dispute_group") or None,
-                                    "sequence": sn.get("sequence", 0),
-                                    "is_private": bool(sn.get("is_private", False)),
-                                },
-                            )
+                            sn_text = (sn.get("text") or "").strip()
+                            sn_detail = (sn.get("citation_detail") or "").strip()
+                            norm_text = self._v2_normalize_ws(sn_text)
+                            norm_detail = self._v2_normalize_ws(sn_detail)
+                            sn_src_id = sn_src.id if sn_src else None
+
+                            matched_note = None
+                            for ex_n in existing_notes:
+                                if (
+                                    ex_n.source_id == sn_src_id
+                                    and self._v2_normalize_ws(ex_n.text) == norm_text
+                                    and self._v2_normalize_ws(ex_n.citation_detail) == norm_detail
+                                ):
+                                    matched_note = ex_n
+                                    break
+
+                            if matched_note is not None:
+                                n_created = False
+                                note_obj = matched_note
+                                note_obj.note_type = sn.get("note_type") or note_obj.note_type or "fact"
+                                if sn.get("label"):
+                                    note_obj.label = sn.get("label")
+                                if sn.get("date_context"):
+                                    note_obj.date_context = sn.get("date_context")
+                                if sn.get("dispute_group"):
+                                    note_obj.dispute_group = sn.get("dispute_group")
+                                note_obj.is_private = bool(sn.get("is_private", note_obj.is_private))
+                                note_obj.save()
+                            else:
+                                n_created = True
+                                note_obj = SourcedNote.objects.create(
+                                    content_type=ct,
+                                    object_id=obj.id,
+                                    text=sn_text,
+                                    owner=self.user,
+                                    note_type=sn.get("note_type") or "fact",
+                                    label=sn.get("label") or "",
+                                    date_context=sn.get("date_context") or "",
+                                    source=sn_src,
+                                    citation_detail=sn_detail,
+                                    dispute_group=sn.get("dispute_group") or None,
+                                    sequence=sn.get("sequence", 0),
+                                    is_private=bool(sn.get("is_private", False)),
+                                )
+                                existing_notes.append(note_obj)
                             if sn.get("export_uid"):
                                 note_uid_map[sn["export_uid"]] = note_obj
                             if note_obj.text:
@@ -1428,11 +1552,11 @@ class JsonEventImporter:
                                 object_id=obj.id,
                                 field_name=df["field_name"],
                                 alternative_value=df["alternative_value"],
+                                source=df_src,
                                 owner=self.user,
                                 defaults={
                                     "claim_label": df.get("claim_label") or None,
                                     "disputed_note": d_note,
-                                    "source": df_src,
                                     "citation_detail": df.get("citation_detail") or None,
                                     "notes": df.get("notes") or "",
                                     "is_resolved": bool(df.get("is_resolved", False)),

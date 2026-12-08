@@ -49,9 +49,11 @@ DATE_PRECISION_CHOICES = [
 ]
 
 DATE_GRANULARITY_CHOICES = [
-    ('day',   'Day  (June 1, 1847)'),
-    ('month', 'Month  (June 1847)'),
-    ('year',  'Year  (1847)'),
+    ('day',     'Day  (June 1, 1847)'),
+    ('month',   'Month  (June 1847)'),
+    ('year',    'Year  (1847)'),
+    ('decade',  'Decade  (1840s)'),
+    ('century', 'Century  (19th c.)'),
 ]
 
 

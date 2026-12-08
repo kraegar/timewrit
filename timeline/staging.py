@@ -66,7 +66,8 @@ VALID_RECORD_TYPES = (
 
 VALID_REVIEW_STATUSES = ('pending', 'approved', 'rejected', 'committed')
 VALID_RECONCILE_ACTIONS = ('link_existing', 'enrich_existing_event', 'upgrade_relationship', 'skip_duplicate', 'create_new')
-VALID_PRECISIONS = {c[0] for c in DATE_PRECISION_CHOICES}
+VALID_PRECISIONS = {c[0] for c in DATE_PRECISION_CHOICES} | {'month', 'year'}
+VALID_GRANULARITIES = {'day', 'month', 'year', 'decade', 'century'}
 VALID_GENDERS = {c[0] for c in GENDER_CHOICES}
 VALID_ALIAS_TYPES = {c[0] for c in PERSON_ALIAS_TYPE_CHOICES}
 VALID_RELATIONSHIP_TYPES = {c[0] for c in PersonRelationship.RELATIONSHIP_CHOICES}
@@ -407,7 +408,56 @@ def validate_and_normalize_staging_payload(raw_data, default_title=None):
             'is_inferred': is_inferred,
         })
 
+    _validate_staging_location_cycles(normalized)
     return {'title': title, 'records': normalized}
+
+
+_STAGING_DATE_FIELDS_BY_TYPE = {
+    'person': ('birth_date', 'death_date'),
+    'location': ('established_date', 'ceased_date'),
+    'event': ('start_date', 'end_date'),
+    'relationship': ('start_date', 'end_date'),
+}
+
+
+def _validate_staging_location_cycles(normalized_records):
+    loc_items = [r for r in normalized_records if r.get('record_type') == 'location']
+    if not loc_items:
+        return
+    key_to_idx = {}
+    for idx, rec in enumerate(loc_items):
+        p = rec.get('payload') or {}
+        uid = _clean_str(p.get('export_uid'), 120)
+        name_key = _strip_accents_and_punct(_clean_str(p.get('name'), 255))
+        if uid:
+            key_to_idx[f"uid:{uid}"] = idx
+        if name_key:
+            key_to_idx.setdefault(f"name:{name_key}", idx)
+
+    parent_idx = {}
+    for idx, rec in enumerate(loc_items):
+        p = rec.get('payload') or {}
+        p_uid = _clean_str(p.get('parent_export_uid'), 120)
+        p_name = _clean_str(p.get('parent_location'), 255)
+        target = None
+        if p_uid and f"uid:{p_uid}" in key_to_idx:
+            target = key_to_idx[f"uid:{p_uid}"]
+        elif p_name:
+            target = key_to_idx.get(f"name:{_strip_accents_and_punct(p_name)}")
+        if target is not None:
+            if target == idx:
+                raise ValueError(f"Location '{p.get('name')}' cannot be its own parent.")
+            parent_idx[idx] = target
+
+    for start in list(parent_idx.keys()):
+        seen = set()
+        curr = start
+        while curr in parent_idx:
+            if curr in seen:
+                loc_name = (loc_items[start].get('payload') or {}).get('name') or f"#{start}"
+                raise ValueError(f"Circular parent location hierarchy detected at '{loc_name}'.")
+            seen.add(curr)
+            curr = parent_idx[curr]
 
 
 def _validate_record_payload(rtype, payload, verbatim_quote, idx):
@@ -415,8 +465,16 @@ def _validate_record_payload(rtype, payload, verbatim_quote, idx):
         if not _clean_str(payload.get('name')):
             raise ValueError(f"Record #{idx} (person) requires a non-empty payload.name.")
     elif rtype == 'location':
-        if not _clean_str(payload.get('name')):
+        loc_name = _clean_str(payload.get('name'))
+        if not loc_name:
             raise ValueError(f"Record #{idx} (location) requires a non-empty payload.name.")
+        p_loc = _clean_str(payload.get('parent_location'))
+        if p_loc and _strip_accents_and_punct(p_loc) == _strip_accents_and_punct(loc_name):
+            raise ValueError(f"Record #{idx} (location) cannot set parent_location to itself ({loc_name!r}).")
+        exp_uid = _clean_str(payload.get('export_uid'))
+        p_uid = _clean_str(payload.get('parent_export_uid'))
+        if exp_uid and p_uid and exp_uid == p_uid:
+            raise ValueError(f"Record #{idx} (location) cannot set parent_export_uid to itself ({exp_uid!r}).")
     elif rtype == 'event':
         if not _clean_str(payload.get('title')):
             raise ValueError(f"Record #{idx} (event) requires a non-empty payload.title.")
@@ -429,6 +487,26 @@ def _validate_record_payload(rtype, payload, verbatim_quote, idx):
     elif rtype == 'dispute':
         if not _clean_str(payload.get('alternative_value')):
             raise ValueError(f"Record #{idx} (dispute) requires payload.alternative_value.")
+
+    for df in _STAGING_DATE_FIELDS_BY_TYPE.get(rtype, ()):
+        raw_date = payload.get(df)
+        raw_jdn = payload.get(f"{df}_jdn")
+        parsed_jdn = None
+        if raw_date not in (None, ''):
+            parsed_jdn, _ = parse_historical_date(raw_date)
+            if parsed_jdn is None:
+                raise ValueError(f"Record #{idx} ({rtype}) has unparseable {df}: {raw_date!r}.")
+        if raw_jdn is not None:
+            if isinstance(raw_jdn, bool) or not isinstance(raw_jdn, int):
+                raise ValueError(f"Record #{idx} ({rtype}) has invalid integer {df}_jdn: {raw_jdn!r}.")
+            if parsed_jdn is not None and parsed_jdn != raw_jdn:
+                raise ValueError(
+                    f"Record #{idx} ({rtype}) has mismatched {df} ({raw_date!r} -> JDN {parsed_jdn}) "
+                    f"and {df}_jdn ({raw_jdn})."
+                )
+        raw_gran = _clean_str(payload.get(f"{df}_granularity")).lower()
+        if raw_gran and raw_gran not in VALID_GRANULARITIES:
+            raise ValueError(f"Record #{idx} ({rtype}) has invalid {df}_granularity: {raw_gran!r}.")
 
 
 def _parse_date_year(raw_val):
@@ -1058,26 +1136,57 @@ def update_staged_record(record, user, data):
     return record
 
 
-def _apply_parsed_date(obj, field_name, raw_date, raw_precision=None, calendar_config=None):
+def _normalize_staged_date_meta(raw_date, raw_precision=None, raw_granularity=None, calendar_config=None):
+    """
+    Parses a historical date string and returns `(jdn, granularity, precision)`.
+    Ensures coarse/placeholder dates (`year`, `month`, `decade`, `century`) are not
+    marked `exact`.
+    """
+    if not raw_date:
+        return None, 'day', 'exact'
+    jdn, inferred_gran = parse_historical_date(raw_date, calendar_config=calendar_config)
+    if jdn is None:
+        return None, 'day', 'exact'
+    explicit_gran = _clean_str(raw_granularity).lower()
+    if inferred_gran and inferred_gran != 'day':
+        eff_gran = inferred_gran
+    elif explicit_gran in VALID_GRANULARITIES:
+        eff_gran = explicit_gran
+    else:
+        eff_gran = inferred_gran or 'day'
+
+    prec = _clean_str(raw_precision).lower()
+    if prec in ('circa', 'before', 'after', 'decade'):
+        eff_prec = prec
+    elif eff_gran == 'decade':
+        eff_prec = 'decade'
+    elif eff_gran == 'century':
+        eff_prec = 'circa'
+    elif eff_gran in ('year', 'month'):
+        eff_prec = eff_gran
+    elif prec in VALID_PRECISIONS:
+        eff_prec = prec
+    else:
+        eff_prec = 'exact'
+    return jdn, eff_gran, eff_prec
+
+
+def _apply_parsed_date(obj, field_name, raw_date, raw_precision=None, calendar_config=None, raw_granularity=None):
     """Parses a historical date string and sets DateField + *_jdn + *_precision + *_granularity."""
     if not raw_date:
         return
-    jdn, gran = parse_historical_date(raw_date, calendar_config=calendar_config)
+    jdn, eff_gran, eff_prec = _normalize_staged_date_meta(
+        raw_date,
+        raw_precision=raw_precision,
+        raw_granularity=raw_granularity,
+        calendar_config=calendar_config,
+    )
     if jdn is None:
         return
-    eff_gran = gran or 'day'
     setattr(obj, f'{field_name}_jdn', jdn)
     setattr(obj, field_name, jdn_to_date_or_none(jdn))
     setattr(obj, f'{field_name}_granularity', eff_gran)
-    prec = _clean_str(raw_precision).lower()
-    if prec in ('circa', 'before', 'after', 'decade'):
-        setattr(obj, f'{field_name}_precision', prec)
-    elif eff_gran in ('year', 'month'):
-        setattr(obj, f'{field_name}_precision', eff_gran)
-    elif prec in VALID_PRECISIONS:
-        setattr(obj, f'{field_name}_precision', prec)
-    else:
-        setattr(obj, f'{field_name}_precision', 'exact')
+    setattr(obj, f'{field_name}_precision', eff_prec)
 
 
 def _attach_citation(obj, field_name, source, citation_detail):
@@ -1235,8 +1344,13 @@ def _match_parent_location_in_candidates(candidates, parent_name, exclude_loc_id
     return None
 
 
-def _resolve_parent_location(parent_name=None, parent_id=None, resolved_map=None, exclude_loc_id=None):
-    """Resolves a parent Location by ID, exact name, LocationAlias, or '>' leaf segment."""
+def _resolve_parent_location(parent_name=None, parent_id=None, resolved_map=None, exclude_loc_id=None, parent_export_uid=None):
+    """Resolves a parent Location by ID, export_uid, exact name, LocationAlias, or '>' leaf segment."""
+    if parent_export_uid and resolved_map and resolved_map.get('location_uid'):
+        uid_match = resolved_map['location_uid'].get(_clean_str(parent_export_uid, 120))
+        if uid_match is not None and uid_match.pk != exclude_loc_id:
+            return uid_match
+
     if parent_id not in (None, '', 0, '0'):
         try:
             pid = int(parent_id)
@@ -1298,7 +1412,14 @@ def _apply_location_enrichment(loc, meta, cal_cfg, payload=None, resolved_map=No
         updated_fields.append('coordinates')
     for df in ('established_date', 'ceased_date'):
         if enrich_fields.get(df) and loc.get_historical_jdn(df) is None:
-            _apply_parsed_date(loc, df, enrich_fields[df], enrich_fields.get(f'{df}_precision'), cal_cfg)
+            _apply_parsed_date(
+                loc,
+                df,
+                enrich_fields[df],
+                enrich_fields.get(f'{df}_precision'),
+                cal_cfg,
+                raw_granularity=enrich_fields.get(f'{df}_granularity'),
+            )
             if loc.get_historical_jdn(df) is not None:
                 updated_fields.extend([df, f'{df}_jdn', f'{df}_precision', f'{df}_granularity'])
 
@@ -1310,6 +1431,7 @@ def _apply_location_enrichment(loc, meta, cal_cfg, payload=None, resolved_map=No
         parent_id=meta.get('parent_location_id'),
         resolved_map=resolved_map,
         exclude_loc_id=loc.pk,
+        parent_export_uid=(payload or {}).get('parent_export_uid'),
     )
     _assign_location_parent(loc, parent_loc, overwrite=bool(meta.get('overwrite_parent')))
 
@@ -1340,8 +1462,22 @@ def _commit_location(rec, batch, user, resolved_map, cal_cfg):
             coordinates=_clean_str(p.get('coordinates'), 255) or None,
             owner=user,
         )
-        _apply_parsed_date(loc, 'established_date', p.get('established_date'), p.get('established_date_precision'), cal_cfg)
-        _apply_parsed_date(loc, 'ceased_date', p.get('ceased_date'), p.get('ceased_date_precision'), cal_cfg)
+        _apply_parsed_date(
+            loc,
+            'established_date',
+            p.get('established_date'),
+            p.get('established_date_precision'),
+            cal_cfg,
+            raw_granularity=p.get('established_date_granularity'),
+        )
+        _apply_parsed_date(
+            loc,
+            'ceased_date',
+            p.get('ceased_date'),
+            p.get('ceased_date_precision'),
+            cal_cfg,
+            raw_granularity=p.get('ceased_date_granularity'),
+        )
         loc.save()
         created_new = True
         parent_loc = _resolve_parent_location(
@@ -1349,6 +1485,7 @@ def _commit_location(rec, batch, user, resolved_map, cal_cfg):
             parent_id=meta.get('parent_location_id') if apply_enrich else None,
             resolved_map=resolved_map,
             exclude_loc_id=loc.pk,
+            parent_export_uid=p.get('parent_export_uid'),
         )
         _assign_location_parent(loc, parent_loc, overwrite=False)
 
@@ -1374,6 +1511,9 @@ def _commit_location(rec, batch, user, resolved_map, cal_cfg):
     _attach_citation(loc, 'description', batch.source, rec.citation_detail)
     resolved_map['location'][_strip_accents_and_punct(name)] = loc
     resolved_map['location'][_strip_accents_and_punct(loc.name)] = loc
+    exp_uid = _clean_str(p.get('export_uid'), 120)
+    if exp_uid:
+        resolved_map.setdefault('location_uid', {})[exp_uid] = loc
     return loc, created_new
 
 
@@ -1436,8 +1576,22 @@ def _commit_person(rec, batch, user, resolved_map, cal_cfg):
             gender=gender,
             owner=user,
         )
-        _apply_parsed_date(person, 'birth_date', p.get('birth_date'), p.get('birth_date_precision'), cal_cfg)
-        _apply_parsed_date(person, 'death_date', p.get('death_date'), p.get('death_date_precision'), cal_cfg)
+        _apply_parsed_date(
+            person,
+            'birth_date',
+            p.get('birth_date'),
+            p.get('birth_date_precision'),
+            cal_cfg,
+            raw_granularity=p.get('birth_date_granularity'),
+        )
+        _apply_parsed_date(
+            person,
+            'death_date',
+            p.get('death_date'),
+            p.get('death_date_precision'),
+            cal_cfg,
+            raw_granularity=p.get('death_date_granularity'),
+        )
         person.save()
         created_new = True
 
@@ -1474,7 +1628,7 @@ def _commit_person(rec, batch, user, resolved_map, cal_cfg):
     return person, created_new
 
 
-_GRANULARITY_RANK = {'year': 1, 'month': 2, 'day': 3}
+_GRANULARITY_RANK = {'century': 1, 'decade': 2, 'year': 3, 'month': 4, 'day': 5}
 _PRECISION_RANK = {'decade': 1, 'circa': 2, 'before': 2, 'after': 2, 'year': 2, 'month': 2, 'exact': 3}
 
 
@@ -1501,18 +1655,13 @@ def _maybe_upgrade_event_dates(ev, payload, cal_cfg, source=None, citation_detai
     updated_fields = []
     raw_start = payload.get('start_date')
     if raw_start:
-        inc_jdn, inc_gran = parse_historical_date(raw_start, calendar_config=cal_cfg)
+        inc_jdn, eff_gran, eff_prec = _normalize_staged_date_meta(
+            raw_start,
+            raw_precision=payload.get('start_date_precision'),
+            raw_granularity=payload.get('start_date_granularity'),
+            calendar_config=cal_cfg,
+        )
         if inc_jdn is not None:
-            eff_gran = inc_gran or 'day'
-            raw_prec = _clean_str(payload.get('start_date_precision')).lower()
-            if raw_prec in ('circa', 'before', 'after', 'decade'):
-                eff_prec = raw_prec
-            elif eff_gran in ('year', 'month'):
-                eff_prec = eff_gran
-            elif raw_prec in VALID_PRECISIONS:
-                eff_prec = raw_prec
-            else:
-                eff_prec = 'exact'
             if _should_upgrade_date(
                 ev.get_historical_jdn('start_date'),
                 ev.start_date_granularity,
@@ -1530,18 +1679,13 @@ def _maybe_upgrade_event_dates(ev, payload, cal_cfg, source=None, citation_detai
 
     raw_end = payload.get('end_date')
     if raw_end and _clean_str(raw_end) != _clean_str(raw_start):
-        inc_end_jdn, inc_end_gran = parse_historical_date(raw_end, calendar_config=cal_cfg)
+        inc_end_jdn, eff_end_gran, eff_end_prec = _normalize_staged_date_meta(
+            raw_end,
+            raw_precision=payload.get('end_date_precision'),
+            raw_granularity=payload.get('end_date_granularity'),
+            calendar_config=cal_cfg,
+        )
         if inc_end_jdn is not None and inc_end_jdn != ev.get_historical_jdn('start_date'):
-            eff_end_gran = inc_end_gran or 'day'
-            raw_end_prec = _clean_str(payload.get('end_date_precision')).lower()
-            if raw_end_prec in ('circa', 'before', 'after', 'decade'):
-                eff_end_prec = raw_end_prec
-            elif eff_end_gran in ('year', 'month'):
-                eff_end_prec = eff_end_gran
-            elif raw_end_prec in VALID_PRECISIONS:
-                eff_end_prec = raw_end_prec
-            else:
-                eff_end_prec = 'exact'
             if _should_upgrade_date(
                 ev.get_historical_jdn('end_date'),
                 ev.end_date_granularity,
@@ -1600,9 +1744,23 @@ def _commit_event(rec, batch, user, resolved_map, cal_cfg):
         )
         raw_start = p.get('start_date')
         raw_end = p.get('end_date')
-        _apply_parsed_date(ev, 'start_date', raw_start, p.get('start_date_precision'), cal_cfg)
+        _apply_parsed_date(
+            ev,
+            'start_date',
+            raw_start,
+            p.get('start_date_precision'),
+            cal_cfg,
+            raw_granularity=p.get('start_date_granularity'),
+        )
         if raw_end and _clean_str(raw_end) != _clean_str(raw_start):
-            _apply_parsed_date(ev, 'end_date', raw_end, p.get('end_date_precision'), cal_cfg)
+            _apply_parsed_date(
+                ev,
+                'end_date',
+                raw_end,
+                p.get('end_date_precision'),
+                cal_cfg,
+                raw_granularity=p.get('end_date_granularity'),
+            )
             if (
                 ev.start_date_jdn is not None
                 and ev.end_date_jdn is not None
@@ -1758,6 +1916,45 @@ def _commit_sourced_note(rec, batch, user, resolved_map):
     return note, created
 
 
+def _get_or_create_deduped_disputed_fact(
+    target,
+    *,
+    field_name,
+    alternative_value,
+    source,
+    claim_label=None,
+    citation_detail=None,
+    notes=None,
+    owner=None,
+):
+    """Creates a DisputedFact unless an identical claim from the same source already exists."""
+    clean_alt = _clean_str(alternative_value)
+    if not clean_alt or not target or not target.pk:
+        return None, False
+    ct = ContentType.objects.get_for_model(target.__class__)
+    norm_alt = _normalize_note_whitespace(clean_alt).lower()
+    for existing in DisputedFact.objects.filter(
+        content_type=ct,
+        object_id=target.pk,
+        field_name=field_name,
+        source=source,
+    ).order_by('id'):
+        if _normalize_note_whitespace(existing.alternative_value).lower() == norm_alt:
+            return existing, False
+    df = DisputedFact.objects.create(
+        content_type=ct,
+        object_id=target.pk,
+        field_name=field_name,
+        claim_label=_clean_str(claim_label, 120) or None,
+        alternative_value=clean_alt,
+        source=source,
+        citation_detail=_clean_str(citation_detail, 255) or None,
+        notes=_clean_str(notes) or None,
+        owner=owner,
+    )
+    return df, True
+
+
 def _commit_dispute(rec, batch, user, resolved_map):
     p = rec.payload or {}
     target = _resolve_target_entity(p, resolved_map, batch, user)
@@ -1766,19 +1963,17 @@ def _commit_dispute(rec, batch, user, resolved_map):
     field_name = _clean_str(p.get('field_name')).lower() or 'claim'
     if field_name not in VALID_DISPUTE_FIELDS:
         field_name = 'claim'
-    ct = ContentType.objects.get_for_model(target.__class__)
-    DisputedFact.objects.create(
-        content_type=ct,
-        object_id=target.pk,
+    _, created = _get_or_create_deduped_disputed_fact(
+        target,
         field_name=field_name,
-        claim_label=_clean_str(p.get('claim_label'), 120) or None,
-        alternative_value=_clean_str(p.get('alternative_value')),
+        alternative_value=p.get('alternative_value'),
         source=batch.source,
-        citation_detail=_clean_str(rec.citation_detail, 255) or None,
-        notes=_clean_str(p.get('notes')) or None,
+        claim_label=p.get('claim_label'),
+        citation_detail=rec.citation_detail,
+        notes=p.get('notes'),
         owner=user,
     )
-    return target, True
+    return target, created
 
 
 def _enrich_existing_event(rec, batch, user, resolved_map, cal_cfg=None):
@@ -1794,7 +1989,6 @@ def _enrich_existing_event(rec, batch, user, resolved_map, cal_cfg=None):
     if batch.timeline_id:
         ev.timelines.add(batch.timeline)
 
-    ev_ct = ContentType.objects.get_for_model(TimelineEvent)
     enrich_as = _clean_str(meta.get('enrich_as')).lower() or 'sourced_note'
     note_created_inline = False
     handled_note_inline = False
@@ -1804,14 +1998,13 @@ def _enrich_existing_event(rec, batch, user, resolved_map, cal_cfg=None):
         if field_name not in VALID_DISPUTE_FIELDS:
             field_name = 'start_date' if p.get('start_date') else 'claim'
         alt_val = _clean_str(meta.get('dispute_alternative_value')) or _clean_str(p.get('start_date')) or _clean_str(p.get('description')) or _clean_str(p.get('title'))
-        DisputedFact.objects.create(
-            content_type=ev_ct,
-            object_id=ev.pk,
+        _get_or_create_deduped_disputed_fact(
+            ev,
             field_name=field_name,
-            claim_label=_clean_str(p.get('title'), 120) or 'Reconciled Alternative Account',
             alternative_value=alt_val,
             source=batch.source,
-            citation_detail=_clean_str(rec.citation_detail, 255) or None,
+            claim_label=_clean_str(p.get('title'), 120) or 'Reconciled Alternative Account',
+            citation_detail=rec.citation_detail,
             notes=_clean_str(meta.get('reason')) or _clean_str(p.get('description')) or None,
             owner=user,
         )
@@ -1846,9 +2039,13 @@ def _sort_location_records_parent_first(location_records):
         return list(location_records)
 
     by_id = {rec.id: rec for rec in location_records}
+    uid_to_rec_id = {}
     name_to_rec_id = {}
     for rec in sorted(location_records, key=lambda r: r.id):
         p = rec.payload or {}
+        exp_uid = _clean_str(p.get('export_uid'), 120)
+        if exp_uid:
+            uid_to_rec_id.setdefault(exp_uid, rec.id)
         raw_name = _clean_str(p.get('name'), 255)
         keys = set()
         if raw_name:
@@ -1867,19 +2064,20 @@ def _sort_location_records_parent_first(location_records):
     in_degree = {rec.id: 0 for rec in location_records}
 
     for rec in location_records:
-        parent_name = _clean_str((rec.payload or {}).get('parent_location'), 255)
-        if not parent_name:
-            continue
-        p_keys = [_strip_accents_and_punct(parent_name)]
-        if '>' in parent_name:
-            p_keys.append(_strip_accents_and_punct(parent_name.split('>')[-1].strip()))
-        elif ',' in parent_name:
-            p_keys.append(_strip_accents_and_punct(parent_name.split(',')[0].strip()))
-        parent_rec_id = None
-        for pk in p_keys:
-            if pk and pk in name_to_rec_id:
-                parent_rec_id = name_to_rec_id[pk]
-                break
+        p = rec.payload or {}
+        parent_uid = _clean_str(p.get('parent_export_uid'), 120)
+        parent_name = _clean_str(p.get('parent_location'), 255)
+        parent_rec_id = uid_to_rec_id.get(parent_uid) if parent_uid else None
+        if not parent_rec_id and parent_name:
+            p_keys = [_strip_accents_and_punct(parent_name)]
+            if '>' in parent_name:
+                p_keys.append(_strip_accents_and_punct(parent_name.split('>')[-1].strip()))
+            elif ',' in parent_name:
+                p_keys.append(_strip_accents_and_punct(parent_name.split(',')[0].strip()))
+            for pk in p_keys:
+                if pk and pk in name_to_rec_id:
+                    parent_rec_id = name_to_rec_id[pk]
+                    break
         if parent_rec_id and parent_rec_id != rec.id:
             children_of[parent_rec_id].append(rec.id)
             in_degree[rec.id] += 1
@@ -1911,12 +2109,13 @@ def _run_location_parent_pass(committed_locations, resolved_map):
         apply_enrich = bool(lmeta.get('apply_enrichment', True))
         if loc_obj.parent_id is not None and not (apply_enrich and lmeta.get('overwrite_parent')):
             continue
-        if lp.get('parent_location') or (apply_enrich and lmeta.get('parent_location_id')):
+        if lp.get('parent_location') or lp.get('parent_export_uid') or (apply_enrich and lmeta.get('parent_location_id')):
             parent_loc = _resolve_parent_location(
                 parent_name=lp.get('parent_location'),
                 parent_id=lmeta.get('parent_location_id') if apply_enrich else None,
                 resolved_map=resolved_map,
                 exclude_loc_id=loc_obj.pk,
+                parent_export_uid=lp.get('parent_export_uid'),
             )
             _assign_location_parent(
                 loc_obj,
@@ -1948,7 +2147,7 @@ def commit_batch(batch, user):
             key=lambda r: (_RECORD_ORDER.get(r.record_type, 99), r.id),
         )
         approved_records = loc_records + other_records
-        resolved_map = {'person': {}, 'location': {}, 'event': {}}
+        resolved_map = {'person': {}, 'location': {}, 'location_uid': {}, 'event': {}}
         created_count = 0
         enriched_count = 0
         notes_attached = 0

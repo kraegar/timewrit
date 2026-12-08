@@ -1,5 +1,6 @@
 import io
 import json
+import logging
 import math
 import os
 import re
@@ -54,6 +55,8 @@ from django.views.decorators.vary import vary_on_cookie
 from collections import defaultdict
 from django.contrib.auth.decorators import login_required, user_passes_test
 from django.utils.html import strip_tags
+
+logger = logging.getLogger(__name__)
 
 
 
@@ -3845,15 +3848,21 @@ def events_json(request):
                 all_stories[story.id] = serialize_story(story, request_user=request.user)
 
         # 3. Conflict Detection & Entity Aggregation
-        if event.location:
+        if event.location and access.can_view(event.location):
             key = (item['start'], item['end'], event.location.id)
             conflict_tracker[key] = conflict_tracker.get(key, 0) + 1
             if event.location.id not in all_locations:
-                all_locations[event.location.id] = serialize_location(event.location, sources_cache, request_user=request.user)
+                loc_inc_priv = bool(global_ed or (request.user.is_authenticated and event.location.owner_id == request.user.id))
+                all_locations[event.location.id] = serialize_location(
+                    event.location, sources_cache, request_user=request.user, include_private=loc_inc_priv
+                )
 
-        if event.end_location:
+        if event.end_location and access.can_view(event.end_location):
             if event.end_location.id not in all_locations:
-                all_locations[event.end_location.id] = serialize_location(event.end_location, sources_cache, request_user=request.user)
+                end_loc_inc_priv = bool(global_ed or (request.user.is_authenticated and event.end_location.owner_id == request.user.id))
+                all_locations[event.end_location.id] = serialize_location(
+                    event.end_location, sources_cache, request_user=request.user, include_private=end_loc_inc_priv
+                )
 
         for p in event.people.all():
             if p.id not in all_people:
@@ -3902,6 +3911,71 @@ def events_json(request):
     # This matches the "Phase 1: Additive Base Scope" in _get_filtered_events.
     timeline_ids = request.GET.getlist('timeline')
     expanded_timeline_ids = _filter_visible_timeline_ids(_get_expanded_timelines(timeline_ids), request.user)
+
+    # 4.5 Places Display Parity: include birth/death locations of visible people,
+    # map annotation locations, ancestors/descendants of scoped locations, and
+    # newly created standalone/unlinked locations visible to this user.
+    extra_loc_ids = set()
+    for p_data in all_people.values():
+        if p_data.get('birth_location_id'):
+            extra_loc_ids.add(p_data['birth_location_id'])
+        if p_data.get('death_location_id'):
+            extra_loc_ids.add(p_data['death_location_id'])
+    if expanded_timeline_ids:
+        extra_loc_ids.update(
+            MapAnnotation.objects.filter(
+                timeline_id__in=expanded_timeline_ids,
+                location_id__isnull=False,
+            ).values_list('location_id', flat=True)
+        )
+    # Include visible standalone/unlinked locations (e.g. newly added in Admin/editor)
+    extra_loc_ids.update(
+        access.filter_locations(
+            Location.objects.filter(events__isnull=True, events_ending_here__isnull=True)
+        ).values_list('id', flat=True)
+    )
+    # Iteratively include visible ancestors and descendants of scoped locations
+    frontier_ids = set(all_locations.keys()) | extra_loc_ids
+    seen_hierarchy_ids = set(frontier_ids)
+    while frontier_ids:
+        parent_ids = set(
+            access.filter_locations(
+                Location.objects.filter(id__in=frontier_ids, parent_id__isnull=False)
+            ).values_list('parent_id', flat=True)
+        )
+        child_ids = set(
+            access.filter_locations(
+                Location.objects.filter(parent_id__in=frontier_ids)
+            ).values_list('id', flat=True)
+        )
+        next_ids = (parent_ids | child_ids) - seen_hierarchy_ids
+        if not next_ids:
+            break
+        seen_hierarchy_ids.update(next_ids)
+        extra_loc_ids.update(next_ids)
+        frontier_ids = next_ids
+
+    missing_loc_ids = extra_loc_ids - set(all_locations.keys())
+    if missing_loc_ids:
+        extra_locs_qs = access.filter_locations(
+            Location.objects.filter(id__in=missing_loc_ids).select_related('parent').prefetch_related(
+                'tags', 'attachments', 'aliases', 'research_questions',
+                'disputed_facts__source', 'disputed_facts__disputed_note',
+                'sourced_notes__source', 'sourced_notes__disputes__source',
+                'citations__source',
+            )
+        )
+        for extra_loc in extra_locs_qs:
+            if extra_loc.id not in all_locations:
+                extra_inc_priv = bool(
+                    global_ed or (request.user.is_authenticated and extra_loc.owner_id == request.user.id)
+                )
+                all_locations[extra_loc.id] = serialize_location(
+                    extra_loc,
+                    sources_cache,
+                    request_user=request.user,
+                    include_private=extra_inc_priv,
+                )
     
     # Base Scope Querset (Everything in the selected timelines)
     if expanded_timeline_ids:
@@ -5429,14 +5503,27 @@ def export_full_json(request):
     Supports ?timeline_ids=1,2 (or repeated ?timeline_ids=1 / ?timeline=1)
     or exports the full accessible workspace if omitted.
     """
-    from .interchange import export_workspace_bundle
+    from .interchange import serialize_workspace_bundle_bytes
 
     raw_ids = request.GET.getlist('timeline_ids') or request.GET.getlist('timeline')
-    bundle = export_workspace_bundle(user=request.user, timeline_ids=raw_ids)
-    response = HttpResponse(json.dumps(bundle, indent=2), content_type='application/json')
+    compact = request.GET.get('compact') in ('1', 'true', 'yes')
+    try:
+        payload_bytes = serialize_workspace_bundle_bytes(
+            user=request.user,
+            timeline_ids=raw_ids,
+            compact=compact,
+        )
+    except Exception as exc:
+        logger.exception("Full JSON export failed for user=%s timeline_ids=%s", getattr(request.user, 'pk', None), raw_ids)
+        return JsonResponse({'error': f'JSON export failed: {exc}'}, status=500)
+
+    response = HttpResponse(payload_bytes, content_type='application/json; charset=utf-8')
+    response['Content-Length'] = str(len(payload_bytes))
     response['Content-Disposition'] = (
         f'attachment; filename="timewrit_export_v2_{datetime.now().strftime("%Y%m%d_%H%M")}.json"'
     )
+    response['Cache-Control'] = 'no-store'
+    response['X-Content-Type-Options'] = 'nosniff'
     return response
 
 
