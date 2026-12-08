@@ -529,6 +529,12 @@
       </div>`;
   }
 
+  function _isRawStagedMention(n) {
+    if (!n) return false;
+    const lbl = (n.label || '').trim();
+    return n.note_type === 'quote' && /^Staged\s+/i.test(lbl);
+  }
+
   function _renderSourcedNotesSection(entityType, entityId, notes, canEdit = false) {
     const items = notes || [];
     if (!items.length && !canEdit) return '';
@@ -541,16 +547,28 @@
       const dg = (n.dispute_group || '').trim();
       if (dg) groupCounts.set(dg, (groupCounts.get(dg) || 0) + 1);
     });
-    const renderedGroups = new Set();
-    let cardsInner = '';
-    if (items.length) {
+
+    const curatedNotes = [];
+    const stagedMentions = [];
+    items.forEach(n => {
+      const dg = (n.dispute_group || '').trim();
+      const inContestedGroup = Boolean(dg && (groupCounts.get(dg) || 0) >= 2);
+      if (!inContestedGroup && _isRawStagedMention(n)) {
+        stagedMentions.push(n);
+      } else {
+        curatedNotes.push(n);
+      }
+    });
+
+    const _buildNoteBlocks = (noteList) => {
+      const renderedGroups = new Set();
       const blocks = [];
-      items.forEach(n => {
+      noteList.forEach(n => {
         const dg = (n.dispute_group || '').trim();
         if (dg && (groupCounts.get(dg) || 0) >= 2) {
           if (renderedGroups.has(dg)) return;
           renderedGroups.add(dg);
-          const groupNotes = items.filter(x => (x.dispute_group || '').trim() === dg);
+          const groupNotes = noteList.filter(x => (x.dispute_group || '').trim() === dg);
           blocks.push(`
             <div style="border:1px solid rgba(225,29,72,.25);border-radius:8px;padding:10px;background:rgba(225,29,72,.04);">
               <div style="font-size:11px;font-weight:700;color:var(--rose);text-transform:uppercase;letter-spacing:.04em;margin-bottom:8px;">
@@ -564,11 +582,27 @@
           blocks.push(_renderSingleSourcedNoteCard(n, canEdit));
         }
       });
-      cardsInner = `<div class="tw-sn-list">${blocks.join('')}</div>`;
-    } else {
-      cardsInner = `<div style="font-size:12px;color:var(--text-muted);font-style:italic;">No sourced entries yet. Add individual claims or quotes below.</div>`;
-    }
-    const cardsHtml = cardsInner;
+      return blocks.join('');
+    };
+
+    const curatedHtml = curatedNotes.length
+      ? `<div class="tw-sn-list">${_buildNoteBlocks(curatedNotes)}</div>`
+      : '';
+
+    const stagedDetailsHtml = stagedMentions.length ? `
+      <details class="tw-staged-mentions-details" ${curatedNotes.length === 0 ? 'open' : ''} style="margin-top:${curatedNotes.length ? '10px' : '0'};border:1px solid var(--border-subtle);border-radius:8px;padding:7px 10px;background:var(--bg-subtle);">
+        <summary style="cursor:pointer;font-size:11.5px;font-weight:700;color:var(--text-secondary);display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <span><i class="fa-solid fa-quote-left" style="color:var(--accent);margin-right:5px;font-size:10.5px;"></i>Source Mentions (${stagedMentions.length})</span>
+          <span style="font-size:10.5px;font-weight:500;color:var(--text-muted);">Raw staged quotes</span>
+        </summary>
+        <div class="tw-sn-list" style="margin-top:8px;">
+          ${_buildNoteBlocks(stagedMentions)}
+        </div>
+      </details>` : '';
+
+    const cardsHtml = (curatedHtml || stagedDetailsHtml)
+      ? `${curatedHtml}${stagedDetailsHtml}`
+      : `<div style="font-size:12px;color:var(--text-muted);font-style:italic;">No sourced entries yet. Add individual claims or quotes below.</div>`;
 
     const addWidget = canEdit ? `
       <form id="m-add-sn-form" class="hidden" style="margin-top:8px;padding:10px;background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:8px;display:flex;flex-direction:column;gap:7px;">
@@ -610,10 +644,15 @@
 
     return `
       <div style="margin-top:10px;">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;flex-wrap:wrap;">
           <div class="tw-section-label" style="margin:0;">Sourced Facts &amp; Quotes (${items.length})</div>
-          ${canEdit ? `<button type="button" class="tw-btn tw-btn-ghost" id="m-toggle-add-sn" style="padding:2px 8px;font-size:11px;color:var(--accent-text);"><i class="fa-solid fa-plus"></i> Add Entry</button>` : ''}
+          ${canEdit ? `
+            <div style="display:flex;align-items:center;gap:4px;">
+              <button type="button" class="tw-btn tw-btn-ghost" id="m-synthesize-notes-btn" style="padding:2px 8px;font-size:11px;color:var(--purple);" title="Use AI (Gemini) to consolidate overlapping raw quotes into concise chronological facts"><i class="fa-solid fa-wand-magic-sparkles"></i> Synthesize Notes</button>
+              <button type="button" class="tw-btn tw-btn-ghost" id="m-toggle-add-sn" style="padding:2px 8px;font-size:11px;color:var(--accent-text);"><i class="fa-solid fa-plus"></i> Add Entry</button>
+            </div>` : ''}
         </div>
+        <div id="m-sn-synth-panel" class="hidden" style="margin-bottom:8px;padding:10px;background:var(--bg-subtle);border:1px solid rgba(124,58,237,.35);border-radius:8px;display:flex;flex-direction:column;gap:8px;"></div>
         ${cardsHtml}
         ${addWidget}
       </div>`;
@@ -667,6 +706,10 @@
       target = document.getElementById(`m-dispute-${opts.highlightDisputeId}`);
     }
     if (target) {
+      const parentDetails = target.closest('details');
+      if (parentDetails && !parentDetails.open) {
+        parentDetails.open = true;
+      }
       setTimeout(() => {
         target.scrollIntoView({ behavior: 'smooth', block: 'center' });
         target.style.boxShadow = '0 0 0 2px var(--accent)';
@@ -756,6 +799,179 @@
           if (window.TW.editor) window.TW.editor.showToast(err.message, true);
         }
       };
+    });
+
+    const synthBtn = document.getElementById('m-synthesize-notes-btn');
+    const synthPanel = document.getElementById('m-sn-synth-panel');
+    if (synthBtn && synthPanel) {
+      synthBtn.onclick = async () => {
+        const url = window.TIMEWRIT_CONFIG?.urls?.synthesizeSourcedNotes || '/api/sourced-notes/synthesize/';
+        const apiKey = (
+          sessionStorage.getItem('tw_gemini_api_key_session')
+          || localStorage.getItem('tw_gemini_api_key_local')
+          || ''
+        ).trim();
+        const model = (localStorage.getItem('tw_gemini_model') || 'gemini-3.5-flash-lite').trim() || 'gemini-3.5-flash-lite';
+
+        synthBtn.disabled = true;
+        synthPanel.classList.remove('hidden');
+        synthPanel.innerHTML = `<div style="font-size:12px;color:var(--text-muted);padding:6px 0;"><i class="fa-solid fa-spinner fa-spin"></i> Synthesizing notes with Gemini (${window.TW.utils.escapeHtml(model)})...</div>`;
+
+        try {
+          const resp = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+            body: JSON.stringify({
+              entity_type: entityType,
+              entity_id: entityId,
+              api_key: apiKey,
+              model,
+            }),
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.error || 'Synthesis failed');
+
+          const items = data.synthesized_notes || [];
+          const { escapeHtml } = window.TW.utils;
+          if (!items.length) {
+            synthPanel.innerHTML = `
+              <div style="font-size:12px;color:var(--text-muted);">No consolidated facts were returned.</div>
+              <div style="display:flex;justify-content:flex-end;">
+                <button type="button" id="m-sn-synth-cancel" class="tw-btn" style="padding:4px 9px;font-size:11.5px;">Close</button>
+              </div>`;
+            document.getElementById('m-sn-synth-cancel')?.addEventListener('click', () => synthPanel.classList.add('hidden'));
+            synthBtn.disabled = false;
+            return;
+          }
+
+          synthPanel.innerHTML = `
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <div style="font-size:11px;font-weight:700;color:var(--purple);text-transform:uppercase;letter-spacing:.04em;">
+                <i class="fa-solid fa-wand-magic-sparkles" style="margin-right:4px;"></i>Proposed Chronological Facts (${items.length})
+              </div>
+              <span style="font-size:10.5px;color:var(--text-muted);">Original quotes stay intact below</span>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:6px;">
+              ${items.map((item, idx) => `
+                <label style="display:flex;gap:8px;align-items:flex-start;padding:7px 9px;border-radius:6px;border:1px solid var(--border-subtle);background:var(--bg-surface);cursor:pointer;font-size:12px;">
+                  <input type="checkbox" class="m-sn-synth-cb" data-synth-idx="${idx}" checked style="margin-top:3px;">
+                  <div style="flex:1;min-width:0;">
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:2px;">
+                      ${item.label ? `<span class="tw-sn-label">${escapeHtml(item.label)}</span>` : ''}
+                      ${item.date_context ? `<span class="tw-sn-period">${escapeHtml(item.date_context)}</span>` : ''}
+                    </div>
+                    <div style="color:var(--text-primary);line-height:1.4;">${escapeHtml(item.text)}</div>
+                    ${(item.source_title || item.citation_detail) ? `
+                      <div style="font-size:11px;color:var(--text-muted);margin-top:3px;">
+                        ${item.source_title ? `<i class="fa-solid fa-book" style="font-size:9.5px;margin-right:3px;"></i>${escapeHtml(item.source_title)}` : ''}${item.citation_detail ? `, ${escapeHtml(item.citation_detail)}` : ''}
+                      </div>` : ''}
+                  </div>
+                </label>`).join('')}
+            </div>
+            <div style="display:flex;justify-content:flex-end;gap:6px;">
+              <button type="button" id="m-sn-synth-cancel" class="tw-btn" style="padding:4px 9px;font-size:11.5px;">Cancel</button>
+              <button type="button" id="m-sn-synth-confirm" class="tw-btn tw-btn-primary" style="padding:4px 10px;font-size:11.5px;">Confirm &amp; Save Selected</button>
+            </div>`;
+
+          document.getElementById('m-sn-synth-cancel')?.addEventListener('click', () => {
+            synthPanel.classList.add('hidden');
+            synthBtn.disabled = false;
+          });
+
+          const confirmBtn = document.getElementById('m-sn-synth-confirm');
+          confirmBtn?.addEventListener('click', async () => {
+            const selected = Array.from(synthPanel.querySelectorAll('.m-sn-synth-cb:checked'))
+              .map(cb => items[Number(cb.dataset.synthIdx)])
+              .filter(Boolean);
+            if (!selected.length) {
+              window.TW.editor?.showToast('Select at least one synthesized fact to save.', true);
+              return;
+            }
+            confirmBtn.disabled = true;
+            try {
+              let savedCount = 0;
+              for (const item of selected) {
+                const saveResp = await fetch(window.TIMEWRIT_CONFIG.urls.saveSourcedNote, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
+                  body: JSON.stringify({
+                    entity_type: entityType,
+                    entity_id: entityId,
+                    note_type: 'fact',
+                    label: item.label || '',
+                    date_context: item.date_context || '',
+                    text: item.text,
+                    source_id: item.source_id || null,
+                    citation_detail: item.citation_detail || '',
+                    is_private: false,
+                  }),
+                });
+                const saveData = await saveResp.json();
+                if (!saveResp.ok) throw new Error(saveData.error || 'Could not save synthesized fact');
+                savedCount += 1;
+              }
+              window.TW.editor?.showToast(`Saved ${savedCount} synthesized fact(s)!`);
+              if (onChanged) await onChanged();
+            } catch (err) {
+              window.TW.editor?.showToast(err.message, true);
+              confirmBtn.disabled = false;
+            }
+          });
+        } catch (err) {
+          synthPanel.innerHTML = `
+            <div style="font-size:12px;color:var(--rose);">${window.TW.utils.escapeHtml(err.message)}</div>
+            <div style="display:flex;justify-content:flex-end;">
+              <button type="button" id="m-sn-synth-cancel" class="tw-btn" style="padding:4px 9px;font-size:11.5px;">Close</button>
+            </div>`;
+          document.getElementById('m-sn-synth-cancel')?.addEventListener('click', () => synthPanel.classList.add('hidden'));
+        } finally {
+          synthBtn.disabled = false;
+        }
+      };
+    }
+  }
+
+  function _renderFilterableEventsList(relatedEvents, headingPrefix, filterInputId, listId, labelId) {
+    if (!relatedEvents || !relatedEvents.length) return '';
+    const { escapeHtml, formatDate } = window.TW.utils;
+    const showFilter = relatedEvents.length > 10;
+    return `
+      <div>
+        <div id="${labelId}" class="tw-section-label">${escapeHtml(headingPrefix)} (${relatedEvents.length})</div>
+        ${showFilter ? `<input type="search" id="${filterInputId}" class="tw-input" placeholder="Filter ${relatedEvents.length} events..." style="padding:5px 9px;font-size:12px;margin-bottom:8px;">` : ''}
+        <div id="${listId}" style="display:flex;flex-direction:column;gap:6px;">
+          ${relatedEvents.map(ev => {
+            const titleTxt = ev.event_title || ev.content || '';
+            const dateTxt = formatDate(ev.start_date || ev.start, ev.start_date_precision, ev.start_date_granularity);
+            const searchTxt = `${titleTxt} ${dateTxt}`.toLowerCase();
+            return `
+              <button type="button" class="tw-card" data-open-event="${ev.id}" data-ev-filter-text="${escapeHtml(searchTxt)}" style="padding:8px 12px;text-align:left;cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px;border:1px solid var(--border-subtle);background:var(--bg-surface);">
+                <span style="font-size:12.5px;font-weight:600;color:var(--text-primary);">${escapeHtml(titleTxt)}</span>
+                <span style="font-size:11px;color:var(--text-muted);white-space:nowrap;">${escapeHtml(dateTxt)}</span>
+              </button>`;
+          }).join('')}
+        </div>
+      </div>`;
+  }
+
+  function _wireFilterableEventsList(headingPrefix, filterInputId, listId, labelId, totalCount) {
+    const inp = document.getElementById(filterInputId);
+    const listEl = document.getElementById(listId);
+    const labelEl = document.getElementById(labelId);
+    if (!inp || !listEl) return;
+    inp.addEventListener('input', () => {
+      const q = inp.value.trim().toLowerCase();
+      let shown = 0;
+      listEl.querySelectorAll('[data-open-event]').forEach(btn => {
+        const match = !q || (btn.dataset.evFilterText || '').includes(q);
+        btn.style.display = match ? 'flex' : 'none';
+        if (match) shown += 1;
+      });
+      if (labelEl) {
+        labelEl.textContent = q
+          ? `${headingPrefix} (${shown} / ${totalCount})`
+          : `${headingPrefix} (${totalCount})`;
+      }
     });
   }
 
@@ -1246,17 +1462,13 @@
         </div>` : '';
 
       const relatedEvents = (window.TW.state.events || []).filter(e => (e.people || []).includes(p.name));
-      const miniEventsHtml = relatedEvents.length ? `
-        <div>
-          <div class="tw-section-label">Timeline Appearances (${relatedEvents.length})</div>
-          <div style="display:flex;flex-direction:column;gap:6px;">
-            ${relatedEvents.map(ev => `
-              <button type="button" class="tw-card" data-open-event="${ev.id}" style="padding:8px 12px;text-align:left;cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px;border:1px solid var(--border-subtle);background:var(--bg-surface);">
-                <span style="font-size:12.5px;font-weight:600;color:var(--text-primary);">${escapeHtml(ev.event_title || ev.content)}</span>
-                <span style="font-size:11px;color:var(--text-muted);white-space:nowrap;">${escapeHtml(formatDate(ev.start_date || ev.start, ev.start_date_precision, ev.start_date_granularity))}</span>
-              </button>`).join('')}
-          </div>
-        </div>` : '';
+      const miniEventsHtml = _renderFilterableEventsList(
+        relatedEvents,
+        'Timeline Appearances',
+        'm-person-events-filter',
+        'm-person-events-list',
+        'm-person-events-label'
+      );
 
       const portraitCredit = p.image ? window.TW.utils.renderImageCreditHtml({
         attribution: p.image_attribution,
@@ -1477,6 +1689,7 @@
         };
       });
       _wireCitationPill('person', p.id);
+      _wireFilterableEventsList('Timeline Appearances', 'm-person-events-filter', 'm-person-events-list', 'm-person-events-label', relatedEvents.length);
       _wireAddDisputeWidget('person', p.id, () => openPerson(p.id));
       _wireDisputedFactDeletes(() => openPerson(p.id));
       _wireSourcedNotesWidget('person', p.id, () => openPerson(p.id));
@@ -1513,17 +1726,13 @@
         </div>` : '';
 
       const relatedEvents = (window.TW.state.events || []).filter(e => e.location_name === loc.name || e.end_location_name === loc.name);
-      const miniEventsHtml = relatedEvents.length ? `
-        <div>
-          <div class="tw-section-label">Events at this Location (${relatedEvents.length})</div>
-          <div style="display:flex;flex-direction:column;gap:6px;">
-            ${relatedEvents.map(ev => `
-              <button type="button" class="tw-card" data-open-event="${ev.id}" style="padding:8px 12px;text-align:left;cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px;border:1px solid var(--border-subtle);background:var(--bg-surface);">
-                <span style="font-size:12.5px;font-weight:600;color:var(--text-primary);">${escapeHtml(ev.event_title || ev.content)}</span>
-                <span style="font-size:11px;color:var(--text-muted);white-space:nowrap;">${escapeHtml(formatDate(ev.start_date || ev.start, ev.start_date_precision, ev.start_date_granularity))}</span>
-              </button>`).join('')}
-          </div>
-        </div>` : '';
+      const miniEventsHtml = _renderFilterableEventsList(
+        relatedEvents,
+        'Events at this Location',
+        'm-loc-events-filter',
+        'm-loc-events-list',
+        'm-loc-events-label'
+      );
 
       const canEditLoc = typeof loc.can_edit === 'boolean'
         ? loc.can_edit
@@ -1550,10 +1759,12 @@
 
       const bodyHtml = `
         ${photo}
-        ${(loc.parent_name || loc.coordinates) ? `
+        ${(loc.parent_name || loc.coordinates || loc.effective_coordinates) ? `
         <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
           ${loc.parent_name ? `<span class="tw-chip"><i class="fa-solid fa-layer-group" style="font-size:10px;"></i> ${escapeHtml(loc.display_name || loc.parent_name)}</span>` : ''}
-          ${loc.coordinates ? `<span class="tw-chip" style="font-family:var(--font-mono);font-size:11px;"><i class="fa-solid fa-map-pin" style="color:var(--emerald);"></i> ${escapeHtml(loc.coordinates)}</span>` : ''}
+          ${loc.coordinates
+            ? `<span class="tw-chip" style="font-family:var(--font-mono);font-size:11px;"><i class="fa-solid fa-map-pin" style="color:var(--emerald);"></i> ${escapeHtml(loc.coordinates)}</span>`
+            : (loc.effective_coordinates ? `<span class="tw-chip" style="font-family:var(--font-mono);font-size:11px;color:var(--amber);" title="Inherited from parent location until pinned precisely"><i class="fa-solid fa-circle-dot" style="color:var(--amber);"></i> ${escapeHtml(loc.effective_coordinates)} (approx. via ${escapeHtml(loc.coordinates_source_name || loc.parent_name || 'parent')})</span>` : '')}
         </div>` : ''}
         ${loc.established_date || loc.ceased_date ? `
           <div style="font-size:13px;display:flex;gap:16px;flex-wrap:wrap;">
@@ -1597,6 +1808,7 @@
         { type: 'location', id: loc.id, canEdit: canEditLoc }
       );
       _wireCitationPill('location', loc.id);
+      _wireFilterableEventsList('Events at this Location', 'm-loc-events-filter', 'm-loc-events-list', 'm-loc-events-label', relatedEvents.length);
       _wireAddDisputeWidget('location', loc.id, () => openLocation(loc.id));
       _wireDisputedFactDeletes(() => openLocation(loc.id));
       _wireSourcedNotesWidget('location', loc.id, () => openLocation(loc.id));

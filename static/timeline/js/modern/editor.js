@@ -1589,12 +1589,16 @@
 
           <div class="tw-form-field">
             <label>Coordinates (lat, lng)</label>
-            <div style="display:flex;gap:6px;align-items:center;">
-              <input type="text" name="coordinates" class="tw-input" style="flex:1;min-width:0;" value="${escapeHtml(loc.coordinates || '')}" placeholder="e.g. 31.7126, -110.0676">
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+              <input type="text" name="coordinates" class="tw-input" style="flex:1;min-width:140px;" value="${escapeHtml(loc.coordinates || '')}" placeholder="e.g. 31.7126, -110.0676">
+              <button type="button" id="m-loc-lookup-coords-btn" class="tw-btn tw-btn-soft" style="padding:6px 10px;font-size:11.5px;white-space:nowrap;" title="Search OpenStreetMap Nominatim by location name and parent city">
+                <i class="fa-solid fa-magnifying-glass-location"></i> Lookup Coordinates
+              </button>
               <button type="button" id="m-loc-pick-map-btn" class="tw-btn tw-btn-soft" style="padding:6px 10px;font-size:11.5px;white-space:nowrap;" title="Click a building or point on the Map (including aligned Historical Map Overlays) to capture coordinates">
                 <i class="fa-solid fa-crosshairs"></i> Pick on Map
               </button>
             </div>
+            <div id="m-loc-coord-lookup-results" class="hidden" style="margin-top:6px;padding:8px;border:1px solid var(--border-subtle);border-radius:8px;background:var(--bg-subtle);display:flex;flex-direction:column;gap:6px;"></div>
           </div>
 
           <div style="display:flex;gap:16px;align-items:center;">
@@ -1692,6 +1696,72 @@
       _wireLocationAliasesEditor(body);
       if (!isNew) _wireAttachmentsEditor(body, 'location', locationId);
       if (!isNew && loc.can_delete) _wireDeleteEntity(body, `locations/${locationId}`, 'Location');
+      body.querySelector('#m-loc-lookup-coords-btn')?.addEventListener('click', async () => {
+        const form = body.querySelector('#m-inline-edit-form');
+        const nameVal = (form?.name?.value || '').trim();
+        const parentIdVal = form?.parent_id?.value || '';
+        const coordInp = body.querySelector('input[name="coordinates"]');
+        const resultsBox = body.querySelector('#m-loc-coord-lookup-results');
+        const lookupBtn = body.querySelector('#m-loc-lookup-coords-btn');
+        if (!nameVal) {
+          showToast('Enter a location name first.', true);
+          return;
+        }
+        if (lookupBtn) lookupBtn.disabled = true;
+        if (resultsBox) {
+          resultsBox.classList.remove('hidden');
+          resultsBox.innerHTML = `<div style="font-size:12px;color:var(--text-muted);"><i class="fa-solid fa-spinner fa-spin"></i> Looking up coordinates via OpenStreetMap...</div>`;
+        }
+        try {
+          const baseUrl = window.TIMEWRIT_CONFIG?.urls?.lookupLocationCoordinates || '/api/locations/lookup-coordinates/';
+          const params = new URLSearchParams({ name: nameVal });
+          if (parentIdVal) params.set('parent_id', parentIdVal);
+          const resp = await fetch(`${baseUrl}?${params.toString()}`);
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.error || 'Coordinate lookup failed');
+          const matches = data.results || [];
+          if (!matches.length) {
+            resultsBox.innerHTML = `
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;color:var(--text-muted);">
+                <span>No OpenStreetMap matches for <strong>${escapeHtml(data.query || nameVal)}</strong>.</span>
+                <button type="button" class="tw-btn m-loc-lookup-close" style="padding:2px 7px;font-size:11px;">Close</button>
+              </div>`;
+          } else {
+            resultsBox.innerHTML = `
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                <span style="font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase;">Matches for "${escapeHtml(data.query || nameVal)}"</span>
+                <button type="button" class="tw-btn m-loc-lookup-close" style="padding:2px 7px;font-size:11px;">Close</button>
+              </div>
+              ${matches.map(m => `
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 8px;border-radius:6px;border:1px solid var(--border-subtle);background:var(--bg-surface);font-size:12px;">
+                  <div style="min-width:0;flex:1;">
+                    <div style="color:var(--text-primary);font-weight:600;line-height:1.3;">${escapeHtml(m.display_name)}</div>
+                    <div style="font-family:var(--font-mono);font-size:11px;color:var(--emerald);margin-top:2px;">${escapeHtml(m.coordinates)}</div>
+                  </div>
+                  <button type="button" class="tw-btn tw-btn-primary m-loc-apply-coord" data-coord="${escapeHtml(m.coordinates)}" style="padding:4px 9px;font-size:11px;white-space:nowrap;">Apply</button>
+                </div>`).join('')}`;
+            resultsBox.querySelectorAll('.m-loc-apply-coord').forEach(btn => {
+              btn.addEventListener('click', () => {
+                if (coordInp) {
+                  coordInp.value = btn.dataset.coord || '';
+                  coordInp.focus();
+                }
+                resultsBox.classList.add('hidden');
+                showToast('Coordinates applied!');
+              });
+            });
+          }
+          resultsBox.querySelector('.m-loc-lookup-close')?.addEventListener('click', () => {
+            resultsBox.classList.add('hidden');
+          });
+        } catch (err) {
+          if (resultsBox) {
+            resultsBox.innerHTML = `<div style="font-size:12px;color:var(--rose);">${escapeHtml(err.message)}</div>`;
+          }
+        } finally {
+          if (lookupBtn) lookupBtn.disabled = false;
+        }
+      });
       body.querySelector('#m-loc-pick-map-btn')?.addEventListener('click', () => {
         const coordInp = body.querySelector('input[name="coordinates"]');
         window.TW.mapOverlays?.startCoordPicker({

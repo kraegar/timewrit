@@ -10587,6 +10587,370 @@ class ImageAttributionTests(TestCase):
         self.assertEqual(leg_p.image_license, '')
 
 
+class HubEntityHardeningTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='hub_researcher', password='pw')
+        self.other_user = User.objects.create_user(username='viewer_user', password='pw')
+        self.timeline = Timeline.objects.create(name='Tombstone Hub', owner=self.user)
+        self.source = Source.objects.create(title='Tombstone Epitaph', source_tier='primary', owner=self.user)
+
+    def test_duplicate_sourced_note_prevented_on_staging_commit(self):
+        from .staging import create_staging_batch, commit_batch
+
+        wyatt = Person.objects.create(name='Wyatt Earp', owner=self.user)
+        p_ct = ContentType.objects.get_for_model(Person)
+        SourcedNote.objects.create(
+            content_type=p_ct,
+            object_id=wyatt.pk,
+            note_type='quote',
+            label='Staged Person',
+            text='Wyatt Earp served as deputy marshal in Tombstone.',
+            source=self.source,
+            citation_detail='p. 4',
+            owner=self.user,
+        )
+
+        # Same quote with extra whitespace/newlines should NOT create a duplicate SourcedNote
+        batch = create_staging_batch(
+            self.user,
+            {
+                'title': 'Epitaph Re-extraction',
+                'records': [
+                    {
+                        'record_type': 'person',
+                        'verbatim_quote': 'Wyatt Earp   served as\n  deputy marshal in Tombstone.',
+                        'citation_detail': 'p.  4',
+                        'is_inferred': False,
+                        'payload': {'name': 'Wyatt Earp'},
+                    },
+                    {
+                        'record_type': 'sourced_note',
+                        'verbatim_quote': 'Wyatt Earp served as deputy marshal in Tombstone.',
+                        'citation_detail': 'p. 4',
+                        'is_inferred': False,
+                        'payload': {
+                            'target_type': 'person',
+                            'target_name': 'Wyatt Earp',
+                            'note_type': 'quote',
+                            'text': 'Wyatt Earp served as   deputy marshal in Tombstone.',
+                        },
+                    },
+                ],
+            },
+            timeline_id=self.timeline.id,
+            source_id=self.source.id,
+        )
+        batch.records.filter(record_type='person').update(matched_entity_id=wyatt.pk)
+        batch.records.update(review_status='approved')
+
+        summary = commit_batch(batch, self.user)
+        self.assertEqual(summary['sourced_notes_attached'], 0)
+        self.assertEqual(
+            SourcedNote.objects.filter(content_type=p_ct, object_id=wyatt.pk).count(),
+            1,
+        )
+
+    def test_redundant_staged_relationship_note_suppressed_when_covered_by_batch_event(self):
+        from .models import PersonRelationship
+        from .staging import create_staging_batch, commit_batch
+
+        shared_quote = 'Wyatt Earp and Doc Holliday walked down Fremont Street together.'
+        diff_quote = 'Doc Holliday was a close ally of Wyatt Earp.'
+
+        batch = create_staging_batch(
+            self.user,
+            {
+                'title': 'Fremont Street Batch',
+                'records': [
+                    {
+                        'record_type': 'event',
+                        'verbatim_quote': shared_quote,
+                        'citation_detail': 'Oct. 26, 1881',
+                        'is_inferred': False,
+                        'payload': {
+                            'title': 'Walk to O.K. Corral',
+                            'start_date': '1881-10-26',
+                            'participants': [
+                                {'name': 'Wyatt Earp', 'role': 'Marshal'},
+                                {'name': 'Doc Holliday', 'role': 'Deputy'},
+                            ],
+                        },
+                    },
+                    {
+                        'record_type': 'relationship',
+                        'verbatim_quote': shared_quote,
+                        'citation_detail': 'Oct. 26, 1881',
+                        'is_inferred': False,
+                        'payload': {
+                            'from_person': 'Wyatt Earp',
+                            'to_person': 'Doc Holliday',
+                            'relationship_type': 'ally',
+                        },
+                    },
+                    {
+                        'record_type': 'relationship',
+                        'verbatim_quote': diff_quote,
+                        'citation_detail': 'p. 12',
+                        'is_inferred': False,
+                        'payload': {
+                            'from_person': 'Wyatt Earp',
+                            'to_person': 'Doc Holliday',
+                            'relationship_type': 'friend',
+                        },
+                    },
+                ],
+            },
+            timeline_id=self.timeline.id,
+            source_id=self.source.id,
+        )
+        batch.records.update(review_status='approved')
+        commit_batch(batch, self.user)
+
+        wyatt = Person.objects.get(name='Wyatt Earp', owner=self.user)
+        p_ct = ContentType.objects.get_for_model(Person)
+        person_notes = list(SourcedNote.objects.filter(content_type=p_ct, object_id=wyatt.pk))
+        self.assertEqual(len(person_notes), 1)
+        self.assertEqual(person_notes[0].text, diff_quote)
+        self.assertEqual(PersonRelationship.objects.filter(from_person=wyatt).count(), 2)
+
+    def test_enrich_existing_event_upgrades_coarser_and_circa_dates(self):
+        from .dates import parse_historical_date
+        from .staging import create_staging_batch, commit_batch
+
+        jdn_1881, _ = parse_historical_date('1881')
+        ev_year = TimelineEvent.objects.create(
+            title='Gunfight at the O.K. Corral',
+            start_date=datetime.date(1881, 1, 1),
+            start_date_jdn=jdn_1881,
+            start_date_precision='year',
+            start_date_granularity='year',
+            owner=self.user,
+        )
+        ev_year.timelines.add(self.timeline)
+
+        ev_circa = TimelineEvent.objects.create(
+            title='Wyatt Earp Leaves Tombstone',
+            start_date=datetime.date(1882, 3, 18),
+            start_date_jdn=parse_historical_date('1882-03-18')[0],
+            start_date_precision='circa',
+            start_date_granularity='day',
+            owner=self.user,
+        )
+        ev_circa.timelines.add(self.timeline)
+
+        ev_exact = TimelineEvent.objects.create(
+            title='Already Exact Event',
+            start_date=datetime.date(1881, 10, 26),
+            start_date_jdn=parse_historical_date('1881-10-26')[0],
+            start_date_precision='exact',
+            start_date_granularity='day',
+            owner=self.user,
+        )
+        ev_exact.timelines.add(self.timeline)
+
+        batch = create_staging_batch(
+            self.user,
+            {
+                'title': 'Date Refinement Batch',
+                'records': [
+                    {
+                        'record_type': 'event',
+                        'verbatim_quote': 'The shooting occurred on October 26, 1881.',
+                        'citation_detail': 'p. 1',
+                        'is_inferred': False,
+                        'payload': {
+                            'title': 'Gunfight at the O.K. Corral',
+                            'start_date': '1881-10-26',
+                            'start_date_precision': 'exact',
+                        },
+                    },
+                    {
+                        'record_type': 'event',
+                        'verbatim_quote': 'He departed on March 18, 1882.',
+                        'citation_detail': 'p. 9',
+                        'is_inferred': False,
+                        'payload': {
+                            'title': 'Wyatt Earp Leaves Tombstone',
+                            'start_date': '1882-03-18',
+                            'start_date_precision': 'exact',
+                        },
+                    },
+                    {
+                        'record_type': 'event',
+                        'verbatim_quote': 'Coarser mention in 1881.',
+                        'citation_detail': 'p. 11',
+                        'is_inferred': False,
+                        'payload': {
+                            'title': 'Already Exact Event',
+                            'start_date': '1881',
+                            'start_date_precision': 'circa',
+                        },
+                    },
+                ],
+            },
+            timeline_id=self.timeline.id,
+            source_id=self.source.id,
+        )
+        r1, r2, r3 = list(batch.records.order_by('id'))
+        for rec, target in ((r1, ev_year), (r2, ev_circa), (r3, ev_exact)):
+            rec.matched_entity_id = target.pk
+            rec.reconcile_meta = {'action': 'enrich_existing_event', 'enrich_as': 'sourced_note'}
+            rec.review_status = 'approved'
+            rec.save()
+
+        commit_batch(batch, self.user)
+
+        ev_year.refresh_from_db()
+        self.assertEqual(ev_year.start_date, datetime.date(1881, 10, 26))
+        self.assertEqual(ev_year.start_date_granularity, 'day')
+        self.assertEqual(ev_year.start_date_precision, 'exact')
+
+        ev_circa.refresh_from_db()
+        self.assertEqual(ev_circa.start_date_precision, 'exact')
+        self.assertEqual(ev_circa.start_date_granularity, 'day')
+
+        ev_exact.refresh_from_db()
+        self.assertEqual(ev_exact.start_date, datetime.date(1881, 10, 26))
+        self.assertEqual(ev_exact.start_date_precision, 'exact')
+        self.assertEqual(ev_exact.start_date_granularity, 'day')
+
+        ev_ct = ContentType.objects.get_for_model(TimelineEvent)
+        self.assertTrue(SourcedNote.objects.filter(content_type=ev_ct, object_id=ev_year.pk).exists())
+        self.assertTrue(EntityCitation.objects.filter(content_type=ev_ct, object_id=ev_year.pk, source=self.source).exists())
+
+    def test_synthesize_sourced_notes_endpoint_mocked_gemini(self):
+        from unittest.mock import MagicMock, patch
+
+        wyatt = Person.objects.create(name='Wyatt Earp', owner=self.user)
+        p_ct = ContentType.objects.get_for_model(Person)
+        SourcedNote.objects.create(
+            content_type=p_ct,
+            object_id=wyatt.pk,
+            note_type='quote',
+            label='Staged Person',
+            text='Wyatt Earp arrived in Tombstone in December 1879.',
+            source=self.source,
+            citation_detail='p. 3',
+            owner=self.user,
+        )
+
+        # Non-editor cannot call synthesize
+        self.client.force_login(self.other_user)
+        unauth_resp = self.client.post(
+            '/api/sourced-notes/synthesize/',
+            data=json.dumps({'entity_type': 'person', 'entity_id': wyatt.pk}),
+            content_type='application/json',
+        )
+        self.assertEqual(unauth_resp.status_code, 403)
+
+        self.client.force_login(self.user)
+        fake_gemini_payload = {
+            'synthesized_notes': [
+                {
+                    'label': 'Arrival',
+                    'date_context': 'Dec. 1879',
+                    'text': 'Wyatt Earp arrived in Tombstone in December 1879.',
+                    'source_id': self.source.id,
+                    'citation_detail': 'p. 3',
+                }
+            ]
+        }
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            'candidates': [{'content': {'parts': [{'text': json.dumps(fake_gemini_payload)}]}}],
+            'usageMetadata': {'promptTokenCount': 50, 'candidatesTokenCount': 30, 'totalTokenCount': 80},
+        }
+
+        with patch('timeline.staging.requests.post', return_value=mock_resp) as mock_post:
+            resp = self.client.post(
+                '/api/sourced-notes/synthesize/',
+                data=json.dumps({
+                    'entity_type': 'person',
+                    'entity_id': wyatt.pk,
+                    'api_key': 'test-byok-key',
+                }),
+                content_type='application/json',
+            )
+
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body['model'], 'gemini-3.5-flash-lite')
+        self.assertEqual(len(body['synthesized_notes']), 1)
+        self.assertEqual(body['synthesized_notes'][0]['source_id'], self.source.id)
+        self.assertEqual(body['synthesized_notes'][0]['source_title'], 'Tombstone Epitaph')
+        self.assertEqual(body['synthesized_notes'][0]['citation_detail'], 'p. 3')
+        # Preview-only: original note count remains 1 until user confirms
+        self.assertEqual(SourcedNote.objects.filter(content_type=p_ct, object_id=wyatt.pk).count(), 1)
+        self.assertIn('gemini-3.5-flash-lite', mock_post.call_args[0][0])
+
+    def test_parent_city_coordinate_fallback_and_nominatim_lookup(self):
+        import requests
+        from unittest.mock import MagicMock, patch
+
+        tombstone = Location.objects.create(
+            name='Tombstone',
+            coordinates='31.7126, -110.0676',
+            owner=self.user,
+        )
+        district = Location.objects.create(
+            name='Allen Street District',
+            parent=tombstone,
+            coordinates=None,
+            owner=self.user,
+        )
+        saloon = Location.objects.create(
+            name='Oriental Saloon',
+            parent=district,
+            coordinates='',
+            owner=self.user,
+        )
+        ev = TimelineEvent.objects.create(
+            title='Faro Game at Oriental Saloon',
+            start_date=datetime.date(1881, 10, 25),
+            location=saloon,
+            owner=self.user,
+        )
+        ev.timelines.add(self.timeline)
+
+        self.client.force_login(self.user)
+        resp = self.client.get(f'/api/events/?timeline={self.timeline.id}')
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        ev_loc = data['events'][0]['location']
+        self.assertFalse(ev_loc['coordinates'])
+        self.assertEqual(ev_loc['effective_coordinates'], '31.7126, -110.0676')
+        self.assertTrue(ev_loc['coordinates_approximate'])
+        self.assertEqual(ev_loc['coordinates_source_name'], 'Tombstone')
+
+        # Nominatim coordinate lookup endpoint
+        mock_nom = MagicMock()
+        mock_nom.status_code = 200
+        mock_nom.json.return_value = [
+            {
+                'display_name': 'Tombstone, Cochise County, Arizona, USA',
+                'lat': '31.712600',
+                'lon': '-110.067600',
+                'type': 'city',
+            }
+        ]
+        with patch('timeline.views.requests.get', return_value=mock_nom) as mock_get:
+            lookup_resp = self.client.get(
+                f'/api/locations/lookup-coordinates/?name=Oriental+Saloon&parent_id={tombstone.id}'
+            )
+        self.assertEqual(lookup_resp.status_code, 200)
+        lookup_data = lookup_resp.json()
+        self.assertEqual(lookup_data['query'], 'Oriental Saloon, Tombstone')
+        self.assertEqual(lookup_data['results'][0]['coordinates'], '31.712600, -110.067600')
+        self.assertIn('TimeWrit', mock_get.call_args[1]['headers']['User-Agent'])
+
+        # Graceful error handling when Nominatim is unreachable
+        with patch('timeline.views.requests.get', side_effect=requests.Timeout('timed out')):
+            err_resp = self.client.get('/api/locations/lookup-coordinates/?name=Tombstone')
+        self.assertEqual(err_resp.status_code, 502)
+
+
+
 
 
 

@@ -3,6 +3,7 @@ import json
 import math
 import os
 import re
+import requests
 from django.shortcuts import render, redirect, get_object_or_404
 from django.http import JsonResponse, HttpResponse, FileResponse
 from django.db import models, transaction
@@ -2857,7 +2858,7 @@ def location_detail_json(request, location_id):
     Returns a freshly serialized Location object for the given ID.
     Used by the frontend to fetch current location data on demand.
     """
-    location = get_object_or_404(Location.objects.prefetch_related('aliases', 'attachments', 'disputed_facts__source', 'disputed_facts__disputed_note', 'research_questions', 'sourced_notes__source', 'sourced_notes__disputes__source', 'citations__source'), pk=location_id)
+    location = get_object_or_404(Location.objects.select_related('parent', 'parent__parent').prefetch_related('aliases', 'attachments', 'disputed_facts__source', 'disputed_facts__disputed_note', 'research_questions', 'sourced_notes__source', 'sourced_notes__disputes__source', 'citations__source'), pk=location_id)
     if not _can_view_private_record(location, request.user):
         return JsonResponse({'error': 'Private location'}, status=403)
     sources_cache = {}
@@ -3592,7 +3593,7 @@ def _get_filtered_events(request):
         )
 
     events = events_qs.select_related(
-        'parent', 'location', 'location__parent', 'end_location', 'end_location__parent', 'end_location__owner', 'owner'
+        'parent', 'location', 'location__parent', 'location__parent__parent', 'end_location', 'end_location__parent', 'end_location__parent__parent', 'end_location__owner', 'owner'
     ).prefetch_related(
         'timelines', 
         'additional_images',
@@ -7595,3 +7596,132 @@ def staging_batch_reconcile_json(request, batch_id):
         'usage': summary.get('usage'),
         'batch': serialize_batch(batch, request.user),
     })
+
+
+@sensitive_post_parameters('api_key')
+def synthesize_sourced_notes_json(request):
+    """Calls Gemini to synthesize an entity's SourcedNotes into concise chronological fact previews."""
+    from .staging import synthesize_entity_notes_with_llm
+
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not can_use_workspace_editor(request.user):
+        return JsonResponse({'error': 'Editor access required'}, status=403)
+
+    try:
+        data = json.loads(request.body.decode('utf-8'))
+    except Exception:
+        return JsonResponse({'error': 'Invalid JSON payload'}, status=400)
+
+    if not isinstance(data, dict):
+        return JsonResponse({'error': 'JSON object required'}, status=400)
+
+    try:
+        result = synthesize_entity_notes_with_llm(
+            entity_type=data.get('entity_type'),
+            entity_id=data.get('entity_id'),
+            user=request.user,
+            api_key=data.get('api_key'),
+            model=data.get('model'),
+        )
+    except PermissionError as exc:
+        return JsonResponse({'error': str(exc)}, status=403)
+    except LookupError as exc:
+        return JsonResponse({'error': str(exc)}, status=404)
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=400)
+    except RuntimeError as exc:
+        return JsonResponse({'error': str(exc)}, status=502)
+
+    return JsonResponse({'status': 'ok', **result})
+
+
+def lookup_location_coordinates_json(request):
+    """Queries OpenStreetMap Nominatim for location coordinates using `name` (plus optional `parent_id`/`parent_name`)."""
+    if request.method not in ('GET', 'POST'):
+        return JsonResponse({'error': 'GET or POST required'}, status=405)
+    if not can_use_workspace_editor(request.user):
+        return JsonResponse({'error': 'Editor access required'}, status=403)
+
+    if request.method == 'POST':
+        try:
+            payload = json.loads(request.body.decode('utf-8')) if request.body else {}
+        except Exception:
+            payload = {}
+        raw_q = (payload.get('q') or '').strip()
+        name = (payload.get('name') or '').strip()
+        parent_id = payload.get('parent_id')
+        parent_name = (payload.get('parent_name') or '').strip()
+    else:
+        raw_q = (request.GET.get('q') or '').strip()
+        name = (request.GET.get('name') or '').strip()
+        parent_id = request.GET.get('parent_id')
+        parent_name = (request.GET.get('parent_name') or '').strip()
+
+    if not parent_name and parent_id not in (None, '', '0', 0):
+        try:
+            pid = int(parent_id)
+        except (TypeError, ValueError):
+            pid = None
+        if pid is not None:
+            parent_loc = Location.objects.filter(pk=pid).only('id', 'name').first()
+            if parent_loc:
+                parent_name = (parent_loc.name or '').strip()
+
+    if raw_q:
+        query = raw_q
+    else:
+        clean_name = name.replace('>', ', ').strip()
+        clean_parent = parent_name.replace('>', ', ').strip()
+        if clean_name and clean_parent and clean_parent.lower() not in clean_name.lower():
+            query = f"{clean_name}, {clean_parent}"
+        else:
+            query = clean_name
+
+    if not query:
+        return JsonResponse({'error': 'Location name or query is required.'}, status=400)
+
+    try:
+        resp = requests.get(
+            'https://nominatim.openstreetmap.org/search',
+            params={'q': query, 'format': 'jsonv2', 'limit': 5},
+            headers={
+                'User-Agent': 'TimeWrit/2.0 (Historical Research App)',
+                'Accept': 'application/json',
+            },
+            timeout=10,
+        )
+    except requests.RequestException as exc:
+        return JsonResponse({'error': f'Coordinate lookup failed: {exc.__class__.__name__}'}, status=502)
+
+    if resp.status_code != 200:
+        return JsonResponse({'error': f'Nominatim returned HTTP {resp.status_code}'}, status=502)
+
+    try:
+        raw_results = resp.json()
+    except Exception:
+        return JsonResponse({'error': 'Invalid response from coordinate lookup service.'}, status=502)
+
+    if not isinstance(raw_results, list):
+        return JsonResponse({'error': 'Unexpected response format from coordinate lookup service.'}, status=502)
+
+    results = []
+    for item in raw_results:
+        if not isinstance(item, dict):
+            continue
+        try:
+            lat = float(item.get('lat'))
+            lng = float(item.get('lon'))
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(lat) and math.isfinite(lng)):
+            continue
+        results.append({
+            'display_name': (item.get('display_name') or query)[:300],
+            'lat': lat,
+            'lng': lng,
+            'coordinates': f"{lat:.6f}, {lng:.6f}",
+            'type': item.get('type') or item.get('class') or '',
+        })
+
+    return JsonResponse({'query': query, 'results': results})

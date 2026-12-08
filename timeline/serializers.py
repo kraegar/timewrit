@@ -317,6 +317,35 @@ def resolve_location_full_name(location, event_date=None, _seen=None):
         return f"{parent_name} > {local_name}"
     return local_name
 
+def resolve_location_coordinates(location):
+    """
+    Returns `(effective_coordinates, is_approximate, source_location_name)`.
+    Walks up the `parent` chain with a cycle guard if `location.coordinates` is empty.
+    """
+    if not location:
+        return None, False, None
+    own = (location.coordinates or '').strip()
+    if own:
+        return own, False, None
+    seen = set()
+    if getattr(location, 'pk', None) is not None:
+        seen.add(location.pk)
+    curr = getattr(location, 'parent', None)
+    depth = 0
+    while curr is not None and depth < 10:
+        curr_pk = getattr(curr, 'pk', None)
+        if curr_pk is not None:
+            if curr_pk in seen:
+                break
+            seen.add(curr_pk)
+        coords = (curr.coordinates or '').strip()
+        if coords:
+            return coords, True, curr.name
+        curr = getattr(curr, 'parent', None)
+        depth += 1
+    return None, False, None
+
+
 def serialize_location_alias(alias):
     return {
         'id': alias.id,
@@ -337,6 +366,7 @@ def serialize_location(location, sources_cache=None, event_date=None, request_us
 
     resolved_short_name = resolve_location_name(location, event_date)
     resolved_full_name = resolve_location_full_name(location, event_date)
+    eff_coords, coords_approx, coords_src_name = resolve_location_coordinates(location)
 
     data = {
         'id': location.id,
@@ -344,6 +374,9 @@ def serialize_location(location, sources_cache=None, event_date=None, request_us
         'display_name': resolved_full_name,
         'parent_name': location.parent.name if location.parent else None,
         'coordinates': location.coordinates,
+        'effective_coordinates': eff_coords,
+        'coordinates_approximate': coords_approx,
+        'coordinates_source_name': coords_src_name,
         'description': location.description,
         'image': image_url,
         'image_attribution': location.image_attribution or '',
@@ -595,6 +628,8 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
     ev_end_loc = event.end_location if _can_serialize_private(event.end_location, include_private=include_private, request_user=request_user) else None
     loc_alias = ev_loc.resolve_alias_at_jdn(start_jdn) if ev_loc else None
     end_loc_alias = ev_end_loc.resolve_alias_at_jdn(end_jdn) if ev_end_loc else None
+    loc_eff_coords, loc_coords_approx, loc_coords_src = resolve_location_coordinates(ev_loc)
+    end_eff_coords, end_coords_approx, end_coords_src = resolve_location_coordinates(ev_end_loc)
     timelines_list = list(event.timelines.all())
     data = {
         'id': event.id,
@@ -629,7 +664,10 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
             'display_name': loc_alias.name if loc_alias is not None else ev_loc.name,
             'alias_valid_from': loc_alias.get_historical_iso('valid_from') if loc_alias is not None else None,
             'alias_valid_to': loc_alias.get_historical_iso('valid_to') if loc_alias is not None else None,
-            'coordinates': ev_loc.coordinates
+            'coordinates': ev_loc.coordinates,
+            'effective_coordinates': loc_eff_coords,
+            'coordinates_approximate': loc_coords_approx,
+            'coordinates_source_name': loc_coords_src,
         } if ev_loc else None,
         'end_location_name': ev_end_loc.name if ev_end_loc else None,
         'end_location': {
@@ -638,7 +676,10 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
             'display_name': end_loc_alias.name if end_loc_alias is not None else ev_end_loc.name,
             'alias_valid_from': end_loc_alias.get_historical_iso('valid_from') if end_loc_alias is not None else None,
             'alias_valid_to': end_loc_alias.get_historical_iso('valid_to') if end_loc_alias is not None else None,
-            'coordinates': ev_end_loc.coordinates
+            'coordinates': ev_end_loc.coordinates,
+            'effective_coordinates': end_eff_coords,
+            'coordinates_approximate': end_coords_approx,
+            'coordinates_source_name': end_coords_src,
         } if ev_end_loc else None,
         'is_approximate_route': bool(event.is_approximate_route),
         'owner': event.owner.username if event.owner else None,
