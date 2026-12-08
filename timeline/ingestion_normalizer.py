@@ -182,6 +182,7 @@ PASSAGE_INGESTION_JSON_SCHEMA = {
                             "required": ["record_type", "payload"],
                             "properties": {
                                 "record_type": {"type": "string", "enum": list(VALID_RECORD_TYPES)},
+                                "name_or_title": {"type": "string"},
                                 "track_as_record": {"type": "boolean"},
                                 "is_inferred": {"type": "boolean"},
                                 "payload": {"type": "object"},
@@ -479,6 +480,43 @@ def _clean_participants(raw_participants):
     return out
 
 
+_WORD_ORDINALS = {
+    'first': 1, 'second': 2, 'third': 3, 'fourth': 4, 'fifth': 5,
+    'sixth': 6, 'seventh': 7, 'eighth': 8, 'ninth': 9, 'tenth': 10,
+    'eleventh': 11, 'twelfth': 12, 'thirteenth': 13, 'fourteenth': 14, 'fifteenth': 15,
+    'sixteenth': 16, 'seventeenth': 17, 'eighteenth': 18, 'nineteenth': 19, 'twentieth': 20,
+    'twenty-first': 21, 'twenty first': 21,
+}
+
+_CENTURY_PHRASE_RE = re.compile(
+    r'^(?:(early|mid|late)\s*[-\s]*)?([a-z-]+|\d{1,3}(?:st|nd|rd|th))\s+(?:century|c\.?)(?:\s+(bce?|ce|ad))?$',
+    re.IGNORECASE,
+)
+
+
+def _ordinal_suffix(n):
+    if 11 <= (n % 100) <= 13:
+        return f"{n}th"
+    return f"{n}{ {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th') }"
+
+
+def _normalize_century_words(text):
+    """Converts phrases like 'early eighteenth century' to ('18th century', True)."""
+    s = _collapse_ws(text)
+    m = _CENTURY_PHRASE_RE.fullmatch(s)
+    if not m:
+        return s, False
+    modifier = bool(m.group(1))
+    raw_num = m.group(2).lower()
+    era = f" {m.group(3)}" if m.group(3) else ''
+    if raw_num in _WORD_ORDINALS:
+        ord_str = _ordinal_suffix(_WORD_ORDINALS[raw_num])
+        return f"{ord_str} century{era}", modifier
+    if re.fullmatch(r'\d{1,3}(?:st|nd|rd|th)', raw_num):
+        return f"{raw_num} century{era}", modifier
+    return s, False
+
+
 def _normalize_date_value(
     raw_date,
     raw_jdn=None,
@@ -513,8 +551,15 @@ def _normalize_date_value(
     s = _collapse_ws(raw_date)
     dtext = _collapse_ws(date_text or '')
 
+    # Normalize word-ordinal centuries (e.g. "early eighteenth century" -> "18th century")
+    s_cent, cent_mod = _normalize_century_words(s)
+    if s_cent != s:
+        s = s_cent
+        if cent_mod:
+            inferred_flag = True
+
     # Detect uncertainty prefixes
-    prefix_prec = None
+    prefix_prec = 'circa' if cent_mod else None
     if re.match(r'^(?:c\.|ca\.|circa|about|approx\.?|around)\s+', s, re.IGNORECASE):
         prefix_prec = 'circa'
     elif re.match(r'^(?:bef\.|before|by|prior\s+to)\s+', s, re.IGNORECASE):
@@ -599,8 +644,90 @@ def _normalize_date_value(
     if eff_gran == 'year' and re.fullmatch(r'[+-]?\d{1,6}-01-01', s):
         y, _, _ = jdn_to_astro(jdn)
         clean_out = str(y)
+    elif eff_gran == 'day' and re.search(r'[A-Za-z]', s) and not re.search(r'\b(?:bce?|ce|ad)\b', s, re.IGNORECASE):
+        y, m, d = jdn_to_astro(jdn)
+        if y > 0:
+            clean_out = f"{y:04d}-{m:02d}-{d:02d}"
+    elif eff_gran == 'month' and re.search(r'[A-Za-z]', s) and not re.search(r'\b(?:bce?|ce|ad)\b', s, re.IGNORECASE):
+        y, m, _ = jdn_to_astro(jdn)
+        if y > 0:
+            clean_out = f"{y:04d}-{m:02d}"
 
     return clean_out, jdn, eff_prec, eff_gran, inferred_flag
+
+
+def _extract_dates_from_date_text(date_text, calendar_config=None):
+    """
+    Conservatively extracts `(raw_start, raw_end, force_inferred)` from a prose
+    `date_text` string (single date, span, parenthetical anchor, or relative prose).
+    Never guesses unstated dates.
+    """
+    txt = _collapse_ws(date_text)
+    if not txt:
+        return None, None, False
+
+    def _can_parse(candidate):
+        _, jdn, _, _, _ = _normalize_date_value(
+            candidate,
+            calendar_config=calendar_config,
+            strict_unparseable=False,
+        )
+        return jdn is not None
+
+    def _resolve_endpoint(part):
+        p_clean = _collapse_ws(part)
+        if not p_clean:
+            return None, False
+        if _can_parse(p_clean):
+            return p_clean, False
+        for m in re.finditer(r'\(([^()]+)\)', p_clean):
+            inner = _collapse_ws(m.group(1))
+            if _can_parse(inner):
+                return inner, True
+        return None, True
+
+    # 1. Whole string parses directly as a single date
+    if _can_parse(txt):
+        return txt, None, False
+
+    # 2. Check leading uncertainty prefix so it propagates to both span endpoints
+    m_pref = re.match(r'^((?:c\.|ca\.|circa|about|approx\.?|around)\s+)(.+)$', txt, re.IGNORECASE)
+    prefix = m_pref.group(1) if m_pref else ''
+    body = m_pref.group(2).strip() if m_pref else txt
+
+    # 3. Try splitting span on en/em-dash, 'to'/'through'/'until', spaced hyphen, or year-hyphen-year
+    span_parts = None
+    for pat in (r'\s*[–—]\s*', r'\s+(?:to|through|until)\s+', r'\s+-\s+'):
+        parts = re.split(pat, body, maxsplit=1, flags=re.IGNORECASE)
+        if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+            span_parts = (parts[0].strip(), parts[1].strip())
+            break
+    if not span_parts:
+        m_yh = re.fullmatch(r'(\d{3,5})\s*-\s*(\d{3,5}(?:\s*(?:bce?|ce|ad))?)', body, re.IGNORECASE)
+        if m_yh:
+            span_parts = (m_yh.group(1), m_yh.group(2))
+    if not span_parts:
+        and_parts = re.split(r'\s+and\s+', body, maxsplit=1, flags=re.IGNORECASE)
+        if len(and_parts) == 2 and _can_parse(and_parts[0]) and _can_parse(and_parts[1]):
+            span_parts = (and_parts[0].strip(), and_parts[1].strip())
+
+    if span_parts:
+        left_raw = f"{prefix}{span_parts[0]}" if prefix and not re.match(r'^(?:c\.|ca\.|circa|about)', span_parts[0], re.IGNORECASE) else span_parts[0]
+        right_raw = f"{prefix}{span_parts[1]}" if prefix and not re.match(r'^(?:c\.|ca\.|circa|about)', span_parts[1], re.IGNORECASE) else span_parts[1]
+        s_res, s_inf = _resolve_endpoint(left_raw)
+        e_res, e_inf = _resolve_endpoint(right_raw)
+        return s_res, e_res, (s_inf or e_inf)
+
+    # 4. Unsplit string: inspect parenthetical groups (e.g. "Civil War (1862–1865)" or "six years after 1848 (circa 1854)")
+    for m in re.finditer(r'\(([^()]+)\)', txt):
+        inner = _collapse_ws(m.group(1))
+        if inner:
+            s_in, e_in, _ = _extract_dates_from_date_text(inner, calendar_config=calendar_config)
+            if s_in or e_in:
+                return s_in, e_in, True
+
+    # 5. Purely relative/unparseable prose (e.g. "eight months after 1839") -> keep date_text only
+    return None, None, True
 
 
 def _normalize_source_meta(raw_source):
@@ -649,13 +776,28 @@ def normalize_record_payload(
         p['title'] = p.get('name_or_title')
     elif record_type == 'event' and not _clean_str(p.get('title')) and _clean_str(p.get('name')):
         p['title'] = p.get('name')
-    elif record_type == 'dispute' and not _clean_str(p.get('claim_label')) and _clean_str(p.get('name_or_title')):
-        p['claim_label'] = p.get('name_or_title')
     elif record_type == 'sourced_note':
-        if not _clean_str(p.get('label')) and _clean_str(p.get('name_or_title')):
-            p['label'] = p.get('name_or_title')
+        if not _clean_str(p.get('label')):
+            p['label'] = p.get('title') or p.get('name_or_title') or ''
+        if not _clean_str(p.get('date_context')) and _clean_str(p.get('date_text') or p.get('date')):
+            p['date_context'] = p.get('date_text') or p.get('date')
         if not _clean_str(p.get('text')):
-            p['text'] = p.get('note') or p.get('content') or ''
+            p['text'] = p.get('note') or p.get('content') or p.get('summary') or ''
+    elif record_type == 'dispute':
+        if not _clean_str(p.get('claim_label')) and _clean_str(p.get('name_or_title')):
+            p['claim_label'] = p.get('name_or_title')
+        if not _clean_str(p.get('field_name')) and _clean_str(p.get('field') or p.get('disputed_field')):
+            p['field_name'] = p.get('field') or p.get('disputed_field')
+        if not _clean_str(p.get('alternative_value')):
+            p['alternative_value'] = (
+                p.get('claim')
+                or p.get('competing_claim')
+                or p.get('alternative_claim')
+                or p.get('value')
+                or p.get('content')
+                or p.get('summary')
+                or ''
+            )
 
     if record_type == 'location' and not _clean_str(p.get('location_type')) and _clean_str(p.get('type')):
         p['location_type'] = p.get('type')
@@ -767,10 +909,20 @@ def normalize_record_payload(
         if not raw_title:
             raise ValueError(f"Record #{idx} (event) requires a non-empty payload.title.")
         title = smart_title_case(raw_title)[:255]
-        desc = _clean_str(p.get('description')) or None
+        desc = _clean_str(p.get('description')) or _clean_str(p.get('summary')) or None
         date_text = _collapse_ws(p.get('date_text')) or None
         raw_start = p.get('start_date')
         raw_end = p.get('end_date')
+
+        # Extract start/end anchors from date_text when structured start_date is absent
+        if not raw_start and date_text:
+            ext_s, ext_e, dt_inf = _extract_dates_from_date_text(date_text, calendar_config=calendar_config)
+            if ext_s:
+                raw_start = ext_s
+            if not raw_end and ext_e:
+                raw_end = ext_e
+            if dt_inf:
+                eff_inferred = True
 
         # Preserve prose date strings in date_text when start_date contains non-ISO prose
         if raw_start and not date_text:
@@ -866,11 +1018,33 @@ def normalize_record_payload(
         if not from_p or not to_p:
             raise ValueError(f"Record #{idx} (relationship) requires payload.from_person and payload.to_person.")
         rel_type = normalize_relationship_type(p.get('relationship_type'))
+        s_txt = _collapse_ws(p.get('start_date_text'))
+        e_txt = _collapse_ws(p.get('end_date_text'))
         date_text = _collapse_ws(p.get('date_text')) or None
+        if not date_text and (s_txt or e_txt):
+            date_text = f"{s_txt} – {e_txt}" if (s_txt and e_txt) else (s_txt or e_txt)
         if date_text and _SPECULATIVE_RE.search(date_text):
             eff_inferred = True
+
+        raw_start = p.get('start_date')
+        raw_end = p.get('end_date')
+        if not raw_start and s_txt:
+            raw_start, _, s_dt_inf = _extract_dates_from_date_text(s_txt, calendar_config=calendar_config)
+            if s_dt_inf:
+                eff_inferred = True
+        if not raw_end and e_txt:
+            raw_end, _, e_dt_inf = _extract_dates_from_date_text(e_txt, calendar_config=calendar_config)
+            if e_dt_inf:
+                eff_inferred = True
+        if not raw_start and not s_txt and date_text:
+            raw_start, ext_e, dt_inf = _extract_dates_from_date_text(date_text, calendar_config=calendar_config)
+            if not raw_end and ext_e:
+                raw_end = ext_e
+            if dt_inf:
+                eff_inferred = True
+
         s_val, s_jdn, s_prec, s_gran, s_inf = _normalize_date_value(
-            p.get('start_date'),
+            raw_start,
             raw_jdn=p.get('start_date_jdn'),
             raw_precision=p.get('start_date_precision'),
             raw_granularity=p.get('start_date_granularity'),
@@ -880,7 +1054,7 @@ def normalize_record_payload(
             label_for_error=f"Record #{idx} (relationship) start_date",
         )
         e_val, e_jdn, e_prec, e_gran, e_inf = _normalize_date_value(
-            p.get('end_date'),
+            raw_end,
             raw_jdn=p.get('end_date_jdn'),
             raw_precision=p.get('end_date_precision'),
             raw_granularity=p.get('end_date_granularity'),
@@ -1343,6 +1517,117 @@ def _validate_location_cycles(records):
             curr = parent_idx[curr]
 
 
+def _hoist_outer_extraction_fields(item, raw_payload, rtype, idx):
+    """
+    Validates `raw_payload` is a dict, hoists outer `name_or_title` / `name` / `title`
+    into a copy of `raw_payload` when missing inside, and extracts any `related_entities`
+    list for downstream `sourced_note` / `dispute` target resolution.
+    """
+    if not isinstance(raw_payload, dict):
+        raise ValueError(f"Record #{idx} ({rtype}) must have a JSON object 'payload'.")
+    pl = dict(raw_payload)
+    outer_name = _collapse_ws(item.get('name_or_title') or item.get('name') or item.get('title'))
+    if outer_name and not _clean_str(pl.get('name_or_title')):
+        pl['name_or_title'] = outer_name
+
+    raw_rel = pl.get('related_entities')
+    if raw_rel is None:
+        raw_rel = item.get('related_entities')
+    if raw_rel is None:
+        subj = pl.get('entity') or pl.get('subject') or item.get('entity') or item.get('subject')
+        if subj:
+            raw_rel = [subj]
+    related = []
+    if isinstance(raw_rel, list):
+        related = [_collapse_ws(x) for x in raw_rel if _collapse_ws(x)]
+    elif isinstance(raw_rel, str) and _collapse_ws(raw_rel):
+        related = [_collapse_ws(raw_rel)]
+    return pl, related
+
+
+def _resolve_note_and_dispute_targets(passages, existing_locations=None):
+    """
+    Populates missing `target_name` / `target_type` on `sourced_note` and `dispute`
+    extractions from `_related_entities` (matching same-passage or batch entities,
+    preferring `track_as_record=True`) or falling back to the passage's primary
+    event/person/location, then strips `_related_entities`.
+    """
+    batch_index = {}
+    passage_index = {}
+    passage_fallback = {}
+
+    for p_obj in passages:
+        pid = p_obj.get('passage_id') or ''
+        p_map = passage_index.setdefault(pid, {})
+        first_event = None
+        first_tracked_person = None
+        first_tracked_loc = None
+        for ext in p_obj.get('extractions', []):
+            rt = ext.get('record_type')
+            if rt not in ('person', 'location', 'event'):
+                continue
+            pl = ext.get('payload') or {}
+            cname = pl.get('title') if rt == 'event' else pl.get('name')
+            if not cname:
+                continue
+            key = _strip_accents_and_punct(cname)
+            tracked = bool(ext.get('track_as_record', True))
+            entry = (rt, cname, tracked)
+            if key:
+                if key not in p_map or (tracked and not p_map[key][2]):
+                    p_map[key] = entry
+                if key not in batch_index or (tracked and not batch_index[key][2]):
+                    batch_index[key] = entry
+            if rt == 'event' and first_event is None:
+                first_event = ('event', cname)
+            elif rt == 'person' and tracked and first_tracked_person is None:
+                first_tracked_person = ('person', cname)
+            elif rt == 'location' and tracked and first_tracked_loc is None:
+                first_tracked_loc = ('location', cname)
+        passage_fallback[pid] = first_event or first_tracked_person or first_tracked_loc
+
+    for p_obj in passages:
+        pid = p_obj.get('passage_id') or ''
+        p_map = passage_index.get(pid, {})
+        for ext in p_obj.get('extractions', []):
+            related = ext.pop('_related_entities', None) or []
+            if ext.get('record_type') not in ('sourced_note', 'dispute'):
+                continue
+            pl = ext.get('payload') or {}
+            if _clean_str(pl.get('target_name')):
+                continue
+
+            chosen = None
+            # 1. Match related_entities against same-passage entities (tracked preferred)
+            best_tracked = None
+            best_any = None
+            for cand in related:
+                ck = _strip_accents_and_punct(cand)
+                if not ck:
+                    continue
+                hit = p_map.get(ck) or batch_index.get(ck)
+                if hit:
+                    if hit[2] and best_tracked is None:
+                        best_tracked = (hit[0], hit[1])
+                    elif best_any is None:
+                        best_any = (hit[0], hit[1])
+            chosen = best_tracked or best_any
+
+            # 2. If related_entities didn't match a staged entity, use first related_entity name
+            if not chosen and related:
+                first_rel = related[0]
+                ttype = 'location' if _location_exists_in_db(first_rel, existing_locations) else 'person'
+                chosen = (ttype, first_rel[:255])
+
+            # 3. Fallback to primary event / tracked person / tracked location in same passage
+            if not chosen:
+                chosen = passage_fallback.get(pid)
+
+            if chosen:
+                pl['target_type'] = chosen[0]
+                pl['target_name'] = chosen[1]
+
+
 def normalize_ingestion_payload(raw_data, default_title=None, existing_locations=None, calendar_config=None):
     """
     Normalizes either a passage-grouped payload (`passages[]`) or a legacy flat v2
@@ -1397,11 +1682,12 @@ def normalize_ingestion_payload(raw_data, default_title=None, existing_locations
                 if not isinstance(ext, dict):
                     raise ValueError(f"Extraction #{rec_counter} in passage {pid} must be a JSON object.")
                 rtype = _clean_str(ext.get('record_type')).lower()
+                raw_pl, related_ents = _hoist_outer_extraction_fields(ext, ext.get('payload'), rtype, rec_counter)
                 ext_quote = ext.get('verbatim_quote') if ext.get('verbatim_quote') is not None else quote
                 ext_cit = ext.get('citation_detail') if ext.get('citation_detail') is not None else cit_detail
                 clean_pl, eff_inf, eff_track = normalize_record_payload(
                     rtype,
-                    ext.get('payload'),
+                    raw_pl,
                     verbatim_quote='' if ext_quote is None else str(ext_quote).strip(),
                     is_inferred=bool(ext.get('is_inferred', False)),
                     track_as_record=bool(ext.get('track_as_record', True)),
@@ -1418,6 +1704,7 @@ def normalize_ingestion_payload(raw_data, default_title=None, existing_locations
                     'track_as_record': eff_track,
                     'coalesce_key': _compute_coalesce_key(rtype, clean_pl),
                     'passage_id': pid,
+                    '_related_entities': related_ents,
                 })
 
             passages.append({
@@ -1459,6 +1746,7 @@ def normalize_ingestion_payload(raw_data, default_title=None, existing_locations
             if not isinstance(item, dict):
                 raise ValueError(f"Record #{idx} must be a JSON object.")
             rtype = _clean_str(item.get('record_type')).lower()
+            raw_pl, related_ents = _hoist_outer_extraction_fields(item, item.get('payload'), rtype, idx)
             raw_vq = item.get('verbatim_quote')
             verbatim_quote = '' if raw_vq is None else str(raw_vq).strip()
             raw_cd = item.get('citation_detail')
@@ -1466,7 +1754,7 @@ def normalize_ingestion_payload(raw_data, default_title=None, existing_locations
 
             clean_pl, eff_inf, eff_track = normalize_record_payload(
                 rtype,
-                item.get('payload'),
+                raw_pl,
                 verbatim_quote=verbatim_quote,
                 is_inferred=bool(item.get('is_inferred', False)),
                 track_as_record=bool(item.get('track_as_record', True)),
@@ -1504,6 +1792,7 @@ def normalize_ingestion_payload(raw_data, default_title=None, existing_locations
                 'track_as_record': eff_track,
                 'coalesce_key': _compute_coalesce_key(rtype, clean_pl),
                 'passage_id': p_obj['passage_id'],
+                '_related_entities': related_ents,
             })
 
     _resolve_location_hierarchies(
@@ -1511,6 +1800,7 @@ def normalize_ingestion_payload(raw_data, default_title=None, existing_locations
         existing_locations=existing_locations,
         is_flat_mode=(input_mode == 'flat_v2'),
     )
+    _resolve_note_and_dispute_targets(passages, existing_locations=existing_locations)
     _dedup_and_symmetrize_relationships(passages)
 
     flat_records = []

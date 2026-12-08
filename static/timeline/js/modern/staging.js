@@ -683,7 +683,10 @@
       const sourceOpts = availableSources.length
         ? availableSources
         : (currentBatch.source_id ? [{ id: currentBatch.source_id, name: currentBatch.source_title || `Source #${currentBatch.source_id}` }] : []);
-      _fillSelectOptions(editSourceSelect, sourceOpts, '— No Source —', currentBatch.source_id || '');
+      const autoSrcTitle = !currentBatch.source_id && currentBatch.source_meta && currentBatch.source_meta.title
+        ? `Auto-create: ${currentBatch.source_meta.title}`
+        : '— No Source —';
+      _fillSelectOptions(editSourceSelect, sourceOpts, autoSrcTitle, currentBatch.source_id || '');
       editSourceSelect.disabled = isBatchCommitted;
     }
     if (saveMetaBtn) saveMetaBtn.classList.toggle('hidden', isBatchCommitted);
