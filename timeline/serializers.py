@@ -50,7 +50,10 @@ def serialize_attachments(attachments_manager, include_private=False):
             'url': _safe_image_url(attachment.file), 
             'relative_path': _safe_image_url(attachment.file, relative=True) if include_private else None,
             'type': attachment.file_type, 
-            'description': attachment.description
+            'description': attachment.description,
+            'image_attribution': attachment.image_attribution or '',
+            'image_source_url': attachment.image_source_url or '',
+            'image_license': attachment.image_license or '',
         } for attachment in attachments_manager.all()
     ]
 
@@ -343,6 +346,9 @@ def serialize_location(location, sources_cache=None, event_date=None, request_us
         'coordinates': location.coordinates,
         'description': location.description,
         'image': image_url,
+        'image_attribution': location.image_attribution or '',
+        'image_source_url': location.image_source_url or '',
+        'image_license': location.image_license or '',
         'link': location.link,
         'wikipedia_url': location.wikipedia_url,
         'established_date': location.get_historical_iso('established_date'),
@@ -445,6 +451,9 @@ def serialize_person(person, sources_cache=None, include_details=True, relations
             'disambiguation': person.disambiguation,
             'description': person.description,
             'image': _safe_image_url(person.image),
+            'image_attribution': person.image_attribution or '',
+            'image_source_url': person.image_source_url or '',
+            'image_license': person.image_license or '',
             'link': person.link,
             'wikipedia_url': person.wikipedia_url,
             'birth_date': person.get_historical_iso('birth_date'),
@@ -554,14 +563,29 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
     main_path = _safe_image_url(event.image, relative=True) if include_private else None
     
     if main_url:
-        images.append({'url': main_url, 'path': main_path, 'caption': event.title})
+        images.append({
+            'url': main_url,
+            'path': main_path,
+            'caption': event.title,
+            'image_attribution': '',
+            'image_source_url': '',
+            'image_license': '',
+        })
 
     featured_url = main_url
     for img in event.additional_images.all():
         url = _safe_image_url(img.image)
         path = _safe_image_url(img.image, relative=True) if include_private else None
         if url and url != featured_url:
-            images.append({'url': url, 'path': path, 'caption': img.caption or event.title})
+            images.append({
+                'id': img.id,
+                'url': url,
+                'path': path,
+                'caption': img.caption or event.title,
+                'image_attribution': img.image_attribution or '',
+                'image_source_url': img.image_source_url or '',
+                'image_license': img.image_license or '',
+            })
 
     start_iso = event.get_historical_iso('start_date')
     end_iso = event.get_historical_iso('end_date')

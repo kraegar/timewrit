@@ -214,6 +214,28 @@ def _apply_primary_image(obj, request, payload):
         obj.image = None
 
 
+def _apply_image_attribution(obj, data):
+    """Applies and validates optional TASL image attribution fields from a payload/POST dict."""
+    from django.core.validators import URLValidator
+    from django.core.exceptions import ValidationError
+
+    if 'image_attribution' in data:
+        obj.image_attribution = (data.get('image_attribution') or '').strip()[:300]
+    if 'image_source_url' in data:
+        src_url = (data.get('image_source_url') or '').strip()
+        if src_url:
+            if len(src_url) > 500:
+                raise ValueError('Image source URL must be 500 characters or fewer.')
+            validator = URLValidator(schemes=['http', 'https'])
+            try:
+                validator(src_url)
+            except ValidationError:
+                raise ValueError('Image source URL must be a valid http(s) URL.')
+        obj.image_source_url = src_url
+    if 'image_license' in data:
+        obj.image_license = (data.get('image_license') or '').strip()[:100]
+
+
 def _validate_uploaded_image(uploaded, label='Image', max_mb=25):
     """Validates uploaded image size and verifies image headers with Pillow."""
     if not uploaded:
@@ -264,7 +286,14 @@ def event_detail_json(request, event_id):
     for img in event.additional_images.all():
         try:
             if img.image:
-                gallery_images.append({'id': img.id, 'url': img.image.url, 'caption': img.caption or ''})
+                gallery_images.append({
+                    'id': img.id,
+                    'url': img.image.url,
+                    'caption': img.caption or '',
+                    'image_attribution': img.image_attribution or '',
+                    'image_source_url': img.image_source_url or '',
+                    'image_license': img.image_license or '',
+                })
         except Exception:
             pass
     data['gallery_images'] = gallery_images
@@ -566,6 +595,7 @@ def save_person_json(request):
     person.needs_research = bool(payload.get('needs_research', False))
     try:
         _apply_primary_image(person, request, payload)
+        _apply_image_attribution(person, payload)
     except ValueError as exc:
         return JsonResponse({'error': str(exc)}, status=400)
     person.save()
@@ -624,6 +654,7 @@ def save_location_json(request):
     loc.needs_research = bool(payload.get('needs_research', False))
     try:
         _apply_primary_image(loc, request, payload)
+        _apply_image_attribution(loc, payload)
     except ValueError as exc:
         return JsonResponse({'error': str(exc)}, status=400)
 
@@ -1115,13 +1146,18 @@ def save_attachment_json(request):
                 ftype = 'other'
         title = (data.get('title') or '').strip()[:255] or os.path.basename(uploaded.name or 'Attachment')[:255]
         desc = (data.get('description') or '').strip() or None
-        att = Attachment.objects.create(
+        att = Attachment(
             title=title,
             file=uploaded,
             file_type=ftype,
             description=desc,
             owner=request.user,
         )
+        try:
+            _apply_image_attribution(att, data)
+        except ValueError as exc:
+            return JsonResponse({'error': str(exc)}, status=400)
+        att.save()
 
     target.attachments.add(att)
     from django.core.cache import cache
@@ -1135,6 +1171,9 @@ def save_attachment_json(request):
             'url': _safe_image_url(att.file),
             'type': att.file_type,
             'description': att.description,
+            'image_attribution': att.image_attribution or '',
+            'image_source_url': att.image_source_url or '',
+            'image_license': att.image_license or '',
         },
     })
 
@@ -1487,7 +1526,12 @@ def add_event_gallery_image_json(request, event_id):
     except ValueError as exc:
         return JsonResponse({'error': str(exc)}, status=400)
     caption = (request.POST.get('caption') or '').strip() or None
-    ev_img = EventImage.objects.create(event=event, image=img_file, caption=caption)
+    ev_img = EventImage(event=event, image=img_file, caption=caption)
+    try:
+        _apply_image_attribution(ev_img, request.POST)
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=400)
+    ev_img.save()
     from django.core.cache import cache
     cache.clear()
     return JsonResponse({
@@ -1496,6 +1540,9 @@ def add_event_gallery_image_json(request, event_id):
             'id': ev_img.id,
             'url': ev_img.image.url if ev_img.image else '',
             'caption': ev_img.caption or '',
+            'image_attribution': ev_img.image_attribution or '',
+            'image_source_url': ev_img.image_source_url or '',
+            'image_license': ev_img.image_license or '',
         },
     })
 
@@ -2410,6 +2457,9 @@ def _serialize_map_annotation(ann, user):
         'label': ann.label,
         'notes': ann.notes or '',
         'image': _safe_media_url(ann.image),
+        'image_attribution': ann.image_attribution or '',
+        'image_source_url': ann.image_source_url or '',
+        'image_license': ann.image_license or '',
         'color': ann.color or '#2563eb',
         'style': _sanitize_annotation_style(ann.kind, ann.style),
         'geometry': ann.geometry or {},
@@ -2608,6 +2658,11 @@ def save_map_annotation_json(request):
         ann.image = image_file
     elif payload.get('clear_image') and ann.kind != 'photo':
         ann.image = None
+
+    try:
+        _apply_image_attribution(ann, payload)
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=400)
 
     ann.save()
 

@@ -239,9 +239,15 @@
       ? `<span class="tw-chip" style="font-size:10.5px;"><i class="fa-regular fa-compass" style="color:${escapeHtml(ann.color)};"></i> Looking ${escapeHtml(_bearingCompassLabel(bearing))} (${bearing}°)</span>`
       : '';
 
+    const photoCreditHtml = window.TW.utils.renderImageCreditHtml({
+      attribution: ann.image_attribution,
+      sourceUrl: ann.image_source_url,
+      license: ann.image_license,
+    });
     const photoHtml = ann.kind === 'photo' && ann.image
       ? `<div style="margin-bottom:4px;">
-           <img src="${escapeHtml(ann.image)}" alt="${escapeHtml(ann.label)}" class="tw-ann-popup-photo" data-ann-lightbox="${escapeHtml(ann.image)}" title="Click to enlarge">
+           <img src="${escapeHtml(ann.image)}" alt="${escapeHtml(ann.label)}" class="tw-ann-popup-photo" data-ann-lightbox="${escapeHtml(ann.image)}" data-ann-caption="${escapeHtml(ann.label || '')}" data-ann-attribution="${escapeHtml(ann.image_attribution || '')}" data-ann-source-url="${escapeHtml(ann.image_source_url || '')}" data-ann-license="${escapeHtml(ann.image_license || '')}" title="Click to enlarge">
+           ${photoCreditHtml}
            <div style="font-size:10.5px;color:var(--text-muted);text-align:right;">Click photo to enlarge</div>
          </div>`
       : '';
@@ -487,12 +493,12 @@
       const photoBtn = e.target.closest('[data-ann-lightbox]');
       if (photoBtn) {
         e.preventDefault();
-        const lb = document.getElementById('m-lightbox');
-        const img = document.getElementById('m-lightbox-img');
-        if (lb && img) {
-          img.src = photoBtn.dataset.annLightbox;
-          lb.classList.remove('hidden');
-        }
+        window.TW.inspector?.openLightbox?.(photoBtn.dataset.annLightbox, {
+          caption: photoBtn.dataset.annCaption || '',
+          attribution: photoBtn.dataset.annAttribution || '',
+          sourceUrl: photoBtn.dataset.annSourceUrl || '',
+          license: photoBtn.dataset.annLicense || '',
+        });
         return;
       }
       const editBtn = e.target.closest('[data-ann-edit]');
@@ -1896,6 +1902,14 @@
     }
     _syncBearingPresetFromInput();
     _renderPhotoPreview();
+    const annSrcUrl = document.getElementById('m-ann-image-source-url');
+    const annAttr = document.getElementById('m-ann-image-attribution');
+    const annLic = document.getElementById('m-ann-image-license');
+    const annWmStatus = document.getElementById('m-ann-wm-status');
+    if (annSrcUrl) annSrcUrl.value = annotationObj ? (annotationObj.image_source_url || '') : '';
+    if (annAttr) annAttr.value = annotationObj ? (annotationObj.image_attribution || '') : '';
+    if (annLic) annLic.value = annotationObj ? (annotationObj.image_license || '') : '';
+    if (annWmStatus) annWmStatus.style.display = 'none';
 
     document.getElementById('m-ann-icon').value = style.icon || (effKind === 'photo' ? 'camera' : 'pin');
     document.getElementById('m-ann-show-label').checked = 'show_label' in style ? Boolean(style.show_label) : (effKind === 'pin');
@@ -1946,6 +1960,12 @@
     colorInp?.addEventListener('input', () => _syncColorSwatches(colorInp.value));
 
     document.getElementById('m-ann-photo-file')?.addEventListener('change', _renderPhotoPreview);
+    window.TW.utils.wireWikimediaAutofill(
+      document.getElementById('m-ann-image-source-url'),
+      document.getElementById('m-ann-image-attribution'),
+      document.getElementById('m-ann-image-license'),
+      document.getElementById('m-ann-wm-status'),
+    );
     document.getElementById('m-ann-bearing-preset')?.addEventListener('change', (e) => {
       const val = e.target.value;
       const bearingInp = document.getElementById('m-ann-bearing');
@@ -2113,6 +2133,9 @@
           ? Number(document.getElementById('m-ann-source').value)
           : null,
         notes: document.getElementById('m-ann-notes').value,
+        image_source_url: document.getElementById('m-ann-image-source-url')?.value.trim() || '',
+        image_attribution: document.getElementById('m-ann-image-attribution')?.value.trim() || '',
+        image_license: document.getElementById('m-ann-image-license')?.value.trim() || '',
         is_private: Boolean(document.getElementById('m-ann-private').checked),
       };
       if (modalState.annotationId) payload.id = modalState.annotationId;

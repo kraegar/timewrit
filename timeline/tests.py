@@ -10318,6 +10318,276 @@ class TimelineHierarchyAndSelfServiceTests(TestCase):
         self.assertEqual(r_leaf.parent_id, r_sub.id)
 
 
+class ImageAttributionTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='tasl_editor', password='pw', is_staff=True)
+        self.client.force_login(self.user)
+        self.timeline = Timeline.objects.create(name='TASL Timeline', owner=self.user)
+
+    @staticmethod
+    def _png_file(name='photo.png'):
+        import io
+        from PIL import Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        buf = io.BytesIO()
+        Image.new('RGB', (4, 4), color=(120, 80, 40)).save(buf, format='PNG')
+        return SimpleUploadedFile(name, buf.getvalue(), content_type='image/png')
+
+    def test_save_and_serialize_tasl_attribution_on_entities(self):
+        # 1. Person save + detail payload
+        p_resp = self.client.post(
+            reverse('save_person_json'),
+            data={
+                'payload': json.dumps({
+                    'name': 'Jane Smith',
+                    'image_attribution': 'Photo by John Doe, via Wikimedia Commons',
+                    'image_source_url': 'https://commons.wikimedia.org/wiki/File:Jane_Smith.jpg',
+                    'image_license': 'CC BY-SA 4.0',
+                }),
+                'image': self._png_file('jane.png'),
+            },
+        )
+        self.assertEqual(p_resp.status_code, 200, p_resp.content)
+        person_id = p_resp.json()['id']
+
+        p_detail = self.client.get(reverse('person_detail_json', args=[person_id])).json()['person']
+        self.assertEqual(p_detail['image_attribution'], 'Photo by John Doe, via Wikimedia Commons')
+        self.assertEqual(p_detail['image_source_url'], 'https://commons.wikimedia.org/wiki/File:Jane_Smith.jpg')
+        self.assertEqual(p_detail['image_license'], 'CC BY-SA 4.0')
+
+        # 2. Reject invalid image_source_url
+        bad_resp = self.client.post(
+            reverse('save_person_json'),
+            data=json.dumps({
+                'id': person_id,
+                'name': 'Jane Smith',
+                'image_source_url': 'javascript:alert(1)',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(bad_resp.status_code, 400)
+
+        # 3. Location save + detail payload
+        l_resp = self.client.post(
+            reverse('save_location_json'),
+            data={
+                'payload': json.dumps({
+                    'name': 'Tombstone Courthouse',
+                    'image_attribution': 'Library of Congress',
+                    'image_source_url': 'https://www.loc.gov/item/12345/',
+                    'image_license': 'Public Domain',
+                }),
+                'image': self._png_file('courthouse.png'),
+            },
+        )
+        self.assertEqual(l_resp.status_code, 200, l_resp.content)
+        loc_id = l_resp.json()['id']
+        l_detail = self.client.get(reverse('location_detail_json', args=[loc_id])).json()['location']
+        self.assertEqual(l_detail['image_attribution'], 'Library of Congress')
+        self.assertEqual(l_detail['image_source_url'], 'https://www.loc.gov/item/12345/')
+        self.assertEqual(l_detail['image_license'], 'Public Domain')
+
+        # 4. EventImage gallery upload + event_detail_json
+        ev = TimelineEvent.objects.create(
+            title='Courthouse Dedication',
+            start_date=datetime.date(1882, 10, 1),
+            owner=self.user,
+        )
+        ev.timelines.add(self.timeline)
+        g_resp = self.client.post(
+            reverse('add_event_gallery_image_json', args=[ev.id]),
+            data={
+                'image': self._png_file('gallery.png'),
+                'caption': 'Front facade',
+                'image_attribution': 'Arizona Historical Society',
+                'image_source_url': 'https://commons.wikimedia.org/wiki/File:Facade.jpg',
+                'image_license': 'CC0',
+            },
+        )
+        self.assertEqual(g_resp.status_code, 200, g_resp.content)
+        g_img = g_resp.json()['image']
+        self.assertEqual(g_img['image_attribution'], 'Arizona Historical Society')
+        self.assertEqual(g_img['image_source_url'], 'https://commons.wikimedia.org/wiki/File:Facade.jpg')
+        self.assertEqual(g_img['image_license'], 'CC0')
+
+        ev_detail = self.client.get(reverse('event_detail_json', args=[ev.id])).json()['event']
+        self.assertEqual(len(ev_detail['gallery_images']), 1)
+        self.assertEqual(ev_detail['gallery_images'][0]['image_attribution'], 'Arizona Historical Society')
+        self.assertEqual(ev_detail['images'][0]['image_license'], 'CC0')
+
+        # 5. Attachment upload + serialized on event
+        att_resp = self.client.post(
+            reverse('save_attachment_json'),
+            data={
+                'entity_type': 'timelineevent',
+                'entity_id': str(ev.id),
+                'file': self._png_file('scan.png'),
+                'title': 'Archival Scan',
+                'image_attribution': 'National Archives',
+                'image_source_url': 'https://archives.gov/record/42',
+                'image_license': 'Public Domain',
+            },
+        )
+        self.assertEqual(att_resp.status_code, 200, att_resp.content)
+        att_data = att_resp.json()['attachment']
+        self.assertEqual(att_data['image_attribution'], 'National Archives')
+        self.assertEqual(att_data['image_source_url'], 'https://archives.gov/record/42')
+        self.assertEqual(att_data['image_license'], 'Public Domain')
+
+        ev_detail2 = self.client.get(reverse('event_detail_json', args=[ev.id])).json()['event']
+        self.assertEqual(ev_detail2['attachments'][0]['image_attribution'], 'National Archives')
+
+        # 6. MapAnnotation photo pin + map_annotations_json
+        ann_resp = self.client.post(
+            reverse('save_map_annotation_json'),
+            data={
+                'payload': json.dumps({
+                    'kind': 'photo',
+                    'label': 'Street View',
+                    'timeline_id': self.timeline.id,
+                    'geometry': {'point': [31.71, -110.06]},
+                    'image_attribution': 'C.S. Fly',
+                    'image_source_url': 'https://commons.wikimedia.org/wiki/File:Fly.jpg',
+                    'image_license': 'Public Domain',
+                }),
+                'image': self._png_file('fly.png'),
+            },
+        )
+        self.assertEqual(ann_resp.status_code, 200, ann_resp.content)
+        anns = self.client.get(reverse('map_annotations_json'), {'timeline': str(self.timeline.id)}).json()['annotations']
+        self.assertEqual(anns[0]['image_attribution'], 'C.S. Fly')
+        self.assertEqual(anns[0]['image_source_url'], 'https://commons.wikimedia.org/wiki/File:Fly.jpg')
+        self.assertEqual(anns[0]['image_license'], 'Public Domain')
+
+    def test_v2_export_import_roundtrip_and_legacy_defaults(self):
+        from .models import Attachment, EventImage, MapAnnotation
+        from .importers.json_importer import JsonEventImporter
+        from .interchange import export_workspace_bundle
+
+        loc = Location.objects.create(
+            name='Allen Street',
+            image=self._png_file('allen.png'),
+            image_attribution='LOC Prints',
+            image_source_url='https://www.loc.gov/item/999/',
+            image_license='Public Domain',
+            owner=self.user,
+        )
+        person = Person.objects.create(
+            name='Wyatt Earp',
+            image=self._png_file('wyatt.png'),
+            image_attribution='Wikimedia User X',
+            image_source_url='https://commons.wikimedia.org/wiki/File:Wyatt.jpg',
+            image_license='CC BY 2.0',
+            owner=self.user,
+        )
+        ev = TimelineEvent.objects.create(
+            title='O.K. Corral',
+            start_date=datetime.date(1881, 10, 26),
+            location=loc,
+            owner=self.user,
+        )
+        ev.timelines.add(self.timeline)
+        EventParticipant.objects.create(event=ev, person=person)
+        EventImage.objects.create(
+            event=ev,
+            image=self._png_file('corral.png'),
+            caption='Corral lot',
+            image_attribution='AHS Archive',
+            image_source_url='https://commons.wikimedia.org/wiki/File:Corral.jpg',
+            image_license='CC BY-SA 4.0',
+        )
+        att = Attachment.objects.create(
+            title='Inquest Transcript',
+            file=self._png_file('inquest.png'),
+            file_type='document',
+            image_attribution='Cochise County',
+            image_source_url='https://example.org/inquest',
+            image_license='Public Domain',
+            owner=self.user,
+        )
+        att.events.add(ev)
+        att.people.add(person)
+        MapAnnotation.objects.create(
+            timeline=self.timeline,
+            kind='photo',
+            label='Fly Studio',
+            image=self._png_file('studio.png'),
+            image_attribution='Fly Studio Archive',
+            image_source_url='https://commons.wikimedia.org/wiki/File:Studio.jpg',
+            image_license='CC0',
+            geometry={'point': [31.71, -110.06]},
+            owner=self.user,
+        )
+
+        bundle = export_workspace_bundle(user=self.user, timeline_ids=[self.timeline.id])
+
+        # Verify exported fields
+        self.assertEqual(bundle['locations'][0]['image_attribution'], 'LOC Prints')
+        self.assertEqual(bundle['people'][0]['image_license'], 'CC BY 2.0')
+        self.assertEqual(bundle['events'][0]['images'][0]['image_source_url'], 'https://commons.wikimedia.org/wiki/File:Corral.jpg')
+        self.assertEqual(bundle['events'][0]['attachments'][0]['image_attribution'], 'Cochise County')
+        self.assertEqual(bundle['map_annotations'][0]['image_license'], 'CC0')
+
+        # Clear and re-import
+        MapAnnotation.objects.all().delete()
+        Attachment.objects.all().delete()
+        EventImage.objects.all().delete()
+        TimelineEvent.objects.all().delete()
+        Person.objects.all().delete()
+        Location.objects.all().delete()
+        Timeline.objects.all().delete()
+
+        res = JsonEventImporter(user=self.user).import_bundle(bundle, mode='commit')
+        self.assertTrue(res['ok'], res.get('errors'))
+
+        r_loc = Location.objects.get(name='Allen Street', owner=self.user)
+        self.assertEqual(r_loc.image_attribution, 'LOC Prints')
+        self.assertEqual(r_loc.image_source_url, 'https://www.loc.gov/item/999/')
+        self.assertEqual(r_loc.image_license, 'Public Domain')
+
+        r_person = Person.objects.get(name='Wyatt Earp', owner=self.user)
+        self.assertEqual(r_person.image_attribution, 'Wikimedia User X')
+        self.assertEqual(r_person.image_source_url, 'https://commons.wikimedia.org/wiki/File:Wyatt.jpg')
+        self.assertEqual(r_person.image_license, 'CC BY 2.0')
+
+        r_ev = TimelineEvent.objects.get(title='O.K. Corral', owner=self.user)
+        r_img = r_ev.additional_images.first()
+        self.assertEqual(r_img.image_attribution, 'AHS Archive')
+        self.assertEqual(r_img.image_source_url, 'https://commons.wikimedia.org/wiki/File:Corral.jpg')
+        self.assertEqual(r_img.image_license, 'CC BY-SA 4.0')
+
+        r_att = Attachment.objects.get(title='Inquest Transcript', owner=self.user)
+        self.assertEqual(r_att.image_attribution, 'Cochise County')
+        self.assertEqual(r_att.image_source_url, 'https://example.org/inquest')
+        self.assertEqual(r_att.image_license, 'Public Domain')
+        self.assertIn(r_person, r_att.people.all())
+
+        r_ann = MapAnnotation.objects.get(label='Fly Studio', owner=self.user)
+        self.assertEqual(r_ann.image_attribution, 'Fly Studio Archive')
+        self.assertEqual(r_ann.image_source_url, 'https://commons.wikimedia.org/wiki/File:Studio.jpg')
+        self.assertEqual(r_ann.image_license, 'CC0')
+
+        # Legacy v2 bundle without attribution keys should default gracefully to ""
+        legacy_bundle = {
+            'schema_version': '2.0',
+            'tags': [],
+            'timelines': [],
+            'sources': [],
+            'locations': [{'export_uid': 'location:99', 'name': 'Legacy Town'}],
+            'people': [{'export_uid': 'person:99', 'name': 'Legacy Person'}],
+            'events': [],
+            'stories': [],
+        }
+        res_legacy = JsonEventImporter(user=self.user).import_bundle(legacy_bundle, mode='commit')
+        self.assertTrue(res_legacy['ok'], res_legacy.get('errors'))
+        leg_p = Person.objects.get(name='Legacy Person', owner=self.user)
+        self.assertEqual(leg_p.image_attribution, '')
+        self.assertEqual(leg_p.image_source_url, '')
+        self.assertEqual(leg_p.image_license, '')
+
+
+
 
 
 
