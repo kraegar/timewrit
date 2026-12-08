@@ -11592,12 +11592,242 @@ class ReliabilityPlacesAndV2HygieneTests(TestCase):
             self.assertIn('is_approximate_route', text)
             self.assertIn('Tucson, Arizona Territory', text)
             self.assertIn('Turquoise', text)
+            self.assertIn('10 pages or fewer', text)
+            self.assertIn('the earps pre-tombstone', text)
+            self.assertIn('George Hoy', text)
+            self.assertIn('Bat Masterson', text)
+            self.assertIn('Doc Holliday', text)
+            self.assertIn('sourced_note', text)
 
         for text in (modal_html, reviewer_skill):
             self.assertIn('Cochise County', text)
             self.assertIn('1872-11-01', text)
             self.assertIn('1886-06-01', text)
             self.assertIn('Historical consensus / external verification', text)
+            self.assertIn('10 pages or fewer', text)
+            self.assertIn('the earps pre-tombstone', text)
+            self.assertIn('George Hoy', text)
+            self.assertIn('Bat Masterson', text)
+            self.assertIn('Doc Holliday', text)
+            self.assertIn('infer', text.lower())
+
+    def test_sample_focused_and_inferred_focus_staging_json_payloads(self):
+        from .staging import validate_and_normalize_staging_payload
+
+        focused_json_raw = """{
+          "title": "The Earps Pre-Tombstone (Dodge City)",
+          "records": [
+            {
+              "record_type": "location",
+              "verbatim_quote": "At Dodge City, Kansas, Wyatt Earp served alongside Assistant Marshal Bat Masterson.",
+              "citation_detail": "p. 118",
+              "is_inferred": false,
+              "payload": {
+                "name": "Dodge City, Kansas",
+                "parent_location": null,
+                "description": "Frontier cattle town in Ford County, Kansas.",
+                "coordinates": null,
+                "established_date": null,
+                "established_date_precision": null,
+                "established_date_granularity": null,
+                "ceased_date": null,
+                "ceased_date_precision": null,
+                "ceased_date_granularity": null,
+                "aliases": []
+              }
+            },
+            {
+              "record_type": "location",
+              "verbatim_quote": "George Hoy fired into the Comique Theater in Dodge City.",
+              "citation_detail": "p. 119",
+              "is_inferred": false,
+              "payload": {
+                "name": "Comique Theater",
+                "parent_location": "Dodge City, Kansas",
+                "description": null,
+                "coordinates": null,
+                "established_date": null,
+                "established_date_precision": null,
+                "established_date_granularity": null,
+                "ceased_date": null,
+                "ceased_date_precision": null,
+                "ceased_date_granularity": null,
+                "aliases": []
+              }
+            },
+            {
+              "record_type": "person",
+              "verbatim_quote": "Wyatt Earp served as assistant marshal in Dodge City.",
+              "citation_detail": "p. 118",
+              "is_inferred": false,
+              "payload": {
+                "name": "Wyatt Earp",
+                "disambiguation": null,
+                "description": "Frontier lawman.",
+                "birth_date": null,
+                "birth_date_precision": null,
+                "birth_date_granularity": null,
+                "death_date": null,
+                "death_date_precision": null,
+                "death_date_granularity": null,
+                "gender": "male",
+                "aliases": []
+              }
+            },
+            {
+              "record_type": "person",
+              "verbatim_quote": "George Hoy, a Texas cowboy, was mortally wounded during the July 26, 1878 shooting.",
+              "citation_detail": "p. 119",
+              "is_inferred": false,
+              "payload": {
+                "name": "George Hoy",
+                "disambiguation": null,
+                "description": "Texas cowboy shot in Dodge City.",
+                "birth_date": null,
+                "birth_date_precision": null,
+                "birth_date_granularity": null,
+                "death_date": null,
+                "death_date_precision": null,
+                "death_date_granularity": null,
+                "gender": "male",
+                "aliases": []
+              }
+            },
+            {
+              "record_type": "event",
+              "verbatim_quote": "On July 26, 1878, George Hoy fired at the Comique Theater and was shot by Wyatt Earp and Bat Masterson.",
+              "citation_detail": "p. 119",
+              "is_inferred": false,
+              "payload": {
+                "title": "Shooting of George Hoy in Dodge City",
+                "description": "Confrontation outside the Comique Theater; passing bystanders and saloon patrons were not given standalone records.",
+                "start_date": "1878-07-26",
+                "start_date_precision": "exact",
+                "start_date_granularity": "day",
+                "end_date": null,
+                "end_date_precision": null,
+                "end_date_granularity": null,
+                "location": "Comique Theater",
+                "end_location": null,
+                "is_approximate_route": false,
+                "participants": [
+                  {"name": "Wyatt Earp", "role": "Assistant Marshal"},
+                  {"name": "George Hoy", "role": "Assailant"}
+                ]
+              }
+            },
+            {
+              "record_type": "sourced_note",
+              "verbatim_quote": "Two unnamed cowboys and a stagehand ducked behind wagons during the gunfire.",
+              "citation_detail": "p. 119",
+              "is_inferred": false,
+              "payload": {
+                "target_type": "event",
+                "target_name": "Shooting of George Hoy in Dodge City",
+                "note_type": "fact",
+                "label": "Peripheral Mentions",
+                "date_context": "1878-07-26",
+                "text": "Incidental bystanders (two unnamed cowboys and a stagehand) folded into note."
+              }
+            }
+          ]
+        }"""
+
+        inferred_focus_json_raw = """{
+          "title": "Inferred Focus: Cochise & Pima Mining Camps",
+          "records": [
+            {
+              "record_type": "location",
+              "verbatim_quote": "Freighters hauled ore between Tucson, Arizona Territory, and the camp at Turquoise.",
+              "citation_detail": "p. 44",
+              "is_inferred": false,
+              "payload": {
+                "name": "Tucson, Arizona Territory",
+                "parent_location": null,
+                "description": "Territorial commercial hub in Pima County.",
+                "coordinates": null,
+                "established_date": null,
+                "established_date_precision": null,
+                "established_date_granularity": null,
+                "ceased_date": null,
+                "ceased_date_precision": null,
+                "ceased_date_granularity": null,
+                "aliases": []
+              }
+            },
+            {
+              "record_type": "location",
+              "verbatim_quote": "Freighters hauled ore between Tucson, Arizona Territory, and the camp at Turquoise.",
+              "citation_detail": "p. 44",
+              "is_inferred": false,
+              "payload": {
+                "name": "Turquoise",
+                "parent_location": null,
+                "description": "Mining camp in Cochise County.",
+                "coordinates": null,
+                "established_date": null,
+                "established_date_precision": null,
+                "established_date_granularity": null,
+                "ceased_date": null,
+                "ceased_date_precision": null,
+                "ceased_date_granularity": null,
+                "aliases": []
+              }
+            },
+            {
+              "record_type": "event",
+              "verbatim_quote": "In May 1882, district court convened in Tucson, Arizona Territory.",
+              "citation_detail": "p. 45",
+              "is_inferred": false,
+              "payload": {
+                "title": "District Court Convenes in Tucson",
+                "description": "Stationary court session.",
+                "start_date": "1882-05",
+                "start_date_precision": "circa",
+                "start_date_granularity": "month",
+                "end_date": null,
+                "end_date_precision": null,
+                "end_date_granularity": null,
+                "location": "Tucson, Arizona Territory",
+                "end_location": null,
+                "is_approximate_route": false,
+                "participants": []
+              }
+            },
+            {
+              "record_type": "dispute",
+              "verbatim_quote": "The local column printed the court opening as May 1881.",
+              "citation_detail": "p. 45",
+              "is_inferred": true,
+              "payload": {
+                "target_type": "event",
+                "target_name": "District Court Convenes in Tucson",
+                "field_name": "start_date",
+                "claim_label": "Historical consensus / external verification",
+                "alternative_value": "1882-05",
+                "notes": "Source text printed May 1881; external court docket indicates May 1882."
+              }
+            }
+          ]
+        }"""
+
+        parsed_focused = json.loads(focused_json_raw)
+        norm_focused = validate_and_normalize_staging_payload(parsed_focused)
+        self.assertEqual(len(norm_focused['records']), 6)
+        focused_event = next(r for r in norm_focused['records'] if r['record_type'] == 'event')
+        self.assertIsNone(focused_event['payload']['end_date'])
+        self.assertIsNone(focused_event['payload']['end_date_precision'])
+        self.assertFalse(focused_event['payload']['is_approximate_route'])
+        comique = next(r for r in norm_focused['records'] if r['record_type'] == 'location' and r['payload']['name'] == 'Comique Theater')
+        self.assertEqual(comique['payload']['parent_location'], 'Dodge City, Kansas')
+
+        parsed_inferred = json.loads(inferred_focus_json_raw)
+        norm_inferred = validate_and_normalize_staging_payload(parsed_inferred)
+        self.assertEqual(len(norm_inferred['records']), 4)
+        loc_names = {r['payload']['name'] for r in norm_inferred['records'] if r['record_type'] == 'location'}
+        self.assertEqual(loc_names, {'Tucson, Arizona Territory', 'Turquoise'})
+        dispute_rec = next(r for r in norm_inferred['records'] if r['record_type'] == 'dispute')
+        self.assertEqual(dispute_rec['payload']['claim_label'], 'Historical consensus / external verification')
 
 
 class ResearcherDashboardTests(TestCase):
