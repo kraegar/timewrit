@@ -361,12 +361,12 @@ class LocationAdmin(SimpleHistoryAdmin, OwnedAdmin):
     search_fields = ('name', 'parent__name', 'owner__username', 'aliases__name')
     list_filter = (DiscoveryFilter, 'owner', 'needs_research', 'is_private', 'parent', 'tags')
     autocomplete_fields = ('parent',)
-    filter_horizontal = ('tags',)
+    filter_horizontal = ('tags', 'timelines')
     actions = ['clone_to_my_collection']
 
     fieldsets = (
         ('Basic Information', {
-            'fields': ('name', 'parent', 'is_private', 'image', 'image_attribution', 'image_source_url', 'image_license', 'link', 'wikipedia_url', 'description', 'tags')
+            'fields': ('name', 'parent', 'is_private', 'image', 'image_attribution', 'image_source_url', 'image_license', 'link', 'wikipedia_url', 'description', 'tags', 'timelines')
         }),
         ('Geography', {
             'fields': ('coordinates',)
@@ -409,12 +409,12 @@ class PersonAdmin(SimpleHistoryAdmin, OwnedAdmin):
     list_filter = (DiscoveryFilter, 'owner', 'needs_research', 'is_private', 'tags')
     inlines = [SourcedNoteInline, EntityCitationInline, ResearchQuestionInline, PersonAliasInline, PersonRelationshipInline, PersonAttachmentInline, DisputedFactInline]
     autocomplete_fields = ('birth_location', 'death_location')
-    filter_horizontal = ('tags',)
+    filter_horizontal = ('tags', 'timelines')
     actions = ['clone_to_my_collection']
 
     fieldsets = (
         ('Basic Information', {
-            'fields': (('name', 'gender', 'gender_custom'), 'is_private', 'disambiguation', 'image', 'image_attribution', 'image_source_url', 'image_license', 'link', 'wikipedia_url', 'description', 'tags')
+            'fields': (('name', 'gender', 'gender_custom'), 'is_private', 'disambiguation', 'image', 'image_attribution', 'image_source_url', 'image_license', 'link', 'wikipedia_url', 'description', 'tags', 'timelines')
         }),
         ('Birth', {
             'fields': (

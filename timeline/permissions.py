@@ -432,7 +432,7 @@ class ViewerAccess:
         allowed_pks = Person.objects.filter(
             Q(is_private=False)
             | Q(owner=self.user)
-            | ((Q(events__timelines__id__in=self.viewable_tl_ids) | Q(map_annotations__timeline_id__in=self.viewable_tl_ids)) & self._team_scope())
+            | ((Q(events__timelines__id__in=self.viewable_tl_ids) | Q(timelines__id__in=self.viewable_tl_ids) | Q(map_annotations__timeline_id__in=self.viewable_tl_ids)) & self._team_scope())
         ).values('pk')
         return qs.filter(pk__in=allowed_pks)
 
@@ -446,8 +446,7 @@ class ViewerAccess:
         allowed_pks = Location.objects.filter(
             Q(is_private=False)
             | Q(owner=self.user)
-            | (Q(events__timelines__id__in=self.viewable_tl_ids) & self._team_scope())
-            | (Q(events_ending_here__timelines__id__in=self.viewable_tl_ids) & self._team_scope())
+            | ((Q(events__timelines__id__in=self.viewable_tl_ids) | Q(events_ending_here__timelines__id__in=self.viewable_tl_ids) | Q(timelines__id__in=self.viewable_tl_ids)) & self._team_scope())
         ).values('pk')
         return qs.filter(pk__in=allowed_pks)
 

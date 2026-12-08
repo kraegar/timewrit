@@ -344,11 +344,13 @@ def export_workspace_bundle(user=None, timeline_ids=None):
     # ------------------------------------------------------------------
     if scoped_tl_ids is None:
         people_qs = Person.objects.select_related("birth_location", "death_location", "owner").prefetch_related(
-            "aliases", "tags", "attachments"
+            "timelines", "aliases", "tags", "attachments"
         )
         person_map = {p.id: p for p in people_qs if _is_visible_entity(p, user, is_editor)}
     else:
-        seed_person_ids = set()
+        seed_person_ids = set(
+            Person.objects.filter(timelines__id__in=scoped_tl_ids).values_list("id", flat=True)
+        )
         for ev in event_map.values():
             for ep in ev.participants.all():
                 seed_person_ids.add(ep.person_id)
@@ -358,7 +360,7 @@ def export_workspace_bundle(user=None, timeline_ids=None):
         person_map = {}
         if seed_person_ids:
             for p in Person.objects.select_related("birth_location", "death_location", "owner").prefetch_related(
-                "aliases", "tags", "attachments"
+                "timelines", "aliases", "tags", "attachments"
             ).filter(id__in=seed_person_ids):
                 if _is_visible_entity(p, user, is_editor):
                     person_map[p.id] = p
@@ -378,7 +380,7 @@ def export_workspace_bundle(user=None, timeline_ids=None):
                     extra_person_ids.add(rel.to_person_id)
         if extra_person_ids:
             for p in Person.objects.select_related("birth_location", "death_location", "owner").prefetch_related(
-                "aliases", "tags", "attachments"
+                "timelines", "aliases", "tags", "attachments"
             ).filter(id__in=extra_person_ids):
                 if _is_visible_entity(p, user, is_editor):
                     person_map[p.id] = p
@@ -388,10 +390,12 @@ def export_workspace_bundle(user=None, timeline_ids=None):
 
     # Locations
     if scoped_tl_ids is None:
-        locs_qs = Location.objects.select_related("parent", "owner").prefetch_related("aliases", "tags", "attachments")
+        locs_qs = Location.objects.select_related("parent", "owner").prefetch_related("timelines", "aliases", "tags", "attachments")
         location_map = {loc.id: loc for loc in locs_qs if _is_visible_entity(loc, user, is_editor)}
     else:
-        seed_loc_ids = set()
+        seed_loc_ids = set(
+            Location.objects.filter(timelines__id__in=scoped_tl_ids).values_list("id", flat=True)
+        )
         for ev in event_map.values():
             if ev.location_id:
                 seed_loc_ids.add(ev.location_id)
@@ -408,7 +412,7 @@ def export_workspace_bundle(user=None, timeline_ids=None):
         location_map = {}
         if seed_loc_ids:
             for loc in Location.objects.select_related("parent", "owner").prefetch_related(
-                "aliases", "tags", "attachments"
+                "timelines", "aliases", "tags", "attachments"
             ).filter(id__in=seed_loc_ids):
                 if _is_visible_entity(loc, user, is_editor):
                     location_map[loc.id] = loc
@@ -419,7 +423,7 @@ def export_workspace_bundle(user=None, timeline_ids=None):
                 user,
                 is_editor,
                 select_fields=("parent", "owner"),
-                prefetch_fields=("aliases", "tags", "attachments"),
+                prefetch_fields=("timelines", "aliases", "tags", "attachments"),
             )
 
     # Bulk-fetch GenericRelations for Timelines, Locations, People, Events, Stories
@@ -709,6 +713,7 @@ def export_workspace_bundle(user=None, timeline_ids=None):
             "needs_research": bool(loc.needs_research) if is_editor else False,
             "is_private": bool(loc.is_private),
             "owner": loc.owner.username if loc.owner else None,
+            "timeline_uids": [export_uid("timeline", t.id) for t in loc.timelines.all() if t.id in tl_map],
             "tags": _fmt_tags(loc),
             "attachments": _fmt_attachments(loc),
             "aliases": [
@@ -785,6 +790,7 @@ def export_workspace_bundle(user=None, timeline_ids=None):
             "needs_research": bool(p.needs_research) if is_editor else False,
             "is_private": bool(p.is_private),
             "owner": p.owner.username if p.owner else None,
+            "timeline_uids": [export_uid("timeline", t.id) for t in p.timelines.all() if t.id in tl_map],
             "tags": _fmt_tags(p),
             "attachments": _fmt_attachments(p),
             "aliases": [
