@@ -408,6 +408,26 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         self.assertEqual(resp_help.status_code, 200)
         self.assertTemplateUsed(resp_help, 'timeline/modern/help_index.html')
 
+    def test_refine_visible_history_renders_facet_search_inputs_and_actions(self):
+        self.client.force_login(self.staff_user)
+        resp = self.client.get(reverse('index'))
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode('utf-8')
+
+        self.assertIn('id="m-filters-drawer"', html)
+        self.assertIn('Refine Visible History', html)
+        self.assertIn('id="m-filters-clear"', html)
+        self.assertIn('Clear All', html)
+        self.assertIn('id="m-merge-tags-btn"', html)
+        self.assertIn('Merge…', html)
+
+        for facet in ('locations', 'people', 'tags'):
+            self.assertIn(f'id="m-filter-{facet}-search"', html)
+            self.assertIn(f'data-facet-search="{facet}"', html)
+            self.assertIn(f'data-facet-search-clear="{facet}"', html)
+            self.assertIn(f'id="m-filter-{facet}"', html)
+            self.assertIn('tw-filter-facet-list', html)
+
     def test_person_get_relationships_uses_indexed_dict_cache(self):
         from collections import defaultdict
         from .models import PersonRelationship
