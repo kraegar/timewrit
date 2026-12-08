@@ -147,17 +147,20 @@ STAGING_EXTRACTION_PROMPT = """You are a rigorous historical data extraction ass
 Read ONLY the supplied source text and extract structured historical records into a single JSON object.
 
 STRICT EPISTEMIC RULES:
-1. Extract ONLY facts explicitly stated in the supplied text. Do NOT bring in outside knowledge or hallucinate missing details.
+1. Extract ONLY facts explicitly stated in the supplied text (or directly computed from explicit anchor dates). Do NOT bring in outside knowledge or hallucinate missing details.
 2. NEVER guess unknown dates, month/day values, coordinates, or locations. Use `null` for any field not explicitly stated (never fabricate `YYYY-01-01`).
 3. Every item in `records` MUST include:
    - `verbatim_quote`: the exact, unmodified quote/passage from the supplied text backing that record.
    - `citation_detail`: pinpoint locator if present in the text (e.g. `"p. 42"`, `"col. 3"`, `"Oct. 27, 1881"`), or `""` if none.
-   - `is_inferred`: `false` when directly stated; `true` if ANY attribute, date, or entity link is inferred from context.
-4. ALIAS & EVENT HYGIENE:
+   - `is_inferred`: `false` when directly stated; `true` if ANY attribute, relative date, or entity link is computed/inferred from context.
+4. DATE, ROUTE, ANTI-CONFLATION & ENTITY HYGIENE:
    - Use Title Case for `event.title` (e.g. `"Wyatt Earp Appointed Deputy Marshal"`).
-   - Set `"end_date": null` for all single-point events (even when only a year or month is known; never duplicate `start_date` into `end_date`).
-   - Do NOT emit bare single-given-name or single-surname aliases (e.g. `"James"`, `"Sally"`, `"Wyatt"`, `"Norton"`) in `aliases`.
-   - Do NOT emit one-off phonetic newspaper misspellings (e.g. `"Wiat Erp"`, `"Betsey Erp"`) as `aliases`; preserve them in `verbatim_quote` or a `sourced_note` quote instead.
+   - Set `"end_date": null` and `"end_date_precision": null` for all single-point events (even when only a year or month is known; never duplicate `start_date` into `end_date`).
+   - Match `*_precision` (`exact`, `circa`, `before`, `after`) strictly to `*_granularity` (`day`, `month`, `year`, `decade`, `century`) — never use `"exact"` unless a full `YYYY-MM-DD` day is present.
+   - Set `"is_approximate_route": false` on stationary/non-route events (when `end_location` is `null`); only set `true` when travel/movement across places is explicitly stated.
+   - Keep distinct places separate (e.g. `"Tucson, Arizona Territory"` separate from `"Turquoise"` / `"Gleeson"` and Cochise County mining camps/mines) and do NOT guess unstated county hierarchies.
+   - Populate `description` ONLY with enduring biographical role or geographic identity — never scene actions.
+   - Do NOT emit bare single-given-name or single-surname aliases (e.g. `"James"`, `"Sally"`, `"Wyatt"`, `"Norton"`) or one-off phonetic newspaper misspellings (e.g. `"Wiat Erp"`, `"Betsey Erp"`) in `aliases`; preserve them in `verbatim_quote` or a `sourced_note` quote instead.
 5. Return ONLY valid JSON matching the schema below — no markdown fences, no commentary.
 
 OUTPUT JSON STRUCTURE:
@@ -175,9 +178,9 @@ OUTPUT JSON STRUCTURE:
 }
 
 PAYLOAD FIELDS BY `record_type`:
-- "person": {"name": str (required), "disambiguation": str|null, "description": str|null, "birth_date": "YYYY-MM-DD"|"YYYY"|"-0043"|null, "birth_date_precision": "exact|circa|before|after|decade"|null, "death_date": str|null, "death_date_precision": str|null, "gender": "male|female|non-binary|intersex|other|unknown"|null, "aliases": [str]}
-- "location": {"name": str (required), "parent_location": str|null, "description": str|null, "coordinates": "lat,lng"|null, "established_date": str|null, "ceased_date": str|null, "aliases": [str]}
-- "event": {"title": str (required), "description": str|null, "start_date": "YYYY-MM-DD"|"YYYY"|"44 BCE"|null, "start_date_precision": "exact|circa|before|after|decade"|null, "end_date": str|null, "end_date_precision": str|null, "location": str|null, "end_location": str|null, "participants": [{"name": str, "role": str|null}]}
+- "person": {"name": str (required), "disambiguation": str|null, "description": str|null, "birth_date": "YYYY-MM-DD"|"YYYY"|"-0043"|null, "birth_date_precision": "exact|circa|before|after|decade"|null, "birth_date_granularity": "day|month|year|decade|century"|null, "death_date": str|null, "death_date_precision": str|null, "death_date_granularity": str|null, "gender": "male|female|non-binary|intersex|other|unknown"|null, "aliases": [str]}
+- "location": {"name": str (required), "parent_location": str|null, "description": str|null, "coordinates": "lat,lng"|null, "established_date": str|null, "established_date_precision": str|null, "established_date_granularity": str|null, "ceased_date": str|null, "ceased_date_precision": str|null, "ceased_date_granularity": str|null, "aliases": [str]}
+- "event": {"title": str (required), "description": str|null, "start_date": "YYYY-MM-DD"|"YYYY"|"44 BCE"|null, "start_date_precision": "exact|circa|before|after|decade"|null, "start_date_granularity": "day|month|year|decade|century"|null, "end_date": str|null, "end_date_precision": str|null, "end_date_granularity": str|null, "location": str|null, "end_location": str|null, "is_approximate_route": bool, "participants": [{"name": str, "role": str|null}]}
 - "sourced_note": {"target_type": "person|location|event", "target_name": str, "note_type": "fact|quote|note", "label": str|null, "date_context": str|null, "text": str (required)}
 - "relationship": {"from_person": str (required), "to_person": str (required), "relationship_type": "parent|child|spouse|sibling|relative|guardian|ward|romantic_partner|friend|ally|rival|business_partner|colleague|associate|employer|employee|commanding_officer|subordinate|mentor|student|attorney|client|witness|other", "start_date": str|null, "end_date": str|null, "notes": str|null}
 - "dispute": {"target_type": "person|location|event", "target_name": str (required), "field_name": "start_date|end_date|established_date|ceased_date|birth_date|death_date|description|location|end_location|name|title|claim", "claim_label": str|null, "alternative_value": str (required), "notes": str|null}
@@ -1509,6 +1512,8 @@ def _commit_location(rec, batch, user, resolved_map, cal_cfg):
                 )
 
     _attach_citation(loc, 'description', batch.source, rec.citation_detail)
+    if batch.timeline_id:
+        loc.timelines.add(batch.timeline)
     resolved_map['location'][_strip_accents_and_punct(name)] = loc
     resolved_map['location'][_strip_accents_and_punct(loc.name)] = loc
     exp_uid = _clean_str(p.get('export_uid'), 120)
@@ -1623,6 +1628,8 @@ def _commit_person(rec, batch, user, resolved_map, cal_cfg):
                 )
 
     _attach_citation(person, 'description', batch.source, rec.citation_detail)
+    if batch.timeline_id:
+        person.timelines.add(batch.timeline)
     resolved_map['person'][_strip_accents_and_punct(name)] = person
     resolved_map['person'][_strip_accents_and_punct(person.name)] = person
     return person, created_new
@@ -1726,6 +1733,8 @@ def _commit_event(rec, batch, user, resolved_map, cal_cfg):
             loc_obj = _resolve_named_entity(Location, loc_name, resolved_map, 'location')
             if not loc_obj:
                 loc_obj = Location.objects.create(name=loc_name, owner=user)
+                if batch.timeline_id:
+                    loc_obj.timelines.add(batch.timeline)
                 resolved_map['location'][_strip_accents_and_punct(loc_name)] = loc_obj
         end_loc_obj = None
         end_loc_name = _clean_str(p.get('end_location'), 255)
@@ -1733,13 +1742,23 @@ def _commit_event(rec, batch, user, resolved_map, cal_cfg):
             end_loc_obj = _resolve_named_entity(Location, end_loc_name, resolved_map, 'location')
             if not end_loc_obj:
                 end_loc_obj = Location.objects.create(name=end_loc_name, owner=user)
+                if batch.timeline_id:
+                    end_loc_obj.timelines.add(batch.timeline)
                 resolved_map['location'][_strip_accents_and_punct(end_loc_name)] = end_loc_obj
+
+        if end_loc_obj is None:
+            is_approx_route = False
+        elif 'is_approximate_route' in p and p['is_approximate_route'] is not None:
+            is_approx_route = bool(p['is_approximate_route'])
+        else:
+            is_approx_route = True
 
         ev = TimelineEvent(
             title=title,
             description=_clean_str(p.get('description')) or '',
             location=loc_obj,
             end_location=end_loc_obj,
+            is_approximate_route=is_approx_route,
             owner=user,
         )
         raw_start = p.get('start_date')
@@ -1788,6 +1807,8 @@ def _commit_event(rec, batch, user, resolved_map, cal_cfg):
         p_obj = _resolve_named_entity(Person, pname, resolved_map, 'person')
         if not p_obj:
             p_obj = Person.objects.create(name=pname, owner=user)
+            if batch.timeline_id:
+                p_obj.timelines.add(batch.timeline)
             resolved_map['person'][_strip_accents_and_punct(pname)] = p_obj
         EventParticipant.objects.get_or_create(
             event=ev,

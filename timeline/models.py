@@ -349,6 +349,12 @@ class Location(HistoricalDateSyncMixin, models.Model):
     created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
     tags = models.ManyToManyField(Tag, blank=True, related_name='locations')
+    timelines = models.ManyToManyField(
+        'Timeline',
+        blank=True,
+        related_name='locations',
+        help_text="Optional timelines this location explicitly belongs to (in addition to timelines linked via events)",
+    )
     
     disputed_facts = GenericRelation('DisputedFact')
     sourced_notes = GenericRelation('SourcedNote')
@@ -470,6 +476,12 @@ class Person(HistoricalDateSyncMixin, models.Model):
     created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
     tags = models.ManyToManyField(Tag, blank=True, related_name='people')
+    timelines = models.ManyToManyField(
+        'Timeline',
+        blank=True,
+        related_name='people',
+        help_text="Optional timelines this person explicitly belongs to (in addition to timelines linked via events)",
+    )
     
     disputed_facts = GenericRelation('DisputedFact')
     sourced_notes = GenericRelation('SourcedNote')

@@ -11370,6 +11370,236 @@ class ReliabilityPlacesAndV2HygieneTests(TestCase):
         # Identical dispute from same source was deduplicated to 1
         self.assertEqual(DisputedFact.objects.filter(content_type=ev_ct, object_id=ev.pk).count(), 1)
 
+    def test_location_and_person_timeline_association_and_visibility_isolation(self):
+        other_tl = Timeline.objects.create(name='Other Era Timeline', owner=self.owner)
+        self.client.force_login(self.owner)
+
+        # Create a Location explicitly associated with self.timeline (no events yet)
+        loc_resp = self.client.post(
+            '/api/locations/save/',
+            data=json.dumps({
+                'name': 'Turquoise',
+                'coordinates': '31.9234, -109.8400',
+                'timeline_ids': [self.timeline.id],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(loc_resp.status_code, 200)
+        loc_data = loc_resp.json()
+        self.assertEqual(loc_data['timeline_ids'], [self.timeline.id])
+        self.assertEqual(loc_data['linked_event_count'], 0)
+
+        # Create a private Person explicitly associated with self.timeline (no events yet)
+        per_resp = self.client.post(
+            '/api/people/save/',
+            data=json.dumps({
+                'name': 'John Behan',
+                'disambiguation': 'Cochise County Sheriff',
+                'is_private': True,
+                'timeline_ids': [self.timeline.id],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(per_resp.status_code, 200)
+        per_data = per_resp.json()
+        self.assertEqual(per_data['timeline_ids'], [self.timeline.id])
+        self.assertEqual(per_data['linked_event_count'], 0)
+
+        # Owner sees both in self.timeline with linked_event_count == 0
+        own_ev_resp = self.client.get(f'/api/events/?timeline={self.timeline.id}')
+        self.assertEqual(own_ev_resp.status_code, 200)
+        entities = own_ev_resp.json()['entities']
+        locs_by_name = {l['name']: l for l in entities['locations']}
+        people_by_name = {p['name']: p for p in entities['people']}
+        self.assertIn('Turquoise', locs_by_name)
+        self.assertEqual(locs_by_name['Turquoise']['linked_event_count'], 0)
+        self.assertEqual(locs_by_name['Turquoise']['timeline_ids'], [self.timeline.id])
+        self.assertIn('John Behan', people_by_name)
+        self.assertEqual(people_by_name['John Behan']['linked_event_count'], 0)
+
+        # Unrelated timeline does NOT show entities explicitly scoped to self.timeline
+        other_ev_resp = self.client.get(f'/api/events/?timeline={other_tl.id}')
+        self.assertEqual(other_ev_resp.status_code, 200)
+        other_entities = other_ev_resp.json()['entities']
+        self.assertNotIn('Turquoise', {l['name'] for l in other_entities['locations']})
+        self.assertNotIn('John Behan', {p['name'] for p in other_entities['people']})
+
+        # Outsider sees public Turquoise on self.timeline, but NOT private John Behan
+        self.client.force_login(self.outsider)
+        out_resp = self.client.get(f'/api/events/?timeline={self.timeline.id}')
+        self.assertEqual(out_resp.status_code, 200)
+        out_entities = out_resp.json()['entities']
+        self.assertIn('Turquoise', {l['name'] for l in out_entities['locations']})
+        self.assertNotIn('John Behan', {p['name'] for p in out_entities['people']})
+
+    def test_v2_export_import_preserves_and_backward_compats_timeline_uids(self):
+        from .interchange import export_workspace_bundle
+        from .importers.json_importer import JsonEventImporter
+
+        loc = Location.objects.create(name='Gleeson', owner=self.owner)
+        loc.timelines.add(self.timeline)
+        person = Person.objects.create(name='Milton York', owner=self.owner)
+        person.timelines.add(self.timeline)
+
+        bundle = export_workspace_bundle(self.owner, timeline_ids=[self.timeline.id])
+        loc_entry = next(l for l in bundle['locations'] if l['name'] == 'Gleeson')
+        per_entry = next(p for p in bundle['people'] if p['name'] == 'Milton York')
+        self.assertEqual(loc_entry['timeline_uids'], [f'timeline:{self.timeline.id}'])
+        self.assertEqual(per_entry['timeline_uids'], [f'timeline:{self.timeline.id}'])
+
+        # Clear associations and re-import via JsonEventImporter
+        loc.timelines.clear()
+        person.timelines.clear()
+        res = JsonEventImporter(user=self.owner).import_bundle(bundle, mode='commit')
+        self.assertTrue(res['ok'], res.get('errors'))
+        self.assertEqual(list(loc.timelines.values_list('id', flat=True)), [self.timeline.id])
+        self.assertEqual(list(person.timelines.values_list('id', flat=True)), [self.timeline.id])
+
+        # Backward compatibility: bundle omitting timeline_uids imports cleanly
+        legacy_bundle = {
+            'schema_version': '2.0',
+            'timelines': [{'export_uid': 'timeline:legacy', 'name': 'Legacy TL'}],
+            'locations': [{'export_uid': 'location:legacy', 'name': 'Legacy Camp'}],
+            'people': [{'export_uid': 'person:legacy', 'name': 'Legacy Miner'}],
+        }
+        res_legacy = JsonEventImporter(user=self.owner).import_bundle(legacy_bundle, mode='commit')
+        self.assertTrue(res_legacy['ok'], res_legacy.get('errors'))
+        self.assertTrue(Location.objects.filter(name='Legacy Camp', owner=self.owner).exists())
+        self.assertTrue(Person.objects.filter(name='Legacy Miner', owner=self.owner).exists())
+
+    def test_staging_sample_extracted_reviewed_json_route_and_anti_conflation(self):
+        from .staging import commit_batch, create_staging_batch
+
+        az_tl = Timeline.objects.create(
+            name='Arizona Old West',
+            default_window_start='1872-11-01',
+            default_window_end='1886-06-01',
+            owner=self.owner,
+        )
+        src = Source.objects.create(title='Arizona Citizen', source_tier='contemporary', owner=self.owner)
+        sample_json = json.dumps({
+            'title': 'Tucson and Turquoise Dispatch',
+            'records': [
+                {
+                    'record_type': 'location',
+                    'verbatim_quote': 'He departed Tucson, Arizona Territory for the camp at Turquoise.',
+                    'citation_detail': 'p. 2',
+                    'is_inferred': False,
+                    'payload': {'name': 'Tucson, Arizona Territory', 'parent_location': None, 'aliases': []},
+                },
+                {
+                    'record_type': 'location',
+                    'verbatim_quote': 'He departed Tucson, Arizona Territory for the camp at Turquoise.',
+                    'citation_detail': 'p. 2',
+                    'is_inferred': False,
+                    'payload': {'name': 'Turquoise', 'parent_location': None, 'aliases': ['Gleeson']},
+                },
+                {
+                    'record_type': 'person',
+                    'verbatim_quote': 'Deputy Billy Breakenridge rode east.',
+                    'citation_detail': 'p. 2',
+                    'is_inferred': False,
+                    'payload': {'name': 'Billy Breakenridge', 'description': 'Deputy sheriff', 'aliases': []},
+                },
+                {
+                    'record_type': 'event',
+                    'verbatim_quote': 'Court convened in Tucson on 1880-05.',
+                    'citation_detail': 'p. 2',
+                    'is_inferred': False,
+                    'payload': {
+                        'title': 'District Court Convenes in Tucson',
+                        'start_date': '1880-05',
+                        'start_date_precision': 'circa',
+                        'start_date_granularity': 'month',
+                        'end_date': None,
+                        'end_date_precision': None,
+                        'location': 'Tucson, Arizona Territory',
+                        'end_location': None,
+                        'is_approximate_route': False,
+                        'participants': [{'name': 'Billy Breakenridge', 'role': 'Deputy'}],
+                    },
+                },
+                {
+                    'record_type': 'event',
+                    'verbatim_quote': 'He departed Tucson, Arizona Territory for the camp at Turquoise on May 10, 1880.',
+                    'citation_detail': 'p. 2',
+                    'is_inferred': False,
+                    'payload': {
+                        'title': 'Ride from Tucson to Turquoise',
+                        'start_date': '1880-05-10',
+                        'start_date_precision': 'exact',
+                        'start_date_granularity': 'day',
+                        'end_date': None,
+                        'end_date_precision': None,
+                        'location': 'Tucson, Arizona Territory',
+                        'end_location': 'Turquoise',
+                        'is_approximate_route': True,
+                        'participants': [{'name': 'Billy Breakenridge', 'role': 'Rider'}],
+                    },
+                },
+                {
+                    'record_type': 'dispute',
+                    'verbatim_quote': 'Some claimed May 11.',
+                    'citation_detail': 'p. 2',
+                    'is_inferred': False,
+                    'payload': {
+                        'target_type': 'event',
+                        'target_name': 'Ride from Tucson to Turquoise',
+                        'field_name': 'start_date',
+                        'claim_label': 'Historical consensus / external verification',
+                        'alternative_value': '1880-05-11',
+                    },
+                },
+            ],
+        })
+        parsed = json.loads(sample_json)
+        batch = create_staging_batch(
+            user=self.owner,
+            raw_data=parsed,
+            title='Sample Dispatch',
+            timeline_id=az_tl.id,
+            source_id=src.id,
+        )
+        batch.records.update(review_status='approved')
+        summary = commit_batch(batch, self.owner)
+        self.assertEqual(summary['batch_status'], 'committed')
+
+        tucson = Location.objects.get(name='Tucson, Arizona Territory', owner=self.owner)
+        turquoise = Location.objects.get(name='Turquoise', owner=self.owner)
+        self.assertNotEqual(tucson.id, turquoise.id)
+        self.assertIn(az_tl.id, list(tucson.timelines.values_list('id', flat=True)))
+        self.assertIn(az_tl.id, list(turquoise.timelines.values_list('id', flat=True)))
+
+        stationary_ev = TimelineEvent.objects.get(title='District Court Convenes in Tucson', owner=self.owner)
+        self.assertFalse(stationary_ev.is_approximate_route)
+        self.assertIsNone(stationary_ev.end_date)
+
+        route_ev = TimelineEvent.objects.get(title='Ride from Tucson to Turquoise', owner=self.owner)
+        self.assertTrue(route_ev.is_approximate_route)
+        self.assertEqual(route_ev.end_location_id, turquoise.id)
+
+    def test_photo_extractor_and_json_reviewer_prompts_and_skills_synced(self):
+        from pathlib import Path
+        from django.conf import settings
+        from .staging import STAGING_EXTRACTION_PROMPT
+
+        root = Path(settings.BASE_DIR)
+        modal_html = (root / 'templates' / 'timeline' / 'modern' / '_staging_modal.html').read_text(encoding='utf-8')
+        photo_skill = (root / '.agents' / 'skills' / 'timewrit-photo-extractor' / 'SKILL.md').read_text(encoding='utf-8')
+        reviewer_skill = (root / '.agents' / 'skills' / 'timewrit-json-reviewer' / 'SKILL.md').read_text(encoding='utf-8')
+
+        for text in (STAGING_EXTRACTION_PROMPT, modal_html, photo_skill):
+            self.assertIn('is_approximate_route', text)
+            self.assertIn('Tucson, Arizona Territory', text)
+            self.assertIn('Turquoise', text)
+
+        for text in (modal_html, reviewer_skill):
+            self.assertIn('Cochise County', text)
+            self.assertIn('1872-11-01', text)
+            self.assertIn('1886-06-01', text)
+            self.assertIn('Historical consensus / external verification', text)
+
+
 
 
 

@@ -597,6 +597,15 @@ def save_person_json(request):
     person.link = (payload.get('link') or '').strip() or None
     person.wikipedia_url = (payload.get('wikipedia_url') or '').strip() or None
     person.needs_research = bool(payload.get('needs_research', False))
+    new_timeline_ids = None
+    if 'timeline_ids' in payload:
+        new_timeline_ids = [int(x) for x in (payload.get('timeline_ids') or []) if str(x).isdigit()]
+        if not is_global_researcher(request.user):
+            existing_tl_ids = set(person.timelines.values_list('id', flat=True)) if person.pk else set()
+            added_tl_ids = set(new_timeline_ids) - existing_tl_ids
+            editable_tl_ids = get_editable_timeline_ids(request.user)
+            if added_tl_ids - editable_tl_ids:
+                return JsonResponse({'error': 'You do not have edit permission for one or more selected timelines.'}, status=403)
     try:
         _apply_primary_image(person, request, payload)
         _apply_image_attribution(person, payload)
@@ -604,6 +613,8 @@ def save_person_json(request):
         return JsonResponse({'error': str(exc)}, status=400)
     person.save()
 
+    if new_timeline_ids is not None:
+        person.timelines.set(Timeline.objects.filter(id__in=new_timeline_ids))
     if 'tag_ids' in payload:
         person.tags.set(Tag.objects.filter(id__in=payload['tag_ids']))
     if 'citations' in payload:
@@ -615,7 +626,13 @@ def save_person_json(request):
 
     from django.core.cache import cache
     cache.clear()
-    return JsonResponse({'status': 'ok', 'id': person.id, 'name': person.name})
+    return JsonResponse({
+        'status': 'ok',
+        'id': person.id,
+        'name': person.name,
+        'timeline_ids': list(person.timelines.values_list('id', flat=True)),
+        'linked_event_count': person.events.count(),
+    })
 
 
 def save_location_json(request):
@@ -656,6 +673,15 @@ def save_location_json(request):
     loc.link = (payload.get('link') or '').strip() or None
     loc.wikipedia_url = (payload.get('wikipedia_url') or '').strip() or None
     loc.needs_research = bool(payload.get('needs_research', False))
+    new_timeline_ids = None
+    if 'timeline_ids' in payload:
+        new_timeline_ids = [int(x) for x in (payload.get('timeline_ids') or []) if str(x).isdigit()]
+        if not is_global_researcher(request.user):
+            existing_tl_ids = set(loc.timelines.values_list('id', flat=True)) if loc.pk else set()
+            added_tl_ids = set(new_timeline_ids) - existing_tl_ids
+            editable_tl_ids = get_editable_timeline_ids(request.user)
+            if added_tl_ids - editable_tl_ids:
+                return JsonResponse({'error': 'You do not have edit permission for one or more selected timelines.'}, status=403)
     try:
         _apply_primary_image(loc, request, payload)
         _apply_image_attribution(loc, payload)
@@ -670,6 +696,8 @@ def save_location_json(request):
 
     loc.save()
 
+    if new_timeline_ids is not None:
+        loc.timelines.set(Timeline.objects.filter(id__in=new_timeline_ids))
     if 'tag_ids' in payload:
         loc.tags.set(Tag.objects.filter(id__in=payload['tag_ids']))
     if 'citations' in payload:
@@ -681,7 +709,13 @@ def save_location_json(request):
 
     from django.core.cache import cache
     cache.clear()
-    return JsonResponse({'status': 'ok', 'id': loc.id, 'name': str(loc)})
+    return JsonResponse({
+        'status': 'ok',
+        'id': loc.id,
+        'name': str(loc),
+        'timeline_ids': list(loc.timelines.values_list('id', flat=True)),
+        'linked_event_count': TimelineEvent.objects.filter(Q(location=loc) | Q(end_location=loc)).count(),
+    })
 
 
 def source_detail_json(request, source_id):
@@ -2837,7 +2871,7 @@ def person_detail_json(request, person_id):
     Used by the frontend to fetch current person data on demand when clicking
     a person card, bypassing the stale JS dict built at page load.
     """
-    person = get_object_or_404(Person.objects.prefetch_related('aliases', 'attachments', 'disputed_facts__source', 'disputed_facts__disputed_note', 'research_questions', 'sourced_notes__source', 'sourced_notes__disputes__source', 'citations__source'), pk=person_id)
+    person = get_object_or_404(Person.objects.prefetch_related('timelines__parent', 'aliases', 'attachments', 'disputed_facts__source', 'disputed_facts__disputed_note', 'research_questions', 'sourced_notes__source', 'sourced_notes__disputes__source', 'citations__source'), pk=person_id)
     if not _can_view_private_record(person, request.user):
         return JsonResponse({'error': 'Private person'}, status=403)
     sources_cache = {}
@@ -2854,6 +2888,9 @@ def person_detail_json(request, person_id):
     data['birth_location_id'] = person.birth_location_id
     data['death_location_id'] = person.death_location_id
     data['tag_ids'] = list(person.tags.values_list('id', flat=True))
+    data['timeline_ids'] = [t.id for t in person.timelines.all()]
+    data['timeline_names'] = [str(t) for t in person.timelines.all()]
+    data['linked_event_count'] = person.events.count()
     return JsonResponse({'person': data, 'sources': list(sources_cache.values())})
 
 def location_detail_json(request, location_id):
@@ -2861,7 +2898,7 @@ def location_detail_json(request, location_id):
     Returns a freshly serialized Location object for the given ID.
     Used by the frontend to fetch current location data on demand.
     """
-    location = get_object_or_404(Location.objects.select_related('parent', 'parent__parent').prefetch_related('aliases', 'attachments', 'disputed_facts__source', 'disputed_facts__disputed_note', 'research_questions', 'sourced_notes__source', 'sourced_notes__disputes__source', 'citations__source'), pk=location_id)
+    location = get_object_or_404(Location.objects.select_related('parent', 'parent__parent').prefetch_related('timelines__parent', 'aliases', 'attachments', 'disputed_facts__source', 'disputed_facts__disputed_note', 'research_questions', 'sourced_notes__source', 'sourced_notes__disputes__source', 'citations__source'), pk=location_id)
     if not _can_view_private_record(location, request.user):
         return JsonResponse({'error': 'Private location'}, status=403)
     sources_cache = {}
@@ -2876,6 +2913,9 @@ def location_detail_json(request, location_id):
     data['can_delete'] = can_delete_entity(request.user, location)
     data['parent_id'] = location.parent_id
     data['tag_ids'] = list(location.tags.values_list('id', flat=True))
+    data['timeline_ids'] = [t.id for t in location.timelines.all()]
+    data['timeline_names'] = [str(t) for t in location.timelines.all()]
+    data['linked_event_count'] = TimelineEvent.objects.filter(Q(location=location) | Q(end_location=location)).count()
     return JsonResponse({'location': data, 'sources': list(sources_cache.values())})
 
 
@@ -3583,7 +3623,7 @@ def _get_filtered_events(request):
             pk__in=Person.objects.filter(
                 Q(is_private=False)
                 | Q(owner=request.user)
-                | (Q(events__timelines__id__in=viewable_tl_ids) & (Q(owner__isnull=True) | Q(owner_id__in=team_user_ids)))
+                | ((Q(events__timelines__id__in=viewable_tl_ids) | Q(timelines__id__in=viewable_tl_ids)) & (Q(owner__isnull=True) | Q(owner_id__in=team_user_ids)))
             ).values('pk')
         )
         location_qs = location_qs.filter(
@@ -3592,6 +3632,7 @@ def _get_filtered_events(request):
                 | Q(owner=request.user)
                 | (Q(events__timelines__id__in=viewable_tl_ids) & (Q(owner__isnull=True) | Q(owner_id__in=team_user_ids)))
                 | (Q(events_ending_here__timelines__id__in=viewable_tl_ids) & (Q(owner__isnull=True) | Q(owner_id__in=team_user_ids)))
+                | (Q(timelines__id__in=viewable_tl_ids) & (Q(owner__isnull=True) | Q(owner_id__in=team_user_ids)))
             ).values('pk')
         )
 
@@ -3610,6 +3651,7 @@ def _get_filtered_events(request):
         'citations__source',
         'participants__person__aliases',
         'participants__source',
+        'location__timelines',
         'location__tags',
         'location__attachments',
         'location__owner',
@@ -3620,6 +3662,7 @@ def _get_filtered_events(request):
         'location__sourced_notes__source',
         'location__sourced_notes__disputes__source',
         'location__citations__source',
+        'end_location__timelines',
         'end_location__tags',
         'end_location__attachments',
         'end_location__aliases',
@@ -3632,6 +3675,7 @@ def _get_filtered_events(request):
         models.Prefetch('people', queryset=people_qs.select_related(
             'birth_location', 'death_location',
         ).prefetch_related(
+            'timelines',
             'aliases',
             'tags',
             'attachments',
@@ -3870,9 +3914,10 @@ def events_json(request):
         
         events_data.append(item)
 
-    # 4. Collect Additional People (Relatives without events)
-    # Ensure every person in a family tree or relationship list is included in the dictionary
-    # so they are clickable and fully interactive in the UI.
+    # 4. Collect Additional People (Relatives without events + explicitly timeline-associated or standalone people)
+    timeline_ids = request.GET.getlist('timeline')
+    expanded_timeline_ids = _filter_visible_timeline_ids(_get_expanded_timelines(timeline_ids), request.user)
+
     additional_ids = set()
     for p_id, p_data in list(all_people.items()):
         # Check relationships — ensure related people are included in the dict
@@ -3885,13 +3930,21 @@ def events_json(request):
         # Family tree data is fetched on-demand via /api/people/<id>/ when
         # the user opens a person modal, keeping bulk load fast.
 
+    if expanded_timeline_ids:
+        additional_ids.update(
+            access.filter_people(
+                Person.objects.filter(timelines__id__in=expanded_timeline_ids)
+            ).values_list('id', flat=True)
+        )
+    additional_ids -= set(all_people.keys())
+
     if additional_ids:
-        # Bulk load and serialize these additional people (relatives without direct events).
+        # Bulk load and serialize these additional people (relatives/timeline-assigned/standalone without direct events).
         extra_people_qs = access.filter_people(
             Person.objects.filter(id__in=additional_ids).select_related(
                 'birth_location', 'death_location',
             ).prefetch_related(
-                'tags', 'attachments', 'aliases', 'research_questions',
+                'timelines', 'tags', 'attachments', 'aliases', 'research_questions',
                 'disputed_facts__source', 'disputed_facts__disputed_note',
                 'sourced_notes__source', 'sourced_notes__disputes__source',
                 'citations__source',
@@ -3899,22 +3952,25 @@ def events_json(request):
         )
         for extra_p in extra_people_qs:
             if extra_p.id not in all_people:
+                p_inc_priv = bool(
+                    global_ed or (request.user.is_authenticated and extra_p.owner_id == request.user.id)
+                )
                 all_people[extra_p.id] = serialize_person(
                     extra_p, sources_cache,
                     include_details=True,
                     relationship_cache=relationship_cache,
-                    request_user=request.user
+                    request_user=request.user,
+                    include_private=p_inc_priv,
                 )
 
     # 5. Return unified response
     # 5.1 Calculate Available Entities (Scoped ONLY by Timelines)
     # This matches the "Phase 1: Additive Base Scope" in _get_filtered_events.
-    timeline_ids = request.GET.getlist('timeline')
-    expanded_timeline_ids = _filter_visible_timeline_ids(_get_expanded_timelines(timeline_ids), request.user)
 
     # 4.5 Places Display Parity: include birth/death locations of visible people,
-    # map annotation locations, ancestors/descendants of scoped locations, and
-    # newly created standalone/unlinked locations visible to this user.
+    # map annotation locations, ancestors/descendants of scoped locations,
+    # locations explicitly associated with the selected timelines, and
+    # newly created truly standalone/unlinked locations visible to this user.
     extra_loc_ids = set()
     for p_data in all_people.values():
         if p_data.get('birth_location_id'):
@@ -3928,10 +3984,15 @@ def events_json(request):
                 location_id__isnull=False,
             ).values_list('location_id', flat=True)
         )
-    # Include visible standalone/unlinked locations (e.g. newly added in Admin/editor)
+        extra_loc_ids.update(
+            access.filter_locations(
+                Location.objects.filter(timelines__id__in=expanded_timeline_ids)
+            ).values_list('id', flat=True)
+        )
+    # Include visible truly standalone/unlinked locations (no events AND no explicit timeline)
     extra_loc_ids.update(
         access.filter_locations(
-            Location.objects.filter(events__isnull=True, events_ending_here__isnull=True)
+            Location.objects.filter(events__isnull=True, events_ending_here__isnull=True, timelines__isnull=True)
         ).values_list('id', flat=True)
     )
     # Iteratively include visible ancestors and descendants of scoped locations
@@ -3959,7 +4020,7 @@ def events_json(request):
     if missing_loc_ids:
         extra_locs_qs = access.filter_locations(
             Location.objects.filter(id__in=missing_loc_ids).select_related('parent').prefetch_related(
-                'tags', 'attachments', 'aliases', 'research_questions',
+                'timelines', 'tags', 'attachments', 'aliases', 'research_questions',
                 'disputed_facts__source', 'disputed_facts__disputed_note',
                 'sourced_notes__source', 'sourced_notes__disputes__source',
                 'citations__source',
@@ -3976,6 +4037,29 @@ def events_json(request):
                     request_user=request.user,
                     include_private=extra_inc_priv,
                 )
+
+    # Annotate linked_event_count on all serialized locations & people for UI visibility clarity
+    loc_event_counts = defaultdict(int)
+    person_event_counts = defaultdict(int)
+    for ev_item in events_data:
+        seen_ev_locs = set()
+        if ev_item.get('location_id'):
+            seen_ev_locs.add(ev_item['location_id'])
+        if ev_item.get('end_location_id'):
+            seen_ev_locs.add(ev_item['end_location_id'])
+        for lid in seen_ev_locs:
+            loc_event_counts[lid] += 1
+        seen_ev_people = set()
+        for p_ref in (ev_item.get('people') or []):
+            pid = p_ref.get('id') if isinstance(p_ref, dict) else None
+            if pid:
+                seen_ev_people.add(pid)
+        for pid in seen_ev_people:
+            person_event_counts[pid] += 1
+    for lid, loc_data in all_locations.items():
+        loc_data['linked_event_count'] = loc_event_counts.get(lid, 0)
+    for pid, p_data in all_people.items():
+        p_data['linked_event_count'] = person_event_counts.get(pid, 0)
     
     # Base Scope Querset (Everything in the selected timelines)
     if expanded_timeline_ids:

@@ -1462,13 +1462,25 @@
         </div>` : '';
 
       const relatedEvents = (window.TW.state.events || []).filter(e => (e.people || []).includes(p.name));
-      const miniEventsHtml = _renderFilterableEventsList(
-        relatedEvents,
-        'Timeline Appearances',
-        'm-person-events-filter',
-        'm-person-events-list',
-        'm-person-events-label'
-      );
+      const timelinesHtml = (p.timeline_names && p.timeline_names.length) ? `
+        <div>
+          <div class="tw-section-label">Associated Timelines</div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;">
+            ${p.timeline_names.map(tName => `<span class="tw-chip"><i class="fa-solid fa-layer-group" style="font-size:10px;color:var(--accent);"></i> ${escapeHtml(tName)}</span>`).join('')}
+          </div>
+        </div>` : '';
+      const miniEventsHtml = relatedEvents.length
+        ? _renderFilterableEventsList(
+            relatedEvents,
+            'Timeline Appearances',
+            'm-person-events-filter',
+            'm-person-events-list',
+            'm-person-events-label'
+          )
+        : `<div style="padding:10px 12px;border:1px dashed var(--border-subtle);border-radius:8px;font-size:12px;color:var(--text-muted);background:var(--bg-subtle);">
+             <i class="fa-regular fa-calendar-xmark" style="margin-right:6px;"></i>
+             No linked events in the active timeline yet. Edit or create an event to place this person on the timeline.
+           </div>`;
 
       const portraitCredit = p.image ? window.TW.utils.renderImageCreditHtml({
         attribution: p.image_attribution,
@@ -1509,6 +1521,7 @@
               }).join('')}
             </div>
           </div>` : ''}
+        ${timelinesHtml}
         ${renderDisputedFacts(p.disputed_facts, 'name', canEditPerson)}
         ${renderDisputedFacts(p.disputed_facts, 'birth_date', canEditPerson)}
         ${renderDisputedFacts(p.disputed_facts, 'death_date', canEditPerson)}
@@ -1726,13 +1739,25 @@
         </div>` : '';
 
       const relatedEvents = (window.TW.state.events || []).filter(e => e.location_name === loc.name || e.end_location_name === loc.name);
-      const miniEventsHtml = _renderFilterableEventsList(
-        relatedEvents,
-        'Events at this Location',
-        'm-loc-events-filter',
-        'm-loc-events-list',
-        'm-loc-events-label'
-      );
+      const timelinesHtml = (loc.timeline_names && loc.timeline_names.length) ? `
+        <div>
+          <div class="tw-section-label">Associated Timelines</div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;">
+            ${loc.timeline_names.map(tName => `<span class="tw-chip"><i class="fa-solid fa-layer-group" style="font-size:10px;color:var(--accent);"></i> ${escapeHtml(tName)}</span>`).join('')}
+          </div>
+        </div>` : '';
+      const miniEventsHtml = relatedEvents.length
+        ? _renderFilterableEventsList(
+            relatedEvents,
+            'Events at this Location',
+            'm-loc-events-filter',
+            'm-loc-events-list',
+            'm-loc-events-label'
+          )
+        : `<div style="padding:10px 12px;border:1px dashed var(--border-subtle);border-radius:8px;font-size:12px;color:var(--text-muted);background:var(--bg-subtle);">
+             <i class="fa-regular fa-calendar-xmark" style="margin-right:6px;"></i>
+             No linked events in the active timeline yet. Edit or create an event to place this location on the timeline.
+           </div>`;
 
       const canEditLoc = typeof loc.can_edit === 'boolean'
         ? loc.can_edit
@@ -1775,6 +1800,7 @@
         ${renderDisputedFacts(loc.disputed_facts, 'established_date', canEditLoc)}
         ${renderDisputedFacts(loc.disputed_facts, 'ceased_date', canEditLoc)}
         ${aliasesHtml}
+        ${timelinesHtml}
         <div>
           <div class="tw-section-label">Description</div>
           ${(loc.description || !(loc.sourced_notes && loc.sourced_notes.length)) ? `<div class="tw-prose">${renderMarkdown(loc.description || '<em>No description recorded.</em>')}</div>` : ''}

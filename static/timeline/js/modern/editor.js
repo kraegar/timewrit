@@ -1352,6 +1352,9 @@
       ]);
 
       const { escapeHtml } = window.TW.utils;
+      const selectedTimelineIds = isNew
+        ? (window.TW.api?.getSelectedTimelines?.() || []).map(Number)
+        : (p.timeline_ids || []).map(Number);
       const html = `
         <form id="m-inline-edit-form" class="tw-edit-form">
           <div class="tw-form-row">
@@ -1454,6 +1457,15 @@
 
           ${_tagsFieldHtml(opts.tags, p.tag_ids)}
 
+          <div class="tw-form-field">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <label>Timelines (Optional)</label>
+              <button type="button" class="tw-btn tw-btn-ghost" data-qc-add-checklist="timeline" data-qc-target="timeline_ids" style="padding:2px 6px;font-size:11px;color:var(--accent-text);">+ New Timeline</button>
+            </div>
+            ${_multiChecklist('timeline_ids', opts.timelines, selectedTimelineIds, false, 'timeline')}
+            <div style="font-size:11px;color:var(--text-muted);margin-top:4px;">Assigning a timeline keeps this person visible in that timeline's People directory even before linking events.</div>
+          </div>
+
           ${_sourcesFieldHtml(opts.sources, p.citations)}
 
           <div class="tw-form-row">
@@ -1531,6 +1543,7 @@
           image_source_url: form.image_source_url ? form.image_source_url.value : '',
           image_license: form.image_license ? form.image_license.value : '',
           tag_ids: Array.from(form.querySelectorAll('input[name="tag_ids"]:checked')).map(c => Number(c.value)),
+          timeline_ids: Array.from(form.querySelectorAll('input[name="timeline_ids"]:checked')).map(c => Number(c.value)),
           citations: _collectCitationsPayload(form),
         };
 
@@ -1539,7 +1552,15 @@
           const res = await resp.json();
           if (!resp.ok) throw new Error(res.error || 'Save failed');
           optionsCache = null;
-          showToast(isNew ? 'Person created!' : 'Person saved!');
+          if (res.linked_event_count === 0) {
+            showToast(
+              payload.timeline_ids.length
+                ? 'Person saved to selected timeline(s) — no linked events yet. Link them to an event to appear on the timeline.'
+                : 'Person saved — not linked to any timeline or event yet.'
+            );
+          } else {
+            showToast(isNew ? 'Person created!' : 'Person saved!');
+          }
           await window.TW.app.refresh({ preserveWindow: true });
           window.TW.inspector.openPerson(res.id);
         } catch (err) {
@@ -1573,6 +1594,9 @@
       ]);
 
       const { escapeHtml } = window.TW.utils;
+      const selectedTimelineIds = isNew
+        ? (window.TW.api?.getSelectedTimelines?.() || []).map(Number)
+        : (loc.timeline_ids || []).map(Number);
       const parentChoices = (opts.locations || []).filter(l => Number(l.id) !== Number(locationId));
       const html = `
         <form id="m-inline-edit-form" class="tw-edit-form">
@@ -1660,6 +1684,15 @@
           ], loc.citations, opts.sources)}
 
           ${_tagsFieldHtml(opts.tags, loc.tag_ids)}
+
+          <div class="tw-form-field">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <label>Timelines (Optional)</label>
+              <button type="button" class="tw-btn tw-btn-ghost" data-qc-add-checklist="timeline" data-qc-target="timeline_ids" style="padding:2px 6px;font-size:11px;color:var(--accent-text);">+ New Timeline</button>
+            </div>
+            ${_multiChecklist('timeline_ids', opts.timelines, selectedTimelineIds, false, 'timeline')}
+            <div style="font-size:11px;color:var(--text-muted);margin-top:4px;">Assigning a timeline keeps this location visible in that timeline's Places directory even before linking events.</div>
+          </div>
 
           ${_sourcesFieldHtml(opts.sources, loc.citations)}
 
@@ -1806,6 +1839,7 @@
           image_source_url: form.image_source_url ? form.image_source_url.value : '',
           image_license: form.image_license ? form.image_license.value : '',
           tag_ids: Array.from(form.querySelectorAll('input[name="tag_ids"]:checked')).map(c => Number(c.value)),
+          timeline_ids: Array.from(form.querySelectorAll('input[name="timeline_ids"]:checked')).map(c => Number(c.value)),
           citations: _collectCitationsPayload(form),
         };
 
@@ -1814,7 +1848,15 @@
           const res = await resp.json();
           if (!resp.ok) throw new Error(res.error || 'Save failed');
           optionsCache = null;
-          showToast(isNew ? 'Location created!' : 'Location saved!');
+          if (res.linked_event_count === 0) {
+            showToast(
+              payload.timeline_ids.length
+                ? 'Location saved to selected timeline(s) — no linked events yet. Link it to an event to appear on the timeline.'
+                : 'Location saved — not linked to any timeline or event yet.'
+            );
+          } else {
+            showToast(isNew ? 'Location created!' : 'Location saved!');
+          }
           await window.TW.app.refresh({ preserveWindow: true });
           window.TW.inspector.openLocation(res.id);
         } catch (err) {
@@ -2183,17 +2225,21 @@
             };
           } else if (k === 'location') {
             url = window.TIMEWRIT_CONFIG.urls.saveLocation;
+            const activeTls = (window.TW.api?.getSelectedTimelines?.() || []).map(Number);
             bodyPayload = {
               name: form.name.value.trim(),
               parent_id: form.parent_id.value ? Number(form.parent_id.value) : null,
               coordinates: form.coordinates.value.trim(),
+              timeline_ids: activeTls,
             };
           } else if (k === 'person') {
             url = window.TIMEWRIT_CONFIG.urls.savePerson;
+            const activeTls = (window.TW.api?.getSelectedTimelines?.() || []).map(Number);
             bodyPayload = {
               name: form.name.value.trim(),
               birth_date: _normDateVal(form.birth_date.value),
               death_date: _normDateVal(form.death_date.value),
+              timeline_ids: activeTls,
             };
           } else if (k === 'timeline') {
             url = window.TIMEWRIT_CONFIG.urls.createTimeline;

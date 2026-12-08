@@ -1079,6 +1079,13 @@ class JsonEventImporter:
 
                     if loc.get("tags"):
                         obj.tags.set(_resolve_tags(loc.get("tags")))
+                    if "timeline_uids" in loc:
+                        resolved_tls = [
+                            uid_map["timeline"][u]
+                            for u in (loc.get("timeline_uids") or [])
+                            if u in uid_map["timeline"]
+                        ]
+                        obj.timelines.set(resolved_tls)
                     self._import_attachments(obj, loc.get("attachments") or [], "location")
                     for al in loc.get("aliases") or []:
                         if not isinstance(al, dict) or not al.get("name"):
@@ -1167,6 +1174,13 @@ class JsonEventImporter:
 
                     if p.get("tags"):
                         obj.tags.set(_resolve_tags(p.get("tags")))
+                    if "timeline_uids" in p:
+                        resolved_tls = [
+                            uid_map["timeline"][u]
+                            for u in (p.get("timeline_uids") or [])
+                            if u in uid_map["timeline"]
+                        ]
+                        obj.timelines.set(resolved_tls)
                     self._import_attachments(obj, p.get("attachments") or [], "person")
 
                     for al in p.get("aliases") or []:

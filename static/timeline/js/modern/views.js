@@ -679,6 +679,12 @@
             <div style="font-weight:700;font-size:14px;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(p.name)}</div>
             ${p.disambiguation ? `<div style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(p.disambiguation)}</div>` : ''}
             <div style="font-size:12px;color:var(--text-secondary);margin:4px 0 6px;">${escapeHtml(dates)}</div>
+            ${(p.linked_event_count === 0 || p.is_private || p.needs_research) ? `
+              <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                ${p.linked_event_count === 0 ? `<span class="tw-chip" style="font-size:10px;color:var(--text-muted);" title="Visible in this timeline, but not yet linked to any events"><i class="fa-regular fa-calendar-xmark"></i> No events yet</span>` : ''}
+                ${p.is_private ? `<span class="tw-chip" style="font-size:10px;"><i class="fa-solid fa-lock" style="color:var(--amber);"></i> Private</span>` : ''}
+                ${p.needs_research ? `<span class="tw-chip" style="font-size:10px;"><i class="fa-solid fa-magnifying-glass" style="color:var(--rose);"></i> Needs Research</span>` : ''}
+              </div>` : ''}
           </div>
         </div>`;
     }).join('');
@@ -722,6 +728,7 @@
             ${l.parent_name ? `<div style="font-size:11.5px;color:var(--text-muted);"><i class="fa-solid fa-turn-up fa-rotate-90" style="margin-right:4px;"></i>${escapeHtml(l.parent_name)}</div>` : ''}
             <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
               ${l.coordinates ? `<span class="tw-chip" style="font-size:10px;"><i class="fa-solid fa-map-pin" style="color:var(--emerald);"></i> Mapped</span>` : ''}
+              ${l.linked_event_count === 0 ? `<span class="tw-chip" style="font-size:10px;color:var(--text-muted);" title="Visible in this timeline, but not yet linked to any events"><i class="fa-regular fa-calendar-xmark"></i> No events yet</span>` : ''}
               ${l.is_private ? `<span class="tw-chip" style="font-size:10px;"><i class="fa-solid fa-lock" style="color:var(--amber);"></i> Private</span>` : ''}
               ${l.needs_research ? `<span class="tw-chip" style="font-size:10px;"><i class="fa-solid fa-magnifying-glass" style="color:var(--rose);"></i> Needs Research</span>` : ''}
             </div>
