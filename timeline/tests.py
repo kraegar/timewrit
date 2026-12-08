@@ -11600,6 +11600,416 @@ class ReliabilityPlacesAndV2HygieneTests(TestCase):
             self.assertIn('Historical consensus / external verification', text)
 
 
+class ResearcherDashboardTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(username='rd_owner', password='pw')
+        self.editor = User.objects.create_user(username='rd_editor', password='pw')
+        self.viewer = User.objects.create_user(username='rd_viewer', password='pw')
+        self.outsider = User.objects.create_user(username='rd_outsider', password='pw')
+
+        self.tl = Timeline.objects.create(
+            name='Arizona Old West',
+            owner=self.owner,
+            is_private=True,
+            default_window_start='1872-11-01',
+            default_window_end='1886-06-01',
+        )
+        TimelineCollaborator.objects.create(timeline=self.tl, user=self.editor, role='editor')
+        TimelineCollaborator.objects.create(timeline=self.tl, user=self.viewer, role='viewer')
+
+        self.source = Source.objects.create(
+            title='Tombstone Epitaph',
+            source_tier='contemporary',
+            owner=self.owner,
+        )
+        self.tombstone = Location.objects.create(
+            name='Tombstone, Arizona Territory',
+            coordinates='31.7126,-110.0676',
+            owner=self.owner,
+        )
+        self.wyatt = Person.objects.create(
+            name='Wyatt Earp',
+            birth_date='1848-03-19',
+            death_date='1929-01-13',
+            owner=self.owner,
+        )
+        self.ev_ok = TimelineEvent.objects.create(
+            title='Gunfight at the O.K. Corral',
+            start_date='1881-10-26',
+            start_date_precision='exact',
+            start_date_granularity='day',
+            location=self.tombstone,
+            owner=self.owner,
+        )
+        self.ev_ok.timelines.add(self.tl)
+        EventParticipant.objects.create(event=self.ev_ok, person=self.wyatt, role='Deputy Marshal')
+        EntityCitation.objects.create(
+            content_type=ContentType.objects.get_for_model(TimelineEvent),
+            object_id=self.ev_ok.id,
+            field_name='start_date',
+            source=self.source,
+            citation_detail='Oct 27, 1881',
+        )
+        SourcedNote.objects.create(
+            content_type=ContentType.objects.get_for_model(TimelineEvent),
+            object_id=self.ev_ok.id,
+            note_type='quote',
+            text='The shooting lasted about thirty seconds.',
+            source=self.source,
+            citation_detail='p. 1',
+            owner=self.owner,
+        )
+
+    def test_deterministic_checks_dates_window_citations_and_hierarchy(self):
+        from .dates import astro_to_jdn
+        from .research_dashboard import resolve_dashboard_scope, run_deterministic_checks
+
+        # 1. Event outside window (1870-01-01) + exact/year precision mismatch + uncited
+        ev_early = TimelineEvent.objects.create(
+            title='Early Arizona Skirmish',
+            start_date='1870-01-01',
+            start_date_precision='exact',
+            start_date_granularity='year',
+            owner=self.owner,
+        )
+        ev_early.timelines.add(self.tl)
+
+        # 2. Event with mismatched start_date_jdn
+        ev_bad_jdn = TimelineEvent.objects.create(
+            title='Corrupted JDN Event',
+            start_date='1882-03-18',
+            owner=self.owner,
+        )
+        ev_bad_jdn.timelines.add(self.tl)
+        TimelineEvent.objects.filter(pk=ev_bad_jdn.pk).update(start_date_jdn=astro_to_jdn(1880, 1, 1))
+
+        # 3. Valid BCE event on another timeline should NOT trigger missing DateField error
+        bce_tl = Timeline.objects.create(name='Ancient Rome', owner=self.owner)
+        ev_bce = TimelineEvent.objects.create(
+            title='Ides of March',
+            start_date_jdn=astro_to_jdn(-43, 3, 15),
+            owner=self.owner,
+        )
+        ev_bce.timelines.add(bce_tl)
+
+        # 4. Circular location parent + pre-1881 Cochise County + unparented venue
+        cochise = Location.objects.create(name='Cochise County, Arizona Territory', owner=self.owner)
+        venue = Location.objects.create(name='Oriental Saloon', parent=cochise, owner=self.owner)
+        ev_pre_cochise = TimelineEvent.objects.create(
+            title='Pre-1881 Saloon Meeting',
+            start_date='1880-06-01',
+            location=venue,
+            owner=self.owner,
+        )
+        ev_pre_cochise.timelines.add(self.tl)
+
+        loc_a = Location.objects.create(name='Camp A', owner=self.owner)
+        loc_b = Location.objects.create(name='Camp B', parent=loc_a, owner=self.owner)
+        Location.objects.filter(pk=loc_a.pk).update(parent=loc_b)
+        ev_cyc = TimelineEvent.objects.create(
+            title='Cyclic Camp Event',
+            start_date='1881-05-01',
+            location=loc_a,
+            owner=self.owner,
+        )
+        ev_cyc.timelines.add(self.tl)
+
+        # 5. Person with inverted birth/death dates
+        bad_person = Person.objects.create(
+            name='Chronology Test Person',
+            birth_date='1890-01-01',
+            death_date='1880-01-01',
+            owner=self.owner,
+        )
+        EventParticipant.objects.create(event=ev_early, person=bad_person)
+
+        scope_data = resolve_dashboard_scope(self.owner, timeline_ids=[self.tl.id])
+        findings, summary = run_deterministic_checks(scope_data)
+        codes = {f['check_code'] for f in findings}
+
+        self.assertIn('event_outside_window', codes)
+        self.assertIn('date_precision_granularity', codes)
+        self.assertIn('date_jdn_mismatch', codes)
+        self.assertIn('date_order_inverted', codes)
+        self.assertIn('event_uncited', codes)
+        self.assertIn('anachronistic_cochise_county', codes)
+        self.assertIn('hierarchy_cycle', codes)
+        self.assertGreater(summary['errors'], 0)
+        self.assertGreater(summary['warnings'], 0)
+
+        # Check valid BCE event does not emit date_jdn_mismatch
+        bce_scope = resolve_dashboard_scope(self.owner, timeline_ids=[bce_tl.id])
+        bce_findings, _ = run_deterministic_checks(bce_scope)
+        self.assertFalse(
+            any(f['check_code'] == 'date_jdn_mismatch' and f['entity_id'] == ev_bce.id for f in bce_findings)
+        )
+
+    def test_log_finding_requires_confirmation_and_summary_respects_privacy(self):
+        self.client.force_login(self.editor)
+
+        # Missing confirmed=True must fail without mutating DB
+        bad_resp = self.client.post(
+            '/api/research-dashboard/log-finding/',
+            data=json.dumps({
+                'record_kind': 'research_question',
+                'entity_type': 'event',
+                'entity_id': self.ev_ok.id,
+                'question': 'Verify exact time of gunfight.',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(bad_resp.status_code, 400)
+        self.assertEqual(ResearchQuestion.objects.count(), 0)
+
+        # Confirmed=True creates ResearchQuestion, Private SourcedNote, and DisputedFact
+        rq_resp = self.client.post(
+            '/api/research-dashboard/log-finding/',
+            data=json.dumps({
+                'confirmed': True,
+                'record_kind': 'research_question',
+                'entity_type': 'event',
+                'entity_id': self.ev_ok.id,
+                'priority': 'high',
+                'question': 'Verify exact time of gunfight.',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(rq_resp.status_code, 201)
+        self.assertEqual(ResearchQuestion.objects.count(), 1)
+
+        note_resp = self.client.post(
+            '/api/research-dashboard/log-finding/',
+            data=json.dumps({
+                'confirmed': True,
+                'record_kind': 'researcher_note',
+                'entity_type': 'person',
+                'entity_id': self.wyatt.id,
+                'label': 'Chronology',
+                'text': 'SECRET_RESEARCH_NOTE_ONLY_FOR_TEAM',
+                'is_private': True,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(note_resp.status_code, 201)
+
+        df_resp = self.client.post(
+            '/api/research-dashboard/log-finding/',
+            data=json.dumps({
+                'confirmed': True,
+                'record_kind': 'disputed_fact',
+                'entity_type': 'event',
+                'entity_id': self.ev_ok.id,
+                'field_name': 'location',
+                'alternative_value': 'Fremont Street vacant lot (not inside O.K. Corral)',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(df_resp.status_code, 201)
+
+        # Toggle needs_research
+        self.wyatt.needs_research = True
+        self.wyatt.save(update_fields=['needs_research'])
+        clear_resp = self.client.post(
+            '/api/research-dashboard/toggle-needs-research/',
+            data=json.dumps({'entity_type': 'person', 'entity_id': self.wyatt.id, 'needs_research': False}),
+            content_type='application/json',
+        )
+        self.assertEqual(clear_resp.status_code, 200)
+        self.wyatt.refresh_from_db()
+        self.assertFalse(self.wyatt.needs_research)
+
+        # Dashboard GET & Summary GET
+        dash_resp = self.client.get(f'/api/research-dashboard/?timeline={self.tl.id}')
+        self.assertEqual(dash_resp.status_code, 200)
+        dash_data = dash_resp.json()
+        self.assertEqual(dash_data['summary_counts']['open_questions'], 1)
+        self.assertEqual(dash_data['summary_counts']['unresolved_disputes'], 1)
+        self.assertEqual(dash_data['summary_counts']['researcher_notes'], 1)
+
+        sum_priv = self.client.get(f'/api/research-dashboard/summary/?timeline={self.tl.id}&include_private=true')
+        self.assertEqual(sum_priv.status_code, 200)
+        self.assertIn('SECRET_RESEARCH_NOTE_ONLY_FOR_TEAM', sum_priv.json()['summary_markdown'])
+        self.assertIn('Verify exact time of gunfight.', sum_priv.json()['summary_markdown'])
+
+        sum_pub = self.client.get(f'/api/research-dashboard/summary/?timeline={self.tl.id}&include_private=false')
+        self.assertEqual(sum_pub.status_code, 200)
+        self.assertNotIn('SECRET_RESEARCH_NOTE_ONLY_FOR_TEAM', sum_pub.json()['summary_markdown'])
+
+    def test_ai_historian_review_presets_empty_instructions_and_missing_key(self):
+        import os
+        from unittest.mock import patch
+
+        self.client.force_login(self.editor)
+
+        # 1. Missing API key returns HTTP 400 + deterministic_findings without crashing
+        with patch.dict(os.environ, {'GEMINI_API_KEY': ''}, clear=False):
+            with self.settings(GEMINI_API_KEY=''):
+                no_key_resp = self.client.post(
+                    '/api/research-dashboard/ai-review/',
+                    data=json.dumps({
+                        'timeline_ids': [self.tl.id],
+                        'instructions': 'Review Wyatt Earp',
+                        'api_key': '',
+                    }),
+                    content_type='application/json',
+                )
+        self.assertEqual(no_key_resp.status_code, 400)
+        no_key_data = no_key_resp.json()
+        self.assertFalse(no_key_data['ai_available'])
+        self.assertIn('deterministic_findings', no_key_data)
+
+        # 2. Mocked Gemini with custom preset instructions & hallucinated ID filtering
+        captured_bodies = []
+
+        class _FakeResp:
+            status_code = 200
+
+            def __init__(self, payload):
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        def _fake_post(url, headers=None, json=None, timeout=60):
+            captured_bodies.append((headers, json))
+            return _FakeResp({
+                'candidates': [{
+                    'content': {
+                        'parts': [{
+                            'text': __import__('json').dumps({
+                                'review_summary': 'Focused review of Wyatt Earp.',
+                                'findings': [
+                                    {
+                                        'entity_type': 'person',
+                                        'entity_id': self.wyatt.id,
+                                        'category': 'biography',
+                                        'severity': 'warning',
+                                        'title': 'Check Wyatt Earp deputy appointment date',
+                                        'detail': 'Verify exact date of appointment.',
+                                        'suggested_record_kind': 'research_question',
+                                        'suggested_priority': 'high',
+                                        'suggested_question': 'When was Wyatt Earp appointed deputy?',
+                                    },
+                                    {
+                                        'entity_type': 'person',
+                                        'entity_id': 999999,
+                                        'category': 'biography',
+                                        'severity': 'info',
+                                        'title': 'Hallucinated ID',
+                                        'detail': 'Should be dropped.',
+                                    },
+                                ],
+                            })
+                        }]
+                    }
+                }],
+                'usageMetadata': {'promptTokenCount': 250, 'candidatesTokenCount': 80, 'totalTokenCount': 330},
+            })
+
+        with patch('timeline.staging.requests.post', side_effect=_fake_post):
+            ai_resp = self.client.post(
+                '/api/research-dashboard/ai-review/',
+                data=json.dumps({
+                    'timeline_ids': [self.tl.id],
+                    'instructions': 'Review Wyatt Earp',
+                    'api_key': 'AIza-TEST-SECRET-KEY',
+                    'model': 'gemini-3.5-flash-lite',
+                }),
+                content_type='application/json',
+            )
+        self.assertEqual(ai_resp.status_code, 200)
+        ai_data = ai_resp.json()
+        self.assertFalse(ai_data['used_default_instructions'])
+        self.assertEqual(len(ai_data['ai_findings']), 1)
+        self.assertEqual(ai_data['ai_findings'][0]['entity_id'], self.wyatt.id)
+        self.assertNotIn('AIza-TEST-SECRET-KEY', ai_resp.content.decode('utf-8'))
+        # Zero silent DB mutations
+        self.assertEqual(ResearchQuestion.objects.count(), 0)
+        self.assertEqual(DisputedFact.objects.count(), 0)
+        self.assertIn('Review Wyatt Earp', captured_bodies[0][1]['contents'][0]['parts'][0]['text'])
+
+        # 3. Empty instructions fall back cleanly to default scoped review
+        with patch('timeline.staging.requests.post', side_effect=_fake_post):
+            empty_resp = self.client.post(
+                '/api/research-dashboard/ai-review/',
+                data=json.dumps({
+                    'timeline_ids': [self.tl.id],
+                    'instructions': '   ',
+                    'api_key': 'AIza-TEST-SECRET-KEY',
+                }),
+                content_type='application/json',
+            )
+        self.assertEqual(empty_resp.status_code, 200)
+        self.assertTrue(empty_resp.json()['used_default_instructions'])
+
+    def test_permissions_and_private_visibility_enforced(self):
+        priv_note = SourcedNote.objects.create(
+            content_type=ContentType.objects.get_for_model(Person),
+            object_id=self.wyatt.id,
+            note_type='note',
+            label='Owner Private',
+            text='OWNER_ONLY_SECRET_NOTE',
+            is_private=True,
+            owner=self.owner,
+        )
+        priv_rq = ResearchQuestion.objects.create(
+            content_type=ContentType.objects.get_for_model(Person),
+            object_id=self.wyatt.id,
+            question='OWNER_PRIVATE_QUESTION',
+            owner=self.owner,
+        )
+
+        # Anonymous user rejected
+        self.assertEqual(self.client.get('/api/research-dashboard/').status_code, 403)
+        self.assertEqual(self.client.post('/api/research-dashboard/ai-review/', data='{}', content_type='application/json').status_code, 403)
+
+        # Outsider rejected on private timeline and cannot see owner's items in workspace scope
+        self.client.force_login(self.outsider)
+        self.assertEqual(self.client.get(f'/api/research-dashboard/?timeline={self.tl.id}').status_code, 403)
+        ws_resp = self.client.get('/api/research-dashboard/?scope=workspace')
+        self.assertEqual(ws_resp.status_code, 200)
+        ws_text = ws_resp.content.decode('utf-8')
+        self.assertNotIn('OWNER_ONLY_SECRET_NOTE', ws_text)
+        self.assertNotIn('OWNER_PRIVATE_QUESTION', ws_text)
+
+        # Viewer collaborator can read dashboard without edit rights, but cannot run AI review or log findings
+        self.client.force_login(self.viewer)
+        v_resp = self.client.get(f'/api/research-dashboard/?timeline={self.tl.id}')
+        self.assertEqual(v_resp.status_code, 200)
+        self.assertFalse(v_resp.json()['can_edit_scope'])
+        self.assertEqual(
+            self.client.post('/api/research-dashboard/ai-review/', data=json.dumps({'timeline_ids': [self.tl.id]}), content_type='application/json').status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post('/api/research-dashboard/log-finding/', data=json.dumps({'confirmed': True, 'record_kind': 'research_question', 'entity_type': 'event', 'entity_id': self.ev_ok.id, 'question': 'Nope'}), content_type='application/json').status_code,
+            403,
+        )
+
+        # Keep priv_note/priv_rq referenced
+        self.assertTrue(priv_note.is_private and priv_rq.pk)
+
+    def test_modern_index_renders_researcher_dashboard_for_editors_only(self):
+        anon_resp = self.client.get('/')
+        self.assertEqual(anon_resp.status_code, 200)
+        anon_html = anon_resp.content.decode('utf-8')
+        self.assertNotIn('id="m-view-research"', anon_html)
+        self.assertNotIn('research_dashboard.js', anon_html)
+
+        self.client.force_login(self.editor)
+        ed_resp = self.client.get('/')
+        self.assertEqual(ed_resp.status_code, 200)
+        ed_html = ed_resp.content.decode('utf-8')
+        self.assertIn('data-view="research"', ed_html)
+        self.assertIn('id="m-research-dashboard-btn"', ed_html)
+        self.assertIn('id="m-view-research"', ed_html)
+        self.assertIn('id="m-rd-instructions"', ed_html)
+        self.assertIn('Review Wyatt Earp', ed_html)
+        self.assertIn('id="m-rd-log-modal"', ed_html)
+        self.assertIn('research_dashboard.js', ed_html)
+
+
+
 
 
 

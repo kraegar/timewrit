@@ -313,6 +313,7 @@
     else if (view === 'people') window.TW.views.renderPeople(document.getElementById('m-people-search')?.value || '');
     else if (view === 'places') window.TW.views.renderPlaces(document.getElementById('m-places-search')?.value || '');
     else if (view === 'snapshot') window.TW.views.renderSnapshot();
+    else if (view === 'research') window.TW.researchDashboard?.load?.();
   }
 
   async function refresh(opts = {}) {
@@ -339,7 +340,7 @@
     document.querySelectorAll('.tw-view-tab').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.view === viewName);
     });
-    ['timeline', 'map', 'read', 'graph', 'people', 'places', 'snapshot'].forEach(v => {
+    ['timeline', 'map', 'read', 'graph', 'people', 'places', 'snapshot', 'research'].forEach(v => {
       document.getElementById(`m-view-${v}`)?.classList.toggle('hidden', v !== viewName);
     });
     document.getElementById('m-timeline-only-controls')?.classList.toggle('hidden', viewName !== 'timeline');
@@ -1008,6 +1009,10 @@
       const gsEl = document.getElementById('m-global-search-results');
       if (gsEl && !gsEl.classList.contains('hidden')) clampPopoverToViewport(gsEl);
     });
+    document.getElementById('m-research-dashboard-btn')?.addEventListener('click', () => {
+      _closeDropdownMenus();
+      switchView('research');
+    });
     document.getElementById('m-find-duplicates-btn')?.addEventListener('click', () => {
       _closeDropdownMenus();
       window.TW.duplicates?.open();
@@ -1127,7 +1132,7 @@
           welcomeModal.classList.add('hidden');
         }
         document.querySelectorAll('[data-dropdown-menu]').forEach(m => m.classList.add('hidden'));
-        ['m-tree-modal', 'm-history-modal', 'm-pdf-modal', 'm-bulk-modal', 'm-duplicates-modal', 'm-staging-modal', 'm-json-import-modal', 'm-guide-modal', 'm-lightbox'].forEach(id => {
+        ['m-tree-modal', 'm-history-modal', 'm-pdf-modal', 'm-bulk-modal', 'm-duplicates-modal', 'm-staging-modal', 'm-json-import-modal', 'm-guide-modal', 'm-rd-log-modal', 'm-rd-summary-modal', 'm-lightbox'].forEach(id => {
           document.getElementById(id)?.classList.add('hidden');
         });
         gsBox?.classList.add('hidden');
@@ -1158,6 +1163,7 @@
     // 12. Initial Load + Restore View/SplitMap/Deep-Link from URL
     const initialView = urlParams.get('view');
     const validViews = new Set(['timeline', 'map', 'read', 'graph', 'people', 'places', 'snapshot']);
+    if (document.getElementById('m-view-research')) validViews.add('research');
     const initialSnapDate = urlParams.get('snapshot_date');
     if (initialSnapDate && snapDateInput) {
       snapDateInput.value = initialSnapDate;
@@ -1165,7 +1171,7 @@
     if (initialView && validViews.has(initialView)) {
       window.TW.state.activeView = initialView;
       document.querySelectorAll('.tw-view-tab').forEach(btn => btn.classList.toggle('active', btn.dataset.view === initialView));
-      ['timeline', 'map', 'read', 'graph', 'people', 'places', 'snapshot'].forEach(v => {
+      ['timeline', 'map', 'read', 'graph', 'people', 'places', 'snapshot', 'research'].forEach(v => {
         document.getElementById(`m-view-${v}`)?.classList.toggle('hidden', v !== initialView);
       });
       document.getElementById('m-timeline-only-controls')?.classList.toggle('hidden', initialView !== 'timeline');

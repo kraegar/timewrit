@@ -7896,3 +7896,210 @@ def lookup_location_coordinates_json(request):
         })
 
     return JsonResponse({'query': query, 'results': results})
+
+
+def _parse_bool_param(val, default=True):
+    if val is None or val == '':
+        return default
+    if isinstance(val, bool):
+        return val
+    return str(val).strip().lower() not in ('0', 'false', 'no', 'off')
+
+
+def research_dashboard_json(request):
+    """Returns scoped follow-up items, disputes, researcher notes, flags, and deterministic checks."""
+    from .research_dashboard import build_dashboard_payload
+
+    if request.method != 'GET':
+        return JsonResponse({'error': 'GET required'}, status=405)
+    if not request.user.is_authenticated:
+        return JsonResponse({'error': 'Authentication required'}, status=403)
+
+    tl_ids = request.GET.getlist('timeline') or request.GET.getlist('timeline_ids')
+    include_children = _parse_bool_param(request.GET.get('include_children'), default=True)
+    scope = (request.GET.get('scope') or 'timeline').strip().lower()
+    status_filter = (request.GET.get('status') or '').strip().lower()
+    category_filter = (request.GET.get('category') or '').strip().lower()
+    entity_type_filter = (request.GET.get('entity_type') or '').strip().lower()
+    search_query = (request.GET.get('q') or '').strip()
+
+    try:
+        payload = build_dashboard_payload(
+            request.user,
+            timeline_ids=tl_ids,
+            include_children=include_children,
+            scope=scope,
+            status_filter=status_filter,
+            category_filter=category_filter,
+            entity_type_filter=entity_type_filter,
+            search_query=search_query,
+        )
+    except PermissionError as exc:
+        return JsonResponse({'error': str(exc)}, status=403)
+    except LookupError as exc:
+        return JsonResponse({'error': str(exc)}, status=404)
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=400)
+
+    return JsonResponse({'status': 'ok', **payload})
+
+
+def research_dashboard_summary_json(request):
+    """Returns a clean Markdown summary of flagged research notes and follow-ups."""
+    from .research_dashboard import build_dashboard_payload, build_notes_summary
+
+    if request.method != 'GET':
+        return JsonResponse({'error': 'GET required'}, status=405)
+    if not request.user.is_authenticated:
+        return JsonResponse({'error': 'Authentication required'}, status=403)
+
+    tl_ids = request.GET.getlist('timeline') or request.GET.getlist('timeline_ids')
+    include_children = _parse_bool_param(request.GET.get('include_children'), default=True)
+    scope = (request.GET.get('scope') or 'timeline').strip().lower()
+    status_filter = (request.GET.get('status') or '').strip().lower()
+    category_filter = (request.GET.get('category') or '').strip().lower()
+    search_query = (request.GET.get('q') or '').strip()
+    include_private = _parse_bool_param(request.GET.get('include_private'), default=True)
+
+    try:
+        payload = build_dashboard_payload(
+            request.user,
+            timeline_ids=tl_ids,
+            include_children=include_children,
+            scope=scope,
+            status_filter=status_filter,
+            category_filter=category_filter,
+            search_query=search_query,
+        )
+        summary = build_notes_summary(
+            payload,
+            status_filter=status_filter,
+            category_filter=category_filter,
+            search_query=search_query,
+            include_private=include_private,
+        )
+    except PermissionError as exc:
+        return JsonResponse({'error': str(exc)}, status=403)
+    except LookupError as exc:
+        return JsonResponse({'error': str(exc)}, status=404)
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=400)
+
+    return JsonResponse({'status': 'ok', **summary})
+
+
+@sensitive_post_parameters('api_key')
+def research_dashboard_ai_review_json(request):
+    """Runs deterministic pre-checks + optional BYOK Gemini Historian review pass."""
+    from .research_dashboard import MissingApiKeyError, run_ai_historian_review
+
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not can_use_workspace_editor(request.user):
+        return JsonResponse({'error': 'Editor access required'}, status=403)
+
+    data = {}
+    if request.body:
+        try:
+            parsed = json.loads(request.body.decode('utf-8'))
+            if isinstance(parsed, dict):
+                data = parsed
+        except Exception:
+            return JsonResponse({'error': 'Invalid JSON payload'}, status=400)
+
+    try:
+        result = run_ai_historian_review(
+            request.user,
+            timeline_ids=data.get('timeline_ids') or data.get('timeline'),
+            include_children=_parse_bool_param(data.get('include_children'), default=True),
+            scope=data.get('scope') or 'timeline',
+            instructions=data.get('instructions') or '',
+            api_key=data.get('api_key'),
+            model=data.get('model'),
+        )
+    except MissingApiKeyError as exc:
+        return JsonResponse({
+            'error': str(exc),
+            'ai_available': False,
+            'deterministic_findings': exc.deterministic_findings,
+            'deterministic_summary': exc.deterministic_summary,
+        }, status=400)
+    except PermissionError as exc:
+        return JsonResponse({'error': str(exc)}, status=403)
+    except LookupError as exc:
+        return JsonResponse({'error': str(exc)}, status=404)
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=400)
+    except RuntimeError as exc:
+        return JsonResponse({'error': str(exc)}, status=502)
+
+    return JsonResponse({'status': 'ok', 'ai_available': True, **result})
+
+
+def research_dashboard_log_finding_json(request):
+    """Persists a ResearchQuestion, Researcher Note, or DisputedFact after explicit confirmation."""
+    from .research_dashboard import log_dashboard_finding
+
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not can_use_workspace_editor(request.user):
+        return JsonResponse({'error': 'Editor access required'}, status=403)
+
+    try:
+        data = json.loads(request.body.decode('utf-8'))
+    except Exception:
+        return JsonResponse({'error': 'Invalid JSON payload'}, status=400)
+
+    try:
+        created = log_dashboard_finding(request.user, data)
+    except PermissionError as exc:
+        return JsonResponse({'error': str(exc)}, status=403)
+    except LookupError as exc:
+        return JsonResponse({'error': str(exc)}, status=404)
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=400)
+
+    return JsonResponse({'status': 'ok', **created}, status=201)
+
+
+def research_dashboard_toggle_needs_research_json(request):
+    """Updates `needs_research` on an editable Event, Person, Location, Source, Story, or Timeline."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not can_use_workspace_editor(request.user):
+        return JsonResponse({'error': 'Editor access required'}, status=403)
+
+    try:
+        data = json.loads(request.body.decode('utf-8'))
+    except Exception:
+        return JsonResponse({'error': 'Invalid JSON payload'}, status=400)
+
+    if not isinstance(data, dict):
+        return JsonResponse({'error': 'JSON object required'}, status=400)
+
+    model_map = {
+        'event': TimelineEvent,
+        'timelineevent': TimelineEvent,
+        'person': Person,
+        'location': Location,
+        'source': Source,
+        'story': Story,
+        'timeline': Timeline,
+    }
+    etype = (data.get('entity_type') or '').strip().lower()
+    model_cls = model_map.get(etype)
+    eid = data.get('entity_id')
+    if not model_cls or not eid:
+        return JsonResponse({'error': 'Valid entity_type and entity_id are required.'}, status=400)
+
+    obj = get_object_or_404(model_cls, pk=eid)
+    if not _can_edit_entity(request.user, obj):
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+
+    desired = (not bool(obj.needs_research)) if 'needs_research' not in data else bool(data.get('needs_research'))
+    obj.needs_research = desired
+    obj.save(update_fields=['needs_research'])
+
+    from django.core.cache import cache
+    cache.clear()
+    return JsonResponse({'status': 'ok', 'needs_research': bool(obj.needs_research)})
