@@ -2019,13 +2019,20 @@ STAGED_RECORD_REVIEW_STATUS_CHOICES = [
     ('committed', 'Committed'),
 ]
 
+STAGED_PASSAGE_RELEVANCE_CHOICES = [
+    ('high', 'High'),
+    ('medium', 'Medium'),
+    ('low', 'Low'),
+]
+
 
 class IngestionBatch(models.Model):
     """
-    Transient pre-commit staging container for LLM-extracted historical records
+    Transient pre-commit staging container for passage-grouped historical records
     awaiting human fact-checking and approval.
     """
     title = models.CharField(max_length=255)
+    theme = models.CharField(max_length=255, blank=True, default='')
     source = models.ForeignKey(
         Source,
         on_delete=models.SET_NULL,
@@ -2033,7 +2040,9 @@ class IngestionBatch(models.Model):
         blank=True,
         related_name='ingestion_batches',
     )
+    source_meta = models.JSONField(default=dict, blank=True)
     raw_json = models.JSONField(default=dict, blank=True)
+    reconcile_meta = models.JSONField(default=dict, blank=True)
     status = models.CharField(
         max_length=20,
         choices=INGESTION_BATCH_STATUS_CHOICES,
@@ -2063,6 +2072,38 @@ class IngestionBatch(models.Model):
         return f"{self.title} ({self.get_status_display()})"
 
 
+class StagedPassage(models.Model):
+    """
+    Source passage within an IngestionBatch holding verbatim quote provenance,
+    citation metadata, relevance, and inclusion state for derived records.
+    """
+    batch = models.ForeignKey(
+        IngestionBatch,
+        on_delete=models.CASCADE,
+        related_name='passages',
+    )
+    passage_id = models.CharField(max_length=120, db_index=True)
+    order = models.PositiveIntegerField(default=0, db_index=True)
+    page_range = models.CharField(max_length=120, blank=True, default='')
+    source_images = models.JSONField(default=list, blank=True)
+    citation_detail = models.CharField(max_length=255, blank=True, default='')
+    quote = models.TextField(blank=True, default='')
+    passage_summary = models.TextField(blank=True, default='')
+    relevance = models.CharField(
+        max_length=20,
+        choices=STAGED_PASSAGE_RELEVANCE_CHOICES,
+        default='medium',
+        db_index=True,
+    )
+    included = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['order', 'id']
+
+    def __str__(self):
+        return f"{self.passage_id} ({self.get_relevance_display()}) in Batch #{self.batch_id}"
+
+
 class StagedRecord(models.Model):
     """
     Individual staged entity, note, relationship, or dispute extracted from a
@@ -2073,6 +2114,13 @@ class StagedRecord(models.Model):
         on_delete=models.CASCADE,
         related_name='records',
     )
+    passage = models.ForeignKey(
+        StagedPassage,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='extractions',
+    )
     record_type = models.CharField(
         max_length=20,
         choices=STAGED_RECORD_TYPE_CHOICES,
@@ -2082,6 +2130,9 @@ class StagedRecord(models.Model):
     verbatim_quote = models.TextField(blank=True, default='')
     citation_detail = models.CharField(max_length=255, blank=True, default='')
     is_inferred = models.BooleanField(default=False)
+    track_as_record = models.BooleanField(default=True)
+    coalesce_key = models.CharField(max_length=255, blank=True, default='', db_index=True)
+    order = models.PositiveIntegerField(default=0)
     matched_entity_id = models.PositiveIntegerField(null=True, blank=True)
     reconcile_meta = models.JSONField(default=dict, blank=True)
     review_status = models.CharField(
@@ -2093,7 +2144,7 @@ class StagedRecord(models.Model):
     reviewer_notes = models.TextField(blank=True, default='')
 
     class Meta:
-        ordering = ['id']
+        ordering = ['order', 'id']
 
     def __str__(self):
         return f"[{self.get_record_type_display()}] {self.get_review_status_display()} (Batch #{self.batch_id})"

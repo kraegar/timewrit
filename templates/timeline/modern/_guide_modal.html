@@ -67,9 +67,9 @@
         <div class="tw-guide-card">
           <span class="tw-guide-step-num">3</span>
           <div>
-            <h3 class="tw-guide-card-title">AI-Assisted Extraction &amp; Deduplication</h3>
+            <h3 class="tw-guide-card-title">Passage-Grouped Ingestion &amp; Deduplication</h3>
             <div class="tw-guide-card-body">
-              Open <strong>Tools ▾ → Import JSON Staging…</strong> to copy the zero-cost extraction prompt for <code>gemini.google.com</code> (or run optional BYOK Google AI Studio extraction in-browser). Review each staged record's <code>verbatim_quote</code> and <code>is_inferred</code> flag before committing. Afterward, run <strong>Tools ▾ → Find Duplicates…</strong> and use atomic <strong>Merge Duplicate…</strong> (logged in <code>MergeAuditLog</code>) to consolidate people, locations, or events cleanly.
+              Open <strong>Tools ▾ → Import JSON Staging…</strong> to upload or paste passage-grouped JSON (or legacy v2 JSON). The deterministic normalizer enforces fixed schemas, resolves nested location hierarchies, and pre-matches existing records with zero LLM calls. Review each <strong>Passage Card</strong>, toggle <code>track_as_record</code> per derivation, optionally run <strong>AI Semantic Review</strong>, and commit selected items. Afterward, run <strong>Tools ▾ → Find Duplicates…</strong> and use atomic <strong>Merge Duplicate…</strong> (logged in <code>MergeAuditLog</code>) to consolidate people, locations, or events cleanly.
             </div>
           </div>
         </div>

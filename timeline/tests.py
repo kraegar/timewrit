@@ -6650,7 +6650,7 @@ class StagingWorkflowTests(TestCase):
         self.other_tl = Timeline.objects.create(name='Other TL', owner=self.other)
         self.source = Source.objects.create(title='Tombstone Epitaph', owner=self.user)
 
-    def test_schema_endpoint_requires_editor_and_returns_prompt(self):
+    def test_schema_endpoint_requires_editor_and_returns_passage_schema(self):
         self.client.force_login(self.viewer)
         resp = self.client.get('/api/staging/schema/')
         self.assertEqual(resp.status_code, 403)
@@ -6659,10 +6659,10 @@ class StagingWorkflowTests(TestCase):
         resp = self.client.get('/api/staging/schema/')
         self.assertEqual(resp.status_code, 200)
         data = resp.json()
-        self.assertIn('prompt', data)
+        self.assertNotIn('prompt', data)
         self.assertIn('schema', data)
-        self.assertIn('verbatim_quote', data['prompt'])
-        self.assertIn('is_inferred', data['prompt'])
+        self.assertEqual(data['schema']['title'], 'TimeWritPassageIngestionBatch')
+        self.assertEqual(data['relevance_levels'], ['high', 'medium', 'low'])
 
     def test_batch_creation_validation_and_permissions(self):
         self.client.force_login(self.user)
@@ -6780,10 +6780,10 @@ class StagingWorkflowTests(TestCase):
         self.assertEqual(patch_resp.json()['record']['review_status'], 'approved')
         self.assertEqual(patch_resp.json()['counts']['approved'], 1)
 
-        # Bulk approve_non_inferred approves record 1 (is_inferred=False) but leaves record 2 (is_inferred=True) pending
+        # Bulk approve via records/bulk-action approves record 1 while leaving record 2 (is_inferred=True) pending
         bulk_resp = self.client.post(
-            f"/api/staging/batches/{batch_data['id']}/bulk-review/",
-            data=json.dumps({'action': 'approve_non_inferred'}),
+            f"/api/staging/batches/{batch_data['id']}/records/bulk-action/",
+            data=json.dumps({'action': 'approve', 'record_ids': [recs[1]['id']]}),
             content_type='application/json',
         )
         self.assertEqual(bulk_resp.status_code, 200)
@@ -6934,51 +6934,63 @@ class StagingWorkflowTests(TestCase):
         )
         self.assertEqual(locked_resp.status_code, 400)
 
-    def test_byok_gemini_extraction_endpoint_mocked_and_never_stores_key(self):
+    def test_legacy_extract_route_removed_and_reconcile_never_stores_key(self):
         from unittest.mock import MagicMock, patch
+        from .staging import create_staging_batch
 
         self.client.force_login(self.user)
-        fake_gemini_payload = {
-            'title': 'Epitaph Extract',
-            'records': [
-                {
-                    'record_type': 'person',
-                    'verbatim_quote': 'Ike Clanton fled the scene.',
-                    'citation_detail': 'p. 1',
-                    'is_inferred': False,
-                    'payload': {'name': 'Ike Clanton'},
-                }
-            ],
-        }
+        # Legacy /api/staging/extract/ endpoint has been removed
+        legacy_resp = self.client.post('/api/staging/extract/', data='{}', content_type='application/json')
+        self.assertEqual(legacy_resp.status_code, 404)
+
+        batch = create_staging_batch(
+            self.user,
+            {
+                'theme': 'Key Hygiene Check',
+                'passages': [
+                    {
+                        'passage_id': 'P1',
+                        'quote': 'Ike Clanton fled the scene.',
+                        'citation_detail': 'p. 1',
+                        'relevance': 'high',
+                        'extractions': [
+                            {'record_type': 'person', 'payload': {'name': 'Ike Clanton'}}
+                        ],
+                    }
+                ],
+            },
+            timeline_id=self.tl.id,
+            source_id=self.source.id,
+        )
+        rec = batch.records.first()
         mock_resp = MagicMock()
         mock_resp.status_code = 200
         mock_resp.json.return_value = {
-            'candidates': [{'content': {'parts': [{'text': json.dumps(fake_gemini_payload)}]}}]
+            'candidates': [{'content': {'parts': [{'text': json.dumps({
+                'recommendations': [
+                    {'record_id': rec.id, 'reconcile_action': 'create_new', 'confidence': 0.9, 'reason': 'New person.'}
+                ]
+            })}]}}]
         }
 
         secret_key = 'AIza-test-user-byok-key-12345'
         with patch('timeline.staging.requests.post', return_value=mock_resp) as mock_post:
             resp = self.client.post(
-                '/api/staging/extract/',
-                data=json.dumps({
-                    'source_text': 'Ike Clanton fled the scene.',
-                    'api_key': secret_key,
-                    'timeline_id': self.tl.id,
-                    'source_id': self.source.id,
-                }),
+                f'/api/staging/batches/{batch.id}/reconcile/',
+                data=json.dumps({'api_key': secret_key}),
                 content_type='application/json',
             )
 
-        self.assertEqual(resp.status_code, 201)
+        self.assertEqual(resp.status_code, 200)
         mock_post.assert_called_once()
         _, kwargs = mock_post.call_args
         self.assertEqual(kwargs['headers']['x-goog-api-key'], secret_key)
-        self.assertNotIn(secret_key, mock_post.call_args[0][0])  # never in URL query string
+        self.assertNotIn(secret_key, mock_post.call_args[0][0])
+        self.assertNotIn(secret_key, json.dumps(resp.json()))
 
-        batch = IngestionBatch.objects.get(pk=resp.json()['batch']['id'])
+        batch.refresh_from_db()
         self.assertNotIn(secret_key, json.dumps(batch.raw_json))
-        self.assertEqual(batch.records.count(), 1)
-        self.assertEqual(batch.records.first().payload['name'], 'Ike Clanton')
+        self.assertNotIn(secret_key, json.dumps(batch.reconcile_meta))
 
     def test_legacy_import_page_replaces_csv_prompt_with_staging_prompt(self):
         self.client.force_login(self.user)
@@ -7866,49 +7878,34 @@ class StagingWorkflowTests(TestCase):
         )
         self.assertEqual(usage_hydrogen['estimated_cost_usd'], 4.5)
 
-        fake_payload = {
-            'title': 'Model Mapping Test',
-            'records': [
-                {
-                    'record_type': 'person',
-                    'verbatim_quote': 'Wyatt Earp arrived.',
-                    'citation_detail': 'p. 1',
-                    'is_inferred': False,
-                    'payload': {'name': 'Wyatt Earp'},
-                }
-            ],
-        }
+        from .staging import create_staging_batch
+        batch = create_staging_batch(
+            self.user,
+            {'records': [{'record_type': 'person', 'verbatim_quote': 'Wyatt Earp.', 'citation_detail': 'p. 1', 'payload': {'name': 'Wyatt Earp'}}]},
+            timeline_id=self.tl.id,
+        )
         mock_resp = MagicMock()
         mock_resp.status_code = 200
         mock_resp.json.return_value = {
-            'candidates': [{'content': {'parts': [{'text': json.dumps(fake_payload)}]}}]
+            'candidates': [{'content': {'parts': [{'text': json.dumps({'recommendations': []})}]}}]
         }
 
         self.client.force_login(self.user)
         with patch('timeline.staging.requests.post', return_value=mock_resp) as mock_post:
             resp_default = self.client.post(
-                '/api/staging/extract/',
-                data=json.dumps({
-                    'source_text': 'Wyatt Earp arrived.',
-                    'api_key': 'AIza-test-model-map',
-                    'timeline_id': self.tl.id,
-                }),
+                f'/api/staging/batches/{batch.id}/reconcile/',
+                data=json.dumps({'api_key': 'AIza-test-model-map'}),
                 content_type='application/json',
             )
-            self.assertEqual(resp_default.status_code, 201)
+            self.assertEqual(resp_default.status_code, 200)
             self.assertIn('/models/gemini-3.5-flash-lite:generateContent', mock_post.call_args[0][0])
 
             resp_deprecated = self.client.post(
-                '/api/staging/extract/',
-                data=json.dumps({
-                    'source_text': 'Wyatt Earp arrived.',
-                    'api_key': 'AIza-test-model-map',
-                    'model': 'gemini-2.5-flash',
-                    'timeline_id': self.tl.id,
-                }),
+                f'/api/staging/batches/{batch.id}/reconcile/',
+                data=json.dumps({'api_key': 'AIza-test-model-map', 'model': 'gemini-2.5-flash'}),
                 content_type='application/json',
             )
-            self.assertEqual(resp_deprecated.status_code, 201)
+            self.assertEqual(resp_deprecated.status_code, 200)
             self.assertIn('/models/gemini-3.5-flash-lite:generateContent', mock_post.call_args[0][0])
 
     def test_commit_graph_aware_enrichment_aliases_parent_and_relationship_upgrade(self):
@@ -8304,7 +8301,7 @@ class StagingWorkflowTests(TestCase):
         )
         self.assertEqual(rel_notes.count(), 1)
 
-    def test_staging_ai_banner_labels_and_batch_accept_ui(self):
+    def test_staging_passage_review_ui_and_legacy_prompt_cleanup(self):
         from pathlib import Path
         from django.conf import settings
 
@@ -8312,19 +8309,25 @@ class StagingWorkflowTests(TestCase):
         resp = self.client.get('/')
         self.assertEqual(resp.status_code, 200)
         html = resp.content.decode('utf-8')
-        self.assertIn('id="m-stg-accept-ai-btn"', html)
-        self.assertIn('Accept AI Suggestions', html)
+        self.assertIn('id="m-stg-passages-list"', html)
+        self.assertIn('id="m-stg-edit-timeline"', html)
+        self.assertIn('id="m-stg-search-input"', html)
+        self.assertIn('Run AI Semantic Review', html)
+        self.assertIn('Commit Selected', html)
+        # Legacy two-pass prompt presets removed
+        self.assertNotIn('m-stg-photo-prompt-text', html)
+        self.assertNotIn('m-stg-reviewer-prompt-text', html)
+        self.assertNotIn('timewrit-photo-extractor', html)
 
         js_path = Path(settings.BASE_DIR) / 'static' / 'timeline' / 'js' / 'modern' / 'staging.js'
         js_src = js_path.read_text(encoding='utf-8')
         for expected in (
-            'Apply Link &amp; Approve',
-            'Merge &amp; Approve',
-            'Upgrade &amp; Approve',
-            'Reject Duplicate',
-            'Use Suggested Name &amp; Approve',
+            '_buildPassageCard',
+            '_buildDerivationRow',
+            '_patchPassage',
+            'track_as_record',
+            '_commitSelected',
             '_acceptAiSuggestions',
-            '_getPendingAiSuggestionBuckets',
         ):
             self.assertIn(expected, js_src)
 
@@ -8485,37 +8488,14 @@ class StagingWorkflowTests(TestCase):
         already_parented.refresh_from_db()
         self.assertEqual(already_parented.parent_id, other_parent.id)
 
-    def test_staging_modal_built_in_prompts_in_sync(self):
-        import html as html_lib
-        import re
-
+    def test_staging_modal_generic_format_reference_present(self):
         self.client.force_login(self.user)
         resp = self.client.get('/')
         self.assertEqual(resp.status_code, 200)
         body = resp.content.decode('utf-8')
-
-        m_photo = re.search(
-            r'<pre id="m-stg-photo-prompt-text"[^>]*>(.*?)</pre>',
-            body,
-            re.DOTALL,
-        )
-        m_rev = re.search(
-            r'<pre id="m-stg-reviewer-prompt-text"[^>]*>(.*?)</pre>',
-            body,
-            re.DOTALL,
-        )
-        self.assertIsNotNone(m_photo)
-        self.assertIsNotNone(m_rev)
-
-        photo_text = html_lib.unescape(m_photo.group(1))
-        rev_text = html_lib.unescape(m_rev.group(1))
-
-        self.assertIn('Point Events vs. Multi-Date Spans (`end_date`)', photo_text)
-        self.assertIn('Nested Location Hierarchy (`parent_location`)', photo_text)
-        self.assertIn('"parent_location": str|null', photo_text)
-        self.assertIn('Canonical Naming, Nested Locations, Title Casing & Alias Hygiene', rev_text)
-        self.assertIn('"Arizona > Cochise County > Tombstone"', rev_text)
-        self.assertIn('Point Events & Date Precision Alignment', rev_text)
+        self.assertIn('id="m-stg-format-panel"', body)
+        self.assertIn('"passages"', body)
+        self.assertIn('"track_as_record"', body)
 
 
 
@@ -9667,15 +9647,15 @@ class PreReleasePolishTests(TestCase):
         self.owner = User.objects.create_user('polish_owner', 'owner@example.com', 'pass1234', is_staff=True)
         self.other = User.objects.create_user('polish_other', 'other@example.com', 'pass1234')
 
-    def test_staging_extract_gemini_marks_api_key_sensitive(self):
+    def test_staging_reconcile_marks_api_key_sensitive(self):
         from django.test import RequestFactory
-        from .views import staging_extract_gemini_json
+        from .views import staging_batch_reconcile_json
 
         rf = RequestFactory()
-        req = rf.post('/api/staging/extract-gemini/', data=b'{}', content_type='application/json')
+        req = rf.post('/api/staging/batches/999999/reconcile/', data=b'{}', content_type='application/json')
         req.user = self.owner
-        resp = staging_extract_gemini_json(req)
-        self.assertEqual(resp.status_code, 400)
+        resp = staging_batch_reconcile_json(req, 999999)
+        self.assertEqual(resp.status_code, 404)
         self.assertEqual(getattr(req, 'sensitive_post_parameters', None), ('api_key',))
 
     def test_get_history_sourced_note_enforces_parent_privacy(self):
@@ -11578,38 +11558,16 @@ class ReliabilityPlacesAndV2HygieneTests(TestCase):
         self.assertTrue(route_ev.is_approximate_route)
         self.assertEqual(route_ev.end_location_id, turquoise.id)
 
-    def test_photo_extractor_and_json_reviewer_prompts_and_skills_synced(self):
+    def test_legacy_prompt_skills_removed_from_repo(self):
         from pathlib import Path
         from django.conf import settings
-        from .staging import STAGING_EXTRACTION_PROMPT
 
         root = Path(settings.BASE_DIR)
+        self.assertFalse((root / '.agents' / 'skills' / 'timewrit-photo-extractor').exists())
+        self.assertFalse((root / '.agents' / 'skills' / 'timewrit-json-reviewer').exists())
         modal_html = (root / 'templates' / 'timeline' / 'modern' / '_staging_modal.html').read_text(encoding='utf-8')
-        photo_skill = (root / '.agents' / 'skills' / 'timewrit-photo-extractor' / 'SKILL.md').read_text(encoding='utf-8')
-        reviewer_skill = (root / '.agents' / 'skills' / 'timewrit-json-reviewer' / 'SKILL.md').read_text(encoding='utf-8')
-
-        for text in (STAGING_EXTRACTION_PROMPT, modal_html, photo_skill):
-            self.assertIn('is_approximate_route', text)
-            self.assertIn('Tucson, Arizona Territory', text)
-            self.assertIn('Turquoise', text)
-            self.assertIn('10 pages or fewer', text)
-            self.assertIn('the earps pre-tombstone', text)
-            self.assertIn('George Hoy', text)
-            self.assertIn('Bat Masterson', text)
-            self.assertIn('Doc Holliday', text)
-            self.assertIn('sourced_note', text)
-
-        for text in (modal_html, reviewer_skill):
-            self.assertIn('Cochise County', text)
-            self.assertIn('1872-11-01', text)
-            self.assertIn('1886-06-01', text)
-            self.assertIn('Historical consensus / external verification', text)
-            self.assertIn('10 pages or fewer', text)
-            self.assertIn('the earps pre-tombstone', text)
-            self.assertIn('George Hoy', text)
-            self.assertIn('Bat Masterson', text)
-            self.assertIn('Doc Holliday', text)
-            self.assertIn('infer', text.lower())
+        self.assertNotIn('@timewrit-photo-extractor', modal_html)
+        self.assertNotIn('@timewrit-json-reviewer', modal_html)
 
     def test_sample_focused_and_inferred_focus_staging_json_payloads(self):
         from .staging import validate_and_normalize_staging_payload
@@ -12258,3 +12216,437 @@ class ResearcherDashboardTests(TestCase):
 
 
 
+
+
+class PassageGroupedIngestionTests(TestCase):
+    """Comprehensive tests for passage-grouped ingestion, generic Python normalizer, coalescing, and passage review UI."""
+
+    def setUp(self):
+        self.editor = User.objects.create_user(username='pg_editor', password='pw', is_staff=True)
+        self.viewer = User.objects.create_user(username='pg_viewer', password='pw', is_staff=False)
+        self.other = User.objects.create_user(username='pg_other', password='pw', is_staff=True)
+        self.tl = Timeline.objects.create(name='American Civil War', owner=self.editor)
+        self.other_tl = Timeline.objects.create(name='Unauthorized TL', owner=self.other)
+        self.source = Source.objects.create(title='Regimental History', author='J. Smith', source_tier='secondary', owner=self.editor)
+
+    def test_normalizer_fixed_schemas_stray_keys_and_verbatim_quotes(self):
+        from .ingestion_normalizer import FIXED_PAYLOAD_SCHEMAS, normalize_ingestion_payload
+
+        raw_quote = 'On June 15, 1862, Captain Robert Smalls sailed from Port Royal, Beaufort County, South Carolina.'
+        raw_cit = 'ch. 4, p. 88'
+        raw = {
+            'source': {'title': 'Regimental History', 'author': 'J. Smith'},
+            'theme': 'Lowcountry Maritime Operations',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'page_range': 'pp. 88-89',
+                    'source_images': ['page_088.jpg', 'page_089.jpg'],
+                    'citation_detail': raw_cit,
+                    'quote': raw_quote,
+                    'passage_summary': 'Smalls departs Port Royal.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {
+                            'record_type': 'location',
+                            'payload': {
+                                'name': 'Port Royal, Beaufort County, South Carolina',
+                                'type': 'city/port',
+                                'is_approximate_route': True,  # stray key must be stripped
+                                'stray_key': 'remove-me',
+                            },
+                        },
+                        {
+                            'record_type': 'person',
+                            'payload': {
+                                'name': 'Robert Smalls',
+                                'roles': ['Captain', 'Pilot'],
+                                'aliases': ['Captain', 'Robert Smalls', 'Bob Smalls', 'bob smalls', 'Pilot'],
+                            },
+                        },
+                        {
+                            'record_type': 'event',
+                            'payload': {
+                                'title': 'the escape of robert smalls from port royal',
+                                'start_date': '1862-06-15',
+                                'end_date': '1862-06-15',
+                                'location': 'Port Royal, Beaufort County, South Carolina',
+                                'end_location': 'Union Blockade',
+                                'is_approximate_route': False,  # must force end_location=None
+                            },
+                        },
+                    ],
+                }
+            ],
+        }
+        norm = normalize_ingestion_payload(raw)
+        self.assertEqual(norm['input_mode'], 'passage_grouped')
+        self.assertEqual(norm['passages'][0]['quote'], raw_quote)
+        self.assertEqual(norm['passages'][0]['citation_detail'], raw_cit)
+
+        locs = [r for r in norm['records'] if r['record_type'] == 'location']
+        port_royal = next(l for l in locs if l['payload']['name'] == 'Port Royal')
+        # Fixed schema keys enforced & stray keys stripped
+        self.assertEqual(set(port_royal['payload'].keys()), set(FIXED_PAYLOAD_SCHEMAS['location']))
+        self.assertNotIn('is_approximate_route', port_royal['payload'])
+        self.assertNotIn('stray_key', port_royal['payload'])
+        self.assertEqual(port_royal['payload']['location_type'], 'city')
+        self.assertEqual(port_royal['payload']['parent_location'], 'Beaufort County, South Carolina')
+
+        # Dynamic 3-level parent chain synthesized
+        loc_names = {l['payload']['name']: l for l in locs}
+        self.assertIn('Beaufort County, South Carolina', loc_names)
+        self.assertIn('South Carolina', loc_names)
+        self.assertEqual(loc_names['Beaufort County, South Carolina']['payload']['parent_location'], 'South Carolina')
+        self.assertIsNone(loc_names['South Carolina']['payload']['parent_location'])
+        self.assertTrue(loc_names['Beaufort County, South Carolina']['is_inferred'])
+
+        # Person alias hygiene
+        person_rec = next(r for r in norm['records'] if r['record_type'] == 'person')
+        self.assertEqual(set(person_rec['payload'].keys()), set(FIXED_PAYLOAD_SCHEMAS['person']))
+        self.assertEqual(person_rec['payload']['aliases'], ['Bob Smalls'])
+
+        # Event Title Case, point-event end_date=None, and is_approximate_route=False -> end_location=None
+        ev_rec = next(r for r in norm['records'] if r['record_type'] == 'event')
+        self.assertEqual(ev_rec['payload']['title'], 'The Escape of Robert Smalls from Port Royal')
+        self.assertEqual(ev_rec['payload']['location'], 'Port Royal')
+        self.assertIsNone(ev_rec['payload']['end_date'])
+        self.assertFalse(ev_rec['payload']['is_approximate_route'])
+        self.assertIsNone(ev_rec['payload']['end_location'])
+
+    def test_normalizer_date_hygiene_routes_and_symmetrical_relationships(self):
+        from .ingestion_normalizer import normalize_ingestion_payload
+
+        raw = {
+            'theme': 'Date & Relationship Hygiene',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'quote': 'In 1839 or 1840, Judge Henry Clay and Lucretia Hart were parents of Thomas.',
+                    'citation_detail': 'p. 10',
+                    'relevance': 'high',
+                    'extractions': [
+                        {
+                            'record_type': 'event',
+                            'payload': {
+                                'title': 'march across the valley',
+                                'date_text': '1839',
+                                'start_date': '1839-01-01',  # fabricated -01-01 must be stripped
+                                'start_date_granularity': 'year',
+                                'start_date_precision': 'exact',
+                                'location': 'Lexington, Kentucky',
+                                'end_location': 'Frankfort, Kentucky',
+                            },
+                        },
+                        {
+                            'record_type': 'event',
+                            'payload': {
+                                'title': 'uncertain meeting',
+                                'start_date': '1839 or 1840',
+                                'start_date_precision': 'exact',
+                            },
+                        },
+                        {
+                            'record_type': 'event',
+                            'payload': {
+                                'title': 'seasonal campaign',
+                                'start_date': 'summer 1863',
+                                'start_date_precision': 'exact',
+                            },
+                        },
+                        {
+                            'record_type': 'relationship',
+                            'payload': {'from_person': 'Henry Clay', 'to_person': 'Lucretia Hart', 'relationship_type': 'wife'},
+                        },
+                        {
+                            'record_type': 'relationship',
+                            'payload': {'from_person': 'Lucretia Hart', 'to_person': 'Henry Clay', 'relationship_type': 'spouse'},
+                        },
+                        {
+                            'record_type': 'relationship',
+                            'payload': {'from_person': 'Henry Clay', 'to_person': 'Thomas Clay', 'relationship_type': 'father'},
+                        },
+                    ],
+                }
+            ],
+        }
+        norm = normalize_ingestion_payload(raw)
+        events = [r for r in norm['records'] if r['record_type'] == 'event']
+
+        ev0 = events[0]['payload']
+        self.assertEqual(ev0['start_date'], '1839')
+        self.assertEqual(ev0['start_date_granularity'], 'year')
+        self.assertNotEqual(ev0['start_date_precision'], 'exact')
+        self.assertTrue(ev0['is_approximate_route'])
+
+        ev1 = events[1]['payload']
+        self.assertEqual(ev1['date_text'], '1839 or 1840')
+        self.assertEqual(ev1['start_date'], '1839')
+        self.assertEqual(ev1['start_date_precision'], 'circa')
+        self.assertEqual(ev1['start_date_granularity'], 'year')
+
+        ev2 = events[2]['payload']
+        self.assertEqual(ev2['date_text'], 'summer 1863')
+        self.assertEqual(ev2['start_date'], '1863')
+        self.assertEqual(ev2['start_date_precision'], 'circa')
+
+        rels = [r for r in norm['records'] if r['record_type'] == 'relationship']
+        # Bidirectional spouse deduplicated to 1; parent link symmetrized to Lucretia Hart -> Thomas Clay
+        spouse_rels = [r for r in rels if r['payload']['relationship_type'] == 'spouse']
+        parent_rels = [r for r in rels if r['payload']['relationship_type'] == 'parent']
+        self.assertEqual(len(spouse_rels), 1)
+        self.assertEqual(len(parent_rels), 2)
+        sym_parent = next(r for r in parent_rels if r['payload']['from_person'] == 'Lucretia Hart')
+        self.assertEqual(sym_parent['payload']['to_person'], 'Thomas Clay')
+        self.assertTrue(sym_parent['is_inferred'])
+
+    def test_intra_batch_coalescing_and_db_prematching(self):
+        from .staging import create_staging_batch, serialize_batch
+
+        existing_person = Person.objects.create(name='Clara Barton', owner=self.editor)
+        raw = {
+            'theme': 'Medical Relief',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'quote': 'Clara Barton organized supplies.',
+                    'citation_detail': 'p. 12',
+                    'relevance': 'high',
+                    'extractions': [
+                        {
+                            'record_type': 'person',
+                            'track_as_record': False,
+                            'is_inferred': False,
+                            'payload': {'name': 'Clara Barton', 'roles': ['Nurse'], 'notes': 'Organized supplies.'},
+                        }
+                    ],
+                },
+                {
+                    'passage_id': 'P2',
+                    'quote': 'Miss Barton possibly visited the depot.',
+                    'citation_detail': 'p. 19',
+                    'relevance': 'medium',
+                    'extractions': [
+                        {
+                            'record_type': 'person',
+                            'track_as_record': True,
+                            'is_inferred': False,
+                            'payload': {
+                                'name': 'Clara Barton',
+                                'aliases': ['Angel of the Battlefield'],
+                                'roles': ['Superintendent'],
+                                'notes': 'Possibly visited the depot.',
+                            },
+                        }
+                    ],
+                },
+            ],
+        }
+        batch = create_staging_batch(self.editor, raw, timeline_id=self.tl.id, source_id=self.source.id)
+        ser = serialize_batch(batch, self.editor)
+        self.assertEqual(len(ser['coalesced_entities']), 1)
+        ent = ser['coalesced_entities'][0]
+        self.assertTrue(ent['track_as_record'])  # True wins across batch
+        self.assertTrue(ent['is_inferred'])  # "Possibly" triggers is_inferred=True
+        self.assertEqual(ent['match_status'], 'existing_match')
+        self.assertEqual(ent['matched_entity_id'], existing_person.id)
+        self.assertEqual(set(ent['payload']['roles']), {'Nurse', 'Superintendent'})
+        self.assertIn('Angel of the Battlefield', ent['payload']['aliases'])
+        self.assertIn('Organized supplies.', ent['payload']['notes'])
+        self.assertIn('Possibly visited the depot.', ent['payload']['notes'])
+        # Per-passage flags remain intact
+        self.assertFalse(ser['passages'][0]['extractions'][0]['track_as_record'])
+        self.assertTrue(ser['passages'][1]['extractions'][0]['track_as_record'])
+
+    def test_selective_passage_commit_track_as_record_false_merge_audit_dispute_and_timeline_visibility(self):
+        from django.test import override_settings
+        import datetime
+        from .models import MergeAuditLog
+
+        existing_p = Person.objects.create(
+            name='Frederick Douglass',
+            birth_date=datetime.date(1818, 2, 14),
+            owner=self.editor,
+        )
+        raw = {
+            'theme': 'Abolitionist Speeches',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'page_range': 'pp. 40-41',
+                    'source_images': ['p40.png'],
+                    'citation_detail': 'p. 40',
+                    'quote': 'Frederick Douglass spoke at Corinthian Hall in Rochester, Monroe County, New York while bystander John Doe watched.',
+                    'passage_summary': 'Douglass speaks in Rochester; passing bystander mentioned.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {
+                            'record_type': 'person',
+                            'track_as_record': True,
+                            'payload': {'name': 'Frederick Douglass', 'birth_date': '1817', 'aliases': ['Fred Douglass']},
+                        },
+                        {
+                            'record_type': 'person',
+                            'track_as_record': False,
+                            'payload': {'name': 'John Doe'},
+                        },
+                        {
+                            'record_type': 'location',
+                            'track_as_record': True,
+                            'payload': {'name': 'Corinthian Hall', 'parent_location': 'Rochester, Monroe County, New York'},
+                        },
+                        {
+                            'record_type': 'event',
+                            'payload': {
+                                'title': 'Speech at Corinthian Hall',
+                                'start_date': '1852-07-05',
+                                'location': 'Corinthian Hall',
+                                'participants': [
+                                    {'name': 'Frederick Douglass', 'role': 'Speaker'},
+                                    {'name': 'John Doe', 'role': 'Bystander'},
+                                ],
+                            },
+                        },
+                    ],
+                },
+                {
+                    'passage_id': 'P2',
+                    'citation_detail': 'p. 45',
+                    'quote': 'Skipped off-topic passage.',
+                    'passage_summary': 'Irrelevant note.',
+                    'relevance': 'low',
+                    'extractions': [
+                        {'record_type': 'person', 'payload': {'name': 'Skipped Person'}},
+                    ],
+                },
+            ],
+        }
+
+        self.client.force_login(self.editor)
+        with override_settings(GEMINI_API_KEY=''):
+            create_resp = self.client.post(
+                '/api/staging/batches/',
+                data=json.dumps({'timeline_id': self.tl.id, 'source_id': self.source.id, 'raw_json': raw}),
+                content_type='application/json',
+            )
+            self.assertEqual(create_resp.status_code, 201)
+            batch_data = create_resp.json()['batch']
+            self.assertEqual(len(batch_data['passages']), 2)
+
+            # Skip passage P2 via master toggle
+            p2_pk = batch_data['passages'][1]['id']
+            tog_resp = self.client.patch(
+                f'/api/staging/passages/{p2_pk}/',
+                data=json.dumps({'included': False}),
+                content_type='application/json',
+            )
+            self.assertEqual(tog_resp.status_code, 200)
+            self.assertFalse(tog_resp.json()['batch']['passages'][1]['included'])
+
+            # Commit selected derivations from P1
+            p1_ids = [e['id'] for e in tog_resp.json()['batch']['passages'][0]['extractions']]
+            commit_resp = self.client.post(
+                f"/api/staging/batches/{batch_data['id']}/commit/",
+                data=json.dumps({'record_ids': p1_ids}),
+                content_type='application/json',
+            )
+            self.assertEqual(commit_resp.status_code, 200)
+
+        # Untracked bystander John Doe & skipped person were NOT created as standalone Person records
+        self.assertFalse(Person.objects.filter(name='John Doe').exists())
+        self.assertFalse(Person.objects.filter(name='Skipped Person').exists())
+
+        # Matched Frederick Douglass kept canonical birth_date and routed conflicting 1817 into DisputedFact
+        existing_p.refresh_from_db()
+        self.assertEqual(existing_p.birth_date, datetime.date(1818, 2, 14))
+        p_ct = ContentType.objects.get_for_model(Person)
+        self.assertTrue(
+            DisputedFact.objects.filter(content_type=p_ct, object_id=existing_p.pk, field_name='birth_date', alternative_value='1817').exists()
+        )
+        # MergeAuditLog recorded with before/after snapshots
+        mlog = MergeAuditLog.objects.filter(entity_type='person', survivor_id=existing_p.pk).first()
+        self.assertIsNotNone(mlog)
+        self.assertIn('before', mlog.snapshot_json)
+        self.assertIn('after', mlog.snapshot_json)
+
+        # Location hierarchy created top-down and bound to target timeline
+        ny = Location.objects.get(name='New York')
+        monroe = Location.objects.get(name='Monroe County, New York')
+        rochester = Location.objects.get(name='Rochester, Monroe County, New York')
+        hall = Location.objects.get(name='Corinthian Hall')
+        self.assertEqual(monroe.parent_id, ny.id)
+        self.assertEqual(rochester.parent_id, monroe.id)
+        self.assertEqual(hall.parent_id, rochester.id)
+
+        # Committed person, locations, and event appear immediately on /api/events/?timeline=<id>
+        ev_api = self.client.get(f'/api/events/?timeline={self.tl.id}').json()
+        loc_names = {l['name'] for l in ev_api['entities']['locations']}
+        ppl_names = {p['name'] for p in ev_api['entities']['people']}
+        ev_titles = {e['title'] for e in ev_api['events']}
+        self.assertIn('Corinthian Hall', loc_names)
+        self.assertIn('Frederick Douglass', ppl_names)
+        self.assertIn('Speech at Corinthian Hall', ev_titles)
+
+    def test_optional_ai_semantic_review_telemetry_and_permissions(self):
+        from unittest.mock import MagicMock, patch
+        from .staging import create_staging_batch
+
+        self.client.force_login(self.viewer)
+        v_resp = self.client.post('/api/staging/batches/', data=json.dumps({'passages': [{'quote': 'x', 'extractions': []}]}), content_type='application/json')
+        self.assertEqual(v_resp.status_code, 403)
+
+        self.client.force_login(self.editor)
+        unauth_resp = self.client.post(
+            '/api/staging/batches/',
+            data=json.dumps({'timeline_id': self.other_tl.id, 'passages': [{'quote': 'x', 'extractions': []}]}),
+            content_type='application/json',
+        )
+        self.assertEqual(unauth_resp.status_code, 403)
+
+        batch = create_staging_batch(
+            self.editor,
+            {
+                'theme': 'Semantic Review Test',
+                'passages': [
+                    {
+                        'passage_id': 'P1',
+                        'quote': 'Harriet Tubman guided refugees.',
+                        'citation_detail': 'p. 5',
+                        'relevance': 'high',
+                        'extractions': [
+                            {'record_type': 'person', 'payload': {'name': 'Harriet Tubman'}}
+                        ],
+                    }
+                ],
+            },
+            timeline_id=self.tl.id,
+        )
+        rec = batch.records.first()
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            'usageMetadata': {'promptTokenCount': 500, 'candidatesTokenCount': 120, 'totalTokenCount': 620},
+            'candidates': [{'content': {'parts': [{'text': json.dumps({
+                'timeline_suggestions': ['Matches American Civil War scope.'],
+                'recommendations': [
+                    {
+                        'record_id': rec.id,
+                        'reconcile_action': 'create_new',
+                        'recommended_is_inferred': False,
+                        'confidence': 0.95,
+                        'reason': 'Explicitly named in quote.',
+                    }
+                ],
+            })}]}}],
+        }
+        with patch('timeline.staging.requests.post', return_value=mock_resp):
+            rec_resp = self.client.post(
+                f'/api/staging/batches/{batch.id}/reconcile/',
+                data=json.dumps({'api_key': 'AIza-secret-semantic-key'}),
+                content_type='application/json',
+            )
+        self.assertEqual(rec_resp.status_code, 200)
+        bdata = rec_resp.json()['batch']
+        self.assertEqual(bdata['reconcile_meta']['total_tokens'], 620)
+        self.assertEqual(bdata['reconcile_meta']['timeline_suggestions'], ['Matches American Civil War scope.'])
+        self.assertNotIn('AIza-secret-semantic-key', json.dumps(bdata))

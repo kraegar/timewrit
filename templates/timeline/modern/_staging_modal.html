@@ -1,15 +1,15 @@
 <div id="m-staging-modal" class="tw-modal-overlay hidden" style="z-index:135;">
-  <div class="tw-modal" style="max-width:1040px;width:96vw;max-height:90vh;display:flex;flex-direction:column;">
+  <div class="tw-modal" style="max-width:1100px;width:96vw;max-height:90vh;display:flex;flex-direction:column;">
     <div class="tw-modal-header">
       <div style="display:flex;align-items:center;gap:10px;">
         <strong style="font-size:15px;">
-          <i class="fa-solid fa-file-import" style="color:var(--accent);margin-right:8px;"></i>Import JSON Staging
+          <i class="fa-solid fa-file-import" style="color:var(--accent);margin-right:8px;"></i>Passage-Grouped JSON Staging
         </strong>
-        <span id="m-stg-subtitle" style="font-size:11.5px;color:var(--text-muted);">Extract, fact-check &amp; link before committing</span>
+        <span id="m-stg-subtitle" style="font-size:11.5px;color:var(--text-muted);">Normalize passages, verify derivations &amp; commit</span>
       </div>
       <div style="display:flex;align-items:center;gap:8px;">
-        <button type="button" id="m-stg-guide-toggle-btn" class="tw-btn tw-btn-soft" title="Open Ingestion Workflow &amp; Extraction Prompts">
-          <i class="fa-regular fa-circle-question" style="color:var(--accent);"></i><span>How to Import &amp; Prompts</span>
+        <button type="button" id="m-stg-format-toggle-btn" class="tw-btn tw-btn-soft" title="View Passage-Grouped JSON Format">
+          <i class="fa-regular fa-file-code" style="color:var(--accent);"></i><span>JSON Format</span>
         </button>
         <button type="button" id="m-stg-close" class="tw-btn tw-btn-ghost tw-btn-icon" title="Close">
           <i class="fa-solid fa-xmark"></i>
@@ -20,112 +20,42 @@
     <div id="m-stg-error" class="hidden" style="margin:10px 18px 0;padding:8px 12px;border-radius:8px;background:var(--rose-soft);color:var(--rose);font-size:12px;font-weight:600;"></div>
     <div id="m-stg-success" class="hidden" style="margin:10px 18px 0;padding:8px 12px;border-radius:8px;background:var(--emerald-soft);color:var(--emerald);font-size:12px;font-weight:600;"></div>
 
-    <!-- Built-In Ingestion Workflow & Extraction Prompts Drawer -->
-    <div id="m-stg-guide-panel" class="tw-stg-guide-panel hidden">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;">
-        <strong style="font-size:13px;color:var(--text-primary);">
-          <i class="fa-solid fa-book-open" style="color:var(--accent);margin-right:6px;"></i>Ingestion Workflow &amp; Extraction Prompts
+    <!-- Collapsible Generic Passage-Grouped JSON Format Reference -->
+    <div id="m-stg-format-panel" class="tw-stg-format-panel hidden">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;">
+        <strong style="font-size:12.5px;color:var(--text-primary);">
+          <i class="fa-solid fa-code" style="color:var(--accent);margin-right:6px;"></i>Passage-Grouped JSON Format (Domain-Agnostic)
         </strong>
-        <button type="button" id="m-stg-guide-close-btn" class="tw-btn tw-btn-ghost" style="font-size:11.5px;padding:3px 8px;">Hide</button>
+        <button type="button" id="m-stg-format-close-btn" class="tw-btn tw-btn-ghost" style="font-size:11.5px;padding:3px 8px;">Hide</button>
       </div>
-
-      <div class="tw-stg-workflow-steps">
-        <div class="tw-stg-workflow-step">
-          <span class="tw-stg-step-num">1</span>
-          <div>
-            <strong>Extract &amp; Review in Gemini Web</strong>
-            <p>Run <code>@timewrit-photo-extractor</code> on batches of 10 pages or fewer (with an optional timeline focus, or let it infer focus), then <code>@timewrit-json-reviewer</code> to audit key vs. peripheral selection, dates, and names/aliases.</p>
-          </div>
-        </div>
-        <div class="tw-stg-workflow-step">
-          <span class="tw-stg-step-num">2</span>
-          <div>
-            <strong>Stage &amp; AI Reconcile in TimeWrit</strong>
-            <p>Select the target Timeline &amp; Source, paste/upload the reviewed JSON, and click <strong>AI Reconcile</strong> to match existing people/locations and merge overlapping events as notes/disputes.</p>
-          </div>
-        </div>
-        <div class="tw-stg-workflow-step">
-          <span class="tw-stg-step-num">3</span>
-          <div>
-            <strong>Verify &amp; Commit</strong>
-            <p>Review flagged rows, adjust resolutions if needed, and click <strong>Commit</strong> to write canonical records.</p>
-          </div>
-        </div>
-      </div>
-
-      <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
-        <details class="tw-stg-prompt-card">
-          <summary>
-            <span><i class="fa-solid fa-camera" style="color:var(--accent);margin-right:6px;"></i>Photo Extractor Prompt (<code>@timewrit-photo-extractor</code>)</span>
-            <button type="button" id="m-stg-copy-photo-prompt-btn" class="tw-btn tw-btn-soft" style="font-size:11.5px;padding:3px 9px;">
-              <i class="fa-regular fa-copy"></i><span>Copy Photo Extractor Prompt</span>
-            </button>
-          </summary>
-          <pre id="m-stg-photo-prompt-text" class="tw-stg-prompt-pre">You are a rigorous historical data extraction assistant for TimeWrit. Read ONLY the supplied source material (batches of 10 pages or fewer, whether pasted text or text visible in uploaded images/photos) and extract structured historical records into a single JSON object.
-
-## BATCH SCOPE, TIMELINE FOCUS &amp; KEY VS. PERIPHERAL SELECTION
-- **Batch Size:** Process batches of **10 pages or fewer** in a single cohesive extraction pass, preserving cross-page continuity and exact per-page `citation_detail`.
-- **Optional Timeline Focus:** Accept an optional timeline focus from the user (e.g., `"the earps pre-tombstone"`). When no focus is provided, **infer** the most coherent timeline focus from the supplied pages and explicitly state how focus and importance were determined in your Focus &amp; Selection Summary before the JSON block.
-- **Key vs. Peripheral Selection:** Emit full `person`, `location`, and `event` records primarily for **key** entities and events tied to the stated or inferred focus—including pivotal figures who intersect meaningfully with the core subjects (such as George Hoy, Bat Masterson, or Doc Holliday for the Earps). Fold minor, passing, or incidental mentions (passive bystanders, off-scope figures, background places, or cited historians/biographers) into relevant event `description` text or `sourced_note` records rather than creating noisy standalone entities.
-
-## IMAGE &amp; OCR HANDLING RULES
-- Transcribe text accurately from the image, respecting reading order across multi-column layouts (such as newspapers or encyclopedias).
-- Check headers, footers, captions, and margin notes for `citation_detail` (e.g., page numbers, dates, publication names).
-- If a word or date is obscured by glare, blur, or cropping, do NOT guess it—omit that attribute (`null`) or note the illegibility if partial.
-
-## STRICT EPISTEMIC RULES
-1. Extract ONLY facts explicitly stated in the supplied source (or directly computed from explicit anchor dates via Rule 2). Do NOT bring in outside knowledge or hallucinate missing details.
-2. **Dates, Relative Arithmetic, Point Events &amp; Precision/Granularity Matching:**
-   - NEVER guess unknown dates, month/day values, coordinates, or locations. Use `null` for any field not explicitly stated (never fabricate `YYYY-01-01`).
-   - **Relative Date Arithmetic:** When a passage states a clear relative interval anchored to an explicit date in the text (e.g., `"1839"` followed by `"Eight months later"`), compute the resulting date (`"1840"`) and set `"is_inferred": true` on that record.
-   - **Point Events vs. Multi-Date Spans (`end_date`):** Only populate `end_date` when the event genuinely spans a distinct start and end date (e.g., a multi-month campaign, war, or wagon train expedition). For single occurrences whose exact day is unknown (such as a wedding in `"1870"` or a fine in `"1875-09"`), ALWAYS set `"end_date": null` and `"end_date_precision": null`—never duplicate `start_date` into `end_date` or stretch a point occurrence across a full month or year.
-   - **Strict Date Precision &amp; Granularity Matching:** Match `*_precision` (`exact`, `circa`, `before`, `after`) to `*_granularity` (`day`, `month`, `year`, `decade`, `century`)—never use `"exact"` unless a full `YYYY-MM-DD` day is present (`YYYY` -&gt; `"circa"`/`"before"`/`"after"` or `"year"` with granularity `"year"`, `YYYY-MM` -&gt; granularity `"month"`, `YYYY-MM-DD` -&gt; `"exact"`/`"before"`/`"after"` with granularity `"day"`, `1880s` -&gt; granularity `"decade"`).
-   - **Route vs. Stationary Events (`is_approximate_route`):** Always set `"is_approximate_route": false` on stationary/non-route events (when `end_location` is `null`). Only set `"is_approximate_route": true` when travel or movement across distinct places (`location` -&gt; `end_location`) is explicitly stated.
-   - **Partial Dates:** If a month and day are stated without a year (e.g., `"October 30"`) and the year is not explicitly printed, set the date field to `null` and preserve the partial date string in `sourced_note.date_context` or the event `description`.
-3. **Entity Granularity, Anti-Conflation, Nested Location Hierarchy &amp; Sparse Bios:**
-   - Only create `person` or `location` records for entities that actively participate in, host, or are substantively described in the passage. Omit passing geographic analogies or cut-off sentence fragments from prior pages.
-   - **Prevent Location &amp; County/Era Conflation:** Keep distinct places strictly separate (e.g., keep `"Tucson, Arizona Territory"` separate from `"Turquoise"` / `"Gleeson"` and Cochise County mining camps/mines). Do NOT merge distinct towns, camps, or counties, and do NOT guess unstated county hierarchies (note that Cochise County was carved out of Pima County on February 1, 1881).
-   - **Canonical Naming &amp; Alias Hygiene:** Prefer concise, widely recognized canonical names (`"Wyatt Earp"` as `name` with `"Wyatt Berry Stapp Earp"` in `aliases`). Standardize municipality names to `"City, State"` (or `"City, Territory"`) unless matching an existing nested location path. NEVER put bare single-word given names/surnames (`"Wyatt"`, `"James"`, `"Sally"`, `"Norton"`, `"Stapp"`) or one-off phonetic newspaper misspellings (`"Wiat Erp"`, `"Betsey Erp"`, `"Sallie Erp"`) into `aliases`.
-   - **Nested Location Hierarchy (`parent_location`):** When a specific venue or sub-place inside a town or region is named (e.g., `"O.K. Corral"`, `"Oriental Saloon"`, `"Van Buren jail"`, `"Allen Street"`), emit both the parent municipality `location` record (`"Tombstone, Arizona Territory"`) and the venue `location` record with `"parent_location": "Tombstone, Arizona Territory"` (do NOT guess unstated county hierarchies).
-   - **Event Titles:** Use consistent Title Case for `event.title` (e.g., `"Morgan Earp Fined in Wichita"`).
-   - **Sparse Canonical Descriptions (`description`):** Populate `description` ONLY when the passage explicitly states an enduring biographical role, occupation, or geographic identity. Never put scene actions in `description`.
-   - **Vital Dates &amp; Coordinates:** Leave `birth_date`, `death_date`, `established_date`, `ceased_date`, and `coordinates` as `null` unless explicitly printed in the supplied text.
-4. **Relationship Strictness &amp; Parent Symmetry:**
-   - Emit `parent` relationships from **both** parents when children are born to a married couple in the narrative.
-   - Use `"rival"` only for mutual personal, political, or factional antagonism; use `"other"` with clear `notes` for formal legal roles.
-5. **Provenance &amp; `is_inferred` Strictness:**
-   - Every item in `records` MUST include `verbatim_quote` (exact quote with inner quotes escaped as `\"`), `citation_detail` (`"p. 42"`, etc., or `""`), and `is_inferred` (`false` only when every field is directly stated in `verbatim_quote`).
-6. Output a concise **Focus &amp; Selection Summary** (stating the supplied or inferred timeline focus, how focus and importance were determined, and which peripheral mentions were folded into event descriptions or `sourced_note` records) followed by a single complete, syntactically valid (never truncated or malformed) ` ```json ` code block matching `{"title": str, "records": [{"record_type": "person|location|event|sourced_note|relationship|dispute", "verbatim_quote": str, "citation_detail": str, "is_inferred": bool, "payload": {}}]}` where `"location"` supports `{"name": str, "parent_location": str|null, "description": str|null, "coordinates": str|null, "established_date": str|null, "established_date_precision": str|null, "established_date_granularity": str|null, "ceased_date": str|null, "ceased_date_precision": str|null, "ceased_date_granularity": str|null, "aliases": [str]}` and `"event"` includes `"start_date_granularity"`, `"end_date_granularity"`, and `"is_approximate_route"`.</pre>
-        </details>
-
-        <details class="tw-stg-prompt-card">
-          <summary>
-            <span><i class="fa-solid fa-spell-check" style="color:var(--emerald);margin-right:6px;"></i>JSON Reviewer Prompt (<code>@timewrit-json-reviewer</code>)</span>
-            <button type="button" id="m-stg-copy-reviewer-prompt-btn" class="tw-btn tw-btn-soft" style="font-size:11.5px;padding:3px 9px;">
-              <i class="fa-regular fa-copy"></i><span>Copy JSON Reviewer Prompt</span>
-            </button>
-          </summary>
-          <pre id="m-stg-reviewer-prompt-text" class="tw-stg-prompt-pre">Audit an extracted TimeWrit v2 staging JSON payload (for batches of 10 pages or fewer) against TimeWrit's schema, source images/text (when present in context), the stated or inferred timeline focus, and historical consensus. Never invent external facts, coordinates, or citations not present in the source or explicitly flagged for verification. Output a clear audit summary (including the focus, explicit rationale for what is kept as key vs. skipped/pruned as peripheral, window-bound flags, and repairs) followed by a complete, syntactically valid (never truncated or malformed) ` ```json ` block:
-1. **Timeline Focus &amp; Key vs. Peripheral Audit:** Audit against the stated timeline focus (e.g., `"the earps pre-tombstone"`); when no focus is provided, **infer** the most coherent focus from the batch/source and state how focus and importance were determined. Keep full `person`, `location`, and `event` records for key entities/events tied to the focus (including pivotal intersecting figures such as George Hoy, Bat Masterson, or Doc Holliday). Fold minor/incidental mentions into event descriptions or `sourced_note` records, or cascade-prune off-scope/incidental noise cleanly (removing pruned names from `event.participants` and deleting orphaned `relationship`/`sourced_note` records), explicitly stating the keep/prune rationale.
-2. **Schema &amp; Referential Integrity:** Verify `record_type` (`person`, `location`, `event`, `sourced_note`, `relationship`, `dispute`) and ensure every `event.location`, `event.end_location`, `location.parent_location`, `participants[].name`, `from_person`, `to_person`, and `target_name` matches an entity `name`/`title` without spelling drift.
-3. **Location Hierarchy, Anti-Conflation &amp; County/Era Consistency:** Verify pre-/post-February 1, 1881 Pima County vs. Cochise County consistency and preserve valid nested `Location.parent` paths (`"Arizona &gt; Cochise County &gt; Tombstone"`). Keep distinct places separate (e.g., `"Tucson, Arizona Territory"` separate from `"Turquoise"` / `"Gleeson"` and Cochise County mining camps/mines). Standardize municipality names to `"City, State"` (or `"City, Territory"`). When a specific venue inside a town is present (e.g., `"O.K. Corral"`, `"Van Buren jail"`), ensure `"parent_location"` points to its parent municipality (`"Tombstone, Arizona Territory"`, `"Van Buren, Arkansas"`) and that the parent location exists in the batch or canonical database.
-4. **Namesake, Role &amp; Era Collision Checks:** Distinguish similarly named individuals across towns, roles, or eras before sharing `birth_date`, `death_date`, `aliases`, or quotes; keep distinct individuals separate with explicit `disambiguation`.
-5. **Canonical Naming, Nested Locations, Title Casing &amp; Alias Hygiene:** Prefer concise widely recognized canonical names (`"Wyatt Earp"` as `name`, `"Wyatt Berry Stapp Earp"` in `aliases`). Normalize `event.title` to Title Case. Strip bare single-given-name/surname aliases (`"Wyatt"`, `"Stapp"`) and one-off phonetic newspaper misspellings (`"Wiat Erp"`) from `aliases` (preserving variants inside `verbatim_quote` or `sourced_note`). Keep `description` sparse/canonical.
-6. **Point Events &amp; Date Precision Alignment / Route Flags:** Ensure single-occurrence events whose exact day is unknown have `"end_date": null` and `"end_date_precision": null` (strip redundant `end_date == start_date` and `end_date`-only events; never fabricate `YYYY-01-01`). Match `*_precision` (`exact`, `circa`, `before`, `after`) to `*_granularity` (`day`, `month`, `year`, `decade`, `century`)—never leave `"exact"` on `YYYY` (`"year"`/`"circa"`) or `YYYY-MM` (`"month"`). Set `"is_approximate_route": false` on stationary/non-route events.
-7. **Duplicate Cleanup, Note/Citation Completeness &amp; Symmetrical Links:** Ensure symmetrical `parent` links from both married parents, remove duplicate `(from_person, to_person, relationship_type)` rows and duplicate `sourced_note` records, verify `sourced_notes` vs. `citations` (`citation_detail` + `verbatim_quote`) completeness, and verify `is_inferred`.
-8. **Timeline Window Bounds &amp; Automatic Pruning:** Flag entries outside the target timeline's window (e.g., `1872-11-01` to `1886-06-01` for "Arizona Old West") in the audit summary. Drop `person` records for secondary biographers/historians cited only as sources, purely incidental background mentions, and single-mention passive bystanders outside the core setting/era. Cascade-remove pruned names from `event.participants` and delete orphaned `relationship`/`sourced_note` records, listing every pruned item in the audit summary.
-9. **OCR vs. Historical Consensus:** Fix OCR misreads directly in the JSON. If the printed source itself states a historically disputed date/claim, keep the source's text intact and attach a `dispute` record (`claim_label: "Historical consensus / external verification"`) documenting the consensus value.</pre>
-        </details>
-      </div>
+      <pre class="tw-stg-format-pre">{
+  "source": { "title": "Source Title", "author": "Author", "source_tier": "secondary" },
+  "theme": "Optional batch theme / focus",
+  "target_timeline": "Optional Timeline ID or name",
+  "passages": [
+    {
+      "passage_id": "P1",
+      "page_range": "pp. 12-13",
+      "source_images": ["page_012.jpg"],
+      "citation_detail": "ch. 2, p. 12",
+      "quote": "Exact verbatim passage from the source...",
+      "passage_summary": "Concise 1-2 sentence summary of the passage.",
+      "relevance": "high | medium | low",
+      "extractions": [
+        { "record_type": "person | location | event | relationship | dispute | sourced_note", "track_as_record": true, "is_inferred": false, "payload": { ... } }
+      ]
+    }
+  ]
+}</pre>
     </div>
 
-    <!-- Setup View: Paste/Upload JSON or Extract with Gemini BYOK + Resume Draft -->
+    <!-- Setup View: Upload/Paste JSON + Resume Draft -->
     <div id="m-stg-setup-view" class="tw-modal-body" style="flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:14px;">
       <!-- Resume Existing Draft Bar -->
       <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border:1px solid var(--border-subtle);border-radius:8px;background:var(--bg-subtle);">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;min-width:220px;">
           <span style="font-size:12px;font-weight:600;color:var(--text-secondary);">Resume Draft Batch:</span>
-          <select id="m-stg-draft-select" class="tw-select" style="min-width:220px;max-width:360px;">
+          <select id="m-stg-draft-select" class="tw-select" style="min-width:220px;max-width:380px;">
             <option value="">— Select a draft batch —</option>
           </select>
           <button type="button" id="m-stg-resume-btn" class="tw-btn tw-btn-soft">
@@ -134,22 +64,14 @@
         </div>
       </div>
 
-      <!-- Input Mode Tabs -->
-      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
-        <div class="tw-scope-switch" role="tablist" aria-label="Staging Input Mode">
-          <button type="button" class="tw-scope-btn active" data-stg-tab="json">Paste / Upload JSON</button>
-          <button type="button" class="tw-scope-btn" data-stg-tab="gemini">Extract with Gemini API Key (Optional)</button>
-        </div>
-      </div>
-
       <!-- Shared Batch Context Fields -->
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;">
         <div>
           <label style="display:block;font-size:11.5px;font-weight:600;color:var(--text-secondary);margin-bottom:4px;">Batch Title (Optional)</label>
-          <input type="text" id="m-stg-title" class="tw-input" style="width:100%;" placeholder="e.g. Epitaph Oct 27, 1881">
+          <input type="text" id="m-stg-title" class="tw-input" style="width:100%;" placeholder="Defaults to theme or source title">
         </div>
         <div>
-          <label style="display:block;font-size:11.5px;font-weight:600;color:var(--text-secondary);margin-bottom:4px;">Target Timeline (Optional)</label>
+          <label style="display:block;font-size:11.5px;font-weight:600;color:var(--text-secondary);margin-bottom:4px;">Target Timeline</label>
           <select id="m-stg-timeline" class="tw-select" style="width:100%;">
             <option value="">— None —</option>
           </select>
@@ -162,155 +84,147 @@
         </div>
       </div>
 
-      <!-- Tab 1: Paste / Upload JSON -->
-      <div id="m-stg-panel-json" style="display:flex;flex-direction:column;gap:10px;">
+      <!-- Paste / Upload Passage JSON -->
+      <div style="display:flex;flex-direction:column;gap:10px;">
         <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
           <span style="font-size:12px;color:var(--text-muted);">
-            Paste JSON generated using the TimeWrit Extraction Prompt, or upload a <code>.json</code> file.
+            Paste passage-grouped JSON (<code>passages[]</code>) or legacy v2 JSON (<code>records[]</code>), or upload a <code>.json</code> file. Works offline with zero LLM calls.
           </span>
           <label class="tw-btn tw-btn-soft" style="cursor:pointer;">
             <i class="fa-solid fa-upload"></i><span>Upload .json</span>
             <input type="file" id="m-stg-file-input" accept=".json,application/json" class="hidden">
           </label>
         </div>
-        <textarea id="m-stg-json-input" class="tw-input" rows="11" style="width:100%;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;" placeholder='{"title": "...", "records": [{"record_type": "event", "verbatim_quote": "...", "citation_detail": "p. 12", "is_inferred": false, "payload": {"title": "...", "start_date": "1881-10-26"}}]}'></textarea>
+        <textarea id="m-stg-json-input" class="tw-input" rows="12" style="width:100%;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;" placeholder='{"source": {"title": "..."}, "theme": "...", "passages": [{"passage_id": "P1", "page_range": "p. 12", "citation_detail": "p. 12", "quote": "...", "passage_summary": "...", "relevance": "high", "extractions": []}]}'></textarea>
         <div style="display:flex;justify-content:flex-end;">
           <button type="button" id="m-stg-stage-json-btn" class="tw-btn tw-btn-primary">
-            <i class="fa-solid fa-list-check"></i><span>Stage Records for Review</span>
-          </button>
-        </div>
-      </div>
-
-      <!-- Tab 2: Extract with Gemini API Key (Optional BYOK) -->
-      <div id="m-stg-panel-gemini" class="hidden" style="display:flex;flex-direction:column;gap:10px;">
-        <div style="padding:10px 12px;border:1px solid var(--border-subtle);border-radius:8px;background:var(--bg-subtle);display:flex;flex-direction:column;gap:8px;">
-          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
-            <span style="font-size:12px;color:var(--text-secondary);">
-              <i class="fa-solid fa-key" style="color:var(--amber);margin-right:5px;"></i>
-              Your Google AI Studio key stays in browser storage and is never saved or logged by TimeWrit.
-            </span>
-            <button type="button" id="m-stg-clear-key-btn" class="tw-btn tw-btn-ghost" style="font-size:11px;padding:3px 8px;color:var(--rose);">
-              Clear Saved Key
-            </button>
-          </div>
-          <div style="display:grid;grid-template-columns:2fr 1fr;gap:10px;">
-            <div>
-              <label style="display:block;font-size:11.5px;font-weight:600;color:var(--text-secondary);margin-bottom:4px;">Google AI Studio API Key</label>
-              <input type="password" id="m-stg-api-key" class="tw-input" style="width:100%;" placeholder="AIza..." autocomplete="off">
-            </div>
-            <div>
-              <label style="display:block;font-size:11.5px;font-weight:600;color:var(--text-secondary);margin-bottom:4px;">Gemini Model</label>
-              <select id="m-stg-gemini-model" class="tw-select" style="width:100%;">
-                <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (Fast, Default)</option>
-                <option value="gemini-3.8-flash">Gemini 3.8 Flash (Balanced)</option>
-                <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Deep Reasoning)</option>
-              </select>
-            </div>
-          </div>
-          <label style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-muted);cursor:pointer;">
-            <input type="checkbox" id="m-stg-remember-local" style="accent-color:var(--accent);">
-            <span>Remember key in browser <code>localStorage</code> across sessions (otherwise cleared when tab closes)</span>
-          </label>
-        </div>
-
-        <div>
-          <label style="display:block;font-size:11.5px;font-weight:600;color:var(--text-secondary);margin-bottom:4px;">Source Passage / Transcript</label>
-          <textarea id="m-stg-source-text" class="tw-input" rows="9" style="width:100%;font-size:12.5px;" placeholder="Paste primary source text, newspaper transcription, or archival excerpt here..."></textarea>
-        </div>
-        <div style="display:flex;justify-content:flex-end;">
-          <button type="button" id="m-stg-extract-btn" class="tw-btn tw-btn-primary">
-            <i class="fa-solid fa-wand-magic-sparkles"></i><span>Extract &amp; Stage for Review</span>
+            <i class="fa-solid fa-wand-sparkles"></i><span>Normalize &amp; Review Passages</span>
           </button>
         </div>
       </div>
     </div>
 
-    <!-- Review Stage View -->
-    <div id="m-stg-review-view" class="hidden" style="flex:1;display:flex;flex-direction:column;min-height:0;">
-      <div style="padding:10px 18px;border-bottom:1px solid var(--border-subtle);background:var(--bg-subtle);display:flex;flex-direction:column;gap:8px;">
+    <!-- Passage Card Review View -->
+    <div id="m-stg-review-view" class="hidden" style="flex:1;display:flex;flex-direction:column;min-height:0;position:relative;">
+      <!-- Batch Header & Filter Bar -->
+      <div class="tw-stg-review-header">
         <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;">
           <div class="tw-stg-header-meta">
             <button type="button" id="m-stg-back-btn" class="tw-btn tw-btn-soft">
               <i class="fa-solid fa-arrow-left"></i><span>Back</span>
             </button>
-            <input type="text" id="m-stg-edit-title" class="tw-input" style="min-width:200px;max-width:300px;font-size:13px;font-weight:700;" placeholder="Batch title">
-            <select id="m-stg-edit-source" class="tw-select" style="min-width:170px;max-width:260px;font-size:12px;" title="Linked Source">
+            <input type="text" id="m-stg-edit-title" class="tw-input" style="min-width:180px;max-width:260px;font-size:13px;font-weight:700;" placeholder="Batch title">
+            <span id="m-stg-theme-badge" class="tw-chip hidden" style="background:var(--accent-soft);color:var(--accent-text);border-color:transparent;"></span>
+            <select id="m-stg-edit-timeline" class="tw-select" style="min-width:160px;max-width:240px;font-size:12px;" title="Target Timeline">
+              <option value="">— No Timeline —</option>
+            </select>
+            <select id="m-stg-edit-source" class="tw-select" style="min-width:160px;max-width:240px;font-size:12px;" title="Linked Source">
               <option value="">— No Source —</option>
             </select>
-            <button type="button" id="m-stg-save-meta-btn" class="tw-btn tw-btn-soft" title="Save batch title and source">
+            <button type="button" id="m-stg-save-meta-btn" class="tw-btn tw-btn-soft" title="Save batch title, timeline, and source">
               <i class="fa-solid fa-floppy-disk"></i><span>Save</span>
             </button>
             <span id="m-stg-batch-status" class="tw-chip" style="text-transform:uppercase;font-size:10.5px;font-weight:700;"></span>
-            <span id="m-stg-counts-bar" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;"></span>
-            <span id="m-stg-usage-badge" class="tw-stg-usage-badge hidden" title="Last AI Reconcile token usage and estimated cost"></span>
+            <span id="m-stg-usage-badge" class="tw-stg-usage-badge hidden" title="Last AI Semantic Review token usage and estimated cost"></span>
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <button type="button" id="m-stg-recheck-matches-btn" class="tw-btn tw-btn-soft" title="Re-run canonical entity matching against current database records">
               <i class="fa-solid fa-arrows-rotate" style="color:var(--accent);"></i><span>Re-check Matches</span>
             </button>
-            <button type="button" id="m-stg-ai-reconcile-btn" class="tw-btn tw-btn-soft" title="Run AI reconciliation against existing timeline entities and events">
-              <i class="fa-solid fa-wand-magic-sparkles" style="color:var(--accent);"></i><span>AI Reconcile</span>
+            <button type="button" id="m-stg-ai-settings-btn" class="tw-btn tw-btn-soft" title="Configure optional Gemini API key &amp; model for AI Semantic Review">
+              <i class="fa-solid fa-key" style="color:var(--amber);"></i><span>AI Key</span>
+            </button>
+            <button type="button" id="m-stg-ai-reconcile-btn" class="tw-btn tw-btn-soft" title="Optional: run AI Semantic Review for alias matches, disputes, and parent suggestions">
+              <i class="fa-solid fa-wand-magic-sparkles" style="color:var(--accent);"></i><span>Run AI Semantic Review</span>
             </button>
             <button type="button" id="m-stg-accept-ai-btn" class="tw-btn tw-btn-soft hidden" style="color:var(--emerald);" title="Apply all pending AI link, merge, upgrade, and duplicate-rejection suggestions">
-              <i class="fa-solid fa-wand-magic-sparkles" style="color:var(--emerald);"></i><span id="m-stg-accept-ai-label">Accept AI Suggestions</span>
-            </button>
-            <button type="button" id="m-stg-approve-non-inferred-btn" class="tw-btn tw-btn-soft" title="Approve all pending records where is_inferred is false">
-              <i class="fa-solid fa-check-double" style="color:var(--emerald);"></i><span>Approve All Non-Inferred</span>
+              <i class="fa-solid fa-check-double" style="color:var(--emerald);"></i><span id="m-stg-accept-ai-label">Accept AI Suggestions</span>
             </button>
             <button type="button" id="m-stg-delete-batch-btn" class="tw-btn tw-btn-soft" style="color:var(--rose);" title="Delete this draft batch">
               <i class="fa-solid fa-trash"></i><span>Delete Batch</span>
             </button>
-            <button type="button" id="m-stg-commit-btn" class="tw-btn tw-btn-primary">
-              <i class="fa-solid fa-database"></i><span id="m-stg-commit-label">Commit Approved Records (0)</span>
-            </button>
           </div>
         </div>
 
-        <!-- Triage Filter & Bulk Action Bar -->
-        <div id="m-stg-triage-bar" class="tw-stg-triage-bar">
+        <!-- Optional BYOK AI Key Popover (Non-Blocking) -->
+        <div id="m-stg-ai-key-popover" class="tw-stg-ai-popover hidden">
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+            <span style="font-size:11.5px;color:var(--text-secondary);">
+              Optional BYOK Gemini key (stored in browser only, never persisted on server).
+            </span>
+            <button type="button" id="m-stg-clear-key-btn" class="tw-btn tw-btn-ghost" style="font-size:11px;padding:2px 8px;color:var(--rose);">Clear Saved Key</button>
+          </div>
+          <div style="display:grid;grid-template-columns:2fr 1fr;gap:8px;align-items:end;">
+            <div>
+              <label style="display:block;font-size:11px;font-weight:600;color:var(--text-muted);margin-bottom:3px;">Google AI Studio API Key</label>
+              <input type="password" id="m-stg-api-key" class="tw-input" style="width:100%;font-size:12px;" placeholder="AIza..." autocomplete="off">
+            </div>
+            <div>
+              <label style="display:block;font-size:11px;font-weight:600;color:var(--text-muted);margin-bottom:3px;">Model</label>
+              <select id="m-stg-gemini-model" class="tw-select" style="width:100%;font-size:12px;">
+                <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite</option>
+                <option value="gemini-3.8-flash">Gemini 3.8 Flash</option>
+                <option value="gemini-4-hydrogen">Gemini 4 Hydrogen</option>
+              </select>
+            </div>
+          </div>
+          <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-muted);cursor:pointer;margin-top:6px;">
+            <input type="checkbox" id="m-stg-remember-local" style="accent-color:var(--accent);">
+            <span>Remember key in browser <code>localStorage</code></span>
+          </label>
+        </div>
+
+        <!-- Summary Counters Bar -->
+        <div id="m-stg-counts-bar" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;"></div>
+
+        <!-- Passage & Derivation Filter Bar -->
+        <div class="tw-stg-triage-bar">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-            <button type="button" class="tw-stg-filter-pill active" data-stg-filter="all">All</button>
-            <button type="button" class="tw-stg-filter-pill" data-stg-filter="inferred">Inferred / Needs Review</button>
-            <button type="button" class="tw-stg-filter-pill" data-stg-filter="unmatched">Unmatched / New</button>
-            <button type="button" class="tw-stg-filter-pill" data-stg-filter="rejected">Rejected</button>
-            <select id="m-stg-type-filter" class="tw-select" style="font-size:12px;min-width:135px;">
+            <span style="font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase;">Relevance:</span>
+            <button type="button" class="tw-stg-filter-pill active" data-stg-rel="all">All</button>
+            <button type="button" class="tw-stg-filter-pill" data-stg-rel="high">High</button>
+            <button type="button" class="tw-stg-filter-pill" data-stg-rel="medium">Medium</button>
+            <button type="button" class="tw-stg-filter-pill" data-stg-rel="low">Low</button>
+            <span style="width:1px;height:16px;background:var(--border-subtle);margin:0 2px;"></span>
+            <span style="font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase;">Status:</span>
+            <button type="button" class="tw-stg-filter-pill active" data-stg-match="all">All</button>
+            <button type="button" class="tw-stg-filter-pill" data-stg-match="new">New</button>
+            <button type="button" class="tw-stg-filter-pill" data-stg-match="existing_match">Existing Match</button>
+            <button type="button" class="tw-stg-filter-pill" data-stg-match="inferred">Inferred</button>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <select id="m-stg-type-filter" class="tw-select" style="font-size:12px;min-width:125px;">
               <option value="all">All Types</option>
               <option value="person">Person</option>
               <option value="location">Location</option>
               <option value="event">Event</option>
-              <option value="sourced_note">Sourced Note</option>
               <option value="relationship">Relationship</option>
-              <option value="dispute">Disputed Fact</option>
+              <option value="dispute">Dispute</option>
+              <option value="sourced_note">Sourced Note</option>
             </select>
-          </div>
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <label style="display:flex;align-items:center;gap:5px;font-size:12px;font-weight:600;color:var(--text-secondary);cursor:pointer;">
-              <input type="checkbox" id="m-stg-select-all" style="accent-color:var(--accent);">
-              <span>Select Visible</span>
-            </label>
-            <span id="m-stg-selected-count" style="font-size:11.5px;color:var(--text-muted);">0 selected</span>
-            <button type="button" id="m-stg-bulk-approve-btn" class="tw-btn tw-btn-soft" style="color:var(--emerald);" disabled>
-              <i class="fa-solid fa-check"></i><span>Approve Selected</span>
-            </button>
-            <button type="button" id="m-stg-bulk-reject-btn" class="tw-btn tw-btn-soft" style="color:var(--rose);" disabled>
-              <i class="fa-solid fa-xmark"></i><span>Reject Selected</span>
-            </button>
-            <button type="button" id="m-stg-bulk-restore-btn" class="tw-btn tw-btn-soft" disabled>
-              <i class="fa-solid fa-rotate-left"></i><span>Restore Selected</span>
-            </button>
+            <input type="search" id="m-stg-search-input" class="tw-input" style="font-size:12px;min-width:190px;" placeholder="Search quotes, names, citations...">
           </div>
         </div>
       </div>
 
-      <div id="m-stg-records-list" class="tw-modal-body" style="flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:12px;"></div>
-    </div>
+      <!-- Scrollable Passage Cards Container (generous bottom padding for sticky footer) -->
+      <div id="m-stg-passages-list" class="tw-stg-passages-scroll"></div>
 
-    <div class="tw-modal-footer" style="justify-content:space-between;">
-      <span style="font-size:11.5px;color:var(--text-muted);">
-        <i class="fa-solid fa-shield-halved" style="color:var(--emerald);margin-right:4px;"></i>
-        Nothing is written to the database until approved and committed. Verbatim quotes are preserved as Sourced Notes.
-      </span>
-      <button type="button" id="m-stg-footer-close" class="tw-btn">Close</button>
+      <!-- Sticky Bottom Commit Action Bar -->
+      <div class="tw-stg-sticky-footer">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <span id="m-stg-sticky-summary" style="font-size:12px;color:var(--text-secondary);font-weight:600;">
+            <i class="fa-solid fa-shield-halved" style="color:var(--emerald);margin-right:5px;"></i>
+            0 derivations selected for commit
+          </span>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <button type="button" id="m-stg-footer-close" class="tw-btn">Close</button>
+          <button type="button" id="m-stg-commit-btn" class="tw-btn tw-btn-primary">
+            <i class="fa-solid fa-database"></i><span id="m-stg-commit-label">Commit Selected (0)</span>
+          </button>
+        </div>
+      </div>
     </div>
   </div>
 </div>

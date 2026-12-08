@@ -15,7 +15,7 @@ from django.utils.dateparse import parse_time
 from .models import (
     TimelineEvent, EventParticipant, Location, LocationAlias, Person, PersonAlias, PERSON_ALIAS_TYPE_CHOICES, Timeline, TimelineCollaborator, COLLABORATOR_ROLE_CHOICES,
     PersonRelationship, Source, Tag, Story, StoryEvent, format_date_with_precision,
-    Attachment, HelpCategory, HelpTopic, UserPreference, DisputedFact, ResearchQuestion, SourcedNote, EntityCitation, MapOverlay, MapAnnotation, MergeAuditLog, IngestionBatch, StagedRecord,
+    Attachment, HelpCategory, HelpTopic, UserPreference, DisputedFact, ResearchQuestion, SourcedNote, EntityCitation, MapOverlay, MapAnnotation, MergeAuditLog, IngestionBatch, StagedPassage, StagedRecord,
     ANNOTATION_KIND_CHOICES, MAP_BASEMAP_CHOICES, MAP_TYPE_CHOICES, SOURCE_TIER_CHOICES,
     DATE_PRECISION_CHOICES, DATE_GRANULARITY_CHOICES,
 )
@@ -7295,7 +7295,7 @@ def staging_batches_json(request):
         return JsonResponse({'error': 'Editor access required'}, status=403)
 
     if request.method == 'GET':
-        qs = IngestionBatch.objects.select_related('timeline', 'source', 'owner').prefetch_related('records')
+        qs = IngestionBatch.objects.select_related('timeline', 'source', 'owner').prefetch_related('records', 'passages')
         if not is_global_researcher(request.user):
             editable_tl_ids = get_editable_timeline_ids(request.user)
             qs = qs.filter(Q(owner=request.user) | Q(timeline_id__in=editable_tl_ids)).distinct()
@@ -7313,7 +7313,7 @@ def staging_batches_json(request):
     except Exception:
         return JsonResponse({'error': 'Invalid JSON request body'}, status=400)
 
-    if isinstance(body, dict) and ('raw_json' in body or 'records' in body):
+    if isinstance(body, dict) and ('raw_json' in body or 'records' in body or 'passages' in body):
         raw_data = body.get('raw_json') if 'raw_json' in body else body
         if isinstance(raw_data, str):
             try:
@@ -7443,6 +7443,10 @@ def staging_batch_update_json(request, batch_id):
         batch.title = clean_title
         updated.append('title')
 
+    if 'theme' in data:
+        batch.theme = str(data.get('theme') or '').strip()[:255]
+        updated.append('theme')
+
     if 'timeline_id' in data or 'source_id' in data:
         try:
             tl, src = _resolve_batch_relations(
@@ -7568,16 +7572,51 @@ def staging_batch_records_bulk_action_json(request, batch_id):
     })
 
 
-def staging_record_patch_json(request, record_id):
-    """Incrementally updates a single StagedRecord during human fact-checking."""
-    from .staging import serialize_batch_summary, update_staged_record
+def staging_passage_patch_json(request, passage_id):
+    """Updates inclusion, relevance, or summary on a StagedPassage."""
+    from django.core.cache import cache
+    from .staging import serialize_batch, update_staged_passage
 
     if request.method != 'PATCH':
         return JsonResponse({'error': 'PATCH required'}, status=405)
     if not can_use_workspace_editor(request.user):
         return JsonResponse({'error': 'Editor access required'}, status=403)
 
-    record = StagedRecord.objects.select_related('batch', 'batch__timeline', 'batch__source').filter(pk=record_id).first()
+    passage = StagedPassage.objects.select_related('batch', 'batch__timeline', 'batch__source').filter(pk=passage_id).first()
+    if not passage:
+        return JsonResponse({'error': 'Staged passage not found'}, status=404)
+
+    try:
+        data = json.loads(request.body.decode('utf-8'))
+    except Exception:
+        return JsonResponse({'error': 'Invalid JSON payload'}, status=400)
+
+    try:
+        update_staged_passage(passage, request.user, data)
+    except PermissionError as exc:
+        return JsonResponse({'error': str(exc)}, status=403)
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=400)
+
+    cache.clear()
+    batch = IngestionBatch.objects.select_related('timeline', 'source', 'owner').prefetch_related('records', 'passages').get(pk=passage.batch_id)
+    return JsonResponse({
+        'status': 'ok',
+        'passage_id': passage.id,
+        'batch': serialize_batch(batch, request.user),
+    })
+
+
+def staging_record_patch_json(request, record_id):
+    """Incrementally updates a single StagedRecord during human fact-checking."""
+    from .staging import serialize_batch, update_staged_record
+
+    if request.method != 'PATCH':
+        return JsonResponse({'error': 'PATCH required'}, status=405)
+    if not can_use_workspace_editor(request.user):
+        return JsonResponse({'error': 'Editor access required'}, status=403)
+
+    record = StagedRecord.objects.select_related('batch', 'passage', 'batch__timeline', 'batch__source').filter(pk=record_id).first()
     if not record:
         return JsonResponse({'error': 'Staged record not found'}, status=404)
 
@@ -7595,62 +7634,36 @@ def staging_record_patch_json(request, record_id):
     except ValueError as exc:
         return JsonResponse({'error': str(exc)}, status=400)
 
-    batch = IngestionBatch.objects.select_related('timeline', 'source', 'owner').prefetch_related('records').get(pk=record.batch_id)
+    batch = IngestionBatch.objects.select_related('timeline', 'source', 'owner').prefetch_related('records', 'passages').get(pk=record.batch_id)
+    batch_ser = serialize_batch(batch, request.user, include_candidates=False)
+    rec_ser = next((r for r in batch_ser['records'] if r['id'] == record.id), None)
     return JsonResponse({
         'status': 'ok',
-        'record': {
+        'record': rec_ser or {
             'id': record.id,
             'batch_id': record.batch_id,
+            'passage_pk': record.passage_id,
+            'passage_id': record.passage.passage_id if record.passage_id and record.passage else None,
             'record_type': record.record_type,
             'payload': record.payload,
             'verbatim_quote': record.verbatim_quote,
             'citation_detail': record.citation_detail,
             'is_inferred': record.is_inferred,
+            'track_as_record': bool(record.track_as_record),
+            'coalesce_key': record.coalesce_key or '',
+            'match_status': 'existing_match' if record.matched_entity_id else 'new',
             'matched_entity_id': record.matched_entity_id,
             'reconcile_meta': record.reconcile_meta or {},
             'review_status': record.review_status,
             'reviewer_notes': record.reviewer_notes,
         },
-        'counts': serialize_batch_summary(batch)['counts'],
-    })
-
-
-def staging_batch_bulk_review_json(request, batch_id):
-    """Applies a bulk review action (e.g. approve_non_inferred) to pending records in a batch."""
-    from .staging import _can_access_batch, serialize_batch
-
-    if request.method != 'POST':
-        return JsonResponse({'error': 'POST required'}, status=405)
-    if not can_use_workspace_editor(request.user):
-        return JsonResponse({'error': 'Editor access required'}, status=403)
-
-    batch = IngestionBatch.objects.select_related('timeline', 'source', 'owner').prefetch_related('records').filter(pk=batch_id).first()
-    if not batch:
-        return JsonResponse({'error': 'Staging batch not found'}, status=404)
-    if not _can_access_batch(request.user, batch):
-        return JsonResponse({'error': 'Permission denied'}, status=403)
-
-    try:
-        data = json.loads(request.body.decode('utf-8'))
-    except Exception:
-        return JsonResponse({'error': 'Invalid JSON payload'}, status=400)
-
-    action = (data.get('action') or '').strip().lower()
-    if action == 'approve_non_inferred':
-        updated_count = batch.records.filter(review_status='pending', is_inferred=False).update(review_status='approved')
-    else:
-        return JsonResponse({'error': 'Unsupported bulk review action.'}, status=400)
-
-    batch.refresh_from_db()
-    return JsonResponse({
-        'status': 'ok',
-        'updated_count': updated_count,
-        'batch': serialize_batch(batch, request.user),
+        'coalesced_entities': batch_ser['coalesced_entities'],
+        'counts': batch_ser['counts'],
     })
 
 
 def staging_batch_commit_json(request, batch_id):
-    """Atomically commits approved StagedRecord items in a batch."""
+    """Atomically commits approved/selected StagedRecord items in a batch."""
     from .staging import commit_batch, serialize_batch
 
     if request.method != 'POST':
@@ -7658,12 +7671,25 @@ def staging_batch_commit_json(request, batch_id):
     if not can_use_workspace_editor(request.user):
         return JsonResponse({'error': 'Editor access required'}, status=403)
 
-    batch = IngestionBatch.objects.select_related('timeline', 'source', 'owner').prefetch_related('records').filter(pk=batch_id).first()
+    batch = IngestionBatch.objects.select_related('timeline', 'source', 'owner').prefetch_related('records', 'passages').filter(pk=batch_id).first()
     if not batch:
         return JsonResponse({'error': 'Staging batch not found'}, status=404)
 
+    record_ids = None
+    if request.body:
+        try:
+            body = json.loads(request.body.decode('utf-8'))
+            if isinstance(body, dict) and 'record_ids' in body and body['record_ids'] is not None:
+                if not isinstance(body['record_ids'], list):
+                    return JsonResponse({'error': 'record_ids must be a list of integers.'}, status=400)
+                record_ids = [int(rid) for rid in body['record_ids']]
+        except (TypeError, ValueError):
+            return JsonResponse({'error': 'record_ids must contain valid integers.'}, status=400)
+        except Exception:
+            return JsonResponse({'error': 'Invalid JSON payload'}, status=400)
+
     try:
-        summary = commit_batch(batch, request.user)
+        summary = commit_batch(batch, request.user, record_ids=record_ids)
     except PermissionError as exc:
         return JsonResponse({'error': str(exc)}, status=403)
     except LookupError as exc:
@@ -7677,43 +7703,6 @@ def staging_batch_commit_json(request, batch_id):
         'summary': summary,
         'batch': serialize_batch(batch, request.user),
     })
-
-
-@sensitive_post_parameters('api_key')
-def staging_extract_gemini_json(request):
-    """Optional BYOK Gemini REST extraction endpoint; never stores or logs user API keys."""
-    from .staging import extract_with_gemini_byok, serialize_batch
-
-    if request.method != 'POST':
-        return JsonResponse({'error': 'POST required'}, status=405)
-    if not can_use_workspace_editor(request.user):
-        return JsonResponse({'error': 'Editor access required'}, status=403)
-
-    try:
-        data = json.loads(request.body.decode('utf-8'))
-    except Exception:
-        return JsonResponse({'error': 'Invalid JSON payload'}, status=400)
-
-    try:
-        batch = extract_with_gemini_byok(
-            user=request.user,
-            source_text=data.get('source_text'),
-            api_key=data.get('api_key'),
-            title=data.get('title'),
-            timeline_id=data.get('timeline_id'),
-            source_id=data.get('source_id'),
-            model=data.get('model'),
-        )
-    except PermissionError as exc:
-        return JsonResponse({'error': str(exc)}, status=403)
-    except LookupError as exc:
-        return JsonResponse({'error': str(exc)}, status=404)
-    except ValueError as exc:
-        return JsonResponse({'error': str(exc)}, status=400)
-    except RuntimeError as exc:
-        return JsonResponse({'error': str(exc)}, status=502)
-
-    return JsonResponse({'status': 'ok', 'batch': serialize_batch(batch, request.user)}, status=201)
 
 
 @sensitive_post_parameters('api_key')

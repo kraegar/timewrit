@@ -9,6 +9,7 @@ from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Q
+from django.utils import timezone
 
 from .dates import jdn_to_date_or_none, jdn_to_iso, parse_historical_date
 from .duplicates import (
@@ -24,22 +25,36 @@ from .duplicates import (
     _person_tokens,
     _strip_accents_and_punct,
 )
+from .ingestion_normalizer import (
+    PASSAGE_INGESTION_JSON_SCHEMA,
+    SYMMETRIC_RELATIONSHIP_TYPES,
+    VALID_ALIAS_TYPES,
+    VALID_DISPUTE_FIELDS,
+    VALID_GENDERS,
+    VALID_GRANULARITIES,
+    VALID_NOTE_TYPES,
+    VALID_PRECISIONS,
+    VALID_RECORD_TYPES,
+    VALID_RELATIONSHIP_TYPES,
+    VALID_RELEVANCE_LEVELS,
+    coalesce_batch_entities,
+    normalize_ingestion_payload,
+    normalize_record_payload,
+)
 from .models import (
-    DATE_PRECISION_CHOICES,
     DisputedFact,
     EntityCitation,
     EventParticipant,
-    GENDER_CHOICES,
     IngestionBatch,
     Location,
     LocationAlias,
-    PERSON_ALIAS_TYPE_CHOICES,
+    MergeAuditLog,
     Person,
     PersonAlias,
     PersonRelationship,
-    SOURCED_NOTE_TYPE_CHOICES,
     Source,
     SourcedNote,
+    StagedPassage,
     StagedRecord,
     Timeline,
     TimelineEvent,
@@ -55,32 +70,8 @@ from .permissions import (
     is_global_researcher,
 )
 
-VALID_RECORD_TYPES = (
-    'person',
-    'location',
-    'event',
-    'sourced_note',
-    'relationship',
-    'dispute',
-)
-
 VALID_REVIEW_STATUSES = ('pending', 'approved', 'rejected', 'committed')
 VALID_RECONCILE_ACTIONS = ('link_existing', 'enrich_existing_event', 'upgrade_relationship', 'skip_duplicate', 'create_new')
-VALID_PRECISIONS = {c[0] for c in DATE_PRECISION_CHOICES} | {'month', 'year'}
-VALID_GRANULARITIES = {'day', 'month', 'year', 'decade', 'century'}
-VALID_GENDERS = {c[0] for c in GENDER_CHOICES}
-VALID_ALIAS_TYPES = {c[0] for c in PERSON_ALIAS_TYPE_CHOICES}
-VALID_RELATIONSHIP_TYPES = {c[0] for c in PersonRelationship.RELATIONSHIP_CHOICES}
-VALID_NOTE_TYPES = {c[0] for c in SOURCED_NOTE_TYPE_CHOICES}
-VALID_DISPUTE_FIELDS = {c[0] for c in DisputedFact.DISPUTED_FIELD_CHOICES}
-SYMMETRIC_RELATIONSHIP_TYPES = frozenset({
-    'spouse',
-    'sibling',
-    'rival',
-    'ally',
-    'friend',
-    'business_partner',
-})
 
 _RECORD_ORDER = {
     'location': 0,
@@ -100,106 +91,15 @@ _DEPRECATED_GEMINI_MODEL_MAP = {
 }
 _CODE_FENCE_RE = re.compile(r'^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$', re.DOTALL | re.IGNORECASE)
 
-STAGING_JSON_SCHEMA = {
-    "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "title": "TimeWritStagingBatch",
-    "type": "object",
-    "required": ["records"],
-    "properties": {
-        "title": {
-            "type": ["string", "null"],
-            "description": "Short descriptive title for this extraction batch.",
-        },
-        "records": {
-            "type": "array",
-            "minItems": 1,
-            "items": {
-                "type": "object",
-                "required": ["record_type", "payload", "verbatim_quote", "citation_detail", "is_inferred"],
-                "properties": {
-                    "record_type": {
-                        "type": "string",
-                        "enum": list(VALID_RECORD_TYPES),
-                    },
-                    "verbatim_quote": {
-                        "type": "string",
-                        "description": "Exact verbatim passage copied from the supplied source text supporting this record.",
-                    },
-                    "citation_detail": {
-                        "type": "string",
-                        "description": "Pinpoint locator such as page, column, sheet, or date (or empty string if none).",
-                    },
-                    "is_inferred": {
-                        "type": "boolean",
-                        "description": "true if any attribute or link is inferred rather than explicitly stated; otherwise false.",
-                    },
-                    "payload": {
-                        "type": "object",
-                        "description": "Normalized fields for the target record_type. Use null for unknown dates/locations.",
-                    },
-                },
-            },
-        },
-    },
-}
-
-STAGING_EXTRACTION_PROMPT = """You are a rigorous historical data extraction assistant for TimeWrit.
-Read ONLY the supplied source text (batches of 10 pages or fewer) and extract structured historical records into a single JSON object.
-
-BATCH SCOPE, TIMELINE FOCUS & KEY VS. PERIPHERAL SELECTION:
-- Process batches of 10 pages or fewer in a single cohesive extraction pass, preserving exact per-page `citation_detail`.
-- If a timeline focus is supplied (e.g. `"the earps pre-tombstone"`), prioritize entities and events tied to that focus; if no focus is supplied, infer the most coherent timeline focus from the supplied pages.
-- Emit full `person`, `location`, and `event` records primarily for **key** entities/events tied to the focus—including pivotal figures who intersect meaningfully with the core subjects (such as George Hoy, Bat Masterson, or Doc Holliday for the Earps). Fold minor, passing, or incidental mentions (bystanders, off-scope figures, background places, cited historians/biographers) into event `description` text or `sourced_note` records instead of creating noisy standalone entities.
-
-STRICT EPISTEMIC RULES:
-1. Extract ONLY facts explicitly stated in the supplied text (or directly computed from explicit anchor dates). Do NOT bring in outside knowledge or hallucinate missing details.
-2. NEVER guess unknown dates, month/day values, coordinates, or locations. Use `null` for any field not explicitly stated (never fabricate `YYYY-01-01`).
-3. Every item in `records` MUST include:
-   - `verbatim_quote`: the exact, unmodified quote/passage from the supplied text backing that record.
-   - `citation_detail`: pinpoint locator if present in the text (e.g. `"p. 42"`, `"col. 3"`, `"Oct. 27, 1881"`), or `""` if none.
-   - `is_inferred`: `false` when directly stated; `true` if ANY attribute, relative date, or entity link is computed/inferred from context.
-4. DATE, ROUTE, ANTI-CONFLATION & ENTITY HYGIENE:
-   - Use Title Case for `event.title` (e.g. `"Wyatt Earp Appointed Deputy Marshal"`).
-   - Set `"end_date": null` and `"end_date_precision": null` for all single-point events (even when only a year or month is known; never duplicate `start_date` into `end_date`).
-   - Match `*_precision` (`exact`, `circa`, `before`, `after`) strictly to `*_granularity` (`day`, `month`, `year`, `decade`, `century`) — never use `"exact"` unless a full `YYYY-MM-DD` day is present.
-   - Set `"is_approximate_route": false` on stationary/non-route events (when `end_location` is `null`); only set `true` when travel/movement across places is explicitly stated.
-   - Keep distinct places separate (e.g. `"Tucson, Arizona Territory"` separate from `"Turquoise"` / `"Gleeson"` and Cochise County mining camps/mines) and do NOT guess unstated county hierarchies.
-   - Populate `description` ONLY with enduring biographical role or geographic identity — never scene actions.
-   - Do NOT emit bare single-given-name or single-surname aliases (e.g. `"James"`, `"Sally"`, `"Wyatt"`, `"Norton"`) or one-off phonetic newspaper misspellings (e.g. `"Wiat Erp"`, `"Betsey Erp"`) in `aliases`; preserve them in `verbatim_quote` or a `sourced_note` quote instead.
-5. Return ONLY valid JSON matching the schema below — no markdown fences, no commentary.
-
-OUTPUT JSON STRUCTURE:
-{
-  "title": "Short batch title",
-  "records": [
-    {
-      "record_type": "person | location | event | sourced_note | relationship | dispute",
-      "verbatim_quote": "Exact quote from source text",
-      "citation_detail": "p. 12",
-      "is_inferred": false,
-      "payload": { ... }
-    }
-  ]
-}
-
-PAYLOAD FIELDS BY `record_type`:
-- "person": {"name": str (required), "disambiguation": str|null, "description": str|null, "birth_date": "YYYY-MM-DD"|"YYYY"|"-0043"|null, "birth_date_precision": "exact|circa|before|after|decade"|null, "birth_date_granularity": "day|month|year|decade|century"|null, "death_date": str|null, "death_date_precision": str|null, "death_date_granularity": str|null, "gender": "male|female|non-binary|intersex|other|unknown"|null, "aliases": [str]}
-- "location": {"name": str (required), "parent_location": str|null, "description": str|null, "coordinates": "lat,lng"|null, "established_date": str|null, "established_date_precision": str|null, "established_date_granularity": str|null, "ceased_date": str|null, "ceased_date_precision": str|null, "ceased_date_granularity": str|null, "aliases": [str]}
-- "event": {"title": str (required), "description": str|null, "start_date": "YYYY-MM-DD"|"YYYY"|"44 BCE"|null, "start_date_precision": "exact|circa|before|after|decade"|null, "start_date_granularity": "day|month|year|decade|century"|null, "end_date": str|null, "end_date_precision": str|null, "end_date_granularity": str|null, "location": str|null, "end_location": str|null, "is_approximate_route": bool, "participants": [{"name": str, "role": str|null}]}
-- "sourced_note": {"target_type": "person|location|event", "target_name": str, "note_type": "fact|quote|note", "label": str|null, "date_context": str|null, "text": str (required)}
-- "relationship": {"from_person": str (required), "to_person": str (required), "relationship_type": "parent|child|spouse|sibling|relative|guardian|ward|romantic_partner|friend|ally|rival|business_partner|colleague|associate|employer|employee|commanding_officer|subordinate|mentor|student|attorney|client|witness|other", "start_date": str|null, "end_date": str|null, "notes": str|null}
-- "dispute": {"target_type": "person|location|event", "target_name": str (required), "field_name": "start_date|end_date|established_date|ceased_date|birth_date|death_date|description|location|end_location|name|title|claim", "claim_label": str|null, "alternative_value": str (required), "notes": str|null}
-"""
-
 
 def get_staging_schema_payload():
-    """Returns the documented extraction prompt, JSON schema, and supported choices."""
+    """Returns the passage-grouped ingestion JSON schema and supported choices."""
     return {
-        'prompt': STAGING_EXTRACTION_PROMPT,
-        'schema': STAGING_JSON_SCHEMA,
+        'schema': PASSAGE_INGESTION_JSON_SCHEMA,
         'record_types': list(VALID_RECORD_TYPES),
         'relationship_types': [c[0] for c in PersonRelationship.RELATIONSHIP_CHOICES],
         'dispute_fields': [c[0] for c in DisputedFact.DISPUTED_FIELD_CHOICES],
+        'relevance_levels': list(VALID_RELEVANCE_LEVELS),
     }
 
 
@@ -369,152 +269,18 @@ def _get_assigned_person_aliases_in_context(batch=None, user=None, exclude_perso
     return keys
 
 
-def validate_and_normalize_staging_payload(raw_data, default_title=None):
+def validate_and_normalize_staging_payload(raw_data, default_title=None, existing_locations=None, calendar_config=None):
     """
-    Validates and normalizes an extracted staging JSON payload (either a dict with
-    `records` or a bare list of record dicts). Raises `ValueError` on invalid input.
+    Validates and normalizes either a passage-grouped ingestion payload (`passages[]`)
+    or a legacy flat v2 staging JSON payload (`records[]` or list).
+    Raises `ValueError` on invalid input.
     """
-    if isinstance(raw_data, list):
-        title = _clean_str(default_title, 255) or 'Staged JSON Import'
-        raw_records = raw_data
-    elif isinstance(raw_data, dict):
-        title = _clean_str(raw_data.get('title') or default_title, 255) or 'Staged JSON Import'
-        raw_records = raw_data.get('records')
-    else:
-        raise ValueError("Staging JSON must be an object with a 'records' array or a JSON array of records.")
-
-    if not isinstance(raw_records, list) or not raw_records:
-        raise ValueError("'records' must be a non-empty list of staged record objects.")
-
-    normalized = []
-    for idx, item in enumerate(raw_records, start=1):
-        if not isinstance(item, dict):
-            raise ValueError(f"Record #{idx} must be a JSON object.")
-        rtype = _clean_str(item.get('record_type')).lower()
-        if rtype not in VALID_RECORD_TYPES:
-            raise ValueError(
-                f"Record #{idx} has invalid record_type {rtype!r}. "
-                f"Must be one of: {', '.join(VALID_RECORD_TYPES)}."
-            )
-        payload = item.get('payload')
-        if not isinstance(payload, dict):
-            raise ValueError(f"Record #{idx} ({rtype}) must have a JSON object 'payload'.")
-
-        verbatim_quote = _clean_str(item.get('verbatim_quote'))
-        citation_detail = _clean_str(item.get('citation_detail'), 255)
-        is_inferred = bool(item.get('is_inferred', False))
-
-        _validate_record_payload(rtype, payload, verbatim_quote, idx)
-        clean_payload = dict(payload)
-        _sanitize_staged_aliases(clean_payload, rtype)
-
-        normalized.append({
-            'record_type': rtype,
-            'payload': clean_payload,
-            'verbatim_quote': verbatim_quote,
-            'citation_detail': citation_detail,
-            'is_inferred': is_inferred,
-        })
-
-    _validate_staging_location_cycles(normalized)
-    return {'title': title, 'records': normalized}
-
-
-_STAGING_DATE_FIELDS_BY_TYPE = {
-    'person': ('birth_date', 'death_date'),
-    'location': ('established_date', 'ceased_date'),
-    'event': ('start_date', 'end_date'),
-    'relationship': ('start_date', 'end_date'),
-}
-
-
-def _validate_staging_location_cycles(normalized_records):
-    loc_items = [r for r in normalized_records if r.get('record_type') == 'location']
-    if not loc_items:
-        return
-    key_to_idx = {}
-    for idx, rec in enumerate(loc_items):
-        p = rec.get('payload') or {}
-        uid = _clean_str(p.get('export_uid'), 120)
-        name_key = _strip_accents_and_punct(_clean_str(p.get('name'), 255))
-        if uid:
-            key_to_idx[f"uid:{uid}"] = idx
-        if name_key:
-            key_to_idx.setdefault(f"name:{name_key}", idx)
-
-    parent_idx = {}
-    for idx, rec in enumerate(loc_items):
-        p = rec.get('payload') or {}
-        p_uid = _clean_str(p.get('parent_export_uid'), 120)
-        p_name = _clean_str(p.get('parent_location'), 255)
-        target = None
-        if p_uid and f"uid:{p_uid}" in key_to_idx:
-            target = key_to_idx[f"uid:{p_uid}"]
-        elif p_name:
-            target = key_to_idx.get(f"name:{_strip_accents_and_punct(p_name)}")
-        if target is not None:
-            if target == idx:
-                raise ValueError(f"Location '{p.get('name')}' cannot be its own parent.")
-            parent_idx[idx] = target
-
-    for start in list(parent_idx.keys()):
-        seen = set()
-        curr = start
-        while curr in parent_idx:
-            if curr in seen:
-                loc_name = (loc_items[start].get('payload') or {}).get('name') or f"#{start}"
-                raise ValueError(f"Circular parent location hierarchy detected at '{loc_name}'.")
-            seen.add(curr)
-            curr = parent_idx[curr]
-
-
-def _validate_record_payload(rtype, payload, verbatim_quote, idx):
-    if rtype == 'person':
-        if not _clean_str(payload.get('name')):
-            raise ValueError(f"Record #{idx} (person) requires a non-empty payload.name.")
-    elif rtype == 'location':
-        loc_name = _clean_str(payload.get('name'))
-        if not loc_name:
-            raise ValueError(f"Record #{idx} (location) requires a non-empty payload.name.")
-        p_loc = _clean_str(payload.get('parent_location'))
-        if p_loc and _strip_accents_and_punct(p_loc) == _strip_accents_and_punct(loc_name):
-            raise ValueError(f"Record #{idx} (location) cannot set parent_location to itself ({loc_name!r}).")
-        exp_uid = _clean_str(payload.get('export_uid'))
-        p_uid = _clean_str(payload.get('parent_export_uid'))
-        if exp_uid and p_uid and exp_uid == p_uid:
-            raise ValueError(f"Record #{idx} (location) cannot set parent_export_uid to itself ({exp_uid!r}).")
-    elif rtype == 'event':
-        if not _clean_str(payload.get('title')):
-            raise ValueError(f"Record #{idx} (event) requires a non-empty payload.title.")
-    elif rtype == 'sourced_note':
-        if not (_clean_str(payload.get('text')) or verbatim_quote):
-            raise ValueError(f"Record #{idx} (sourced_note) requires payload.text or verbatim_quote.")
-    elif rtype == 'relationship':
-        if not _clean_str(payload.get('from_person')) or not _clean_str(payload.get('to_person')):
-            raise ValueError(f"Record #{idx} (relationship) requires payload.from_person and payload.to_person.")
-    elif rtype == 'dispute':
-        if not _clean_str(payload.get('alternative_value')):
-            raise ValueError(f"Record #{idx} (dispute) requires payload.alternative_value.")
-
-    for df in _STAGING_DATE_FIELDS_BY_TYPE.get(rtype, ()):
-        raw_date = payload.get(df)
-        raw_jdn = payload.get(f"{df}_jdn")
-        parsed_jdn = None
-        if raw_date not in (None, ''):
-            parsed_jdn, _ = parse_historical_date(raw_date)
-            if parsed_jdn is None:
-                raise ValueError(f"Record #{idx} ({rtype}) has unparseable {df}: {raw_date!r}.")
-        if raw_jdn is not None:
-            if isinstance(raw_jdn, bool) or not isinstance(raw_jdn, int):
-                raise ValueError(f"Record #{idx} ({rtype}) has invalid integer {df}_jdn: {raw_jdn!r}.")
-            if parsed_jdn is not None and parsed_jdn != raw_jdn:
-                raise ValueError(
-                    f"Record #{idx} ({rtype}) has mismatched {df} ({raw_date!r} -> JDN {parsed_jdn}) "
-                    f"and {df}_jdn ({raw_jdn})."
-                )
-        raw_gran = _clean_str(payload.get(f"{df}_granularity")).lower()
-        if raw_gran and raw_gran not in VALID_GRANULARITIES:
-            raise ValueError(f"Record #{idx} ({rtype}) has invalid {df}_granularity: {raw_gran!r}.")
+    return normalize_ingestion_payload(
+        raw_data,
+        default_title=default_title,
+        existing_locations=existing_locations,
+        calendar_config=calendar_config,
+    )
 
 
 def _parse_date_year(raw_val):
@@ -699,6 +465,19 @@ def _score_staged_location(payload, location):
         corroborated = True
         reasons.append(f"Compatible established year ({est_a} vs {est_b})")
 
+    parent_a = _clean_str(payload.get('parent_location'))
+    parent_b = location.parent.name if getattr(location, 'parent_id', None) and getattr(location, 'parent', None) else ''
+    if parent_a and parent_b:
+        norm_pa = _normalize_location_name(parent_a)
+        norm_pb = _normalize_location_name(parent_b)
+        if norm_pa == norm_pb or _name_similarity(norm_pa, norm_pb) >= 0.85:
+            score += 0.08
+            corroborated = True
+            reasons.append(f"Matching parent location ({parent_b})")
+        else:
+            # Reject namesake locations in clearly different parent jurisdictions
+            return None
+
     if exact_or_alias and corroborated:
         score = max(score, 0.92)
     elif not exact_or_alias:
@@ -851,44 +630,102 @@ def _resolve_batch_relations(user, timeline_id=None, source_id=None):
     return timeline, source
 
 
+def _resolve_target_timeline_fallback(user, raw_target):
+    """Resolves `target_timeline` from an integer ID or exact editable Timeline name."""
+    if raw_target in (None, ''):
+        return None
+    if isinstance(raw_target, int) and not isinstance(raw_target, bool):
+        tl = Timeline.objects.filter(pk=raw_target).first()
+        return tl if (tl and can_edit_timeline(user, tl)) else None
+    raw_str = _clean_str(raw_target, 255)
+    if not raw_str:
+        return None
+    if raw_str.isdigit():
+        tl = Timeline.objects.filter(pk=int(raw_str)).first()
+        return tl if (tl and can_edit_timeline(user, tl)) else None
+    tl = Timeline.objects.filter(name__iexact=raw_str).first()
+    return tl if (tl and can_edit_timeline(user, tl)) else None
+
+
 def create_staging_batch(user, raw_data, title=None, timeline_id=None, source_id=None):
     """
-    Validates extracted JSON, creates an IngestionBatch + StagedRecord rows, and
-    auto-suggests matched_entity_id values using duplicate-detection scoring.
+    Normalizes passage-grouped or legacy v2 JSON, creates an IngestionBatch +
+    StagedPassage + StagedRecord rows, and pre-matches against existing DB entities.
     """
     if not can_use_workspace_editor(user):
         raise PermissionError("Editor access required.")
 
     timeline, source = _resolve_batch_relations(user, timeline_id=timeline_id, source_id=source_id)
-    normalized = validate_and_normalize_staging_payload(raw_data, default_title=title)
-    batch_title = _clean_str(title, 255) or normalized['title']
     entity_pool = _build_entity_pool(user)
+    cal_cfg = (timeline.calendar_config or None) if timeline else None
+    normalized = validate_and_normalize_staging_payload(
+        raw_data,
+        default_title=title,
+        existing_locations=entity_pool.get('location'),
+        calendar_config=cal_cfg,
+    )
+    if timeline is None and normalized.get('target_timeline') not in (None, ''):
+        timeline = _resolve_target_timeline_fallback(user, normalized.get('target_timeline'))
+
+    batch_title = _clean_str(title, 255) or normalized['title']
+    is_passage_mode = normalized.get('input_mode') == 'passage_grouped'
 
     with transaction.atomic():
         batch = IngestionBatch.objects.create(
             title=batch_title,
+            theme=normalized.get('theme') or '',
             source=source,
+            source_meta=normalized.get('source_meta') or {},
             raw_json=raw_data if isinstance(raw_data, (dict, list)) else {},
+            reconcile_meta={},
             status='draft',
             timeline=timeline,
             owner=user,
         )
         staged_rows = []
-        for item in normalized['records']:
-            cands = find_match_candidates(item['record_type'], item['payload'], entity_pool, limit=1)
-            matched_id = cands[0]['id'] if cands and cands[0]['score'] >= 0.70 else None
-            staged_rows.append(
-                StagedRecord(
-                    batch=batch,
-                    record_type=item['record_type'],
-                    payload=item['payload'],
-                    verbatim_quote=item['verbatim_quote'],
-                    citation_detail=item['citation_detail'],
-                    is_inferred=item['is_inferred'],
-                    matched_entity_id=matched_id,
-                    review_status='pending',
-                )
+        rec_order = 0
+        for p_item in normalized['passages']:
+            passage = StagedPassage.objects.create(
+                batch=batch,
+                passage_id=p_item['passage_id'],
+                order=p_item['order'],
+                page_range=p_item['page_range'],
+                source_images=p_item['source_images'],
+                citation_detail=p_item['citation_detail'],
+                quote=p_item['quote'],
+                passage_summary=p_item['passage_summary'],
+                relevance=p_item['relevance'],
+                included=p_item['included'],
             )
+            for item in p_item['extractions']:
+                cands = find_match_candidates(item['record_type'], item['payload'], entity_pool, limit=1)
+                matched_id = cands[0]['id'] if cands and cands[0]['score'] >= 0.70 else None
+                if is_passage_mode:
+                    if not passage.included:
+                        init_status = 'rejected'
+                    elif (not item['is_inferred'] or item.get('is_synthesized_parent')) and passage.relevance in ('high', 'medium'):
+                        init_status = 'approved'
+                    else:
+                        init_status = 'pending'
+                else:
+                    init_status = 'pending'
+                staged_rows.append(
+                    StagedRecord(
+                        batch=batch,
+                        passage=passage,
+                        record_type=item['record_type'],
+                        payload=item['payload'],
+                        verbatim_quote=item['verbatim_quote'],
+                        citation_detail=item['citation_detail'],
+                        is_inferred=item['is_inferred'],
+                        track_as_record=bool(item.get('track_as_record', True)),
+                        coalesce_key=item.get('coalesce_key') or '',
+                        order=rec_order,
+                        matched_entity_id=matched_id,
+                        review_status=init_status,
+                    )
+                )
+                rec_order += 1
         StagedRecord.objects.bulk_create(staged_rows)
 
     return batch
@@ -933,26 +770,98 @@ def recheck_batch_matches(batch, user, record_ids=None, overwrite=False):
     return updated_count
 
 
+def _sanitize_batch_reconcile_meta(raw_meta):
+    if not isinstance(raw_meta, dict):
+        return {}
+    clean = {}
+    for k in ('last_run_at', 'model', 'last_usage', 'run_history', 'total_tokens', 'total_estimated_cost_usd', 'summary', 'timeline_suggestions'):
+        if k in raw_meta:
+            clean[k] = raw_meta[k]
+    return clean
+
+
 def serialize_batch_summary(batch):
     records = list(batch.records.all())
-    counts = {'pending': 0, 'approved': 0, 'rejected': 0, 'committed': 0, 'inferred': 0, 'total': len(records)}
+    passages = list(batch.passages.all()) if hasattr(batch, 'passages') else []
+    counts = {
+        'pending': 0,
+        'approved': 0,
+        'rejected': 0,
+        'committed': 0,
+        'inferred': 0,
+        'tracked_records': 0,
+        'text_only_records': 0,
+        'new_matches': 0,
+        'existing_matches': 0,
+        'passages_total': len(passages),
+        'passages_included': sum(1 for p in passages if p.included),
+        'relevance': {
+            'high': sum(1 for p in passages if p.relevance == 'high'),
+            'medium': sum(1 for p in passages if p.relevance == 'medium'),
+            'low': sum(1 for p in passages if p.relevance == 'low'),
+        },
+        'total': len(records),
+    }
     for rec in records:
         if rec.review_status in counts:
             counts[rec.review_status] += 1
         if rec.is_inferred:
             counts['inferred'] += 1
+        if rec.track_as_record:
+            counts['tracked_records'] += 1
+        else:
+            counts['text_only_records'] += 1
+        if rec.record_type in ('person', 'location', 'event'):
+            if rec.matched_entity_id:
+                counts['existing_matches'] += 1
+            else:
+                counts['new_matches'] += 1
     return {
         'id': batch.id,
         'title': batch.title,
+        'theme': batch.theme or '',
+        'source_meta': batch.source_meta or {},
+        'reconcile_meta': _sanitize_batch_reconcile_meta(batch.reconcile_meta),
         'status': batch.status,
         'timeline_id': batch.timeline_id,
         'timeline_name': str(batch.timeline) if batch.timeline_id and batch.timeline else '',
+        'target_timeline_id': batch.timeline_id,
+        'target_timeline_name': str(batch.timeline) if batch.timeline_id and batch.timeline else '',
         'source_id': batch.source_id,
         'source_title': str(batch.source) if batch.source_id and batch.source else '',
         'owner_id': batch.owner_id,
         'created_at': batch.created_at.isoformat() if batch.created_at else None,
         'updated_at': batch.updated_at.isoformat() if batch.updated_at else None,
         'counts': counts,
+    }
+
+
+def _serialize_staged_record_item(rec, entity_pool, label_index, include_candidates=True):
+    cands = find_match_candidates(rec.record_type, rec.payload, entity_pool, limit=5) if include_candidates else []
+    matched_label = None
+    if rec.matched_entity_id and rec.record_type in label_index:
+        matched_label = label_index[rec.record_type].get(rec.matched_entity_id)
+    match_status = 'existing_match' if rec.matched_entity_id else 'new'
+    return {
+        'id': rec.id,
+        'batch_id': rec.batch_id,
+        'passage_pk': rec.passage_id,
+        'passage_id': rec.passage.passage_id if rec.passage_id and rec.passage else None,
+        'record_type': rec.record_type,
+        'payload': rec.payload,
+        'parent_location': (_clean_str((rec.payload or {}).get('parent_location'), 255) or None) if rec.record_type == 'location' else None,
+        'verbatim_quote': rec.verbatim_quote,
+        'citation_detail': rec.citation_detail,
+        'is_inferred': rec.is_inferred,
+        'track_as_record': bool(rec.track_as_record),
+        'coalesce_key': rec.coalesce_key or '',
+        'match_status': match_status,
+        'matched_entity_id': rec.matched_entity_id,
+        'matched_entity_label': matched_label,
+        'match_candidates': cands,
+        'reconcile_meta': rec.reconcile_meta or {},
+        'review_status': rec.review_status,
+        'reviewer_notes': rec.reviewer_notes,
     }
 
 
@@ -964,29 +873,55 @@ def serialize_batch(batch, user, include_candidates=True):
         for etype, objs in entity_pool.items()
     }
 
+    records_qs = batch.records.select_related('passage').all()
     records_out = []
-    for rec in batch.records.all():
-        cands = find_match_candidates(rec.record_type, rec.payload, entity_pool, limit=5) if include_candidates else []
-        matched_label = None
-        if rec.matched_entity_id and rec.record_type in label_index:
-            matched_label = label_index[rec.record_type].get(rec.matched_entity_id)
-        records_out.append({
-            'id': rec.id,
-            'batch_id': rec.batch_id,
-            'record_type': rec.record_type,
-            'payload': rec.payload,
-            'parent_location': (_clean_str((rec.payload or {}).get('parent_location'), 255) or None) if rec.record_type == 'location' else None,
-            'verbatim_quote': rec.verbatim_quote,
-            'citation_detail': rec.citation_detail,
-            'is_inferred': rec.is_inferred,
-            'matched_entity_id': rec.matched_entity_id,
-            'matched_entity_label': matched_label,
-            'match_candidates': cands,
-            'reconcile_meta': rec.reconcile_meta or {},
-            'review_status': rec.review_status,
-            'reviewer_notes': rec.reviewer_notes,
+    by_passage_pk = {}
+    for rec in records_qs:
+        item = _serialize_staged_record_item(rec, entity_pool, label_index, include_candidates=include_candidates)
+        records_out.append(item)
+        by_passage_pk.setdefault(rec.passage_id, []).append(item)
+
+    passages_out = []
+    for p in batch.passages.all():
+        p_exts = by_passage_pk.get(p.id, [])
+        passages_out.append({
+            'id': p.id,
+            'passage_id': p.passage_id,
+            'order': p.order,
+            'page_range': p.page_range,
+            'source_images': p.source_images or [],
+            'citation_detail': p.citation_detail,
+            'quote': p.quote,
+            'passage_summary': p.passage_summary,
+            'relevance': p.relevance,
+            'included': bool(p.included),
+            'extractions': p_exts,
         })
 
+    # Compute live coalesced entities from current StagedRecord rows
+    coalesced_input = [
+        {
+            'passage_id': p['passage_id'],
+            'citation_detail': p['citation_detail'],
+            'quote': p['quote'],
+            'extractions': p['extractions'],
+        }
+        for p in passages_out
+    ]
+    coalesced = coalesce_batch_entities(coalesced_input)
+    match_by_ckey = {}
+    for item in records_out:
+        ckey = item.get('coalesce_key')
+        if ckey and item.get('matched_entity_id') and ckey not in match_by_ckey:
+            match_by_ckey[ckey] = (item['matched_entity_id'], item['matched_entity_label'])
+    for ent in coalesced:
+        mid, mlabel = match_by_ckey.get(ent['coalesce_key'], (None, None))
+        ent['match_status'] = 'existing_match' if mid else 'new'
+        ent['matched_entity_id'] = mid
+        ent['matched_entity_label'] = mlabel
+
+    summary['passages'] = passages_out
+    summary['coalesced_entities'] = coalesced
     summary['records'] = records_out
     if include_candidates:
         summary['existing_options'] = {
@@ -996,8 +931,44 @@ def serialize_batch(batch, user, include_candidates=True):
     return summary
 
 
+def update_staged_passage(passage, user, data):
+    """Updates inclusion, relevance, or summary on a StagedPassage, cascading inclusion to uncommitted records."""
+    if not _can_access_batch(user, passage.batch):
+        raise PermissionError("You do not have permission to edit this staged passage.")
+    if passage.batch.status == 'committed':
+        raise ValueError("Committed batches cannot be modified.")
+    if not isinstance(data, dict):
+        raise ValueError("Invalid JSON object.")
+
+    updated_fields = []
+    if 'included' in data:
+        new_inc = bool(data.get('included'))
+        passage.included = new_inc
+        updated_fields.append('included')
+        uncommitted = passage.extractions.exclude(review_status='committed')
+        if new_inc:
+            uncommitted.filter(review_status__in=('rejected', 'pending')).update(review_status='approved')
+        else:
+            uncommitted.update(review_status='rejected')
+
+    if 'relevance' in data:
+        rel = _clean_str(data.get('relevance')).lower()
+        if rel not in VALID_RELEVANCE_LEVELS:
+            raise ValueError("relevance must be 'high', 'medium', or 'low'.")
+        passage.relevance = rel
+        updated_fields.append('relevance')
+
+    if 'passage_summary' in data:
+        passage.passage_summary = _clean_str(data.get('passage_summary'))
+        updated_fields.append('passage_summary')
+
+    if updated_fields:
+        passage.save(update_fields=updated_fields)
+    return passage
+
+
 def update_staged_record(record, user, data):
-    """Incrementally updates review_status, payload, matched_entity_id, or notes on a StagedRecord."""
+    """Incrementally updates review_status, track_as_record, payload, matched_entity_id, or notes on a StagedRecord."""
     if not _can_access_batch(user, record.batch):
         raise PermissionError("You do not have permission to edit this staged record.")
     if record.review_status == 'committed':
@@ -1013,13 +984,28 @@ def update_staged_record(record, user, data):
             raise ValueError("review_status must be 'pending', 'approved', or 'rejected'.")
         record.review_status = status
         updated_fields.append('review_status')
+        if status == 'approved' and record.passage_id and record.passage and not record.passage.included:
+            record.passage.included = True
+            record.passage.save(update_fields=['included'])
+
+    if 'track_as_record' in data:
+        record.track_as_record = bool(data.get('track_as_record'))
+        updated_fields.append('track_as_record')
 
     if 'payload' in data:
         payload = data.get('payload')
         if not isinstance(payload, dict):
             raise ValueError("payload must be a JSON object.")
-        _validate_record_payload(record.record_type, payload, record.verbatim_quote, record.id)
-        record.payload = payload
+        clean_pl, _, _ = normalize_record_payload(
+            record.record_type,
+            payload,
+            verbatim_quote=record.verbatim_quote,
+            is_inferred=record.is_inferred,
+            track_as_record=record.track_as_record,
+            strict_dates=True,
+            idx=record.id or 1,
+        )
+        record.payload = clean_pl
         updated_fields.append('payload')
 
     if 'parent_location' in data and record.record_type == 'location':
@@ -1449,7 +1435,112 @@ def _apply_location_enrichment(loc, meta, cal_cfg, payload=None, resolved_map=No
             LocationAlias.objects.get_or_create(location=loc, name=clean_al)
 
 
-def _commit_location(rec, batch, user, resolved_map, cal_cfg):
+def _snapshot_entity_for_merge(entity_type, obj):
+    """Captures a lightweight before/after snapshot of a canonical entity for MergeAuditLog."""
+    if obj is None:
+        return {}
+    if entity_type == 'person':
+        return {
+            'id': obj.pk,
+            'name': obj.name,
+            'disambiguation': obj.disambiguation,
+            'description': obj.description,
+            'birth_date': jdn_to_iso(obj.get_historical_jdn('birth_date')),
+            'death_date': jdn_to_iso(obj.get_historical_jdn('death_date')),
+            'aliases': list(obj.aliases.values_list('name', flat=True)),
+            'timelines': list(obj.timelines.values_list('id', flat=True)),
+        }
+    if entity_type == 'location':
+        return {
+            'id': obj.pk,
+            'name': obj.name,
+            'parent_id': obj.parent_id,
+            'coordinates': obj.coordinates,
+            'description': obj.description,
+            'established_date': jdn_to_iso(obj.get_historical_jdn('established_date')),
+            'ceased_date': jdn_to_iso(obj.get_historical_jdn('ceased_date')),
+            'aliases': list(obj.aliases.values_list('name', flat=True)),
+            'timelines': list(obj.timelines.values_list('id', flat=True)),
+        }
+    # event
+    return {
+        'id': obj.pk,
+        'title': obj.title,
+        'description': obj.description,
+        'start_date': jdn_to_iso(obj.get_historical_jdn('start_date')),
+        'end_date': jdn_to_iso(obj.get_historical_jdn('end_date')),
+        'location_id': obj.location_id,
+        'end_location_id': obj.end_location_id,
+        'timelines': list(obj.timelines.values_list('id', flat=True)),
+    }
+
+
+def _record_staging_merge_audit_log(entity_type, obj, rec, batch, user, before_snap, summary=None):
+    after_snap = _snapshot_entity_for_merge(entity_type, obj)
+    surv_label = _entity_label(entity_type, obj)
+    rec_name = _clean_str((rec.payload or {}).get('title' if entity_type == 'event' else 'name'), 200) or f'#{rec.id}'
+    return MergeAuditLog.objects.create(
+        entity_type=entity_type,
+        survivor_id=obj.pk,
+        survivor_label=surv_label[:255],
+        absorbed_id=rec.id,
+        absorbed_label=f"Staged #{rec.id}: {rec_name}"[:255],
+        snapshot_json={
+            'source': 'staging_commit',
+            'batch_id': batch.id,
+            'staged_record_id': rec.id,
+            'before': before_snap,
+            'after': after_snap,
+        },
+        summary=summary or {'batch_id': batch.id, 'staged_record_id': rec.id},
+        merged_by=user if (user and getattr(user, 'is_authenticated', False)) else None,
+    )
+
+
+def _route_date_conflict_to_dispute(obj, field_name, raw_val, raw_prec, raw_gran, cal_cfg, batch, rec, user):
+    """
+    Checks whether `raw_val` conflicts with an existing non-blank date on `obj`.
+    If it is a compatible coarse-to-fine refinement, applies it; if it conflicts,
+    creates a deduped `DisputedFact` instead of overwriting the canonical date.
+    """
+    if not raw_val:
+        return
+    inc_jdn, eff_gran, eff_prec = _normalize_staged_date_meta(
+        raw_val,
+        raw_precision=raw_prec,
+        raw_granularity=raw_gran,
+        calendar_config=cal_cfg,
+    )
+    if inc_jdn is None:
+        return
+    ex_jdn = obj.get_historical_jdn(field_name)
+    if ex_jdn is None:
+        _apply_parsed_date(obj, field_name, raw_val, raw_prec, cal_cfg, raw_granularity=raw_gran)
+        obj.save(update_fields=[field_name, f'{field_name}_jdn', f'{field_name}_precision', f'{field_name}_granularity'])
+        _attach_citation(obj, field_name, batch.source, rec.citation_detail)
+        return
+    if ex_jdn == inc_jdn:
+        return
+    ex_gran = getattr(obj, f'{field_name}_granularity', 'day') or 'day'
+    # Allow coarse-to-fine refinement only when the existing year matches the incoming year
+    if _jdn_to_year(ex_jdn) == _jdn_to_year(inc_jdn) and _GRANULARITY_RANK.get(eff_gran, 3) > _GRANULARITY_RANK.get(ex_gran, 3):
+        _apply_parsed_date(obj, field_name, raw_val, raw_prec, cal_cfg, raw_granularity=raw_gran)
+        obj.save(update_fields=[field_name, f'{field_name}_jdn', f'{field_name}_precision', f'{field_name}_granularity'])
+        _attach_citation(obj, field_name, batch.source, rec.citation_detail)
+        return
+    _get_or_create_deduped_disputed_fact(
+        obj,
+        field_name=field_name,
+        alternative_value=_clean_str(raw_val),
+        source=batch.source,
+        claim_label='Staged Source Account',
+        citation_detail=rec.citation_detail,
+        notes=_clean_str(rec.verbatim_quote, 300) or None,
+        owner=user,
+    )
+
+
+def _commit_location(rec, batch, user, resolved_map, cal_cfg, extra_records=None):
     p = rec.payload or {}
     meta = rec.reconcile_meta or {}
     apply_enrich = bool(meta.get('apply_enrichment', True))
@@ -1461,9 +1552,17 @@ def _commit_location(rec, batch, user, resolved_map, cal_cfg):
             raise LookupError(f"Matched location #{rec.matched_entity_id} no longer exists.")
         if not can_edit_entity(user, loc):
             raise PermissionError(f"No permission to edit matched location #{loc.id}.")
+        before_snap = _snapshot_entity_for_merge('location', loc)
         if apply_enrich:
             _apply_location_enrichment(loc, meta, cal_cfg, payload=p, resolved_map=resolved_map)
+        for df in ('established_date', 'ceased_date'):
+            if p.get(df):
+                _route_date_conflict_to_dispute(
+                    loc, df, p.get(df), p.get(f'{df}_precision'), p.get(f'{df}_granularity'),
+                    cal_cfg, batch, rec, user,
+                )
     else:
+        before_snap = None
         loc = Location(
             name=name,
             description=_clean_str(p.get('description')) or None,
@@ -1497,28 +1596,35 @@ def _commit_location(rec, batch, user, resolved_map, cal_cfg):
         )
         _assign_location_parent(loc, parent_loc, overwrite=False)
 
-    loc_ct = ContentType.objects.get_for_model(Location)
-    quote_lower = (rec.verbatim_quote or '').lower()
-    for alias_name in (p.get('aliases') or []):
-        clean_al = _clean_str(alias_name, 255)
-        cls = _classify_staged_alias(clean_al, loc.name, 'location')
-        if cls == 'keep':
-            LocationAlias.objects.get_or_create(location=loc, name=clean_al)
-        elif cls == 'misspelling':
-            if clean_al.lower() not in quote_lower:
-                _get_or_create_deduped_sourced_note(
-                    loc,
-                    source=batch.source,
-                    citation_detail=rec.citation_detail,
-                    text=f'Source spelling variant: "{clean_al}"',
-                    note_type='quote',
-                    label='Source Spelling Variant',
-                    owner=user,
-                )
+    all_recs = [rec] + list(extra_records or [])
+    for r_item in all_recs:
+        rp = r_item.payload or {}
+        quote_lower = (r_item.verbatim_quote or '').lower()
+        for alias_name in (rp.get('aliases') or []):
+            clean_al = _clean_str(alias_name, 255)
+            cls = _classify_staged_alias(clean_al, loc.name, 'location')
+            if cls == 'keep':
+                LocationAlias.objects.get_or_create(location=loc, name=clean_al)
+            elif cls == 'misspelling':
+                if clean_al.lower() not in quote_lower:
+                    _get_or_create_deduped_sourced_note(
+                        loc,
+                        source=batch.source,
+                        citation_detail=r_item.citation_detail,
+                        text=f'Source spelling variant: "{clean_al}"',
+                        note_type='quote',
+                        label='Source Spelling Variant',
+                        owner=user,
+                    )
+        _attach_citation(loc, 'description', batch.source, r_item.citation_detail)
+        if r_item is not rec and rp.get('description') and not (loc.description or '').strip():
+            loc.description = _clean_str(rp.get('description'))
+            loc.save(update_fields=['description'])
 
-    _attach_citation(loc, 'description', batch.source, rec.citation_detail)
     if batch.timeline_id:
         loc.timelines.add(batch.timeline)
+    if before_snap is not None:
+        _record_staging_merge_audit_log('location', loc, rec, batch, user, before_snap)
     resolved_map['location'][_strip_accents_and_punct(name)] = loc
     resolved_map['location'][_strip_accents_and_punct(loc.name)] = loc
     exp_uid = _clean_str(p.get('export_uid'), 120)
@@ -1561,7 +1667,7 @@ def _apply_person_enrichment(person, meta, cal_cfg, batch=None, user=None):
                 assigned_keys.add(norm_k)
 
 
-def _commit_person(rec, batch, user, resolved_map, cal_cfg):
+def _commit_person(rec, batch, user, resolved_map, cal_cfg, extra_records=None):
     p = rec.payload or {}
     meta = rec.reconcile_meta or {}
     apply_enrich = bool(meta.get('apply_enrichment', True))
@@ -1573,9 +1679,17 @@ def _commit_person(rec, batch, user, resolved_map, cal_cfg):
             raise LookupError(f"Matched person #{rec.matched_entity_id} no longer exists.")
         if not can_edit_entity(user, person):
             raise PermissionError(f"No permission to edit matched person #{person.id}.")
+        before_snap = _snapshot_entity_for_merge('person', person)
         if apply_enrich:
             _apply_person_enrichment(person, meta, cal_cfg, batch=batch, user=user)
+        for df in ('birth_date', 'death_date'):
+            if p.get(df):
+                _route_date_conflict_to_dispute(
+                    person, df, p.get(df), p.get(f'{df}_precision'), p.get(f'{df}_granularity'),
+                    cal_cfg, batch, rec, user,
+                )
     else:
+        before_snap = None
         gender = _clean_str(p.get('gender')).lower()
         if gender not in VALID_GENDERS:
             gender = 'unknown'
@@ -1605,36 +1719,42 @@ def _commit_person(rec, batch, user, resolved_map, cal_cfg):
         person.save()
         created_new = True
 
-    person_ct = ContentType.objects.get_for_model(Person)
-    quote_lower = (rec.verbatim_quote or '').lower()
-    raw_aliases = p.get('aliases') or []
-    assigned_keys = _get_assigned_person_aliases_in_context(batch, user, exclude_person_id=person.pk) if raw_aliases else set()
-    for alias_item in raw_aliases:
-        clean_al, is_moniker, alias_type = _unpack_staged_alias(alias_item)
-        cls = _classify_staged_alias(clean_al, person.name, 'person', is_moniker=is_moniker)
-        if cls == 'keep':
-            norm_k = _strip_accents_and_punct(clean_al)
-            if clean_al.lower() in assigned_keys or (norm_k and norm_k in assigned_keys):
-                continue
-            PersonAlias.objects.get_or_create(person=person, name=clean_al, defaults={'alias_type': alias_type})
-            assigned_keys.add(clean_al.lower())
-            if norm_k:
-                assigned_keys.add(norm_k)
-        elif cls == 'misspelling':
-            if clean_al.lower() not in quote_lower:
-                _get_or_create_deduped_sourced_note(
-                    person,
-                    source=batch.source,
-                    citation_detail=rec.citation_detail,
-                    text=f'Source spelling variant: "{clean_al}"',
-                    note_type='quote',
-                    label='Source Spelling Variant',
-                    owner=user,
-                )
+    all_recs = [rec] + list(extra_records or [])
+    assigned_keys = _get_assigned_person_aliases_in_context(batch, user, exclude_person_id=person.pk)
+    for r_item in all_recs:
+        rp = r_item.payload or {}
+        quote_lower = (r_item.verbatim_quote or '').lower()
+        for alias_item in (rp.get('aliases') or []):
+            clean_al, is_moniker, alias_type = _unpack_staged_alias(alias_item)
+            cls = _classify_staged_alias(clean_al, person.name, 'person', is_moniker=is_moniker)
+            if cls == 'keep':
+                norm_k = _strip_accents_and_punct(clean_al)
+                if clean_al.lower() in assigned_keys or (norm_k and norm_k in assigned_keys):
+                    continue
+                PersonAlias.objects.get_or_create(person=person, name=clean_al, defaults={'alias_type': alias_type})
+                assigned_keys.add(clean_al.lower())
+                if norm_k:
+                    assigned_keys.add(norm_k)
+            elif cls == 'misspelling':
+                if clean_al.lower() not in quote_lower:
+                    _get_or_create_deduped_sourced_note(
+                        person,
+                        source=batch.source,
+                        citation_detail=r_item.citation_detail,
+                        text=f'Source spelling variant: "{clean_al}"',
+                        note_type='quote',
+                        label='Source Spelling Variant',
+                        owner=user,
+                    )
+        _attach_citation(person, 'description', batch.source, r_item.citation_detail)
+        if r_item is not rec and rp.get('description') and not (person.description or '').strip():
+            person.description = _clean_str(rp.get('description'))
+            person.save(update_fields=['description'])
 
-    _attach_citation(person, 'description', batch.source, rec.citation_detail)
     if batch.timeline_id:
         person.timelines.add(batch.timeline)
+    if before_snap is not None:
+        _record_staging_merge_audit_log('person', person, rec, batch, user, before_snap)
     resolved_map['person'][_strip_accents_and_punct(name)] = person
     resolved_map['person'][_strip_accents_and_punct(person.name)] = person
     return person, created_new
@@ -1719,24 +1839,46 @@ def _maybe_upgrade_event_dates(ev, payload, cal_cfg, source=None, citation_detai
     return False
 
 
-def _commit_event(rec, batch, user, resolved_map, cal_cfg):
+def _commit_event(rec, batch, user, resolved_map, cal_cfg, untracked_keys=None):
     p = rec.payload or {}
     title = _clean_str(p.get('title'), 255)
     created_new = False
+    before_snap = None
+    untracked_people = (untracked_keys or {}).get('person') or set()
+    untracked_locs = (untracked_keys or {}).get('location') or set()
+
     if rec.matched_entity_id:
         ev = TimelineEvent.objects.filter(pk=rec.matched_entity_id).first()
         if not ev:
             raise LookupError(f"Matched event #{rec.matched_entity_id} no longer exists.")
         if not can_edit_entity(user, ev):
             raise PermissionError(f"No permission to edit matched event #{ev.id}.")
+        before_snap = _snapshot_entity_for_merge('event', ev)
         if (rec.reconcile_meta or {}).get('action') == 'enrich_existing_event':
             _maybe_upgrade_event_dates(ev, p, cal_cfg, source=batch.source, citation_detail=rec.citation_detail)
+        if p.get('start_date'):
+            _route_date_conflict_to_dispute(
+                ev, 'start_date', p.get('start_date'), p.get('start_date_precision'), p.get('start_date_granularity'),
+                cal_cfg, batch, rec, user,
+            )
+        if p.get('location') and ev.location_id and ev.location:
+            if _normalize_location_name(p['location']) != _normalize_location_name(ev.location.name):
+                _get_or_create_deduped_disputed_fact(
+                    ev,
+                    field_name='location',
+                    alternative_value=_clean_str(p['location']),
+                    source=batch.source,
+                    claim_label='Staged Source Account',
+                    citation_detail=rec.citation_detail,
+                    notes=_clean_str(rec.verbatim_quote, 300) or None,
+                    owner=user,
+                )
     else:
         loc_obj = None
         loc_name = _clean_str(p.get('location'), 255)
         if loc_name:
             loc_obj = _resolve_named_entity(Location, loc_name, resolved_map, 'location')
-            if not loc_obj:
+            if not loc_obj and _normalize_location_name(loc_name) not in untracked_locs:
                 loc_obj = Location.objects.create(name=loc_name, owner=user)
                 if batch.timeline_id:
                     loc_obj.timelines.add(batch.timeline)
@@ -1745,7 +1887,7 @@ def _commit_event(rec, batch, user, resolved_map, cal_cfg):
         end_loc_name = _clean_str(p.get('end_location'), 255)
         if end_loc_name:
             end_loc_obj = _resolve_named_entity(Location, end_loc_name, resolved_map, 'location')
-            if not end_loc_obj:
+            if not end_loc_obj and _normalize_location_name(end_loc_name) not in untracked_locs:
                 end_loc_obj = Location.objects.create(name=end_loc_name, owner=user)
                 if batch.timeline_id:
                     end_loc_obj.timelines.add(batch.timeline)
@@ -1811,6 +1953,8 @@ def _commit_event(rec, batch, user, resolved_map, cal_cfg):
             continue
         p_obj = _resolve_named_entity(Person, pname, resolved_map, 'person')
         if not p_obj:
+            if _normalize_person_name(pname) in untracked_people:
+                continue
             p_obj = Person.objects.create(name=pname, owner=user)
             if batch.timeline_id:
                 p_obj.timelines.add(batch.timeline)
@@ -1822,14 +1966,17 @@ def _commit_event(rec, batch, user, resolved_map, cal_cfg):
         )
 
     _attach_citation(ev, 'description', batch.source, rec.citation_detail)
+    if before_snap is not None:
+        _record_staging_merge_audit_log('event', ev, rec, batch, user, before_snap)
     resolved_map['event'][_strip_accents_and_punct(title)] = ev
     resolved_map['event'][_strip_accents_and_punct(ev.title)] = ev
     return ev, created_new
 
 
-def _commit_relationship(rec, batch, user, resolved_map, cal_cfg, rel_context=None):
+def _commit_relationship(rec, batch, user, resolved_map, cal_cfg, rel_context=None, untracked_keys=None):
     p = rec.payload or {}
     meta = rec.reconcile_meta or {}
+    untracked_people = (untracked_keys or {}).get('person') or set()
     if meta.get('action') == 'upgrade_relationship' and rec.matched_entity_id and meta.get('apply_enrichment', True):
         rel = PersonRelationship.objects.select_related('from_person', 'to_person').filter(pk=rec.matched_entity_id).first()
         if not rel:
@@ -1873,11 +2020,19 @@ def _commit_relationship(rec, batch, user, resolved_map, cal_cfg, rel_context=No
 
     from_p = _resolve_named_entity(Person, from_name, resolved_map, 'person')
     if not from_p:
+        if _normalize_person_name(from_name) in untracked_people:
+            return None, False
         from_p = Person.objects.create(name=from_name, owner=user)
+        if batch.timeline_id:
+            from_p.timelines.add(batch.timeline)
         resolved_map['person'][_strip_accents_and_punct(from_name)] = from_p
     to_p = _resolve_named_entity(Person, to_name, resolved_map, 'person')
     if not to_p:
+        if _normalize_person_name(to_name) in untracked_people:
+            return None, False
         to_p = Person.objects.create(name=to_name, owner=user)
+        if batch.timeline_id:
+            to_p.timelines.add(batch.timeline)
         resolved_map['person'][_strip_accents_and_punct(to_name)] = to_p
 
     rel = PersonRelationship(
@@ -1896,19 +2051,38 @@ def _commit_relationship(rec, batch, user, resolved_map, cal_cfg, rel_context=No
     return from_p, True
 
 
-def _resolve_target_entity(p, resolved_map, batch, user):
+def _resolve_target_entity(p, resolved_map, batch, user, untracked_keys=None, passage_event_map=None, rec=None):
     ttype = _clean_str(p.get('target_type')).lower() or 'event'
     tname = _clean_str(p.get('target_name'), 255)
+    untracked_people = (untracked_keys or {}).get('person') or set()
+    untracked_locs = (untracked_keys or {}).get('location') or set()
+
     if ttype == 'person':
         obj = _resolve_named_entity(Person, tname, resolved_map, 'person')
-        if not obj and tname:
+        if obj:
+            return obj
+        if _normalize_person_name(tname) in untracked_people:
+            if rec and rec.passage_id and passage_event_map and rec.passage_id in passage_event_map:
+                return passage_event_map[rec.passage_id]
+            return None
+        if tname:
             obj = Person.objects.create(name=tname, owner=user)
+            if batch.timeline_id:
+                obj.timelines.add(batch.timeline)
             resolved_map['person'][_strip_accents_and_punct(tname)] = obj
         return obj
     if ttype == 'location':
         obj = _resolve_named_entity(Location, tname, resolved_map, 'location')
-        if not obj and tname:
+        if obj:
+            return obj
+        if _normalize_location_name(tname) in untracked_locs:
+            if rec and rec.passage_id and passage_event_map and rec.passage_id in passage_event_map:
+                return passage_event_map[rec.passage_id]
+            return None
+        if tname:
             obj = Location.objects.create(name=tname, owner=user)
+            if batch.timeline_id:
+                obj.timelines.add(batch.timeline)
             resolved_map['location'][_strip_accents_and_punct(tname)] = obj
         return obj
     obj = _resolve_named_entity(TimelineEvent, tname, resolved_map, 'event')
@@ -1920,11 +2094,16 @@ def _resolve_target_entity(p, resolved_map, batch, user):
     return obj
 
 
-def _commit_sourced_note(rec, batch, user, resolved_map):
+def _commit_sourced_note(rec, batch, user, resolved_map, untracked_keys=None, passage_event_map=None):
     p = rec.payload or {}
-    target = _resolve_target_entity(p, resolved_map, batch, user)
+    target = _resolve_target_entity(
+        p, resolved_map, batch, user,
+        untracked_keys=untracked_keys,
+        passage_event_map=passage_event_map,
+        rec=rec,
+    )
     if not target:
-        raise ValueError(f"Could not resolve target entity for staged sourced_note #{rec.id}.")
+        return None, False
     note_type = _clean_str(p.get('note_type')).lower() or 'fact'
     if note_type not in VALID_NOTE_TYPES:
         note_type = 'fact'
@@ -1981,9 +2160,14 @@ def _get_or_create_deduped_disputed_fact(
     return df, True
 
 
-def _commit_dispute(rec, batch, user, resolved_map):
+def _commit_dispute(rec, batch, user, resolved_map, untracked_keys=None, passage_event_map=None):
     p = rec.payload or {}
-    target = _resolve_target_entity(p, resolved_map, batch, user)
+    target = _resolve_target_entity(
+        p, resolved_map, batch, user,
+        untracked_keys=untracked_keys,
+        passage_event_map=passage_event_map,
+        rec=rec,
+    )
     if not target:
         raise ValueError(f"Could not resolve target entity for staged dispute #{rec.id}.")
     field_name = _clean_str(p.get('field_name')).lower() or 'claim'
@@ -2012,6 +2196,7 @@ def _enrich_existing_event(rec, batch, user, resolved_map, cal_cfg=None):
     if not can_edit_entity(user, ev):
         raise PermissionError(f"No permission to edit matched event #{ev.id}.")
 
+    before_snap = _snapshot_entity_for_merge('event', ev)
     if batch.timeline_id:
         ev.timelines.add(batch.timeline)
 
@@ -2052,6 +2237,7 @@ def _enrich_existing_event(rec, batch, user, resolved_map, cal_cfg=None):
             handled_note_inline = True
 
     _attach_citation(ev, 'description', batch.source, rec.citation_detail)
+    _record_staging_merge_audit_log('event', ev, rec, batch, user, before_snap)
     title = _clean_str(p.get('title'), 255)
     if title:
         resolved_map['event'][_strip_accents_and_punct(title)] = ev
@@ -2150,11 +2336,12 @@ def _run_location_parent_pass(committed_locations, resolved_map):
             )
 
 
-def commit_batch(batch, user):
+def commit_batch(batch, user, record_ids=None):
     """
-    Atomically commits all `approved` StagedRecord rows in `batch`, creating or
-    enriching entities, attaching verbatim_quote SourcedNotes for provenance, and
-    skipping pending/rejected rows.
+    Atomically commits checked/approved StagedRecord rows in `batch`, coalescing
+    repeated entities, respecting `track_as_record`, recording MergeAuditLog
+    snapshots on matched merges, routing conflicts to DisputedFact, deduplicating
+    SourcedNotes, and binding all committed entities to `batch.timeline`.
     """
     if not _can_access_batch(user, batch):
         raise PermissionError("You do not have permission to commit this staging batch.")
@@ -2164,22 +2351,40 @@ def commit_batch(batch, user):
     cal_cfg = (batch.timeline.calendar_config or None) if batch.timeline_id and batch.timeline else None
 
     with transaction.atomic():
-        raw_approved = list(batch.records.filter(review_status='approved'))
+        if record_ids is not None:
+            clean_ids = [int(rid) for rid in record_ids]
+            raw_approved = list(
+                batch.records.select_related('passage')
+                .filter(id__in=clean_ids)
+                .exclude(review_status='committed')
+            )
+        else:
+            raw_approved = [
+                r for r in batch.records.select_related('passage').filter(review_status='approved')
+                if r.passage_id is None or r.passage.included
+            ]
+
         loc_records = _sort_location_records_parent_first(
             [r for r in raw_approved if r.record_type == 'location']
         )
-        other_records = sorted(
-            [r for r in raw_approved if r.record_type != 'location'],
-            key=lambda r: (_RECORD_ORDER.get(r.record_type, 99), r.id),
+        person_records = sorted(
+            [r for r in raw_approved if r.record_type == 'person'],
+            key=lambda r: (r.order, r.id),
         )
-        approved_records = loc_records + other_records
+        other_records = sorted(
+            [r for r in raw_approved if r.record_type not in ('location', 'person')],
+            key=lambda r: (_RECORD_ORDER.get(r.record_type, 99), r.order, r.id),
+        )
+
         resolved_map = {'person': {}, 'location': {}, 'location_uid': {}, 'event': {}}
+        untracked_keys = {'person': set(), 'location': set()}
+        passage_event_map = {}
         created_count = 0
         enriched_count = 0
         notes_attached = 0
         committed_locations = []
-        parent_pass_done = False
         batch_event_quote_participants = []
+        deferred_untracked_recs = []
 
         for prev_ev_rec in batch.records.filter(review_status='committed', record_type='event').exclude(matched_entity_id__isnull=True):
             eq = _normalize_note_whitespace(prev_ev_rec.verbatim_quote)
@@ -2191,20 +2396,88 @@ def commit_batch(batch, user):
                 if pids:
                     batch_event_quote_participants.append((eq, ed, pids))
 
-        for rec in approved_records:
-            if not parent_pass_done and rec.record_type != 'location' and committed_locations:
-                _run_location_parent_pass(committed_locations, resolved_map)
-                parent_pass_done = True
+        # 1. Commit coalesced Locations (parent-first)
+        loc_groups = {}
+        loc_group_order = []
+        for rec in loc_records:
+            gkey = rec.coalesce_key or f"loc:{rec.id}"
+            if gkey not in loc_groups:
+                loc_groups[gkey] = []
+                loc_group_order.append(gkey)
+            loc_groups[gkey].append(rec)
 
+        for gkey in loc_group_order:
+            group = loc_groups[gkey]
+            effective_track = any(r.track_as_record or r.matched_entity_id for r in group)
+            if not effective_track:
+                for r_item in group:
+                    lname = _clean_str((r_item.payload or {}).get('name'), 255)
+                    if lname:
+                        untracked_keys['location'].add(_normalize_location_name(lname))
+                    deferred_untracked_recs.append(r_item)
+                continue
+            primary = next((r for r in group if r.matched_entity_id), group[0])
+            extras = [r for r in group if r is not primary]
+            target, is_new = _commit_location(primary, batch, user, resolved_map, cal_cfg, extra_records=extras)
+            committed_locations.append((target, primary))
+            if is_new:
+                created_count += 1
+            else:
+                enriched_count += 1
+            for r_item in group:
+                r_item.matched_entity_id = target.pk
+                if (r_item.verbatim_quote or '').strip():
+                    _, note_created = _attach_verbatim_quote_note(target, r_item, batch, user)
+                    if note_created:
+                        notes_attached += 1
+                r_item.review_status = 'committed'
+                r_item.save(update_fields=['review_status', 'matched_entity_id'])
+
+        if committed_locations:
+            _run_location_parent_pass(committed_locations, resolved_map)
+
+        # 2. Commit coalesced Persons
+        person_groups = {}
+        person_group_order = []
+        for rec in person_records:
+            gkey = rec.coalesce_key or f"per:{rec.id}"
+            if gkey not in person_groups:
+                person_groups[gkey] = []
+                person_group_order.append(gkey)
+            person_groups[gkey].append(rec)
+
+        for gkey in person_group_order:
+            group = person_groups[gkey]
+            effective_track = any(r.track_as_record or r.matched_entity_id for r in group)
+            if not effective_track:
+                for r_item in group:
+                    pname = _clean_str((r_item.payload or {}).get('name'), 255)
+                    if pname:
+                        untracked_keys['person'].add(_normalize_person_name(pname))
+                    deferred_untracked_recs.append(r_item)
+                continue
+            primary = next((r for r in group if r.matched_entity_id), group[0])
+            extras = [r for r in group if r is not primary]
+            target, is_new = _commit_person(primary, batch, user, resolved_map, cal_cfg, extra_records=extras)
+            if is_new:
+                created_count += 1
+            else:
+                enriched_count += 1
+            for r_item in group:
+                r_item.matched_entity_id = target.pk
+                if (r_item.verbatim_quote or '').strip():
+                    _, note_created = _attach_verbatim_quote_note(target, r_item, batch, user)
+                    if note_created:
+                        notes_attached += 1
+                r_item.review_status = 'committed'
+                r_item.save(update_fields=['review_status', 'matched_entity_id'])
+
+        # 3. Commit Events, Relationships, SourcedNotes, Disputes
+        for rec in other_records:
             skip_auto_quote_note = False
-            if rec.record_type == 'location':
-                target, is_new = _commit_location(rec, batch, user, resolved_map, cal_cfg)
-                rec.matched_entity_id = target.pk
-                committed_locations.append((target, rec))
-            elif rec.record_type == 'person':
-                target, is_new = _commit_person(rec, batch, user, resolved_map, cal_cfg)
-                rec.matched_entity_id = target.pk
-            elif rec.record_type == 'event':
+            target = None
+            is_new = False
+            if rec.record_type == 'event':
                 rec_action = (rec.reconcile_meta or {}).get('action')
                 if rec_action == 'enrich_existing_event' and rec.matched_entity_id:
                     target, note_created_inline, handled_inline = _enrich_existing_event(
@@ -2216,8 +2489,10 @@ def commit_batch(batch, user):
                     if handled_inline:
                         skip_auto_quote_note = True
                 else:
-                    target, is_new = _commit_event(rec, batch, user, resolved_map, cal_cfg)
+                    target, is_new = _commit_event(rec, batch, user, resolved_map, cal_cfg, untracked_keys=untracked_keys)
                 rec.matched_entity_id = target.pk
+                if rec.passage_id:
+                    passage_event_map.setdefault(rec.passage_id, target)
                 ev_q = _normalize_note_whitespace(rec.verbatim_quote)
                 if ev_q:
                     ev_d = _normalize_note_whitespace(rec.citation_detail)
@@ -2231,7 +2506,9 @@ def commit_batch(batch, user):
                         batch_event_quote_participants.append((ev_q, ev_d, part_ids))
             elif rec.record_type == 'relationship':
                 rel_ctx = {}
-                target, is_new = _commit_relationship(rec, batch, user, resolved_map, cal_cfg, rel_context=rel_ctx)
+                target, is_new = _commit_relationship(
+                    rec, batch, user, resolved_map, cal_cfg, rel_context=rel_ctx, untracked_keys=untracked_keys
+                )
                 rel_pids = rel_ctx.get('person_ids')
                 rel_q = _normalize_note_whitespace(rec.verbatim_quote)
                 rel_d = _normalize_note_whitespace(rec.citation_detail)
@@ -2243,16 +2520,24 @@ def commit_batch(batch, user):
                     ):
                         skip_auto_quote_note = True
             elif rec.record_type == 'sourced_note':
-                target, is_new = _commit_sourced_note(rec, batch, user, resolved_map)
+                target, is_new = _commit_sourced_note(
+                    rec, batch, user, resolved_map,
+                    untracked_keys=untracked_keys,
+                    passage_event_map=passage_event_map,
+                )
             else:  # dispute
-                target, is_new = _commit_dispute(rec, batch, user, resolved_map)
+                target, is_new = _commit_dispute(
+                    rec, batch, user, resolved_map,
+                    untracked_keys=untracked_keys,
+                    passage_event_map=passage_event_map,
+                )
 
             if is_new:
                 created_count += 1
-            else:
+            elif target is not None:
                 enriched_count += 1
 
-            if not skip_auto_quote_note and rec.record_type != 'sourced_note' and (rec.verbatim_quote or '').strip():
+            if target is not None and not skip_auto_quote_note and rec.record_type != 'sourced_note' and (rec.verbatim_quote or '').strip():
                 _, note_created = _attach_verbatim_quote_note(target, rec, batch, user)
                 if note_created:
                     notes_attached += 1
@@ -2260,8 +2545,17 @@ def commit_batch(batch, user):
             rec.review_status = 'committed'
             rec.save(update_fields=['review_status', 'matched_entity_id'])
 
-        if not parent_pass_done and committed_locations:
-            _run_location_parent_pass(committed_locations, resolved_map)
+        # 4. Finalize untracked person/location records (keep text in passage event notes if available, no standalone record)
+        for u_rec in deferred_untracked_recs:
+            if u_rec.passage_id and u_rec.passage_id in passage_event_map:
+                ev_target = passage_event_map[u_rec.passage_id]
+                if (u_rec.verbatim_quote or '').strip():
+                    _, note_created = _attach_verbatim_quote_note(ev_target, u_rec, batch, user)
+                    if note_created:
+                        notes_attached += 1
+            u_rec.review_status = 'committed'
+            u_rec.matched_entity_id = None
+            u_rec.save(update_fields=['review_status', 'matched_entity_id'])
 
         remaining_open = batch.records.filter(review_status__in=['pending', 'approved']).count()
         batch.status = 'committed' if remaining_open == 0 else 'draft'
@@ -2271,11 +2565,11 @@ def commit_batch(batch, user):
         pending_count = batch.records.filter(review_status='pending').count()
         skipped_count = pending_count + rejected_count
 
-    if approved_records:
+    if raw_approved:
         cache.clear()
 
     return {
-        'committed_count': len(approved_records),
+        'committed_count': len(raw_approved),
         'created': created_count,
         'enriched': enriched_count,
         'sourced_notes_attached': notes_attached,
@@ -2315,7 +2609,7 @@ def _resolve_llm_credentials(api_key=None, model=None):
     if not clean_key:
         raise ValueError(
             "No Gemini API key configured. Enter your Google AI Studio API key in the "
-            "'Extract with Gemini API Key' tab (or set GEMINI_API_KEY on the server) to run AI Reconcile."
+            "AI Semantic Review settings (or set GEMINI_API_KEY on the server) to run AI Semantic Review."
         )
 
     clean_model = _normalize_gemini_model(model)
@@ -2427,60 +2721,26 @@ def _call_gemini_json(api_key, model, system_prompt, user_text, timeout=60):
     return parsed, usage
 
 
-def extract_with_gemini_byok(user, source_text, api_key, title=None, timeline_id=None, source_id=None, model=None):
-    """
-    Calls the Gemini REST API using a transient user-supplied API key (BYOK),
-    validates the structured JSON response, and stages an IngestionBatch.
-    The API key is never persisted or logged.
-    """
-    if not can_use_workspace_editor(user):
-        raise PermissionError("Editor access required.")
-
-    clean_text = (source_text or '').strip()
-    if not clean_text:
-        raise ValueError("source_text is required.")
-
-    clean_key = (api_key or '').strip()
-    if not clean_key:
-        raise ValueError("A Google AI Studio API key is required.")
-
-    clean_model = _normalize_gemini_model(model)
-
-    # Validate permissions/relations before making external API call
-    _resolve_batch_relations(user, timeline_id=timeline_id, source_id=source_id)
-
-    parsed_json, _usage = _call_gemini_json(
-        api_key=clean_key,
-        model=clean_model,
-        system_prompt=STAGING_EXTRACTION_PROMPT,
-        user_text=clean_text,
-        timeout=60,
-    )
-
-    return create_staging_batch(
-        user=user,
-        raw_data=parsed_json,
-        title=title,
-        timeline_id=timeline_id,
-        source_id=source_id,
-    )
-
-
-STAGING_RECONCILE_PROMPT = """You are a careful historical data reconciliation assistant for TimeWrit.
-Given a JSON object containing `staged_records` and existing canonical records (`existing_people`, `existing_locations`, `existing_events`, and optionally `existing_relationships` / `existing_sourced_notes`), evaluate EVERY item in `staged_records` and return structured JSON recommendations.
+STAGING_RECONCILE_PROMPT = """You are a careful historical semantic review assistant for TimeWrit.
+Given a JSON object containing `staged_records` and existing canonical records (`existing_people`, `existing_locations`, `existing_events`, and optionally `existing_relationships` / `existing_sourced_notes`), perform semantic checks on EVERY item in `staged_records` and return structured JSON recommendations:
+- Potential alias/duplicate merges against existing DB records
+- Conflicting dates, locations, or claims (`DisputedFact` candidates via `enrich_existing_event` with `enrich_as: "dispute"`)
+- `is_inferred` verification (`recommended_is_inferred`: boolean when an assertion is speculative/computed or directly stated)
+- Missing `parent_location_id` or `timeline_suggestions`
 
 ACTIONS:
-1. "link_existing": Use for `person` or `location` staged records that refer to an existing canonical person/location ID in `existing_people` / `existing_locations`, even when phrased differently (e.g., "Bessie Earp" -> "Nellie Catchim", maiden/married names, nicknames, abbreviations, or disambiguated entries). Set `target_id` to the matched canonical ID.
-   - Canonical Enrichment: If the matched canonical record lists `missing_fields` (currently blank/null) and the staged record supplies verified values for any of those fields (`birth_date`, `death_date`, `description` for person; `description`, `coordinates`, `established_date`, `ceased_date` for location), include them in `enrich_fields` (ONLY for fields in `missing_fields`).
-   - Alias Proposals: If the staged record reveals a genuine alternative name/title not already in `aliases` (and not already assigned to another person), include it in `add_aliases` (never emit bare single given names/surnames unless explicitly a moniker, and never emit one-off misspellings).
-   - Venue Hierarchy: If a `location` record (whether `link_existing` or `create_new`) is a specific venue inside an existing canonical municipality in `existing_locations` (e.g., `"Van Buren jail"` inside `"Van Buren, Arkansas"`, or `"Oriental Saloon"` inside `"Tombstone, Arizona"`), set `parent_location_id` to that municipality's ID (use `suggested_parent_location` hints on staged locations when applicable).
-2. "enrich_existing_event": Use for `event` staged records that describe an event already present in `existing_events` (same historical event, even with slightly different title or wording). Instead of creating a duplicate event, recommend attaching the staged quote/citation as a `sourced_note` (`enrich_as: "sourced_note"`) or, if the staged date/location/claim conflicts with the canonical event, as a `dispute` (`enrich_as: "dispute"`, plus `dispute_field` and `dispute_alternative_value`). Set `target_id` to the existing `TimelineEvent` ID.
-3. "upgrade_relationship": Use for `relationship` staged records that match an existing `id` in `existing_relationships` (checking **bidirectionally** for symmetric types: `spouse`, `sibling`, `rival`, `ally`, `friend`, `business_partner`, where `A -> B` and `B -> A` are equivalent) where the staged source provides a more specific `relationship_type` (e.g., upgrading `"associate"` -> `"rival"` or `"business_partner"`) or fills missing `start_date`/`end_date`/`notes`. Set `target_id` to the existing relationship ID, `upgraded_relationship_type`, and optional `enrich_fields`.
-4. "skip_duplicate": Use for `relationship` or `sourced_note` staged records that are already represented in `existing_relationships` (checking **bidirectionally** for symmetric types `spouse`, `sibling`, `rival`, `ally`, `friend`, `business_partner` — e.g. a duplicate `spouse` link in either direction) or `existing_sourced_notes` with no new specificity or dates. Set `target_id` to null (or the target entity ID if applicable).
-5. "create_new": Use when the staged record is genuinely new. Optionally provide `suggested_name` if normalizing the name/title would better match existing timeline naming conventions, or `parent_location_id` for new venue locations.
+1. "link_existing": Use for `person` or `location` staged records that refer to an existing canonical person/location ID in `existing_people` / `existing_locations` (maiden/married names, nicknames, abbreviations, or disambiguated entries). Set `target_id` to the matched canonical ID.
+   - Canonical Enrichment: If the matched canonical record lists `missing_fields` (currently blank/null) and the staged record supplies verified values for any of those fields, include them in `enrich_fields` (ONLY for fields in `missing_fields`).
+   - Alias Proposals: Include genuine alternative names in `add_aliases` (never bare single given names/surnames unless explicitly a moniker, and never one-off misspellings).
+   - Venue Hierarchy: If a `location` record is a specific venue inside an existing canonical municipality in `existing_locations`, set `parent_location_id` to that municipality's ID.
+2. "enrich_existing_event": Use for `event` staged records describing an event already in `existing_events`. Recommend attaching as `sourced_note` (`enrich_as: "sourced_note"`) or, if the staged date/location/claim conflicts with the canonical event, as `dispute` (`enrich_as: "dispute"`, plus `dispute_field` and `dispute_alternative_value`).
+3. "upgrade_relationship": Use for `relationship` staged records matching an existing `id` in `existing_relationships` (checking bidirectionally for symmetric types) where the staged source provides a more specific `relationship_type` or fills missing `start_date`/`end_date`/`notes`.
+4. "skip_duplicate": Use for `relationship` or `sourced_note` staged records already represented in `existing_relationships` or `existing_sourced_notes`.
+5. "create_new": Use when the staged record is genuinely new. Optionally provide `suggested_name` or `parent_location_id`.
 
 OUTPUT FORMAT (return ONLY valid JSON, no markdown fences):
 {
+  "timeline_suggestions": ["Optional short suggestion about target timeline scope"],
   "recommendations": [
     {
       "record_id": 123,
@@ -2490,10 +2750,11 @@ OUTPUT FORMAT (return ONLY valid JSON, no markdown fences):
       "dispute_field": "start_date",
       "dispute_alternative_value": "1881-10-27",
       "enrich_fields": {"birth_date": "1855-01-01"},
-      "add_aliases": ["Bessie Earp"],
+      "add_aliases": ["Alternative Name"],
       "parent_location_id": null,
       "upgraded_relationship_type": null,
       "suggested_name": null,
+      "recommended_is_inferred": null,
       "confidence": 0.92,
       "reason": "Short 1-sentence rationale."
     }
@@ -3022,6 +3283,7 @@ def reconcile_batch_with_llm(batch, user, api_key=None, model=None):
             has_enrichment = bool(
                 enrich_fields or add_aliases or parent_location_id or upgraded_relationship_type
             )
+            rec_inferred = item.get('recommended_is_inferred')
             meta = {
                 'action': action,
                 'target_id': target_id,
@@ -3036,6 +3298,7 @@ def reconcile_batch_with_llm(batch, user, api_key=None, model=None):
                 'upgraded_relationship_type': upgraded_relationship_type,
                 'apply_enrichment': True if has_enrichment else False,
                 'suggested_name': _clean_str(item.get('suggested_name'), 255) or None,
+                'recommended_is_inferred': bool(rec_inferred) if isinstance(rec_inferred, bool) else None,
                 'confidence': conf,
                 'reason': _clean_str(item.get('reason'), 300),
             }
@@ -3043,6 +3306,36 @@ def reconcile_batch_with_llm(batch, user, api_key=None, model=None):
             rec.save(update_fields=['matched_entity_id', 'reconcile_meta'])
             summary['reconciled_count'] += 1
             summary[action] += 1
+
+        raw_tl_sugg = parsed.get('timeline_suggestions') if isinstance(parsed, dict) else None
+        tl_suggestions = (
+            [_clean_str(s, 300) for s in raw_tl_sugg if _clean_str(s, 300)]
+            if isinstance(raw_tl_sugg, list) else []
+        )
+        summary['timeline_suggestions'] = tl_suggestions
+
+        prev_batch_meta = dict(batch.reconcile_meta or {})
+        history = list(prev_batch_meta.get('run_history') or [])
+        history.append({
+            'run_at': timezone.now().isoformat(),
+            'model': clean_model,
+            'usage': usage,
+            'reconciled_count': summary['reconciled_count'],
+        })
+        batch.reconcile_meta = {
+            'last_run_at': history[-1]['run_at'],
+            'model': clean_model,
+            'last_usage': usage,
+            'run_history': history[-20:],
+            'total_tokens': sum(int((h.get('usage') or {}).get('total_tokens') or 0) for h in history),
+            'total_estimated_cost_usd': round(sum(float((h.get('usage') or {}).get('estimated_cost_usd') or 0.0) for h in history), 6),
+            'summary': {
+                k: summary[k]
+                for k in ('reconciled_count', 'link_existing', 'enrich_existing_event', 'upgrade_relationship', 'skip_duplicate', 'create_new')
+            },
+            'timeline_suggestions': tl_suggestions,
+        }
+        batch.save(update_fields=['reconcile_meta', 'updated_at'])
 
     return summary
 
