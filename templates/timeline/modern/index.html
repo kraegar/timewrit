@@ -44,6 +44,11 @@
     <button type="button" class="tw-view-tab" data-view="snapshot" title="Time-Slice Snapshot">
       <i class="fa-solid fa-hourglass-half"></i><span>Snapshot</span>
     </button>
+    {% if user.is_authenticated and user.is_staff or can_edit_workspace %}
+    <button type="button" class="tw-view-tab" data-view="research" title="AI-Assisted Researcher Dashboard">
+      <i class="fa-solid fa-microscope"></i><span>Research</span>
+    </button>
+    {% endif %}
   </nav>
 {% endblock %}
 
@@ -283,6 +288,7 @@
           {% if user.is_authenticated and user.is_staff or can_edit_workspace %}
           <div class="tw-popover-header">Research &amp; Import Tools</div>
           <div class="tw-popover-body">
+            <button type="button" id="m-research-dashboard-btn" class="tw-menu-item"><i class="fa-solid fa-microscope" style="color:var(--accent);"></i> Researcher Dashboard</button>
             <button type="button" id="m-find-duplicates-btn" class="tw-menu-item"><i class="fa-solid fa-clone" style="color:var(--accent);"></i> Find Duplicates…</button>
             <button type="button" id="m-staging-btn" class="tw-menu-item"><i class="fa-solid fa-file-import" style="color:var(--accent);"></i> Import JSON Staging…</button>
             <button type="button" id="m-import-json-btn" class="tw-menu-item"><i class="fa-solid fa-file-arrow-up" style="color:var(--accent);"></i> Import JSON (with Preview)…</button>
@@ -717,6 +723,10 @@
         <div id="m-snapshot-content" style="max-width:1280px;margin:0 auto;padding:0 24px 36px;"></div>
       </div>
     </section>
+
+    {% if user.is_authenticated and user.is_staff or can_edit_workspace %}
+      {% include 'timeline/modern/_research_dashboard.html' %}
+    {% endif %}
   </main>
 
   <!-- Slide-Over Detail Inspector Drawer (Event / Person / Location) -->
@@ -1342,6 +1352,9 @@
   {% include 'timeline/modern/_json_import_modal.html' %}
   {% include 'timeline/modern/_guide_modal.html' %}
   {% include 'timeline/modern/_timeline_modal.html' %}
+  {% if user.is_authenticated and user.is_staff or can_edit_workspace %}
+    {% include 'timeline/modern/_research_modals.html' %}
+  {% endif %}
 
   {{ timelines_meta|json_script:"tw-timelines-meta" }}
   {{ user_default_timeline_ids|json_script:"tw-user-default-tls" }}
@@ -1376,6 +1389,11 @@
         saveRelationship: "{% url 'save_relationship_json' %}",
         saveDisputedFact: "{% url 'save_disputed_fact_json' %}",
         saveResearchQuestion: "{% url 'save_research_question_json' %}",
+        researchDashboard: "{% url 'research_dashboard_json' %}",
+        researchDashboardSummary: "{% url 'research_dashboard_summary_json' %}",
+        researchDashboardAiReview: "{% url 'research_dashboard_ai_review_json' %}",
+        researchDashboardLogFinding: "{% url 'research_dashboard_log_finding_json' %}",
+        researchDashboardToggleNeedsResearch: "{% url 'research_dashboard_toggle_needs_research_json' %}",
         saveAttachment: "{% url 'save_attachment_json' %}",
         saveSourcedNote: "{% url 'save_sourced_note_json' %}",
         synthesizeSourcedNotes: "{% url 'synthesize_sourced_notes_json' %}",
@@ -1416,5 +1434,8 @@
   <script src="{% static 'timeline/js/modern/json_import.js' %}"></script>
   <script src="{% static 'timeline/js/modern/story_builder.js' %}"></script>
   <script src="{% static 'timeline/js/modern/guide.js' %}"></script>
+  {% if user.is_authenticated and user.is_staff or can_edit_workspace %}
+  <script src="{% static 'timeline/js/modern/research_dashboard.js' %}"></script>
+  {% endif %}
   <script src="{% static 'timeline/js/modern/app.js' %}"></script>
 {% endblock %}

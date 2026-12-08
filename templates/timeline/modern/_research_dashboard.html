@@ -1,0 +1,187 @@
+<section id="m-view-research" class="tw-view-pane hidden" aria-label="Researcher Dashboard">
+  <div class="tw-scroll-pane">
+    <div class="tw-rd-container">
+      <!-- Header -->
+      <div class="tw-rd-header">
+        <div style="min-width:0;">
+          <h2 style="margin:0;font-family:var(--font-serif);font-size:22px;display:flex;align-items:center;gap:9px;">
+            <i class="fa-solid fa-microscope" style="color:var(--accent);font-size:18px;"></i>
+            <span>Researcher Dashboard</span>
+          </h2>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:4px;">
+            <span id="m-rd-scope-badge" class="tw-chip" style="font-size:11.5px;">Active Timeline</span>
+            <span id="m-rd-window-badge" class="tw-chip hidden" style="font-size:11px;color:var(--text-secondary);"></span>
+          </div>
+        </div>
+        <div class="tw-rd-header-actions">
+          <div class="tw-scope-switch" role="group" aria-label="Dashboard Scope">
+            <button type="button" class="tw-scope-btn active" data-rd-scope="timeline">Active Timelines</button>
+            <button type="button" class="tw-scope-btn" data-rd-scope="workspace">Entire Workspace</button>
+          </div>
+          <button type="button" id="m-rd-new-followup-btn" class="tw-btn tw-btn-primary">
+            <i class="fa-solid fa-plus"></i><span>New Follow-Up</span>
+          </button>
+          <button type="button" id="m-rd-summary-btn" class="tw-btn tw-btn-soft" title="View or copy clean summary of flagged research notes">
+            <i class="fa-regular fa-clipboard"></i><span>Notes Summary</span>
+          </button>
+          <button type="button" id="m-rd-refresh-btn" class="tw-btn" title="Refresh checks and research queue">
+            <i class="fa-solid fa-arrows-rotate"></i><span>Refresh</span>
+          </button>
+        </div>
+      </div>
+
+      <div id="m-rd-error" class="hidden tw-rd-alert tw-rd-alert-error"></div>
+
+      <!-- KPI Strip -->
+      <div id="m-rd-kpis" class="tw-rd-kpi-grid">
+        <div class="tw-rd-kpi-card">
+          <div class="tw-rd-kpi-label">Open Follow-Ups</div>
+          <div id="m-rd-kpi-questions" class="tw-rd-kpi-val" style="color:var(--purple);">0</div>
+        </div>
+        <div class="tw-rd-kpi-card">
+          <div class="tw-rd-kpi-label">Unresolved Disputes</div>
+          <div id="m-rd-kpi-disputes" class="tw-rd-kpi-val" style="color:var(--rose);">0</div>
+        </div>
+        <div class="tw-rd-kpi-card">
+          <div class="tw-rd-kpi-label">Notes &amp; Flagged Items</div>
+          <div id="m-rd-kpi-notes" class="tw-rd-kpi-val" style="color:var(--emerald);">0</div>
+        </div>
+        <div class="tw-rd-kpi-card">
+          <div class="tw-rd-kpi-label">Deterministic Checks</div>
+          <div id="m-rd-kpi-anomalies" class="tw-rd-kpi-val" style="color:var(--amber);">0</div>
+        </div>
+      </div>
+
+      <!-- Deterministic Pre-Checks + AI Historian Review Panel -->
+      <section id="m-rd-historian-panel" class="tw-rd-panel">
+        <div class="tw-rd-panel-head">
+          <div>
+            <strong style="font-size:14.5px;display:flex;align-items:center;gap:8px;">
+              <i class="fa-solid fa-wand-magic-sparkles" style="color:var(--accent);"></i>
+              <span>Deterministic Pre-Checks &amp; AI Historian Review</span>
+            </strong>
+            <p style="margin:2px 0 0;font-size:12px;color:var(--text-muted);">
+              Automated date/JDN, window-bounds, citation, and hierarchy checks run locally first; optionally run a scoped Gemini review with your own API key.
+            </p>
+          </div>
+          <span id="m-rd-ai-usage" class="tw-stg-usage-badge hidden" title="Last AI Historian token usage and estimated cost"></span>
+        </div>
+
+        <!-- Deterministic Pre-Checks Summary & Filter Pills -->
+        <div class="tw-rd-det-bar">
+          <div id="m-rd-det-pills" class="tw-rd-pill-row">
+            <button type="button" class="tw-stg-filter-pill active" data-rd-det-cat="all">All Checks</button>
+            <button type="button" class="tw-stg-filter-pill" data-rd-det-cat="date_consistency">Dates &amp; JDN</button>
+            <button type="button" class="tw-stg-filter-pill" data-rd-det-cat="window_bounds">Window Bounds</button>
+            <button type="button" class="tw-stg-filter-pill" data-rd-det-cat="citations">Missing Citations</button>
+            <button type="button" class="tw-stg-filter-pill" data-rd-det-cat="hierarchy">Hierarchy &amp; Era</button>
+          </div>
+          <button type="button" id="m-rd-det-toggle-btn" class="tw-btn tw-btn-ghost" style="font-size:11.5px;padding:3px 8px;">
+            <i class="fa-solid fa-chevron-down"></i><span>Toggle Checks</span>
+          </button>
+        </div>
+        <div id="m-rd-det-list" class="tw-rd-findings-list"></div>
+
+        <!-- AI Historian Review Controls (BYOK) -->
+        <div class="tw-rd-ai-box">
+          <details id="m-rd-key-details" class="tw-rd-key-details">
+            <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--text-secondary);display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <span>
+                <i class="fa-solid fa-key" style="color:var(--amber);margin-right:6px;"></i>
+                Gemini API Key &amp; Model <span id="m-rd-key-status" style="font-weight:500;color:var(--text-muted);"></span>
+              </span>
+              <span style="font-size:11px;color:var(--text-muted);">Stays in browser storage only</span>
+            </summary>
+            <div style="margin-top:10px;display:flex;flex-direction:column;gap:8px;">
+              <div style="display:grid;grid-template-columns:2fr 1fr auto;gap:8px;align-items:end;">
+                <div>
+                  <label for="m-rd-api-key" style="display:block;font-size:11px;font-weight:600;color:var(--text-muted);margin-bottom:3px;">Google AI Studio API Key</label>
+                  <input type="password" id="m-rd-api-key" class="tw-input" placeholder="AIza..." autocomplete="off">
+                </div>
+                <div>
+                  <label for="m-rd-model" style="display:block;font-size:11px;font-weight:600;color:var(--text-muted);margin-bottom:3px;">Gemini Model</label>
+                  <select id="m-rd-model" class="tw-select" style="width:100%;height:34px;">
+                    <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (Fast, Default)</option>
+                    <option value="gemini-3.8-flash">Gemini 3.8 Flash (Balanced)</option>
+                    <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Deep Reasoning)</option>
+                  </select>
+                </div>
+                <button type="button" id="m-rd-clear-key-btn" class="tw-btn tw-btn-ghost" style="color:var(--rose);height:34px;">Clear Key</button>
+              </div>
+              <label style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-muted);cursor:pointer;">
+                <input type="checkbox" id="m-rd-remember-local" style="accent-color:var(--accent);">
+                <span>Remember key in browser <code>localStorage</code> across sessions (otherwise cleared when tab closes)</span>
+              </label>
+            </div>
+          </details>
+
+          <div style="display:flex;flex-direction:column;gap:6px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+              <label for="m-rd-instructions" style="font-size:12px;font-weight:700;color:var(--text-secondary);">Review Instructions (Optional)</label>
+              <button type="button" id="m-rd-clear-instr-btn" class="tw-btn tw-btn-ghost" style="font-size:11px;padding:2px 6px;color:var(--text-muted);">Clear (Use Standard Review)</button>
+            </div>
+            <div id="m-rd-presets" class="tw-rd-preset-row">
+              <button type="button" class="tw-rd-preset-btn" data-rd-preset="Review the people and relationships only, including birth and death dates">People &amp; Relationships</button>
+              <button type="button" class="tw-rd-preset-btn" data-rd-preset="Review location consistency, naming, and dates">Locations &amp; Naming</button>
+              <button type="button" class="tw-rd-preset-btn" data-rd-preset="Review the events in Tombstone between 1881-1883">Tombstone 1881–1883</button>
+              <button type="button" class="tw-rd-preset-btn" data-rd-preset="Review Wyatt Earp">Wyatt Earp</button>
+              <button type="button" class="tw-rd-preset-btn" data-rd-preset="Audit missing citations, unverified claims, and conflicting accounts across the active timeline">Citations &amp; Provenance</button>
+            </div>
+            <textarea id="m-rd-instructions" class="tw-textarea" rows="2" placeholder="Leave blank for a standard scoped historical review, or click a preset / type custom instructions (e.g., &quot;Review the events in Tombstone between 1881-1883&quot;)..."></textarea>
+          </div>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <span style="font-size:11.5px;color:var(--text-muted);">
+              <i class="fa-solid fa-shield-halved" style="color:var(--emerald);margin-right:4px;"></i>
+              Findings require your confirmation before logging any Question, Note, or Dispute.
+            </span>
+            <button type="button" id="m-rd-run-ai-btn" class="tw-btn tw-btn-primary">
+              <i class="fa-solid fa-wand-magic-sparkles"></i><span>Run AI Historian Review</span>
+            </button>
+          </div>
+
+          <div id="m-rd-ai-banner" class="hidden tw-rd-alert"></div>
+          <div id="m-rd-ai-results" class="tw-rd-findings-list hidden"></div>
+        </div>
+      </section>
+
+      <!-- Research Notes & Follow-Up Queue -->
+      <section id="m-rd-queue-panel" class="tw-rd-panel">
+        <div class="tw-rd-panel-head" style="flex-wrap:wrap;">
+          <div>
+            <strong style="font-size:14.5px;display:flex;align-items:center;gap:8px;">
+              <i class="fa-solid fa-list-check" style="color:var(--purple);"></i>
+              <span>Research Notes &amp; Follow-Up Queue</span>
+            </strong>
+          </div>
+          <div class="tw-rd-filter-bar">
+            <select id="m-rd-filter-status" class="tw-select" aria-label="Filter by status">
+              <option value="actionable" selected>Actionable (Open &amp; Flagged)</option>
+              <option value="all">All Statuses</option>
+              <option value="open">Open Only</option>
+              <option value="deferred">Deferred</option>
+              <option value="resolved">Resolved / Answered</option>
+            </select>
+            <select id="m-rd-filter-category" class="tw-select" aria-label="Filter by category">
+              <option value="all">All Categories</option>
+              <option value="question">Research Questions</option>
+              <option value="dispute">Disputed Facts</option>
+              <option value="note">Researcher Notes</option>
+              <option value="flagged">Needs Research Flags</option>
+              <option value="anomaly">Deterministic Anomalies</option>
+            </select>
+            <select id="m-rd-filter-entity-type" class="tw-select" aria-label="Filter by entity type">
+              <option value="all">All Entity Types</option>
+              <option value="event">Events</option>
+              <option value="person">People</option>
+              <option value="location">Locations</option>
+              <option value="other">Timelines / Sources / Stories</option>
+            </select>
+            <input type="search" id="m-rd-search" class="tw-input" style="width:210px;padding:5px 9px;font-size:12px;" placeholder="Filter notes, entities...">
+          </div>
+        </div>
+        <div id="m-rd-queue-list" class="tw-rd-queue-list"></div>
+      </section>
+    </div>
+  </div>
+</section>
