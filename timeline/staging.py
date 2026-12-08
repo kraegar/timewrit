@@ -144,7 +144,12 @@ STAGING_JSON_SCHEMA = {
 }
 
 STAGING_EXTRACTION_PROMPT = """You are a rigorous historical data extraction assistant for TimeWrit.
-Read ONLY the supplied source text and extract structured historical records into a single JSON object.
+Read ONLY the supplied source text (batches of 10 pages or fewer) and extract structured historical records into a single JSON object.
+
+BATCH SCOPE, TIMELINE FOCUS & KEY VS. PERIPHERAL SELECTION:
+- Process batches of 10 pages or fewer in a single cohesive extraction pass, preserving exact per-page `citation_detail`.
+- If a timeline focus is supplied (e.g. `"the earps pre-tombstone"`), prioritize entities and events tied to that focus; if no focus is supplied, infer the most coherent timeline focus from the supplied pages.
+- Emit full `person`, `location`, and `event` records primarily for **key** entities/events tied to the focus—including pivotal figures who intersect meaningfully with the core subjects (such as George Hoy, Bat Masterson, or Doc Holliday for the Earps). Fold minor, passing, or incidental mentions (bystanders, off-scope figures, background places, cited historians/biographers) into event `description` text or `sourced_note` records instead of creating noisy standalone entities.
 
 STRICT EPISTEMIC RULES:
 1. Extract ONLY facts explicitly stated in the supplied text (or directly computed from explicit anchor dates). Do NOT bring in outside knowledge or hallucinate missing details.
