@@ -534,14 +534,22 @@ def _score_staged_location(payload, location):
         reasons.append(f"Compatible established year ({est_a} vs {est_b})")
 
     parent_a = _clean_str(payload.get('parent_location'))
-    parent_b = location.parent.name if getattr(location, 'parent_id', None) and getattr(location, 'parent', None) else ''
-    if parent_a and parent_b:
+    if parent_a and getattr(location, 'parent_id', None) and getattr(location, 'parent', None):
         norm_pa = _normalize_location_name(parent_a)
-        norm_pb = _normalize_location_name(parent_b)
-        if norm_pa == norm_pb or _name_similarity(norm_pa, norm_pb) >= 0.85:
+        matched_ancestor = None
+        curr = location.parent
+        visited_anc = {location.pk}
+        while curr is not None and curr.pk not in visited_anc:
+            visited_anc.add(curr.pk)
+            norm_pb = _normalize_location_name(curr.name)
+            if norm_pa == norm_pb or _name_similarity(norm_pa, norm_pb) >= 0.85:
+                matched_ancestor = curr.name
+                break
+            curr = curr.parent if getattr(curr, 'parent_id', None) else None
+        if matched_ancestor:
             score += 0.08
             corroborated = True
-            reasons.append(f"Matching parent location ({parent_b})")
+            reasons.append(f"Matching parent location ({matched_ancestor})")
         else:
             # Reject namesake locations in clearly different parent jurisdictions
             return None
@@ -1995,6 +2003,23 @@ def _match_parent_location_in_candidates(candidates, parent_name, exclude_loc_id
     return None
 
 
+def _infer_parent_location_name(loc_name, explicit_parent=None):
+    """Returns explicit `parent_location` or infers it from `"City, State/Territory"` naming."""
+    clean_explicit = _clean_str(explicit_parent, 255)
+    if clean_explicit:
+        return clean_explicit
+    clean_name = _clean_str(loc_name, 255)
+    if not clean_name or ',' not in clean_name:
+        return None
+    parts = [' '.join(seg.split()) for seg in clean_name.split(',') if ' '.join(seg.split())]
+    if len(parts) < 2:
+        return None
+    inferred = ', '.join(parts[1:])[:255]
+    if len(inferred) < 2 or _strip_accents_and_punct(inferred) == _strip_accents_and_punct(clean_name):
+        return None
+    return inferred
+
+
 def _resolve_parent_location(parent_name=None, parent_id=None, resolved_map=None, exclude_loc_id=None, parent_export_uid=None):
     """Resolves a parent Location by ID, export_uid, exact name, LocationAlias, or '>' leaf segment."""
     if parent_export_uid and resolved_map and resolved_map.get('location_uid'):
@@ -2197,7 +2222,7 @@ def _route_date_conflict_to_dispute(obj, field_name, raw_val, raw_prec, raw_gran
     )
 
 
-def _commit_location(rec, batch, user, resolved_map, cal_cfg, extra_records=None):
+def _commit_location(rec, batch, user, resolved_map, cal_cfg, extra_records=None, attach_notes=True):
     p = rec.payload or {}
     meta = rec.reconcile_meta or {}
     apply_enrich = bool(meta.get('apply_enrichment', True))
@@ -2256,13 +2281,14 @@ def _commit_location(rec, batch, user, resolved_map, cal_cfg, extra_records=None
     all_recs = [rec] + list(extra_records or [])
     for r_item in all_recs:
         rp = r_item.payload or {}
+        can_attach_notes = attach_notes and r_item.review_status == 'approved'
         quote_lower = (r_item.verbatim_quote or '').lower()
         for alias_name in (rp.get('aliases') or []):
             clean_al = _clean_str(alias_name, 255)
             cls = _classify_staged_alias(clean_al, loc.name, 'location')
             if cls == 'keep':
                 LocationAlias.objects.get_or_create(location=loc, name=clean_al)
-            elif cls == 'misspelling':
+            elif cls == 'misspelling' and can_attach_notes:
                 if clean_al.lower() not in quote_lower:
                     _get_or_create_deduped_sourced_note(
                         loc,
@@ -2274,7 +2300,7 @@ def _commit_location(rec, batch, user, resolved_map, cal_cfg, extra_records=None
                         owner=user,
                     )
         _attach_citation(loc, 'description', batch.source, r_item.citation_detail)
-        if _clean_str(rp.get('notes')):
+        if can_attach_notes and _clean_str(rp.get('notes')):
             _get_or_create_deduped_sourced_note(
                 loc,
                 source=batch.source,
@@ -2334,7 +2360,7 @@ def _apply_person_enrichment(person, meta, cal_cfg, batch=None, user=None):
                 assigned_keys.add(norm_k)
 
 
-def _commit_person(rec, batch, user, resolved_map, cal_cfg, extra_records=None):
+def _commit_person(rec, batch, user, resolved_map, cal_cfg, extra_records=None, attach_notes=True):
     p = rec.payload or {}
     meta = rec.reconcile_meta or {}
     apply_enrich = bool(meta.get('apply_enrichment', True))
@@ -2390,6 +2416,7 @@ def _commit_person(rec, batch, user, resolved_map, cal_cfg, extra_records=None):
     assigned_keys = _get_assigned_person_aliases_in_context(batch, user, exclude_person_id=person.pk)
     for r_item in all_recs:
         rp = r_item.payload or {}
+        can_attach_notes = attach_notes and r_item.review_status == 'approved'
         quote_lower = (r_item.verbatim_quote or '').lower()
         for alias_item in (rp.get('aliases') or []):
             clean_al, is_moniker, alias_type = _unpack_staged_alias(alias_item)
@@ -2402,7 +2429,7 @@ def _commit_person(rec, batch, user, resolved_map, cal_cfg, extra_records=None):
                 assigned_keys.add(clean_al.lower())
                 if norm_k:
                     assigned_keys.add(norm_k)
-            elif cls == 'misspelling':
+            elif cls == 'misspelling' and can_attach_notes:
                 if clean_al.lower() not in quote_lower:
                     _get_or_create_deduped_sourced_note(
                         person,
@@ -2414,7 +2441,7 @@ def _commit_person(rec, batch, user, resolved_map, cal_cfg, extra_records=None):
                         owner=user,
                     )
         _attach_citation(person, 'description', batch.source, r_item.citation_detail)
-        if _clean_str(rp.get('notes')):
+        if can_attach_notes and _clean_str(rp.get('notes')):
             _get_or_create_deduped_sourced_note(
                 person,
                 source=batch.source,
@@ -2566,23 +2593,18 @@ def _resolve_or_promote_location(
                     promotion_stats=promotion_stats,
                     _visiting=visiting,
                 )
-            loc_obj, is_new = _commit_location(staged_rec, batch, user, resolved_map, cal_cfg)
+            loc_obj, is_new = _commit_location(staged_rec, batch, user, resolved_map, cal_cfg, attach_notes=False)
             if committed_locations is not None:
                 committed_locations.append((loc_obj, staged_rec))
             staged_rec.matched_entity_id = loc_obj.pk
             staged_rec.review_status = 'committed'
             staged_rec.save(update_fields=['review_status', 'matched_entity_id'])
-            note_created = False
-            if (staged_rec.verbatim_quote or '').strip():
-                _, note_created = _attach_verbatim_quote_note(loc_obj, staged_rec, batch, user)
             if promotion_stats is not None:
                 promotion_stats['committed'] += 1
                 if is_new:
                     promotion_stats['created'] += 1
                 else:
                     promotion_stats['enriched'] += 1
-                if note_created:
-                    promotion_stats['notes_attached'] += 1
             for k in list(uncommitted_locs.keys()):
                 if uncommitted_locs[k].id == staged_rec.id:
                     uncommitted_locs.pop(k, None)
@@ -2592,32 +2614,23 @@ def _resolve_or_promote_location(
     if batch.timeline_id:
         loc_obj.timelines.add(batch.timeline)
     resolved_map['location'][strip_key] = loc_obj
-    if ',' in clean_name:
-        inferred_parent = clean_name.split(',', 1)[1].strip()
-        if inferred_parent:
-            parent_loc = _resolve_parent_location(
-                parent_name=inferred_parent,
-                resolved_map=resolved_map,
-                exclude_loc_id=loc_obj.pk,
-            )
-            if not parent_loc:
-                p_strip = _strip_accents_and_punct(inferred_parent)
-                p_norm = _normalize_location_name(inferred_parent)
-                if p_strip in uncommitted_locs or p_norm in uncommitted_locs:
-                    parent_loc = _resolve_or_promote_location(
-                        inferred_parent,
-                        batch,
-                        user,
-                        resolved_map,
-                        cal_cfg,
-                        untracked_locs=untracked_locs,
-                        batch_uncommitted_entities=batch_uncommitted_entities,
-                        committed_locations=committed_locations,
-                        promotion_stats=promotion_stats,
-                        _visiting=_visiting,
-                    )
-            if parent_loc:
-                _assign_location_parent(loc_obj, parent_loc, overwrite=False)
+    inferred_parent = _infer_parent_location_name(clean_name)
+    if inferred_parent:
+        parent_loc = _resolve_or_create_parent_location(
+            parent_name=inferred_parent,
+            batch=batch,
+            user=user,
+            resolved_map=resolved_map,
+            cal_cfg=cal_cfg,
+            exclude_loc_id=loc_obj.pk,
+            untracked_locs=untracked_locs,
+            batch_uncommitted_entities=batch_uncommitted_entities,
+            committed_locations=committed_locations,
+            promotion_stats=promotion_stats,
+            _visiting=_visiting,
+        )
+        if parent_loc:
+            _assign_location_parent(loc_obj, parent_loc, overwrite=False)
     return loc_obj
 
 
@@ -2650,21 +2663,16 @@ def _resolve_or_promote_person(
     strip_key = _strip_accents_and_punct(clean_name)
     staged_rec = uncommitted_people.get(strip_key) or uncommitted_people.get(norm_person)
     if staged_rec is not None:
-        p_obj, is_new = _commit_person(staged_rec, batch, user, resolved_map, cal_cfg)
+        p_obj, is_new = _commit_person(staged_rec, batch, user, resolved_map, cal_cfg, attach_notes=False)
         staged_rec.matched_entity_id = p_obj.pk
         staged_rec.review_status = 'committed'
         staged_rec.save(update_fields=['review_status', 'matched_entity_id'])
-        note_created = False
-        if (staged_rec.verbatim_quote or '').strip():
-            _, note_created = _attach_verbatim_quote_note(p_obj, staged_rec, batch, user)
         if promotion_stats is not None:
             promotion_stats['committed'] += 1
             if is_new:
                 promotion_stats['created'] += 1
             else:
                 promotion_stats['enriched'] += 1
-            if note_created:
-                promotion_stats['notes_attached'] += 1
         for k in list(uncommitted_people.keys()):
             if uncommitted_people[k].id == staged_rec.id:
                 uncommitted_people.pop(k, None)
@@ -3064,20 +3072,41 @@ def _passage_context_fallback_target(
     passage_person_map=None,
     passage_location_map=None,
     passage_rel_map=None,
+    preferred_type=None,
+    untracked_keys=None,
 ):
     """Resolves a fallback target entity from the same passage's committed or staged entities."""
     if not rec or not rec.passage_id:
         return None
     pid = rec.passage_id
-    for pmap in (passage_event_map, passage_person_map, passage_location_map, passage_rel_map):
+    pref = _clean_str(preferred_type).lower()
+    if pref == 'person':
+        ordered_maps = (passage_person_map, passage_rel_map, passage_event_map, passage_location_map)
+        ordered_types = ('person', 'relationship', 'event', 'location')
+    elif pref == 'location':
+        ordered_maps = (passage_location_map, passage_event_map, passage_person_map, passage_rel_map)
+        ordered_types = ('location', 'event', 'person', 'relationship')
+    elif pref == 'relationship':
+        ordered_maps = (passage_rel_map, passage_person_map, passage_event_map, passage_location_map)
+        ordered_types = ('relationship', 'person', 'event', 'location')
+    else:
+        ordered_maps = (passage_event_map, passage_person_map, passage_location_map, passage_rel_map)
+        ordered_types = ('event', 'person', 'relationship', 'location')
+
+    for pmap in ordered_maps:
         if pmap and pid in pmap and pmap[pid]:
             return pmap[pid]
 
-    # Inspect same-passage StagedRecords as a last resort (event -> person -> relationship.from_person -> location)
+    untracked_people = (untracked_keys or {}).get('person') or set()
+    untracked_locs = (untracked_keys or {}).get('location') or set()
+
+    # Inspect same-passage StagedRecords as a last resort
     p_recs = list(batch.records.filter(passage_id=pid).order_by('order', 'id'))
-    for rt_pref in ('event', 'person', 'relationship', 'location'):
+    for rt_pref in ordered_types:
         for cand in p_recs:
             if cand.record_type != rt_pref:
+                continue
+            if rt_pref in ('person', 'location') and not cand.track_as_record:
                 continue
             cpl = cand.payload or {}
             if rt_pref == 'event':
@@ -3088,13 +3117,13 @@ def _passage_context_fallback_target(
                         return obj
             elif rt_pref == 'person':
                 pname = _clean_str(cpl.get('name'), 255)
-                if pname:
+                if pname and _normalize_person_name(pname) not in untracked_people:
                     obj = _resolve_named_entity(Person, pname, resolved_map, 'person')
                     if obj:
                         return obj
             elif rt_pref == 'relationship':
                 from_p = _clean_str(cpl.get('from_person'), 255)
-                if from_p:
+                if from_p and _normalize_person_name(from_p) not in untracked_people:
                     obj = _resolve_named_entity(Person, from_p, resolved_map, 'person')
                     if not obj:
                         obj = Person.objects.create(name=from_p, owner=user)
@@ -3104,7 +3133,7 @@ def _passage_context_fallback_target(
                     return obj
             elif rt_pref == 'location':
                 lname = _clean_str(cpl.get('name'), 255)
-                if lname:
+                if lname and _normalize_location_name(lname) not in untracked_locs:
                     obj = _resolve_named_entity(Location, lname, resolved_map, 'location')
                     if obj:
                         return obj
@@ -3141,6 +3170,8 @@ def _resolve_target_entity(
                 passage_person_map=passage_person_map,
                 passage_location_map=passage_location_map,
                 passage_rel_map=passage_rel_map,
+                preferred_type='person',
+                untracked_keys=untracked_keys,
             )
             if fb:
                 return fb
@@ -3162,6 +3193,8 @@ def _resolve_target_entity(
                 passage_person_map=passage_person_map,
                 passage_location_map=passage_location_map,
                 passage_rel_map=passage_rel_map,
+                preferred_type='location',
+                untracked_keys=untracked_keys,
             )
             if fb:
                 return fb
@@ -3172,6 +3205,28 @@ def _resolve_target_entity(
                 obj.timelines.add(batch.timeline)
             resolved_map['location'][_strip_accents_and_punct(tname)] = obj
             return obj
+    elif ttype == 'relationship':
+        if rec and getattr(rec, 'passage_id', None) and passage_rel_map and rec.passage_id in passage_rel_map:
+            return passage_rel_map[rec.passage_id]
+        if tname:
+            lead_name = tname
+            for sep in ('—', '->'):
+                if sep in lead_name:
+                    lead_name = lead_name.split(sep, 1)[0].strip()
+                    break
+            if lead_name and _normalize_person_name(lead_name) not in untracked_people:
+                obj = _resolve_named_entity(Person, lead_name, resolved_map, 'person')
+                if obj:
+                    return obj
+        return _passage_context_fallback_target(
+            rec, resolved_map, batch, user,
+            passage_event_map=passage_event_map,
+            passage_person_map=passage_person_map,
+            passage_location_map=passage_location_map,
+            passage_rel_map=passage_rel_map,
+            preferred_type='relationship',
+            untracked_keys=untracked_keys,
+        )
     else:
         obj = _resolve_named_entity(TimelineEvent, tname, resolved_map, 'event') if tname else None
         if obj:
@@ -3189,6 +3244,8 @@ def _resolve_target_entity(
         passage_person_map=passage_person_map,
         passage_location_map=passage_location_map,
         passage_rel_map=passage_rel_map,
+        preferred_type=ttype,
+        untracked_keys=untracked_keys,
     )
 
 
@@ -3347,7 +3404,18 @@ def _commit_dispute(
     return target, created
 
 
-def _enrich_existing_event(rec, batch, user, resolved_map, cal_cfg=None):
+def _enrich_existing_event(
+    rec,
+    batch,
+    user,
+    resolved_map,
+    cal_cfg=None,
+    untracked_keys=None,
+    passage_event_map=None,
+    passage_person_map=None,
+    passage_location_map=None,
+    passage_rel_map=None,
+):
     """Attaches a staged event's quote/citation or dispute to an existing TimelineEvent without duplicating it."""
     p = rec.payload or {}
     meta = rec.reconcile_meta or {}
@@ -3361,6 +3429,27 @@ def _enrich_existing_event(rec, batch, user, resolved_map, cal_cfg=None):
     if batch.timeline_id:
         ev.timelines.add(batch.timeline)
 
+    target_for_annotation = ev
+    explicit_ttype = _clean_str(meta.get('target_type') or p.get('target_type')).lower()
+    if explicit_ttype in ('person', 'location', 'relationship'):
+        resolved_target = _resolve_target_entity(
+            {
+                'target_type': explicit_ttype,
+                'target_name': meta.get('target_name') or p.get('target_name') or '',
+            },
+            resolved_map,
+            batch,
+            user,
+            untracked_keys=untracked_keys,
+            passage_event_map=passage_event_map,
+            passage_person_map=passage_person_map,
+            passage_location_map=passage_location_map,
+            passage_rel_map=passage_rel_map,
+            rec=rec,
+        )
+        if resolved_target is not None:
+            target_for_annotation = resolved_target
+
     enrich_as = _clean_str(meta.get('enrich_as')).lower() or 'sourced_note'
     note_created_inline = False
     handled_note_inline = False
@@ -3371,7 +3460,7 @@ def _enrich_existing_event(rec, batch, user, resolved_map, cal_cfg=None):
             field_name = 'start_date' if p.get('start_date') else 'claim'
         alt_val = _clean_str(meta.get('dispute_alternative_value')) or _clean_str(p.get('start_date')) or _clean_str(p.get('description')) or _clean_str(p.get('title'))
         _get_or_create_deduped_disputed_fact(
-            ev,
+            target_for_annotation,
             field_name=field_name,
             alternative_value=alt_val,
             source=batch.source,
@@ -3382,7 +3471,7 @@ def _enrich_existing_event(rec, batch, user, resolved_map, cal_cfg=None):
         )
     else:
         _maybe_upgrade_event_dates(ev, p, cal_cfg, source=batch.source, citation_detail=rec.citation_detail)
-        if p.get('quote_snippets'):
+        if p.get('quote_snippets') and target_for_annotation is ev:
             snip_created = _attach_event_snippet_quote_notes(ev, rec, batch, user)
             note_created_inline = snip_created > 0
             handled_note_inline = True
@@ -3391,7 +3480,7 @@ def _enrich_existing_event(rec, batch, user, resolved_map, cal_cfg=None):
             note_text = quote_text or _clean_str(p.get('description')) or _clean_str(p.get('title'))
             if note_text:
                 _, note_created_inline = _get_or_create_deduped_sourced_note(
-                    ev,
+                    target_for_annotation,
                     source=batch.source,
                     citation_detail=rec.citation_detail,
                     text=note_text,
@@ -3446,7 +3535,7 @@ def _sort_location_records_parent_first(location_records):
     for rec in location_records:
         p = rec.payload or {}
         parent_uid = _clean_str(p.get('parent_export_uid'), 120)
-        parent_name = _clean_str(p.get('parent_location'), 255)
+        parent_name = _infer_parent_location_name(p.get('name'), p.get('parent_location')) or ''
         parent_rec_id = uid_to_rec_id.get(parent_uid) if parent_uid else None
         if not parent_rec_id and parent_name:
             p_keys = [_strip_accents_and_punct(parent_name)]
@@ -3482,21 +3571,140 @@ def _sort_location_records_parent_first(location_records):
     return ordered
 
 
-def _run_location_parent_pass(committed_locations, resolved_map):
+def _resolve_or_create_parent_location(
+    parent_name=None,
+    parent_id=None,
+    *,
+    batch=None,
+    user=None,
+    resolved_map=None,
+    cal_cfg=None,
+    exclude_loc_id=None,
+    parent_export_uid=None,
+    untracked_locs=None,
+    batch_uncommitted_entities=None,
+    committed_locations=None,
+    promotion_stats=None,
+    _visiting=None,
+    _visiting_names=None,
+):
+    """
+    Resolves a parent Location from DB/resolved_map, promotes a matching staged record,
+    or creates the parent Location cleanly when a known parent jurisdiction is absent.
+    """
+    parent_loc = _resolve_parent_location(
+        parent_name=parent_name,
+        parent_id=parent_id,
+        resolved_map=resolved_map,
+        exclude_loc_id=exclude_loc_id,
+        parent_export_uid=parent_export_uid,
+    )
+    if parent_loc is not None:
+        return parent_loc
+
+    clean_parent = _clean_str(parent_name, 255)
+    if not clean_parent or user is None:
+        return None
+    norm_parent = _normalize_location_name(clean_parent)
+    if norm_parent in (untracked_locs or set()):
+        return None
+
+    strip_key = _strip_accents_and_punct(clean_parent)
+    if not strip_key:
+        return None
+
+    uncommitted_locs = (batch_uncommitted_entities or {}).get('location') or {}
+    if strip_key in uncommitted_locs or norm_parent in uncommitted_locs:
+        promoted = _resolve_or_promote_location(
+            clean_parent,
+            batch,
+            user,
+            resolved_map,
+            cal_cfg,
+            untracked_locs=untracked_locs,
+            batch_uncommitted_entities=batch_uncommitted_entities,
+            committed_locations=committed_locations,
+            promotion_stats=promotion_stats,
+            _visiting=_visiting,
+        )
+        if promoted is not None and promoted.pk != exclude_loc_id:
+            return promoted
+
+    visiting_names = _visiting_names if _visiting_names is not None else set()
+    if strip_key in visiting_names:
+        return None
+    visiting_names.add(strip_key)
+
+    parent_loc = Location.objects.create(name=clean_parent, owner=user)
+    if batch is not None and getattr(batch, 'timeline_id', None):
+        parent_loc.timelines.add(batch.timeline)
+    if resolved_map is not None:
+        resolved_map.setdefault('location', {})[strip_key] = parent_loc
+
+    grandparent_name = _infer_parent_location_name(clean_parent)
+    if grandparent_name:
+        grandparent_loc = _resolve_or_create_parent_location(
+            parent_name=grandparent_name,
+            batch=batch,
+            user=user,
+            resolved_map=resolved_map,
+            cal_cfg=cal_cfg,
+            exclude_loc_id=parent_loc.pk,
+            untracked_locs=untracked_locs,
+            batch_uncommitted_entities=batch_uncommitted_entities,
+            committed_locations=committed_locations,
+            promotion_stats=promotion_stats,
+            _visiting=_visiting,
+            _visiting_names=visiting_names,
+        )
+        if grandparent_loc:
+            _assign_location_parent(parent_loc, grandparent_loc, overwrite=False)
+
+    return parent_loc if parent_loc.pk != exclude_loc_id else None
+
+
+def _run_location_parent_pass(
+    committed_locations,
+    resolved_map,
+    *,
+    batch=None,
+    user=None,
+    cal_cfg=None,
+    untracked_locs=None,
+    batch_uncommitted_entities=None,
+    promotion_stats=None,
+):
     for loc_obj, loc_rec in committed_locations:
         lp = loc_rec.payload or {}
         lmeta = loc_rec.reconcile_meta or {}
         apply_enrich = bool(lmeta.get('apply_enrichment', True))
         if loc_obj.parent_id is not None and not (apply_enrich and lmeta.get('overwrite_parent')):
             continue
-        if lp.get('parent_location') or lp.get('parent_export_uid') or (apply_enrich and lmeta.get('parent_location_id')):
-            parent_loc = _resolve_parent_location(
-                parent_name=lp.get('parent_location'),
-                parent_id=lmeta.get('parent_location_id') if apply_enrich else None,
-                resolved_map=resolved_map,
-                exclude_loc_id=loc_obj.pk,
-                parent_export_uid=lp.get('parent_export_uid'),
-            )
+        eff_parent_name = _infer_parent_location_name(lp.get('name') or loc_obj.name, lp.get('parent_location'))
+        if eff_parent_name or lp.get('parent_export_uid') or (apply_enrich and lmeta.get('parent_location_id')):
+            if user is not None:
+                parent_loc = _resolve_or_create_parent_location(
+                    parent_name=eff_parent_name,
+                    parent_id=lmeta.get('parent_location_id') if apply_enrich else None,
+                    batch=batch,
+                    user=user,
+                    resolved_map=resolved_map,
+                    cal_cfg=cal_cfg,
+                    exclude_loc_id=loc_obj.pk,
+                    parent_export_uid=lp.get('parent_export_uid'),
+                    untracked_locs=untracked_locs,
+                    batch_uncommitted_entities=batch_uncommitted_entities,
+                    committed_locations=committed_locations,
+                    promotion_stats=promotion_stats,
+                )
+            else:
+                parent_loc = _resolve_parent_location(
+                    parent_name=eff_parent_name,
+                    parent_id=lmeta.get('parent_location_id') if apply_enrich else None,
+                    resolved_map=resolved_map,
+                    exclude_loc_id=loc_obj.pk,
+                    parent_export_uid=lp.get('parent_export_uid'),
+                )
             _assign_location_parent(
                 loc_obj,
                 parent_loc,
@@ -3611,16 +3819,13 @@ def commit_batch(batch, user, record_ids=None):
                 if r_item.passage_id:
                     passage_location_map.setdefault(r_item.passage_id, target)
                 r_item.matched_entity_id = target.pk
-                if (r_item.verbatim_quote or '').strip():
+                if r_item.review_status == 'approved' and (r_item.verbatim_quote or '').strip():
                     _, note_created = _attach_verbatim_quote_note(target, r_item, batch, user)
                     if note_created:
                         notes_attached += 1
                 r_item.review_status = 'committed'
                 r_item.save(update_fields=['review_status', 'matched_entity_id'])
                 committed_record_ids.add(r_item.id)
-
-        if committed_locations:
-            _run_location_parent_pass(committed_locations, resolved_map)
 
         # 2. Commit coalesced Persons
         person_groups = {}
@@ -3654,7 +3859,7 @@ def commit_batch(batch, user, record_ids=None):
                 if r_item.passage_id:
                     passage_person_map.setdefault(r_item.passage_id, target)
                 r_item.matched_entity_id = target.pk
-                if (r_item.verbatim_quote or '').strip():
+                if r_item.review_status == 'approved' and (r_item.verbatim_quote or '').strip():
                     _, note_created = _attach_verbatim_quote_note(target, r_item, batch, user)
                     if note_created:
                         notes_attached += 1
@@ -3705,6 +3910,18 @@ def commit_batch(batch, user, record_ids=None):
                 if nkey:
                     batch_uncommitted_entities['person'].setdefault(nkey, u_rec)
 
+        if committed_locations:
+            _run_location_parent_pass(
+                committed_locations,
+                resolved_map,
+                batch=batch,
+                user=user,
+                cal_cfg=cal_cfg,
+                untracked_locs=untracked_keys['location'],
+                batch_uncommitted_entities=batch_uncommitted_entities,
+                promotion_stats=promotion_stats,
+            )
+
         # 3. Commit Events, Relationships, SourcedNotes, Disputes
         for rec in other_records:
             skip_auto_quote_note = False
@@ -3714,7 +3931,16 @@ def commit_batch(batch, user, record_ids=None):
                 rec_action = (rec.reconcile_meta or {}).get('action')
                 if rec_action == 'enrich_existing_event' and rec.matched_entity_id:
                     target, note_created_inline, handled_inline = _enrich_existing_event(
-                        rec, batch, user, resolved_map, cal_cfg=cal_cfg
+                        rec,
+                        batch,
+                        user,
+                        resolved_map,
+                        cal_cfg=cal_cfg,
+                        untracked_keys=untracked_keys,
+                        passage_event_map=passage_event_map,
+                        passage_person_map=passage_person_map,
+                        passage_location_map=passage_location_map,
+                        passage_rel_map=passage_rel_map,
                     )
                     is_new = False
                     if note_created_inline:
@@ -3781,6 +4007,9 @@ def commit_batch(batch, user, record_ids=None):
                 }
                 if rel_ctx.get('mode') == 'note_only':
                     skip_auto_quote_note = True
+                    if is_new:
+                        notes_attached += 1
+                        is_new = False
                 rel_pids = rel_ctx.get('person_ids')
                 rel_q = _normalize_note_whitespace(rec.verbatim_quote)
                 rel_d = _normalize_note_whitespace(rec.citation_detail)
@@ -3852,7 +4081,16 @@ def commit_batch(batch, user, record_ids=None):
             enriched_count += promotion_stats['enriched']
             notes_attached += promotion_stats['notes_attached']
             if committed_locations:
-                _run_location_parent_pass(committed_locations, resolved_map)
+                _run_location_parent_pass(
+                    committed_locations,
+                    resolved_map,
+                    batch=batch,
+                    user=user,
+                    cal_cfg=cal_cfg,
+                    untracked_locs=untracked_keys['location'],
+                    batch_uncommitted_entities=batch_uncommitted_entities,
+                    promotion_stats=promotion_stats,
+                )
 
         # 4. Finalize untracked person/location records (keep text in passage event notes if available, no standalone record)
         for u_rec in deferred_untracked_recs:

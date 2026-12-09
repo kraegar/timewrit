@@ -740,11 +740,15 @@
       const fromP = pl.from_person || 'Person';
       const toP = pl.to_person || 'Person';
       const relType = pl.relationship_type || 'associate';
+      if (parentRec.track_as_record !== false) {
+        return {
+          text: `${isDispute ? 'Disputes' : 'Note on'} relationship: ${fromP} —[${relType}]→ ${toP}`,
+          tone: isDispute ? 'dispute' : 'note',
+        };
+      }
       return {
-        text: parentRec.track_as_record !== false
-          ? `Disputes relationship: ${fromP} —[${relType}]→ ${toP}`
-          : `Disputes note on ${fromP}`,
-        tone: 'dispute',
+        text: isDispute ? `Disputes note on ${fromP}` : `Note on ${fromP}`,
+        tone: isDispute ? 'dispute' : 'note',
       };
     }
     if (parentRec.record_type === 'sourced_note') {
@@ -1587,8 +1591,11 @@
             depMap.set(Number(dep.id), dep);
           }
         });
+      } else if (rec.record_type === 'location' && rec.track_as_record !== false) {
+        queueLocNames.push(rec);
       } else if (rec.record_type === 'relationship') {
-        const peopleToCheck = rec.track_as_record === false ? [p.from_person] : [p.from_person, p.to_person];
+        const isNoteOnly = rec.relationship_mode === 'note_only' || rec.track_as_record === false;
+        const peopleToCheck = isNoteOnly ? [p.from_person] : [p.from_person, p.to_person];
         peopleToCheck.forEach(pName => {
           const nm = _normEntityName(pName);
           if (nm && !coveredPeople.has(nm) && uncheckedPeopleByName.has(nm)) {

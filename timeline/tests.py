@@ -14037,3 +14037,267 @@ class PassageGroupedIngestionTests(TestCase):
         res_b = commit_batch(batch_b, self.editor)
         self.assertEqual(res_b['batch_status'], 'committed')
         self.assertFalse(Person.objects.filter(name='Jane Roe').exists())
+
+    def test_note_only_relationship_no_duplicate_quote_note_and_unselected_promotion_skips_notes(self):
+        from .staging import commit_batch, create_staging_batch, update_staged_record
+
+        raw = {
+            'title': 'Note Only & Unselected Promotion Hygiene',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'citation_detail': 'p. 77',
+                    'quote': 'Wyatt Earp knew Bat Masterson in Dodge City.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {'record_type': 'person', 'payload': {'name': 'Wyatt Earp', 'notes': 'Deputy marshal.'}},
+                        {'record_type': 'person', 'payload': {'name': 'Bat Masterson', 'notes': 'Sheriff of Ford County.'}},
+                        {
+                            'record_type': 'relationship',
+                            'track_as_record': False,
+                            'payload': {
+                                'from_person': 'Wyatt Earp',
+                                'to_person': 'Bat Masterson',
+                                'relationship_type': 'friend',
+                                'notes': 'Worked together in Dodge City.',
+                            },
+                        },
+                    ],
+                }
+            ],
+        }
+        batch = create_staging_batch(self.editor, raw, timeline_id=self.tl.id, source_id=self.source.id)
+        wyatt_rec = batch.records.get(record_type='person', payload__name='Wyatt Earp')
+        bat_rec = batch.records.get(record_type='person', payload__name='Bat Masterson')
+        rel_rec = batch.records.get(record_type='relationship')
+
+        # Uncheck Bat Masterson and keep Wyatt + Note Only relationship approved
+        update_staged_record(bat_rec, self.editor, {'review_status': 'rejected'})
+        self.assertEqual(rel_rec.review_status, 'approved')
+
+        res = commit_batch(batch, self.editor)
+        self.assertEqual(res['sourced_notes_attached'], 2)  # 1 on Wyatt (verbatim quote) + 1 Note Only rel note
+
+        wyatt = Person.objects.get(name='Wyatt Earp')
+        p_ct = ContentType.objects.get_for_model(Person)
+        wyatt_notes = SourcedNote.objects.filter(content_type=p_ct, object_id=wyatt.pk)
+        self.assertEqual(wyatt_notes.filter(label='Staged Relationship').count(), 0)
+        self.assertEqual(wyatt_notes.filter(note_type='note').count(), 1)
+        self.assertIn('Worked together in Dodge City.', wyatt_notes.get(note_type='note').text)
+
+        # Toggling track_as_record on an already-committed record is blocked and cannot mutate canonical DB
+        wyatt_rec.refresh_from_db()
+        with self.assertRaises(ValueError):
+            update_staged_record(wyatt_rec, self.editor, {'track_as_record': False})
+        self.assertTrue(Person.objects.filter(pk=wyatt.pk, name='Wyatt Earp').exists())
+
+        # Re-running an identical Note Only relationship in a new batch deduplicates cleanly
+        batch2 = create_staging_batch(self.editor, raw, timeline_id=self.tl.id, source_id=self.source.id)
+        commit_batch(batch2, self.editor)
+        self.assertEqual(SourcedNote.objects.filter(content_type=p_ct, object_id=wyatt.pk, note_type='note').count(), 1)
+
+        # Verify unselected promoted person in another passage does not attach SourcedNotes
+        raw_promo = {
+            'title': 'Unselected Promoted Person',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'citation_detail': 'p. 88',
+                    'quote': 'Doc Holliday rode into town.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {'record_type': 'person', 'payload': {'name': 'Doc Holliday', 'notes': 'Dentist and gambler.'}},
+                        {'record_type': 'event', 'payload': {'title': 'Arrival of Doc Holliday', 'start_date': '1878', 'participants': ['Doc Holliday']}},
+                    ],
+                }
+            ],
+        }
+        batch3 = create_staging_batch(self.editor, raw_promo, timeline_id=self.tl.id, source_id=self.source.id)
+        doc_rec = batch3.records.get(record_type='person', payload__name='Doc Holliday')
+        ev_rec = batch3.records.get(record_type='event')
+        update_staged_record(doc_rec, self.editor, {'review_status': 'rejected'})
+        commit_batch(batch3, self.editor, record_ids=[ev_rec.id])
+        doc = Person.objects.get(name='Doc Holliday')
+        self.assertEqual(SourcedNote.objects.filter(content_type=p_ct, object_id=doc.pk).count(), 0)
+
+    def test_parent_location_inference_and_v2_export_parent_name(self):
+        from .interchange import export_workspace_bundle
+        from .staging import commit_batch, create_staging_batch
+
+        raw = {
+            'title': 'Parent Location Hygiene',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'citation_detail': 'p. 10',
+                    'quote': 'In 1876, a meeting took place in Dodge City, Kansas and at Long Branch Saloon.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {'record_type': 'location', 'payload': {'name': 'Dodge City, Kansas'}},
+                        {'record_type': 'location', 'payload': {'name': 'Long Branch Saloon', 'parent_location': 'Dodge City, Kansas'}},
+                        {
+                            'record_type': 'event',
+                            'payload': {
+                                'title': 'Dodge City Meeting',
+                                'start_date': '1876',
+                                'end_date': None,
+                                'location': 'Long Branch Saloon',
+                            },
+                        },
+                    ],
+                }
+            ],
+        }
+        batch = create_staging_batch(self.editor, raw, timeline_id=self.tl.id, source_id=self.source.id)
+        res = commit_batch(batch, self.editor)
+        self.assertEqual(res['batch_status'], 'committed')
+
+        kansas = Location.objects.get(name='Kansas', owner=self.editor)
+        dodge = Location.objects.get(name='Dodge City, Kansas', owner=self.editor)
+        saloon = Location.objects.get(name='Long Branch Saloon', owner=self.editor)
+        self.assertEqual(dodge.parent_id, kansas.id)
+        self.assertEqual(saloon.parent_id, dodge.id)
+
+        ev = TimelineEvent.objects.get(title='Dodge City Meeting', owner=self.editor)
+        self.assertIsNone(ev.end_date)
+        self.assertIsNone(ev.end_date_jdn)
+        self.assertEqual(ev.start_date_granularity, 'year')
+
+        bundle = export_workspace_bundle(self.editor)
+        self.assertEqual(bundle['schema_version'], '2.0')
+        loc_by_name = {l['name']: l for l in bundle['locations']}
+        self.assertEqual(loc_by_name['Dodge City, Kansas']['parent_name'], 'Kansas')
+        self.assertEqual(loc_by_name['Long Branch Saloon']['parent_name'], 'Dodge City, Kansas')
+
+    def test_explicit_non_event_target_in_event_enrichment_and_target_resolution(self):
+        from .models import IngestionBatch, StagedPassage, StagedRecord
+        from .staging import commit_batch
+
+        existing_ev = TimelineEvent.objects.create(
+            title='Gunfight at the O.K. Corral',
+            start_date='1881-10-26',
+            owner=self.editor,
+        )
+        existing_ev.timelines.add(self.tl)
+
+        batch = IngestionBatch.objects.create(
+            title='Explicit Target Enrichment',
+            status='draft',
+            timeline=self.tl,
+            source=self.source,
+            owner=self.editor,
+        )
+        passage = StagedPassage.objects.create(
+            batch=batch,
+            passage_id='P1',
+            citation_detail='p. 112',
+            quote='Virgil Earp was wounded during the fight.',
+            relevance='high',
+            included=True,
+        )
+        StagedRecord.objects.create(
+            batch=batch,
+            passage=passage,
+            record_type='person',
+            payload={'name': 'Virgil Earp'},
+            track_as_record=True,
+            review_status='approved',
+            order=0,
+        )
+        StagedRecord.objects.create(
+            batch=batch,
+            passage=passage,
+            record_type='event',
+            matched_entity_id=existing_ev.id,
+            verbatim_quote='Virgil Earp was wounded during the fight.',
+            citation_detail='p. 112',
+            payload={'title': 'Gunfight at the O.K. Corral', 'target_type': 'person', 'target_name': 'Virgil Earp'},
+            reconcile_meta={'action': 'enrich_existing_event', 'enrich_as': 'sourced_note', 'target_type': 'person', 'target_name': 'Virgil Earp'},
+            review_status='approved',
+            order=1,
+        )
+        StagedRecord.objects.create(
+            batch=batch,
+            passage=passage,
+            record_type='dispute',
+            citation_detail='p. 112',
+            payload={
+                'target_type': 'relationship',
+                'target_name': '',
+                'field_name': 'claim',
+                'claim_label': 'Leadership',
+                'alternative_value': 'Virgil led the posse.',
+            },
+            review_status='approved',
+            order=2,
+        )
+
+        res = commit_batch(batch, self.editor)
+        self.assertEqual(res['batch_status'], 'committed')
+        virgil = Person.objects.get(name='Virgil Earp')
+        p_ct = ContentType.objects.get_for_model(Person)
+        self.assertTrue(
+            SourcedNote.objects.filter(
+                content_type=p_ct,
+                object_id=virgil.pk,
+                text='Virgil Earp was wounded during the fight.',
+            ).exists()
+        )
+        self.assertTrue(
+            DisputedFact.objects.filter(
+                content_type=p_ct,
+                object_id=virgil.pk,
+                claim_label='Leadership',
+            ).exists()
+        )
+
+    def test_passage_exclusion_cascades_and_restores_nested_notes_and_disputes(self):
+        from .staging import commit_batch, create_staging_batch, update_staged_passage
+
+        raw = {
+            'title': 'Passage Cascade Batch',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'quote': 'Ike Clanton disputed the testimony in Tombstone.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {'record_type': 'person', 'payload': {'name': 'Ike Clanton'}},
+                        {
+                            'record_type': 'sourced_note',
+                            'payload': {
+                                'target_type': 'person',
+                                'target_name': 'Ike Clanton',
+                                'label': 'Testimony',
+                                'text': 'Claimed he was unarmed.',
+                            },
+                        },
+                        {
+                            'record_type': 'dispute',
+                            'payload': {
+                                'target_type': 'person',
+                                'target_name': 'Ike Clanton',
+                                'field_name': 'claim',
+                                'claim_label': 'Armed Status',
+                                'alternative_value': 'Witnesses said he carried a rifle.',
+                            },
+                        },
+                    ],
+                }
+            ],
+        }
+        batch = create_staging_batch(self.editor, raw, timeline_id=self.tl.id, source_id=self.source.id)
+        passage = batch.passages.get(passage_id='P1')
+
+        # Exclude passage -> all nested notes and disputes become rejected
+        update_staged_passage(passage, self.editor, {'included': False})
+        self.assertEqual(batch.records.filter(review_status='approved').count(), 0)
+        self.assertEqual(batch.records.filter(review_status='rejected').count(), 3)
+
+        # Re-include passage -> restores person, nested note, and nested dispute to approved
+        update_staged_passage(passage, self.editor, {'included': True})
+        self.assertEqual(batch.records.filter(review_status='approved').count(), 3)
+
+        res = commit_batch(batch, self.editor)
+        self.assertEqual(res['batch_status'], 'committed')
+        self.assertTrue(Person.objects.filter(name='Ike Clanton').exists())
