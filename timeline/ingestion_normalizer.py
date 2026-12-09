@@ -1435,6 +1435,21 @@ def _resolve_location_hierarchies(passages, existing_locations=None, is_flat_mod
         from_comma = bool(rename_map and _strip_accents_and_punct(pl['name']) in set(_strip_accents_and_punct(v) for v in rename_map.values()))
         _ensure_parent_for(p_name, p_obj, ext['is_inferred'], from_comma)
 
+    # 5. Annotate remaining 2-segment "City, State/Territory" locations with inferred parent_location
+    #    after parent synthesis so commit-time hierarchy resolution links or creates the parent cleanly
+    #    without inflating staged record counts.
+    for p_obj in passages:
+        for ext in p_obj['extractions']:
+            if ext['record_type'] != 'location':
+                continue
+            pl = ext['payload']
+            if not pl.get('parent_location') and ',' in pl['name']:
+                parts = [_collapse_ws(seg) for seg in pl['name'].split(',') if _collapse_ws(seg)]
+                if len(parts) == 2:
+                    region = parts[1]
+                    if len(region) >= 2 and _strip_accents_and_punct(region) != _strip_accents_and_punct(pl['name']):
+                        pl['parent_location'] = region
+
 
 def _dedup_and_symmetrize_relationships(passages):
     """
