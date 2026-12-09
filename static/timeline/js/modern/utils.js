@@ -567,8 +567,9 @@
          </div>`
       : '';
     const notes = d.notes ? `<div style="margin-top:4px;font-size:11.5px;color:var(--text-secondary);font-style:italic;">${escapeHtml(d.notes)}</div>` : '';
-    const noteLink = d.disputed_note_text
-      ? `<div style="margin-top:4px;font-size:11px;color:var(--text-muted);border-left:2px solid var(--rose);padding-left:6px;">Contests: &ldquo;${escapeHtml(d.disputed_note_text.slice(0, 90))}${d.disputed_note_text.length > 90 ? '…' : ''}&rdquo;</div>`
+    const noteLabel = d.disputed_note_label ? `<strong>${escapeHtml(d.disputed_note_label)}:</strong> ` : '';
+    const noteLink = (d.disputed_note_id && d.disputed_note_text)
+      ? `<div style="margin-top:4px;font-size:11px;color:var(--text-muted);border-left:2px solid var(--rose);padding-left:6px;"><button type="button" data-jump-note="${d.disputed_note_id}" style="border:none;background:transparent;padding:0;color:var(--rose);font-weight:700;cursor:pointer;font-size:inherit;">Contests note:</button> ${noteLabel}&ldquo;${escapeHtml(d.disputed_note_text.slice(0, 90))}${d.disputed_note_text.length > 90 ? '…' : ''}&rdquo;</div>`
       : '';
     return `
       <div id="m-dispute-${d.id || ''}" class="tw-dispute-box" style="margin-top:8px;">

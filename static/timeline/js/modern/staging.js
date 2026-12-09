@@ -308,9 +308,22 @@
 
   function _getCheckedRecords() {
     const records = (currentBatch && currentBatch.records) || [];
+    const recordsById = new Map(records.map(r => [Number(r.id), r]));
     const passagesById = new Map(((currentBatch && currentBatch.passages) || []).map(p => [p.id, p]));
     return records.filter(rec => {
       if (rec.review_status !== 'approved') return false;
+      let curr = rec;
+      const seen = new Set([Number(rec.id)]);
+      while (curr.nested_parent_id && recordsById.has(Number(curr.nested_parent_id))) {
+        const pid = Number(curr.nested_parent_id);
+        if (seen.has(pid)) break;
+        seen.add(pid);
+        const parentRec = recordsById.get(pid);
+        if (parentRec.review_status !== 'approved' && parentRec.review_status !== 'committed') {
+          return false;
+        }
+        curr = parentRec;
+      }
       if (rec.passage_pk && passagesById.has(rec.passage_pk)) {
         return passagesById.get(rec.passage_pk).included !== false;
       }
@@ -376,9 +389,18 @@
     const p = rec.payload || {};
     if (rec.record_type === 'person' || rec.record_type === 'location') return p.name || '(Unnamed)';
     if (rec.record_type === 'event') return p.title || '(Untitled Event)';
-    if (rec.record_type === 'relationship') return `${p.from_person || '?'} —[${p.relationship_type || 'associate'}]→ ${p.to_person || '?'}`;
-    if (rec.record_type === 'dispute') return `${p.target_name || '?'} · ${p.field_name || 'claim'}: ${p.alternative_value || ''}`;
-    if (rec.record_type === 'sourced_note') return `${p.target_name || '?'} (${p.label || p.note_type || 'note'})`;
+    if (rec.record_type === 'relationship') return `${p.from_person || 'Person'} —[${p.relationship_type || 'associate'}]→ ${p.to_person || 'Person'}`;
+    if (rec.record_type === 'dispute') {
+      if (rec.nested_target_label) return rec.nested_target_label;
+      const tname = (p.target_name && p.target_name !== '?') ? p.target_name : '';
+      if (tname) return `${tname} · ${p.claim_label || p.field_name || 'claim'}`;
+      return p.claim_label || 'Passage Dispute';
+    }
+    if (rec.record_type === 'sourced_note') {
+      const tname = (p.target_name && p.target_name !== '?') ? p.target_name : '';
+      const lbl = p.label || p.note_type || 'note';
+      return tname ? `${tname} (${lbl})` : lbl;
+    }
     return rec.record_type;
   }
 
@@ -649,12 +671,213 @@
       right.appendChild(trackBtn);
     }
 
+    if (rec.record_type === 'relationship') {
+      const isRelMode = rec.track_as_record !== false;
+      const fromName = (rec.payload && rec.payload.from_person) || 'person';
+      if (!isRelMode) {
+        right.appendChild(_el('span', {
+          className: 'tw-stg-match-badge tw-stg-match-badge--muted',
+          title: `Saves as a Sourced Note on ${fromName} instead of creating a PersonRelationship`,
+        }, `Saves as note on ${fromName}`));
+      }
+      const modeGroup = _el('div', { className: 'tw-stg-rel-mode-group', role: 'group', 'aria-label': 'Relationship mode' });
+      const relBtn = _el('button', {
+        type: 'button',
+        className: `tw-stg-rel-mode-btn${isRelMode ? ' is-active' : ''}`,
+        disabled: isCommitted,
+        title: isCommitted ? 'Locked (Committed)' : 'Create a canonical PersonRelationship record',
+      }, 'Relationship');
+      const noteBtn = _el('button', {
+        type: 'button',
+        className: `tw-stg-rel-mode-btn${!isRelMode ? ' is-note-active' : ''}`,
+        disabled: isCommitted,
+        title: isCommitted ? 'Locked (Committed)' : `Save as a Sourced Note on ${fromName} instead of a PersonRelationship`,
+      }, 'Note Only');
+      relBtn.addEventListener('click', async () => {
+        if (isRelMode || isCommitted) return;
+        try {
+          await _patchRecord(rec.id, { track_as_record: true });
+          _renderBatchReview();
+        } catch (err) {
+          _showError(err.message);
+        }
+      });
+      noteBtn.addEventListener('click', async () => {
+        if (!isRelMode || isCommitted) return;
+        try {
+          await _patchRecord(rec.id, { track_as_record: false });
+          _renderBatchReview();
+        } catch (err) {
+          _showError(err.message);
+        }
+      });
+      modeGroup.appendChild(relBtn);
+      modeGroup.appendChild(noteBtn);
+      right.appendChild(modeGroup);
+    }
+
     _buildMatchControls(rec, right, isCommitted, isTextOnly);
     row.appendChild(right);
     return row;
   }
 
-  function _buildEventDerivationCard(rec, isBatchCommitted) {
+  function _nestedChildTargetBadgeInfo(childRec, parentRec, parentIgnored, passageExts) {
+    const isDispute = childRec.record_type === 'dispute';
+    if (parentIgnored) {
+      return {
+        text: isDispute ? 'Parent ignored — dispute disabled' : 'Parent ignored — note disabled',
+        tone: 'muted',
+      };
+    }
+    if (!parentRec) {
+      return {
+        text: childRec.nested_target_label || (isDispute ? 'Disputes passage item' : 'Passage note'),
+        tone: isDispute ? 'dispute' : 'note',
+      };
+    }
+    const pl = parentRec.payload || {};
+    if (parentRec.record_type === 'relationship') {
+      const fromP = pl.from_person || 'Person';
+      const toP = pl.to_person || 'Person';
+      const relType = pl.relationship_type || 'associate';
+      return {
+        text: parentRec.track_as_record !== false
+          ? `Disputes relationship: ${fromP} —[${relType}]→ ${toP}`
+          : `Disputes note on ${fromP}`,
+        tone: 'dispute',
+      };
+    }
+    if (parentRec.record_type === 'sourced_note') {
+      const tname = (pl.target_name && pl.target_name !== '?') ? pl.target_name : '';
+      return {
+        text: tname ? `Disputes note on ${tname}` : 'Disputes passage note',
+        tone: 'dispute',
+      };
+    }
+    if (parentRec.record_type === 'event') {
+      const etitle = pl.title || 'Event';
+      return {
+        text: isDispute ? `Disputes event: ${etitle}` : `Note on event: ${etitle}`,
+        tone: isDispute ? 'dispute' : 'note',
+      };
+    }
+    if (parentRec.record_type === 'person' || parentRec.record_type === 'location') {
+      const ename = pl.name || parentRec.record_type;
+      if (parentRec.track_as_record !== false) {
+        return {
+          text: isDispute ? `Disputes ${ename}` : `Note on ${ename}`,
+          tone: isDispute ? 'dispute' : 'note',
+        };
+      }
+      const activeEv = (passageExts || []).find(
+        e => e.record_type === 'event' && (e.review_status === 'approved' || e.review_status === 'committed')
+      );
+      if (activeEv) {
+        const evTitle = (activeEv.payload && activeEv.payload.title) || 'Passage Event';
+        return { text: `Attaches to passage event: ${evTitle}`, tone: 'fallback' };
+      }
+      return { text: 'Skipped — no tracked target in passage', tone: 'muted' };
+    }
+    return {
+      text: childRec.nested_target_label || (isDispute ? 'Disputes passage item' : 'Passage note'),
+      tone: isDispute ? 'dispute' : 'note',
+    };
+  }
+
+  function _buildNestedChildRow(childRec, parentRec, isBatchCommitted, nestedByParentId, passageExts) {
+    const parentIgnored = parentRec.review_status !== 'approved' && parentRec.review_status !== 'committed';
+    const isCommitted = isBatchCommitted || childRec.review_status === 'committed';
+    const isChecked = !parentIgnored && (childRec.review_status === 'approved' || childRec.review_status === 'committed');
+    const isDispute = childRec.record_type === 'dispute';
+    const p = childRec.payload || {};
+
+    const rowCls = isDispute ? 'tw-stg-nested-dispute-row' : 'tw-stg-nested-note-row';
+    const row = _el('div', {
+      className: `${rowCls}${parentIgnored ? ' is-parent-ignored' : (childRec.review_status === 'rejected' ? ' is-rejected' : '')}`,
+      'data-rec-id': childRec.id,
+    });
+
+    const mainRow = _el('div', { className: 'tw-stg-deriv-main', style: 'width:100%;' });
+    const chk = _el('input', {
+      type: 'checkbox',
+      className: 'm-stg-deriv-check',
+      checked: isChecked,
+      disabled: isCommitted || parentIgnored,
+      title: isCommitted
+        ? 'Locked (Committed)'
+        : (parentIgnored ? 'Enable the parent item to include this nested item' : 'Include this nested item in commit'),
+    });
+    chk.style.accentColor = isDispute ? 'var(--rose)' : 'var(--accent)';
+    chk.addEventListener('change', async () => {
+      try {
+        await _patchRecord(childRec.id, { review_status: chk.checked ? 'approved' : 'rejected' });
+        _renderBatchReview();
+      } catch (err) {
+        chk.checked = !chk.checked;
+        _showError(err.message);
+      }
+    });
+    mainRow.appendChild(chk);
+
+    const textCol = _el('div', { style: 'min-width:0;flex:1;' });
+    const topRow = _el('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;' });
+    const badgeInfo = _nestedChildTargetBadgeInfo(childRec, parentRec, parentIgnored, passageExts);
+    let badgeClass = 'tw-stg-dispute-target-badge';
+    if (badgeInfo.tone === 'muted') {
+      badgeClass = isDispute ? 'tw-stg-dispute-target-badge is-muted' : 'tw-stg-note-target-badge is-muted';
+    } else if (badgeInfo.tone === 'fallback') {
+      badgeClass = 'tw-stg-note-target-badge is-fallback';
+    } else if (badgeInfo.tone === 'note') {
+      badgeClass = 'tw-stg-note-target-badge';
+    }
+    topRow.appendChild(_el('span', { className: badgeClass }, badgeInfo.text));
+
+    if (isDispute && p.claim_label) {
+      topRow.appendChild(_el('strong', { style: 'font-size:12px;color:var(--text-primary);' }, p.claim_label));
+    } else if (!isDispute && (p.label || p.note_type)) {
+      topRow.appendChild(_el('strong', { style: 'font-size:12px;color:var(--text-primary);' }, p.label || p.note_type));
+    }
+    if (childRec.is_inferred) {
+      topRow.appendChild(_el('span', { className: 'tw-stg-inferred-badge' }, 'Inferred'));
+    }
+    if (childRec.review_status === 'committed') {
+      topRow.appendChild(_el('span', { className: 'tw-chip', style: 'background:var(--accent-soft);color:var(--accent-text);border-color:transparent;font-size:10px;' }, 'Committed'));
+    }
+    textCol.appendChild(topRow);
+
+    if (isDispute) {
+      if (p.alternative_value) {
+        textCol.appendChild(_el('div', { style: 'font-size:11.5px;color:var(--text-primary);margin-top:3px;line-height:1.4;' }, p.alternative_value));
+      }
+      if (p.notes && p.notes !== p.alternative_value) {
+        textCol.appendChild(_el('div', { style: 'font-size:11px;color:var(--text-secondary);margin-top:2px;line-height:1.35;' }, p.notes));
+      }
+    } else {
+      if (p.date_context) {
+        textCol.appendChild(_el('div', { style: 'font-size:11px;color:var(--text-muted);margin-top:2px;' }, `Date: ${p.date_context}`));
+      }
+      if (p.text) {
+        textCol.appendChild(_el('div', { style: 'font-size:11.5px;color:var(--text-primary);margin-top:3px;line-height:1.4;' }, p.text));
+      }
+    }
+
+    mainRow.appendChild(textCol);
+    row.appendChild(mainRow);
+
+    // Support 2-level nesting (e.g., dispute nested under a sourced_note that is nested under a person)
+    const grandChildren = (nestedByParentId && nestedByParentId.get(Number(childRec.id))) || [];
+    if (grandChildren.length) {
+      const subWrap = _el('div', { style: 'padding-left:20px;display:flex;flex-direction:column;gap:5px;margin-top:2px;' });
+      grandChildren.forEach(gc => {
+        subWrap.appendChild(_buildNestedChildRow(gc, childRec, isBatchCommitted, nestedByParentId, passageExts));
+      });
+      row.appendChild(subWrap);
+    }
+
+    return row;
+  }
+
+  function _buildEventDerivationCard(rec, isBatchCommitted, nestedChildren = [], nestedByParentId = null, passageExts = []) {
     const isCommitted = isBatchCommitted || rec.review_status === 'committed';
     const isChecked = rec.review_status === 'approved' || rec.review_status === 'committed';
     const p = rec.payload || {};
@@ -814,6 +1037,17 @@
       card.appendChild(snipWrap);
     }
 
+    if (nestedChildren && nestedChildren.length) {
+      const nestedWrap = _el('div', { className: 'tw-stg-nested-disputes', style: 'margin-top:8px;padding-left:12px;' });
+      nestedWrap.appendChild(_el('div', {
+        style: 'font-size:10.5px;font-weight:700;color:var(--text-muted);text-transform:uppercase;',
+      }, 'Event Notes & Disputes'));
+      nestedChildren.forEach(childRec => {
+        nestedWrap.appendChild(_buildNestedChildRow(childRec, rec, isBatchCommitted, nestedByParentId, passageExts));
+      });
+      card.appendChild(nestedWrap);
+    }
+
     return card;
   }
 
@@ -873,21 +1107,60 @@
     if (exts.length === 0) {
       derivWrap.appendChild(_el('div', { style: 'font-size:11.5px;color:var(--text-muted);font-style:italic;padding:4px 0;' }, 'No derivations match active filters for this passage.'));
     } else {
+      const allById = new Map(exts.map(r => [Number(r.id), r]));
+      const nestedByParentId = new Map();
+      const nestedChildIds = new Set();
+      exts.forEach(rec => {
+        if ((rec.record_type === 'dispute' || rec.record_type === 'sourced_note') && rec.nested_parent_id && allById.has(Number(rec.nested_parent_id))) {
+          const pid = Number(rec.nested_parent_id);
+          if (!nestedByParentId.has(pid)) nestedByParentId.set(pid, []);
+          nestedByParentId.get(pid).push(rec);
+          nestedChildIds.add(Number(rec.id));
+        }
+      });
+
       const entityExts = exts.filter(r => r.record_type === 'person' || r.record_type === 'location');
       const eventExts = exts.filter(r => r.record_type === 'event');
-      const otherExts = exts.filter(r => !['person', 'location', 'event'].includes(r.record_type));
+      const otherExts = exts.filter(r => !['person', 'location', 'event'].includes(r.record_type) && !nestedChildIds.has(Number(r.id)));
 
       if (entityExts.length) {
         derivWrap.appendChild(_el('div', { className: 'tw-stg-section-label' }, 'People & Locations'));
-        entityExts.forEach(rec => derivWrap.appendChild(_buildDerivationRow(rec, isBatchCommitted)));
+        entityExts.forEach(rec => {
+          const children = nestedByParentId.get(Number(rec.id));
+          if (children && children.length) {
+            const cardWrap = _el('div', { className: 'tw-stg-rel-card' });
+            cardWrap.appendChild(_buildDerivationRow(rec, isBatchCommitted));
+            const nestedWrap = _el('div', { className: 'tw-stg-nested-disputes' });
+            children.forEach(childRec => nestedWrap.appendChild(_buildNestedChildRow(childRec, rec, isBatchCommitted, nestedByParentId, exts)));
+            cardWrap.appendChild(nestedWrap);
+            derivWrap.appendChild(cardWrap);
+          } else {
+            derivWrap.appendChild(_buildDerivationRow(rec, isBatchCommitted));
+          }
+        });
       }
       if (eventExts.length) {
         derivWrap.appendChild(_el('div', { className: 'tw-stg-section-label' }, 'Events & Quote Snippets'));
-        eventExts.forEach(rec => derivWrap.appendChild(_buildEventDerivationCard(rec, isBatchCommitted)));
+        eventExts.forEach(rec => {
+          const children = nestedByParentId.get(Number(rec.id)) || [];
+          derivWrap.appendChild(_buildEventDerivationCard(rec, isBatchCommitted, children, nestedByParentId, exts));
+        });
       }
       if (otherExts.length) {
         derivWrap.appendChild(_el('div', { className: 'tw-stg-section-label' }, 'Relationships, Notes & Disputes'));
-        otherExts.forEach(rec => derivWrap.appendChild(_buildDerivationRow(rec, isBatchCommitted)));
+        otherExts.forEach(rec => {
+          const children = nestedByParentId.get(Number(rec.id));
+          if (children && children.length) {
+            const cardWrap = _el('div', { className: 'tw-stg-rel-card' });
+            cardWrap.appendChild(_buildDerivationRow(rec, isBatchCommitted));
+            const nestedWrap = _el('div', { className: 'tw-stg-nested-disputes' });
+            children.forEach(childRec => nestedWrap.appendChild(_buildNestedChildRow(childRec, rec, isBatchCommitted, nestedByParentId, exts)));
+            cardWrap.appendChild(nestedWrap);
+            derivWrap.appendChild(cardWrap);
+          } else {
+            derivWrap.appendChild(_buildDerivationRow(rec, isBatchCommitted));
+          }
+        });
       }
     }
     card.appendChild(derivWrap);
@@ -1315,7 +1588,8 @@
           }
         });
       } else if (rec.record_type === 'relationship') {
-        [p.from_person, p.to_person].forEach(pName => {
+        const peopleToCheck = rec.track_as_record === false ? [p.from_person] : [p.from_person, p.to_person];
+        peopleToCheck.forEach(pName => {
           const nm = _normEntityName(pName);
           if (nm && !coveredPeople.has(nm) && uncheckedPeopleByName.has(nm)) {
             const dep = uncheckedPeopleByName.get(nm);
