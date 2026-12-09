@@ -3,7 +3,10 @@
 
   window.TW = window.TW || {};
 
+  let currentInspectTarget = null;
+
   function _openDrawer(eyebrow, title, adminUrl, bodyHtml, editTarget = null) {
+    currentInspectTarget = editTarget ? { type: editTarget.type, id: editTarget.id } : null;
     const drawer = document.getElementById('m-inspector');
     const backdrop = document.getElementById('m-inspector-backdrop');
     const eyebrowEl = document.getElementById('m-inspector-eyebrow');
@@ -67,6 +70,7 @@
   }
 
   function closeDrawer() {
+    currentInspectTarget = null;
     document.getElementById('m-inspector')?.classList.remove('open');
     document.getElementById('m-inspector-backdrop')?.classList.add('hidden');
     if (window.TW.app && window.TW.app.setOpenUrlParam) {
@@ -2799,12 +2803,29 @@
     });
   }
 
+  async function refreshCurrent() {
+    const drawer = document.getElementById('m-inspector');
+    const bodyEl = document.getElementById('m-inspector-body');
+    if (!drawer || !drawer.classList.contains('open')) return;
+    if (bodyEl && bodyEl.classList.contains('is-editing')) return;
+    if (!currentInspectTarget || !currentInspectTarget.id) return;
+    const { type, id } = currentInspectTarget;
+    try {
+      if (type === 'event') await openEvent(id);
+      else if (type === 'person') await openPerson(id);
+      else if (type === 'location') await openLocation(id);
+    } catch {
+      closeDrawer();
+    }
+  }
+
   window.TW.inspector = {
     openEvent,
     openPerson,
     openLocation,
     openTimelineOverview,
     closeDrawer,
+    refreshCurrent,
     openFamilyTreeModal,
     openHistoryModal,
     openLightbox,

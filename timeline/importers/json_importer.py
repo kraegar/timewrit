@@ -13,6 +13,7 @@ from django.core.cache import cache
 from django.db.models import Q
 from ..dates import normalize_coarse_date_fields, parse_historical_date
 from ..ingestion_normalizer import normalize_citation_detail
+from ..permissions import can_edit_entity, can_view_private_record
 from django.db import transaction
 from django.utils.dateparse import parse_date, parse_time
 from django.contrib.contenttypes.models import ContentType
@@ -27,6 +28,28 @@ class JsonEventImporter:
         self.user = user
         from collections import defaultdict
         self.stats = defaultdict(int)
+
+    def _find_accessible_person(self, name: str):
+        if not name:
+            return None
+        own = Person.objects.filter(name=name, owner=self.user).order_by('id').first()
+        if own:
+            return own
+        for cand in Person.objects.filter(name=name).order_by('id'):
+            if self.user is None or can_edit_entity(self.user, cand):
+                return cand
+        return None
+
+    def _find_accessible_source(self, title: str):
+        if not title:
+            return None
+        own = Source.objects.filter(title=title, owner=self.user).order_by('id').first()
+        if own:
+            return own
+        for cand in Source.objects.filter(title=title).order_by('id'):
+            if self.user is None or can_view_private_record(cand, self.user):
+                return cand
+        return None
 
     def parse(self, file_obj) -> Dict[str, Any]:
         if isinstance(file_obj, bytes):
@@ -173,6 +196,9 @@ class JsonEventImporter:
                 if parent_data:
                     parent = _get_or_create_loc(parent_data)
             
+            est_jdn, est_gran, est_prec = self._v2_resolve_date_meta(loc_data, 'established_date') if loc_data.get('established_date') or loc_data.get('established_date_jdn') is not None else (None, 'day', 'exact')
+            ceased_jdn, ceased_gran, ceased_prec = self._v2_resolve_date_meta(loc_data, 'ceased_date') if loc_data.get('ceased_date') or loc_data.get('ceased_date_jdn') is not None else (None, 'day', 'exact')
+
             loc, _ = Location.objects.update_or_create(
                 name=name,
                 parent=parent,
@@ -186,28 +212,30 @@ class JsonEventImporter:
                     'image_license': (loc_data.get('image_license') or '')[:100],
                     'link': loc_data.get('link'),
                     'wikipedia_url': loc_data.get('wikipedia_url'),
-                    'established_date': parse_date(loc_data['established_date']) if loc_data.get('established_date') else None,
-                    'established_date_precision': loc_data.get('established_date_precision', 'exact'),
-                    'established_date_granularity': loc_data.get('established_date_granularity', 'day'),
-                    'ceased_date': parse_date(loc_data['ceased_date']) if loc_data.get('ceased_date') else None,
-                    'ceased_date_precision': loc_data.get('ceased_date_precision', 'exact'),
-                    'ceased_date_granularity': loc_data.get('ceased_date_granularity', 'day'),
+                    'established_date_precision': est_prec or 'exact',
+                    'established_date_granularity': est_gran or 'day',
+                    'ceased_date_precision': ceased_prec or 'exact',
+                    'ceased_date_granularity': ceased_gran or 'day',
                     'needs_research': loc_data.get('needs_research', False),
                     'is_private': loc_data.get('is_private', False),
                 }
             )
+            loc.set_historical_date('established_date', est_jdn)
+            loc.set_historical_date('ceased_date', ceased_jdn)
+            loc.save()
             self.stats['locations'] += 1
             
             # Import Aliases
             for alias_data in loc_data.get('aliases', []):
-                LocationAlias.objects.get_or_create(
+                la_obj, _ = LocationAlias.objects.get_or_create(
                     location=loc,
                     name=alias_data['name'],
-                    defaults={
-                        'valid_from': parse_date(alias_data['valid_from']) if alias_data.get('valid_from') else None,
-                        'valid_to': parse_date(alias_data['valid_to']) if alias_data.get('valid_to') else None,
-                    }
                 )
+                vf_jdn = parse_historical_date(alias_data.get('valid_from'))[0] if alias_data.get('valid_from') else None
+                vt_jdn = parse_historical_date(alias_data.get('valid_to'))[0] if alias_data.get('valid_to') else None
+                la_obj.set_historical_date('valid_from', vf_jdn)
+                la_obj.set_historical_date('valid_to', vt_jdn)
+                la_obj.save()
             
             created[name] = loc
             return loc
@@ -247,6 +275,8 @@ class JsonEventImporter:
 
     def _import_people(self, people: List[Dict]):
         for p in people:
+            b_jdn, b_gran, b_prec = self._v2_resolve_date_meta(p, 'birth_date') if p.get('birth_date') or p.get('birth_date_jdn') is not None else (None, 'day', 'exact')
+            d_jdn, d_gran, d_prec = self._v2_resolve_date_meta(p, 'death_date') if p.get('death_date') or p.get('death_date_jdn') is not None else (None, 'day', 'exact')
             person, _ = Person.objects.update_or_create(
                 name=p['name'],
                 disambiguation=p.get('disambiguation'),
@@ -261,17 +291,18 @@ class JsonEventImporter:
                     'image_license': (p.get('image_license') or '')[:100],
                     'link': p.get('link'),
                     'wikipedia_url': p.get('wikipedia_url'),
-                    'birth_date': parse_date(p['birth_date']) if p.get('birth_date') else None,
-                    'birth_date_precision': p.get('birth_date_precision', 'exact'),
-                    'birth_date_granularity': p.get('birth_date_granularity', 'day'),
-                    'death_date': parse_date(p['death_date']) if p.get('death_date') else None,
-                    'death_date_precision': p.get('death_date_precision', 'exact'),
-                    'death_date_granularity': p.get('death_date_granularity', 'day'),
+                    'birth_date_precision': b_prec or 'exact',
+                    'birth_date_granularity': b_gran or 'day',
+                    'death_date_precision': d_prec or 'exact',
+                    'death_date_granularity': d_gran or 'day',
                     'burial_location': p.get('burial_location'),
                     'needs_research': p.get('needs_research', False),
                     'is_private': p.get('is_private', False),
                 }
             )
+            person.set_historical_date('birth_date', b_jdn)
+            person.set_historical_date('death_date', d_jdn)
+            person.save()
             for alias_data in p.get('aliases', []):
                 if not isinstance(alias_data, dict) or not alias_data.get('name'):
                     continue
@@ -308,28 +339,36 @@ class JsonEventImporter:
 
     def _import_relationships(self, rels: List[Dict]):
         for r in rels:
-            from_p = Person.objects.filter(name=r['from_person_name'], owner=self.user).first()
-            to_p = Person.objects.filter(name=r['to_person_name'], owner=self.user).first()
+            from_p = self._find_accessible_person(r.get('from_person_name'))
+            to_p = self._find_accessible_person(r.get('to_person_name'))
             if from_p and to_p:
-                rel_src = None
-                if r.get('source_title'):
-                    rel_src = Source.objects.filter(title=r['source_title'], owner=self.user).first()
-                PersonRelationship.objects.update_or_create(
+                rel_src = self._find_accessible_source(r.get('source_title')) if r.get('source_title') else None
+                r_type = r.get('type') or r.get('relationship_type')
+                s_jdn, s_gran, s_prec = self._v2_resolve_date_meta(r, 'start_date')
+                e_jdn, e_gran, e_prec = self._v2_resolve_date_meta(r, 'end_date')
+                cit_detail = normalize_citation_detail(r.get('citation_detail')) or None
+                existing_rel = PersonRelationship.objects.filter(
                     from_person=from_p,
                     to_person=to_p,
-                    relationship_type=r.get('type') or r.get('relationship_type'),
-                    defaults={
-                        'start_date': parse_date(r['start_date']) if r.get('start_date') else None,
-                        'start_date_precision': r.get('start_date_precision', 'exact'),
-                        'start_date_granularity': r.get('start_date_granularity', 'day'),
-                        'end_date': parse_date(r['end_date']) if r.get('end_date') else None,
-                        'end_date_precision': r.get('end_date_precision', 'exact'),
-                        'end_date_granularity': r.get('end_date_granularity', 'day'),
-                        'notes': r.get('notes', ''),
-                        'source': rel_src,
-                        'citation_detail': r.get('citation_detail') or None,
-                    }
+                    relationship_type=r_type,
+                    start_date_jdn=s_jdn,
+                    end_date_jdn=e_jdn,
+                ).order_by('id').first()
+                rel_obj = existing_rel or PersonRelationship(
+                    from_person=from_p,
+                    to_person=to_p,
+                    relationship_type=r_type,
                 )
+                rel_obj.start_date_precision = s_prec
+                rel_obj.start_date_granularity = s_gran
+                rel_obj.end_date_precision = e_prec
+                rel_obj.end_date_granularity = e_gran
+                rel_obj.notes = r.get('notes', '')
+                rel_obj.source = rel_src
+                rel_obj.citation_detail = cit_detail
+                rel_obj.set_historical_date('start_date', s_jdn)
+                rel_obj.set_historical_date('end_date', e_jdn)
+                rel_obj.save()
                 self.stats['relationships'] += 1
 
     def _import_events(self, events: List[Dict]) -> Tuple[int, List[str]]:
@@ -345,18 +384,24 @@ class JsonEventImporter:
                 canonical_title = e.get('event_title') or e.get('content') or e.get('title')
                 start_val = e.get('start_date') or e.get('start')
                 end_val = e.get('end_date') or e.get('end')
-                
+                ev_date_payload = dict(e)
+                if start_val and not ev_date_payload.get('start_date'):
+                    ev_date_payload['start_date'] = start_val
+                if end_val and not ev_date_payload.get('end_date'):
+                    ev_date_payload['end_date'] = end_val
+                s_jdn, s_gran, s_prec = self._v2_resolve_date_meta(ev_date_payload, 'start_date')
+                e_jdn, e_gran, e_prec = self._v2_resolve_date_meta(ev_date_payload, 'end_date')
+
                 event, created = TimelineEvent.objects.update_or_create(
                     title=canonical_title,
-                    start_date=parse_date(start_val),
+                    start_date_jdn=s_jdn,
                     owner=self.user,
                     defaults={
                         'description': e.get('description', ''),
-                        'end_date': parse_date(end_val) if end_val else None,
-                        'start_date_precision': e.get('start_date_precision') or 'exact',
-                        'start_date_granularity': e.get('start_date_granularity') or 'day',
-                        'end_date_precision': e.get('end_date_precision') or 'exact',
-                        'end_date_granularity': e.get('end_date_granularity') or 'day',
+                        'start_date_precision': s_prec or 'exact',
+                        'start_date_granularity': s_gran or 'day',
+                        'end_date_precision': e_prec or 'exact',
+                        'end_date_granularity': e_gran or 'day',
                         'start_time': parse_time(e['start_time']) if e.get('start_time') else None,
                         'end_time': parse_time(e['end_time']) if e.get('end_time') else None,
                         'day_order': e.get('day_order'),
@@ -371,6 +416,9 @@ class JsonEventImporter:
                         'image': self._safe_relative_image(e)
                     }
                 )
+                event.set_historical_date('start_date', s_jdn)
+                event.set_historical_date('end_date', e_jdn)
+                event.save()
                 
                 # Resolve M2Ms & EventParticipants
                 if e.get('participants'):
@@ -519,17 +567,19 @@ class JsonEventImporter:
                 for sn in e_data.get('sourced_notes', []):
                     sn_src = None
                     if isinstance(sn.get('source'), dict) and sn['source'].get('title'):
-                        sn_src = Source.objects.filter(title=sn['source']['title'], owner=self.user).first()
+                        sn_src = self._find_accessible_source(sn['source']['title'])
+                    sn_type = sn.get('note_type') or 'fact'
+                    sn_label = (sn.get('label') or '').strip()
                     note_obj, _ = SourcedNote.objects.update_or_create(
                         content_type=ct,
                         object_id=obj.id,
+                        note_type=sn_type,
+                        label=sn_label,
                         text=sn.get('text', ''),
+                        source=sn_src,
                         owner=self.user,
                         defaults={
-                            'note_type': sn.get('note_type') or 'fact',
-                            'label': sn.get('label') or '',
                             'date_context': sn.get('date_context') or '',
-                            'source': sn_src,
                             'citation_detail': sn.get('citation_detail') or '',
                             'dispute_group': sn.get('dispute_group') or None,
                             'sequence': sn.get('sequence', 0),
@@ -1198,20 +1248,20 @@ class JsonEventImporter:
 
                 # 6. Relationships (nested on people)
                 for p in data.get("people") or []:
-                    from_p = uid_map["person"].get(p.get("export_uid")) or Person.objects.filter(name=p["name"], owner=self.user).first()
+                    from_p = uid_map["person"].get(p.get("export_uid")) or self._find_accessible_person(p.get("name"))
                     if not from_p:
                         continue
                     for r in p.get("relationships") or []:
                         to_p = uid_map["person"].get(r.get("to_person_export_uid"))
                         if not to_p and r.get("to_person_name"):
-                            to_p = Person.objects.filter(name=r["to_person_name"], owner=self.user).first()
+                            to_p = self._find_accessible_person(r["to_person_name"])
                         if not to_p:
                             summary["relationships"]["skipped"] += 1
                             warnings.append(f"Skipped relationship for '{from_p.name}': target person not found.")
                             continue
                         rel_src = uid_map["source"].get(r.get("source_export_uid"))
                         if not rel_src and r.get("source_title"):
-                            rel_src = Source.objects.filter(title=r["source_title"], owner=self.user).first()
+                            rel_src = self._find_accessible_source(r["source_title"])
                         r_type = r.get("relationship_type") or r.get("type")
                         s_jdn, s_gran, s_prec = self._v2_resolve_date_meta(r, "start_date")
                         e_jdn, e_gran, e_prec = self._v2_resolve_date_meta(r, "end_date")
@@ -1524,9 +1574,11 @@ class JsonEventImporter:
                         for sn in item.get("sourced_notes") or []:
                             sn_src = uid_map["source"].get(sn.get("source_export_uid"))
                             if not sn_src and sn.get("source_title"):
-                                sn_src = Source.objects.filter(title=sn["source_title"], owner=self.user).first()
+                                sn_src = self._find_accessible_source(sn["source_title"])
                             sn_text = (sn.get("text") or "").strip()
                             sn_detail = (sn.get("citation_detail") or "").strip()
+                            sn_type = (sn.get("note_type") or "fact").strip().lower()
+                            sn_label = self._v2_normalize_ws(sn.get("label") or "")
                             norm_text = self._v2_normalize_ws(sn_text)
                             norm_detail = self._v2_normalize_ws(sn_detail)
                             sn_src_id = sn_src.id if sn_src else None
@@ -1535,6 +1587,8 @@ class JsonEventImporter:
                             for ex_n in existing_notes:
                                 if (
                                     ex_n.source_id == sn_src_id
+                                    and (ex_n.note_type or "fact").strip().lower() == sn_type
+                                    and self._v2_normalize_ws(ex_n.label) == sn_label
                                     and self._v2_normalize_ws(ex_n.text) == norm_text
                                     and self._v2_normalize_ws(ex_n.citation_detail) == norm_detail
                                 ):

@@ -7518,7 +7518,7 @@ class StagingWorkflowTests(TestCase):
                         'is_inferred': False,
                         'payload': {
                             'from_person': 'Nellie Catchim',
-                            'to_person': 'Nellie Catchim',
+                            'to_person': 'Wyatt Earp',
                             'relationship_type': 'other',
                         },
                     },
@@ -15571,4 +15571,350 @@ class StagingPreCommitHygieneTests(TestCase):
         html = resp.content.decode('utf-8')
         self.assertIn('id="m-stg-final-pass-btn"', html)
         self.assertIn('id="m-stg-final-pass-panel"', html)
+
+
+class ConsolidatedStagingImportMergeTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='consolidated_editor', password='pw')
+        self.collab = User.objects.create_user(username='consolidated_collab', password='pw')
+        self.tl = Timeline.objects.create(
+            name='Consolidated Test Timeline',
+            owner=self.user,
+            default_window_start='1875-01-01',
+            default_window_end='1890-12-31',
+        )
+        TimelineCollaborator.objects.create(timeline=self.tl, user=self.collab, role='editor')
+        self.src = Source.objects.create(title='Consolidated Ledger', owner=self.user)
+
+    def test_distinct_dated_relationship_phases_inverse_sync_and_untracked_participant(self):
+        from .models import PersonRelationship
+        from .staging import commit_batch, create_staging_batch
+
+        raw = {
+            'title': 'Dated Phases & Untracked Mentions',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'citation_detail': 'p. 10',
+                    'quote': 'Alice and Bob were business partners in 1879, then rivals in 1882. Bystander Pete watched.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {'record_type': 'person', 'track_as_record': True, 'payload': {'name': 'Alice Vance'}},
+                        {'record_type': 'person', 'track_as_record': True, 'payload': {'name': 'Bob Mercer'}},
+                        {'record_type': 'person', 'track_as_record': False, 'payload': {'name': 'Bystander Pete'}},
+                        {
+                            'record_type': 'relationship',
+                            'payload': {
+                                'from_person': 'Alice Vance',
+                                'to_person': 'Bob Mercer',
+                                'relationship_type': 'business_partner',
+                                'start_date': '1879',
+                                'notes': 'Joint freight venture.',
+                            },
+                        },
+                        {
+                            'record_type': 'relationship',
+                            'payload': {
+                                'from_person': 'Alice Vance',
+                                'to_person': 'Bob Mercer',
+                                'relationship_type': 'business_partner',
+                                'start_date': '1884',
+                                'notes': 'Second partnership.',
+                            },
+                        },
+                        {
+                            'record_type': 'relationship',
+                            'payload': {
+                                'from_person': 'Alice Vance',
+                                'to_person': 'Bob Mercer',
+                                'relationship_type': 'rival',
+                                'start_date': '1882',
+                                'notes': 'Mining claim dispute.',
+                            },
+                        },
+                        {
+                            'record_type': 'event',
+                            'payload': {
+                                'title': 'Freight Hearing',
+                                'start_date': '1882-05-01',
+                                'participants': [
+                                    {'name': 'Alice Vance', 'role': 'Claimant'},
+                                    {'name': 'Bystander Pete', 'role': 'Onlooker'},
+                                ],
+                            },
+                        },
+                    ],
+                }
+            ],
+        }
+        batch = create_staging_batch(self.user, raw, timeline_id=self.tl.id, source_id=self.src.id)
+        rel_recs = list(batch.records.filter(record_type='relationship'))
+        self.assertEqual(len(rel_recs), 3)
+
+        commit_batch(batch, self.user)
+
+        alice = Person.objects.get(name='Alice Vance')
+        bob = Person.objects.get(name='Bob Mercer')
+        self.assertFalse(Person.objects.filter(name='Bystander Pete').exists())
+
+        forward_rels = PersonRelationship.objects.filter(from_person=alice, to_person=bob).order_by('start_date_jdn')
+        self.assertEqual(forward_rels.count(), 3)
+        inverse_rels = PersonRelationship.objects.filter(from_person=bob, to_person=alice).order_by('start_date_jdn')
+        self.assertEqual(inverse_rels.count(), 3)
+        for inv in inverse_rels:
+            self.assertEqual(inv.source_id, self.src.id)
+            self.assertEqual(inv.citation_detail, 'p. 10')
+            self.assertEqual(inv.start_date_granularity, 'year')
+            self.assertEqual(inv.start_date_precision, 'circa')
+
+        ev = TimelineEvent.objects.get(title='Freight Hearing')
+        ev_ct = ContentType.objects.get_for_model(TimelineEvent)
+        mention_notes = SourcedNote.objects.filter(content_type=ev_ct, object_id=ev.pk, label='Mentioned Figures')
+        self.assertEqual(mention_notes.count(), 1)
+        self.assertIn('Bystander Pete (Onlooker)', mention_notes.first().text)
+
+    def test_event_end_location_and_is_approximate_route_staging_edit_and_commit(self):
+        from .staging import commit_batch, create_staging_batch, update_staged_record
+
+        raw = {
+            'title': 'Route Edit Test',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'citation_detail': 'p. 4',
+                    'quote': 'They rode from Dodge City to Tombstone.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {'record_type': 'location', 'payload': {'name': 'Dodge City'}},
+                        {'record_type': 'location', 'payload': {'name': 'Tombstone'}},
+                        {
+                            'record_type': 'event',
+                            'payload': {
+                                'title': 'Westward Ride',
+                                'start_date': '1880-06-01',
+                                'location': 'Dodge City',
+                            },
+                        },
+                    ],
+                }
+            ],
+        }
+        batch = create_staging_batch(self.user, raw, timeline_id=self.tl.id, source_id=self.src.id)
+        ev_rec = batch.records.get(record_type='event')
+
+        update_staged_record(
+            ev_rec,
+            self.user,
+            {
+                'payload': {
+                    **ev_rec.payload,
+                    'end_location': 'Tombstone',
+                    'is_approximate_route': False,
+                }
+            },
+        )
+        ev_rec.refresh_from_db()
+        self.assertEqual(ev_rec.payload['end_location'], 'Tombstone')
+        self.assertFalse(ev_rec.payload['is_approximate_route'])
+
+        commit_batch(batch, self.user)
+        ev = TimelineEvent.objects.get(title='Westward Ride')
+        self.assertEqual(ev.location.name, 'Dodge City')
+        self.assertEqual(ev.end_location.name, 'Tombstone')
+        self.assertFalse(ev.is_approximate_route)
+
+    def test_cross_passage_dispute_and_sourced_note_resolution_and_batch_prefetch(self):
+        from .staging import _build_passage_nesting_map, create_staging_batch
+
+        raw = {
+            'title': 'Cross-Passage Nesting',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'citation_detail': 'p. 1',
+                    'quote': 'Clara Barton and Henry Dunant formed a partnership in 1864.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {'record_type': 'person', 'payload': {'name': 'Clara Barton'}},
+                        {'record_type': 'person', 'payload': {'name': 'Henry Dunant'}},
+                        {
+                            'record_type': 'relationship',
+                            'payload': {
+                                'from_person': 'Clara Barton',
+                                'to_person': 'Henry Dunant',
+                                'relationship_type': 'ally',
+                                'start_date': '1864',
+                            },
+                        },
+                    ],
+                },
+                {
+                    'passage_id': 'P2',
+                    'citation_detail': 'p. 2',
+                    'quote': 'Clara Barton wrote to Henry Dunant regarding relief supplies.',
+                    'relevance': 'medium',
+                    'extractions': [
+                        {
+                            'record_type': 'sourced_note',
+                            'payload': {
+                                'note_type': 'fact',
+                                'label': 'Correspondence note',
+                                'text': 'Clara Barton wrote to Henry Dunant regarding relief supplies.',
+                            },
+                        },
+                    ],
+                },
+                {
+                    'passage_id': 'P3',
+                    'citation_detail': 'p. 3',
+                    'quote': 'Later letters dispute whether Clara Barton and Henry Dunant met in 1864 or 1865.',
+                    'relevance': 'medium',
+                    'extractions': [
+                        {
+                            'record_type': 'dispute',
+                            'payload': {
+                                'field_name': 'start_date',
+                                'claim_label': 'Year of alliance',
+                                'alternative_value': '1865',
+                                'notes': 'Clara Barton and Henry Dunant alliance date.',
+                            },
+                        },
+                    ],
+                },
+            ],
+        }
+        batch = create_staging_batch(self.user, raw, timeline_id=self.tl.id, source_id=self.src.id)
+        recs = list(batch.records.select_related('passage').order_by('order', 'id'))
+        dispute_rec = next(r for r in recs if r.record_type == 'dispute')
+        note_rec = next(r for r in recs if r.record_type == 'sourced_note')
+        rel_rec = next(r for r in recs if r.record_type == 'relationship')
+
+        self.assertEqual(dispute_rec.payload.get('target_name'), 'Clara Barton')
+        self.assertEqual(note_rec.payload.get('target_name'), 'Clara Barton')
+
+        parent_by_child, _ = _build_passage_nesting_map(recs)
+        self.assertEqual(parent_by_child.get(dispute_rec.id).id, rel_rec.id)
+        self.assertIn(parent_by_child.get(note_rec.id).record_type, ('person', 'relationship'))
+
+        self.client.force_login(self.user)
+        resp = self.client.get(f'/api/staging/batches/{batch.id}/')
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()['batch']['timeline_window_start'], '1875-01-01')
+
+    def test_coarse_placeholder_granularity_and_year_only_normalization(self):
+        from .ingestion_normalizer import _normalize_date_value
+        from .staging import _expected_granularity_for_iso
+
+        # Placeholder YYYY-01-01 with coarse granularity must be flagged
+        self.assertEqual(_expected_granularity_for_iso('1881-01-01', 'year'), 'day')
+        self.assertEqual(_expected_granularity_for_iso('1880-01-01', 'decade'), 'day')
+        # Valid Jan 1 historical date with day granularity passes cleanly
+        self.assertIsNone(_expected_granularity_for_iso('1881-01-01', 'day'))
+
+        # Year-only normalization must not fabricate -01-01
+        clean_out, jdn, prec, gran, _ = _normalize_date_value(
+            '1881-01-01',
+            raw_granularity='year',
+            date_text='1881',
+        )
+        self.assertEqual(clean_out, '1881')
+        self.assertEqual(gran, 'year')
+        self.assertEqual(prec, 'circa')
+        self.assertIsNotNone(jdn)
+
+        clean_bce, bce_jdn, bce_prec, bce_gran, _ = _normalize_date_value('44 BCE')
+        self.assertEqual(clean_bce, '44 BCE')
+        self.assertEqual(bce_gran, 'year')
+        self.assertEqual(bce_prec, 'circa')
+        self.assertIsNotNone(bce_jdn)
+
+    def test_json_importer_accessible_relationships_and_sourced_note_dedup(self):
+        from .importers.json_importer import JsonEventImporter
+        from .models import PersonRelationship
+
+        p_owner = Person.objects.create(name='Shared Figure A', owner=self.user)
+        p_collab = Person.objects.create(name='Shared Figure B', owner=self.collab)
+        ev_owner = TimelineEvent.objects.create(title='Shared Summit', start_date='1881-01-01', owner=self.user)
+        ev_owner.timelines.add(self.tl)
+        TimelineEvent.objects.create(title='Collab Summit', start_date='1882-01-01', owner=self.collab).timelines.add(self.tl)
+        EventParticipant.objects.create(event=ev_owner, person=p_owner)
+        EventParticipant.objects.create(event=ev_owner, person=p_collab)
+
+        importer = JsonEventImporter(user=self.collab)
+        importer._import_relationships([
+            {
+                'from_person_name': 'Shared Figure A',
+                'to_person_name': 'Shared Figure B',
+                'relationship_type': 'ally',
+                'start_date': '1881',
+                'start_date_granularity': 'year',
+                'start_date_precision': 'circa',
+            }
+        ])
+        self.assertTrue(
+            PersonRelationship.objects.filter(
+                from_person=p_owner,
+                to_person=p_collab,
+                relationship_type='ally',
+            ).exists()
+        )
+
+        # Distinct note_type/label with null source must not collide in v2 import_bundle
+        bundle = {
+            'schema_version': '2.0',
+            'events': [
+                {
+                    'export_uid': 'event:1',
+                    'title': 'Collab Summit',
+                    'start_date': '1882-01-01',
+                    'sourced_notes': [
+                        {'export_uid': 'sn:1', 'note_type': 'fact', 'label': 'Label A', 'text': 'Same quote text'},
+                        {'export_uid': 'sn:2', 'note_type': 'quote', 'label': 'Label B', 'text': 'Same quote text'},
+                    ],
+                }
+            ],
+        }
+        res = importer.import_bundle(bundle, mode='commit')
+        self.assertTrue(res.get('ok'), res)
+        ev_c = TimelineEvent.objects.get(title='Collab Summit', owner=self.collab)
+        ev_ct = ContentType.objects.get_for_model(TimelineEvent)
+        self.assertEqual(SourcedNote.objects.filter(content_type=ev_ct, object_id=ev_c.pk).count(), 2)
+
+    def test_merge_audit_before_after_snapshots_and_shared_alias_scoring(self):
+        from .dates import parse_historical_date
+        from .duplicates import _preload_person_metadata, _score_person_pair
+        from .merge import execute_merge
+
+        surv = Person.objects.create(name='William Bonney', owner=self.user)
+        abs_p = Person.objects.create(
+            name='Henry McCarty',
+            description='Known in Lincoln County.',
+            owner=self.user,
+        )
+        PersonAlias.objects.create(person=surv, name='Billy the Kid', alias_type='nickname')
+        PersonAlias.objects.create(person=abs_p, name='Billy the Kid', alias_type='nickname')
+
+        meta = _preload_person_metadata([surv, abs_p])
+        scored = _score_person_pair(surv, abs_p, meta)
+        self.assertIsNotNone(scored)
+        _, _, reasons = scored
+        self.assertTrue(any("Shared alias 'Billy the Kid'" in r for r in reasons))
+
+        # Conflicting exact birth years still exclude
+        surv.set_historical_date('birth_date', parse_historical_date('1859-11-23')[0])
+        surv.birth_date_precision = 'exact'
+        surv.save()
+        abs_p.set_historical_date('birth_date', parse_historical_date('1870-01-01')[0])
+        abs_p.birth_date_precision = 'exact'
+        abs_p.save()
+        self.assertIsNone(_score_person_pair(surv, abs_p, meta))
+
+        abs_p.set_historical_date('birth_date', None)
+        abs_p.save()
+        _, audit = execute_merge('person', surv, abs_p, user=self.user)
+        self.assertIn('before', audit.snapshot_json)
+        self.assertIn('after', audit.snapshot_json)
+        self.assertEqual(audit.snapshot_json['before']['description'], '')
+        self.assertEqual(audit.snapshot_json['after']['description'], 'Known in Lincoln County.')
+
 

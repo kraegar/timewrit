@@ -413,9 +413,12 @@ def _score_person_pair(a, b, meta):
                 base_score = cand
             reasons.append(f"High name similarity ({int(round(sim * 100))}%)")
         shared_aliases = set(aliases_a.keys()) & set(aliases_b.keys())
-        if shared_aliases and base_score < 0.62:
+        if shared_aliases:
             shared_key = sorted(shared_aliases)[0]
-            base_score = 0.62
+            if base_score < 0.62:
+                base_score = 0.62
+            else:
+                base_score += 0.06
             reasons.append(f"Shared alias '{aliases_a[shared_key]}'")
         if base_score == 0.0 and 0.68 <= sim < 0.82:
             base_score = 0.52 + (sim - 0.68) * 1.0
@@ -502,9 +505,12 @@ def _score_location_pair(a, b):
             base_score = 0.72 + (sim - 0.82) * 0.5
             reasons.append(f"High name similarity ({int(round(sim * 100))}%)")
         shared_aliases = set(aliases_a.keys()) & set(aliases_b.keys())
-        if shared_aliases and base_score < 0.62:
+        if shared_aliases:
             shared_key = sorted(shared_aliases)[0]
-            base_score = 0.62
+            if base_score < 0.62:
+                base_score = 0.62
+            else:
+                base_score += 0.06
             reasons.append(f"Shared alias '{aliases_a[shared_key]}'")
         if base_score == 0.0 and 0.68 <= sim < 0.82:
             base_score = 0.52 + (sim - 0.68) * 1.0

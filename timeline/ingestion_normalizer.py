@@ -687,12 +687,18 @@ def _normalize_date_value(
         prefix_prec = 'after'
 
     # Strip fabricated -01-01 if granularity/precision/date_text indicates year-only
-    m_jan1 = re.fullmatch(r'([+-]?\d{1,6})-01-01', s)
-    if m_jan1:
-        yr_only = m_jan1.group(1)
+    m_jan1 = re.fullmatch(
+        r'((?:(?:c\.|ca\.|circa|about|approx\.?|around|bef\.|before|by|prior\s+to|aft\.|after|since)\s+)?)([+-]?\d{1,6})-01-01',
+        s,
+        re.IGNORECASE,
+    )
+    if m_jan1 and raw_gran_clean != 'day':
+        pref_part = m_jan1.group(1) or ''
+        yr_only = m_jan1.group(2)
         dtext_is_year_only = bool(dtext and re.fullmatch(r'(?:c\.|ca\.|circa|about)?\s*\d{3,5}(?:\s*(?:bce?|ce|ad))?', dtext, re.IGNORECASE))
         if raw_gran_clean == 'year' or raw_prec_clean == 'year' or dtext_is_year_only:
-            s = str(int(yr_only)) if not yr_only.startswith('-') else yr_only
+            yr_str = str(int(yr_only)) if not yr_only.startswith('-') else yr_only
+            s = f"{pref_part}{yr_str}"
 
     # Disjunctive year: "1839 or 1840", "1839/1840" -> anchor to first year, circa, year granularity
     m_disj = _DISJUNCTIVE_DATE_RE.fullmatch(s)
@@ -776,9 +782,10 @@ def _normalize_date_value(
 
     # Normalize output date string without inventing -01-01
     clean_out = s
-    if eff_gran == 'year' and re.fullmatch(r'[+-]?\d{1,6}-01-01', s):
-        y, _, _ = jdn_to_astro(jdn)
-        clean_out = str(y)
+    if eff_gran == 'year' and raw_gran_clean != 'day':
+        if re.fullmatch(r'[+-]?\d{1,6}-01-01', s_parse):
+            y, _, _ = jdn_to_astro(jdn)
+            clean_out = f"-{abs(y):04d}" if y <= 0 else str(y)
     elif eff_gran == 'day' and re.search(r'[A-Za-z]', s) and not re.search(r'\b(?:bce?|ce|ad)\b', s, re.IGNORECASE):
         y, m, d = jdn_to_astro(jdn)
         if y > 0:
@@ -887,6 +894,7 @@ def normalize_record_payload(
     track_as_record=True,
     calendar_config=None,
     strict_dates=True,
+    preserve_end_location=False,
     idx=1,
 ):
     """
@@ -1195,18 +1203,18 @@ def normalize_record_payload(
         end_loc_name = _collapse_ws(raw_end_loc)[:255] or None
         explicit_route = p.get('is_approximate_route')
 
-        if explicit_route is False:
+        if explicit_route is False and not preserve_end_location:
             is_approx_route = False
             end_loc_name = None
-        elif loc_name and end_loc_name and _strip_accents_and_punct(loc_name) != _strip_accents_and_punct(end_loc_name):
-            is_approx_route = True
+        elif end_loc_name and loc_name and _strip_accents_and_punct(loc_name) == _strip_accents_and_punct(end_loc_name):
+            end_loc_name = None
+            is_approx_route = False
+        elif end_loc_name:
+            is_approx_route = bool(explicit_route) if explicit_route is not None else True
         elif explicit_route is True or _ROUTE_HINT_RE.search(f"{title} {desc or ''}"):
             is_approx_route = bool(explicit_route) if explicit_route is not None else False
-            if end_loc_name and not is_approx_route:
-                end_loc_name = None
         else:
             is_approx_route = False
-            end_loc_name = None
 
         snippets, snippet_attachments = _clean_quote_snippets(
             p.get('quote_snippets'),
@@ -1553,11 +1561,12 @@ def _resolve_location_hierarchies(passages, existing_locations=None, is_flat_mod
 
 def _dedup_and_symmetrize_relationships(passages):
     """
-    Deduplicates equivalent (from_person, to_person, relationship_type) pairs
-    and reciprocal inverse edges across the batch, and synthesizes symmetrical
+    Deduplicates equivalent (from_person, to_person, relationship_type, start_date, end_date)
+    phases and reciprocal inverse edges across the batch, and synthesizes symmetrical
     `parent` links when married parents are present.
     """
     seen_rels = set()
+    seen_parent_child_pairs = set()
     spouse_of = {}
     parent_children = []
 
@@ -1571,22 +1580,24 @@ def _dedup_and_symmetrize_relationships(passages):
             fk = _normalize_person_name(pl['from_person'])
             tk = _normalize_person_name(pl['to_person'])
             rtype = pl['relationship_type']
-            if not fk or not tk:
+            if not fk or not tk or fk == tk:
                 continue
+            s_key = pl.get('start_date_jdn') if pl.get('start_date_jdn') is not None else (_collapse_ws(pl.get('start_date')) or None)
+            e_key = pl.get('end_date_jdn') if pl.get('end_date_jdn') is not None else (_collapse_ws(pl.get('end_date')) or None)
             inv_type = PersonRelationship.get_inverse_type(rtype)
             if rtype in SYMMETRIC_RELATIONSHIP_TYPES:
                 pair = tuple(sorted((fk, tk)))
-                dedup_key = (pair[0], pair[1], rtype)
+                dedup_key = (pair[0], pair[1], rtype, s_key, e_key)
                 if dedup_key in seen_rels:
                     continue
                 seen_rels.add(dedup_key)
-                seen_rels.add((fk, tk, rtype))
-                seen_rels.add((tk, fk, rtype))
+                seen_rels.add((fk, tk, rtype, s_key, e_key))
+                seen_rels.add((tk, fk, rtype, s_key, e_key))
             else:
-                if (fk, tk, rtype) in seen_rels or (tk, fk, inv_type) in seen_rels:
+                if (fk, tk, rtype, s_key, e_key) in seen_rels or (tk, fk, inv_type, s_key, e_key) in seen_rels:
                     continue
-                seen_rels.add((fk, tk, rtype))
-                seen_rels.add((tk, fk, inv_type))
+                seen_rels.add((fk, tk, rtype, s_key, e_key))
+                seen_rels.add((tk, fk, inv_type, s_key, e_key))
             kept.append(ext)
 
             if rtype == 'spouse':
@@ -1595,12 +1606,14 @@ def _dedup_and_symmetrize_relationships(passages):
                     spouse_of.setdefault(fk, []).append((tk, pl['to_person']))
                     spouse_of.setdefault(tk, []).append((fk, pl['from_person']))
             elif rtype == 'parent':
+                seen_parent_child_pairs.add((fk, tk))
                 parent_children.append((p_obj, ext, fk, tk, pl['to_person']))
             elif rtype == 'child':
+                seen_parent_child_pairs.add((tk, fk))
                 parent_children.append((p_obj, ext, tk, fk, pl['from_person']))
         p_obj['extractions'] = kept
 
-    # Symmetrize parent links for married couples
+    # Symmetze parent links for married couples
     for p_obj, src_ext, parent_k, child_k, child_name in parent_children:
         spouses = spouse_of.get(parent_k) or []
         if len(spouses) != 1:
@@ -1608,11 +1621,14 @@ def _dedup_and_symmetrize_relationships(passages):
         other_k, other_name = spouses[0]
         if other_k == child_k:
             continue
-        if (other_k, child_k, 'parent') in seen_rels or (child_k, other_k, 'child') in seen_rels:
+        if (other_k, child_k) in seen_parent_child_pairs:
             continue
-        seen_rels.add((other_k, child_k, 'parent'))
-        seen_rels.add((child_k, other_k, 'child'))
+        seen_parent_child_pairs.add((other_k, child_k))
         src_pl = src_ext['payload']
+        s_key = src_pl.get('start_date_jdn') if src_pl.get('start_date_jdn') is not None else (_collapse_ws(src_pl.get('start_date')) or None)
+        e_key = src_pl.get('end_date_jdn') if src_pl.get('end_date_jdn') is not None else (_collapse_ws(src_pl.get('end_date')) or None)
+        seen_rels.add((other_k, child_k, 'parent', s_key, e_key))
+        seen_rels.add((child_k, other_k, 'child', s_key, e_key))
         synth_payload, _, _ = normalize_record_payload(
             'relationship',
             {
@@ -1980,6 +1996,8 @@ def _resolve_note_and_dispute_targets(passages, existing_locations=None):
             or first_any_loc
         )
 
+    prior_exts = []
+    prior_rels = []
     for p_obj in passages:
         pid = p_obj.get('passage_id') or ''
         p_map = passage_index.get(pid, {})
@@ -1995,7 +2013,7 @@ def _resolve_note_and_dispute_targets(passages, existing_locations=None):
                 continue
 
             chosen = None
-            # 1. Match related_entities against same-passage entities (tracked preferred)
+            # 1. Match related_entities against same-passage or batch entities (tracked preferred)
             best_tracked = None
             best_any = None
             for cand in related:
@@ -2010,9 +2028,34 @@ def _resolve_note_and_dispute_targets(passages, existing_locations=None):
                         best_any = (hit[0], hit[1])
             chosen = best_tracked or best_any
 
-            # 2. Match dispute to same-passage relationship / sourced_note, or sourced_note to relationship
+            # 2. Match dispute to same-passage or prior-passage relationship / sourced_note, or sourced_note to relationship
             if not chosen and rt == 'dispute':
                 parent_ext = match_dispute_to_passage_parent(ext, p_exts)
+                if parent_ext is None and prior_exts:
+                    prior_parent = match_dispute_to_passage_parent(ext, prior_exts)
+                    if prior_parent is not None:
+                        # Only accept cross-passage parent when there is an explicit entity/person signal
+                        p_pl_chk = prior_parent.get('payload') or {}
+                        d_hay_chk = _strip_accents_and_punct(' '.join(
+                            str(x) for x in (
+                                pl.get('claim_label') or '',
+                                pl.get('alternative_value') or '',
+                                pl.get('notes') or '',
+                                ext.get('verbatim_quote') or '',
+                            ) if x
+                        ))
+                        d_toks_chk = set(d_hay_chk.split())
+                        if prior_parent.get('record_type') == 'relationship':
+                            fp_chk = _clean_str(p_pl_chk.get('from_person'), 255)
+                            tp_chk = _clean_str(p_pl_chk.get('to_person'), 255)
+                            if (fp_chk and _text_mentions_person(d_hay_chk, d_toks_chk, fp_chk)) or (
+                                tp_chk and _text_mentions_person(d_hay_chk, d_toks_chk, tp_chk)
+                            ):
+                                parent_ext = prior_parent
+                        elif prior_parent.get('record_type') == 'sourced_note':
+                            sn_t_chk = _clean_target_name(p_pl_chk.get('target_name'))
+                            if sn_t_chk and _text_mentions_person(d_hay_chk, d_toks_chk, sn_t_chk):
+                                parent_ext = prior_parent
                 if parent_ext:
                     p_pl = parent_ext.get('payload') or {}
                     if parent_ext.get('record_type') == 'relationship':
@@ -2024,7 +2067,7 @@ def _resolve_note_and_dispute_targets(passages, existing_locations=None):
                         sn_ttype = _clean_str(p_pl.get('target_type')).lower() or 'event'
                         if sn_tname:
                             chosen = (sn_ttype, sn_tname)
-            elif not chosen and rt == 'sourced_note' and p_rels:
+            elif not chosen and rt == 'sourced_note' and (p_rels or prior_rels):
                 note_hay_raw = ' '.join(
                     str(x) for x in (
                         pl.get('label') or '',
@@ -2034,7 +2077,7 @@ def _resolve_note_and_dispute_targets(passages, existing_locations=None):
                 )
                 note_hay = _strip_accents_and_punct(note_hay_raw)
                 note_tokens = set(note_hay.split())
-                for rel in p_rels:
+                for rel in (p_rels + prior_rels):
                     r_pl = rel.get('payload') or {}
                     from_p = _clean_str(r_pl.get('from_person'), 255)
                     to_p = _clean_str(r_pl.get('to_person'), 255)
@@ -2074,6 +2117,9 @@ def _resolve_note_and_dispute_targets(passages, existing_locations=None):
             if chosen:
                 pl['target_type'] = chosen[0]
                 pl['target_name'] = chosen[1]
+
+        prior_exts.extend(p_exts)
+        prior_rels.extend(p_rels)
 
 
 def normalize_ingestion_payload(raw_data, default_title=None, existing_locations=None, calendar_config=None):

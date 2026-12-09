@@ -341,11 +341,91 @@
     });
   }
 
+  function _compareIsoDates(a, b) {
+    const parseParts = (raw) => {
+      const s = String(raw || '').trim();
+      const m = s.match(/^([+-]?\d+)(?:-(\d{1,2})(?:-(\d{1,2}))?)?$/);
+      if (!m) return null;
+      return [parseInt(m[1], 10), m[2] ? parseInt(m[2], 10) : 1, m[3] ? parseInt(m[3], 10) : 1];
+    };
+    const pa = parseParts(a);
+    const pb = parseParts(b);
+    if (!pa || !pb) return 0;
+    for (let i = 0; i < 3; i += 1) {
+      if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
+    }
+    return 0;
+  }
+
+  function _getTargetTimelineWindow() {
+    if (!currentBatch || !currentBatch.timeline_id) return null;
+    const tid = Number(currentBatch.timeline_id);
+    const fromAvail = (availableTimelines || []).find(t => Number(t.id) === tid);
+    const fromMeta = ((window.TIMEWRIT_CONFIG && window.TIMEWRIT_CONFIG.timelinesMeta) || []).find(t => Number(t.id) === tid);
+    const start = (fromAvail && fromAvail.default_window_start)
+      || (fromMeta && fromMeta.default_window_start)
+      || currentBatch.timeline_window_start
+      || '';
+    const end = (fromAvail && fromAvail.default_window_end)
+      || (fromMeta && fromMeta.default_window_end)
+      || currentBatch.timeline_window_end
+      || '';
+    if (!start && !end) return null;
+    return { start: String(start).trim(), end: String(end).trim() };
+  }
+
+  function _recomputeLocalCounts() {
+    if (!currentBatch) return;
+    const records = currentBatch.records || [];
+    const passages = currentBatch.passages || [];
+    const prev = currentBatch.counts || {};
+    const next = {
+      pending: 0,
+      approved: 0,
+      rejected: 0,
+      committed: 0,
+      inferred: 0,
+      tracked_records: 0,
+      text_only_records: 0,
+      existing_matches: 0,
+      new_matches: 0,
+      passages_total: passages.length || prev.passages_total || 0,
+      passages_included: passages.length ? passages.filter(p => p.included !== false).length : (prev.passages_included || 0),
+      relevance: prev.relevance || { high: 0, medium: 0, low: 0 },
+      total: records.length,
+    };
+    records.forEach(rec => {
+      if (rec.review_status in next) next[rec.review_status] += 1;
+      if (rec.is_inferred) next.inferred += 1;
+      if (rec.track_as_record !== false) next.tracked_records += 1;
+      else next.text_only_records += 1;
+      if (rec.record_type === 'person' || rec.record_type === 'location' || rec.record_type === 'event') {
+        if (rec.matched_entity_id) next.existing_matches += 1;
+        else next.new_matches += 1;
+      }
+    });
+    currentBatch.counts = next;
+  }
+
   function _renderCountsBar(counts) {
     const { countsBar, commitBtn, commitLabel, stickySummary } = _els();
     const c = counts || {};
     const rel = c.relevance || {};
-    const checkedCount = _getCheckedRecords().length;
+    const checkedRecords = _getCheckedRecords();
+    const checkedCount = checkedRecords.length;
+
+    const tlWin = _getTargetTimelineWindow();
+    let outOfWindowCount = 0;
+    if (tlWin) {
+      checkedRecords.forEach(rec => {
+        if (rec.record_type !== 'event') return;
+        const sd = (rec.payload && rec.payload.start_date) ? String(rec.payload.start_date).trim() : '';
+        if (!sd) return;
+        if ((tlWin.start && _compareIsoDates(sd, tlWin.start) < 0) || (tlWin.end && _compareIsoDates(sd, tlWin.end) > 0)) {
+          outOfWindowCount += 1;
+        }
+      });
+    }
 
     if (countsBar) {
       countsBar.innerHTML = '';
@@ -359,6 +439,13 @@
         { label: `Existing Matches: ${c.existing_matches || 0}`, bg: 'var(--emerald-soft)', fg: 'var(--emerald)' },
         { label: `Committed: ${c.committed || 0}`, bg: 'var(--accent-soft)', fg: 'var(--accent-text)' },
       ];
+      if (outOfWindowCount > 0) {
+        chips.push({
+          label: `⚠ ${outOfWindowCount} event(s) outside timeline window`,
+          bg: 'var(--amber-soft)',
+          fg: 'var(--amber)',
+        });
+      }
       chips.forEach(ch => {
         const span = _el('span', {
           className: 'tw-chip',
@@ -373,7 +460,8 @@
     const { finalPassBtn } = _els();
     if (finalPassBtn) finalPassBtn.disabled = checkedCount === 0 || (currentBatch && currentBatch.status === 'committed');
     if (stickySummary) {
-      stickySummary.textContent = `${checkedCount} derivation(s) selected for commit · Verbatim quotes preserved as Sourced Notes`;
+      const winNote = outOfWindowCount > 0 ? ` · ⚠ ${outOfWindowCount} outside timeline window` : '';
+      stickySummary.textContent = `${checkedCount} derivation(s) selected for commit · Verbatim quotes preserved as Sourced Notes${winNote}`;
     }
   }
 
@@ -622,6 +710,7 @@
           chkEl.checked = updated.review_status === 'approved' || updated.review_status === 'committed';
         }
       }
+      _recomputeLocalCounts();
       _renderCountsBar(currentBatch.counts);
     }
     return updated;
@@ -630,6 +719,7 @@
   async function _flushDirtyRecords() {
     if (!currentBatch || !dirtyRecordIds.size) return;
     const ids = Array.from(dirtyRecordIds);
+    const errors = [];
     for (const rid of ids) {
       const rec = _findRecord(rid);
       if (!rec || rec.review_status === 'committed') {
@@ -645,8 +735,17 @@
       if (rec.record_type === 'relationship') {
         body.relationship_mode = rec.track_as_record !== false ? 'relationship' : 'note_only';
       }
-      await _patchRecord(rid, body);
-      dirtyRecordIds.delete(rid);
+      try {
+        await _patchRecord(rid, body);
+        dirtyRecordIds.delete(rid);
+      } catch (err) {
+        errors.push(err && err.message ? err.message : `Failed to save record #${rid}`);
+      }
+    }
+    if (errors.length) {
+      const msg = errors.join('; ');
+      _showError(msg);
+      throw new Error(msg);
     }
   }
 
@@ -788,11 +887,39 @@
       _flushDirtyRecords().catch(e => _showError(e.message));
     });
 
+    const endLocSel = _makeSelect(_getLocationChoices(), p.end_location || '', '— No End Location —', isCommitted);
+    const approxRouteChk = _el('input', { type: 'checkbox', checked: Boolean(p.is_approximate_route), disabled: isCommitted });
+
+    endLocSel.addEventListener('change', () => {
+      const nextEnd = endLocSel.value || null;
+      const updates = { end_location: nextEnd };
+      if (nextEnd && !approxRouteChk.checked) {
+        approxRouteChk.checked = true;
+        updates.is_approximate_route = true;
+      } else if (!nextEnd && approxRouteChk.checked) {
+        approxRouteChk.checked = false;
+        updates.is_approximate_route = false;
+      }
+      _mutateLocalRecord(rec.id, { payloadUpdates: updates });
+      _flushDirtyRecords().catch(e => _showError(e.message));
+    });
+
+    approxRouteChk.addEventListener('change', () => {
+      _mutateLocalRecord(rec.id, { payloadUpdates: { is_approximate_route: Boolean(approxRouteChk.checked) } });
+      _flushDirtyRecords().catch(e => _showError(e.message));
+    });
+
+    const approxRouteWrap = _el('label', { style: 'display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer;min-height:30px;' });
+    approxRouteWrap.appendChild(approxRouteChk);
+    approxRouteWrap.appendChild(_el('span', null, 'Approximate Route'));
+
     grid.appendChild(_makeDrawerField('Start Date', startInp));
     grid.appendChild(_makeDrawerField('Granularity', startGranSel));
     grid.appendChild(_makeDrawerField('Precision', startPrecSel));
     grid.appendChild(_makeDrawerField('End Date', endInp));
     grid.appendChild(_makeDrawerField('Location', locSel));
+    grid.appendChild(_makeDrawerField('End Location', endLocSel));
+    grid.appendChild(_makeDrawerField('Route', approxRouteWrap));
     drawer.appendChild(grid);
     drawer.appendChild(clearEndBtn);
 
@@ -2217,6 +2344,8 @@
     if (finalPassState && finalPassState.appliedIds) {
       finalPassState.appliedIds.add(finding.id);
     }
+    _recomputeLocalCounts();
+    _renderCountsBar(currentBatch.counts);
     return true;
   }
 
@@ -2254,6 +2383,7 @@
       }, `Apply All Safe Fixes (${safeFixable.length})`);
       applyAllBtn.addEventListener('click', () => {
         safeFixable.forEach(f => _applyFinalPassPatch(f));
+        _recomputeLocalCounts();
         _renderBatchReview();
         _renderFinalPassPanel();
         _showSuccess(`Applied ${safeFixable.length} safe fix(es) in memory. Click Commit Selected when ready.`);

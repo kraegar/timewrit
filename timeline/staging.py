@@ -970,6 +970,8 @@ def serialize_batch_summary(batch):
         'status': batch.status,
         'timeline_id': batch.timeline_id,
         'timeline_name': str(batch.timeline) if batch.timeline_id and batch.timeline else '',
+        'timeline_window_start': (batch.timeline.default_window_start or '') if batch.timeline_id and batch.timeline else '',
+        'timeline_window_end': (batch.timeline.default_window_end or '') if batch.timeline_id and batch.timeline else '',
         'target_timeline_id': batch.timeline_id,
         'target_timeline_name': str(batch.timeline) if batch.timeline_id and batch.timeline else '',
         'source_id': batch.source_id,
@@ -1039,27 +1041,76 @@ def _resolve_nested_dispute_parent(dispute_rec, passage_records):
 
 def _build_passage_nesting_map(records):
     """
-    Groups `records` by `passage_id` and returns `(parent_by_child_id, children_by_parent_id)`
-    mapping nested `sourced_note` and `dispute` records to their parent `relationship`,
-    `sourced_note`, `event`, `person`, or `location` StagedRecord.
+    Groups `records` by `passage_id` (in passage order) and returns
+    `(parent_by_child_id, children_by_parent_id)` mapping nested `sourced_note`
+    and `dispute` records to their parent `relationship`, `sourced_note`,
+    `event`, `person`, or `location` StagedRecord (falling back to earlier
+    passages in the same batch when no same-passage target matches).
     """
     by_passage = {}
     for rec in (records or []):
         if rec.passage_id:
             by_passage.setdefault(rec.passage_id, []).append(rec)
 
+    ordered_passages = sorted(
+        by_passage.items(),
+        key=lambda kv: (
+            getattr(kv[1][0].passage, 'order', 0) if kv[1] and kv[1][0].passage_id and kv[1][0].passage else 0,
+            kv[0],
+        ),
+    )
+
     parent_by_child_id = {}
     children_by_parent_id = {}
-    for p_recs in by_passage.values():
+    prior_recs = []
+    for _, p_recs in ordered_passages:
         for rec in p_recs:
             parent_rec = None
             if rec.record_type == 'sourced_note':
                 parent_rec = _match_record_to_passage_entity(rec, p_recs)
+                if parent_rec is None and prior_recs:
+                    parent_rec = _match_record_to_passage_entity(rec, prior_recs)
+                if parent_rec is None and prior_recs:
+                    pl = rec.payload or {}
+                    ttype = _clean_str(pl.get('target_type')).lower()
+                    tname = _clean_str(pl.get('target_name'), 255)
+                    tkeys = set(_entity_match_keys('person', tname)) if (ttype == 'person' and tname) else set()
+                    if tkeys:
+                        for cand in prior_recs:
+                            if cand.record_type != 'relationship':
+                                continue
+                            cpl = cand.payload or {}
+                            fkeys = set(_entity_match_keys('person', cpl.get('from_person')))
+                            if tkeys & fkeys:
+                                parent_rec = cand
+                                break
             elif rec.record_type == 'dispute':
                 parent_rec = _resolve_nested_dispute_parent(rec, p_recs)
+                if parent_rec is None and prior_recs:
+                    cand_parent = _resolve_nested_dispute_parent(rec, prior_recs)
+                    if cand_parent is not None:
+                        d_pl = rec.payload or {}
+                        d_tname = _clean_str(d_pl.get('target_name'), 255)
+                        if d_tname and d_tname != '?':
+                            parent_rec = cand_parent
+                        elif cand_parent.record_type == 'relationship':
+                            r_pl = cand_parent.payload or {}
+                            d_hay = _strip_accents_and_punct(' '.join(
+                                str(x) for x in (
+                                    d_pl.get('claim_label') or '',
+                                    d_pl.get('alternative_value') or '',
+                                    d_pl.get('notes') or '',
+                                    rec.verbatim_quote or '',
+                                ) if x
+                            ))
+                            fp_k = _strip_accents_and_punct(r_pl.get('from_person') or '')
+                            tp_k = _strip_accents_and_punct(r_pl.get('to_person') or '')
+                            if (fp_k and fp_k in d_hay) or (tp_k and tp_k in d_hay):
+                                parent_rec = cand_parent
             if parent_rec is not None and parent_rec.id != rec.id:
                 parent_by_child_id[rec.id] = parent_rec
                 children_by_parent_id.setdefault(parent_rec.id, []).append(rec)
+        prior_recs.extend(p_recs)
     return parent_by_child_id, children_by_parent_id
 
 
@@ -1586,6 +1637,7 @@ def update_staged_record(record, user, data):
             track_as_record=record.track_as_record,
             calendar_config=cal_cfg,
             strict_dates=True,
+            preserve_end_location=True,
             idx=record.id or 1,
         )
         record.payload = clean_pl
@@ -2949,6 +3001,7 @@ def _commit_event(
     if batch.timeline_id:
         ev.timelines.add(batch.timeline)
 
+    untracked_mentions = []
     for part in (p.get('participants') or []):
         if isinstance(part, dict):
             pname = _clean_str(part.get('name'), 255)
@@ -2957,6 +3010,11 @@ def _commit_event(
             pname = _clean_str(part, 255)
             prole = ''
         if not pname:
+            continue
+        if _normalize_person_name(pname) in untracked_people:
+            mention_label = f"{pname} ({prole})" if prole else pname
+            if mention_label not in untracked_mentions:
+                untracked_mentions.append(mention_label)
             continue
         p_obj = _resolve_or_promote_person(
             pname,
@@ -2974,6 +3032,19 @@ def _commit_event(
             event=ev,
             person=p_obj,
             defaults={'role': prole, 'source': batch.source},
+        )
+
+    if untracked_mentions:
+        _get_or_create_deduped_sourced_note(
+            ev,
+            source=batch.source,
+            citation_detail=rec.citation_detail,
+            text="Mentioned (untracked): " + ", ".join(untracked_mentions),
+            note_type='note',
+            label='Mentioned Figures',
+            owner=user,
+            staged_passage=rec.passage,
+            passage_meta=_build_passage_meta(rec, batch),
         )
 
     _attach_citation(ev, 'description', batch.source, rec.citation_detail)
@@ -3097,7 +3168,9 @@ def _commit_relationship(
             rel.citation_detail = norm_upgrade_cit
             updated_fields.append('citation_detail')
         if updated_fields:
-            rel.save(update_fields=list(dict.fromkeys(updated_fields)))
+            rel.save(update_fields=list(dict.fromkeys(updated_fields)), sync_inverse=True)
+        else:
+            rel.save(sync_inverse=True)
         if rel_context is not None:
             rel_context['mode'] = 'relationship'
             rel_context['note'] = None
@@ -3140,11 +3213,49 @@ def _commit_relationship(
     if not to_p or from_p.pk == to_p.pk:
         return None, False
 
+    inc_s_jdn = None
+    if p.get('start_date'):
+        inc_s_jdn, _, _ = _normalize_staged_date_meta(
+            p.get('start_date'),
+            raw_precision=p.get('start_date_precision'),
+            raw_granularity=p.get('start_date_granularity'),
+            calendar_config=cal_cfg,
+        )
+    inc_e_jdn = None
+    if p.get('end_date'):
+        inc_e_jdn, _, _ = _normalize_staged_date_meta(
+            p.get('end_date'),
+            raw_precision=p.get('end_date_precision'),
+            raw_granularity=p.get('end_date_granularity'),
+            calendar_config=cal_cfg,
+        )
+
     inv_rel_type = PersonRelationship.get_inverse_type(rel_type)
     rel_q = Q(from_person=from_p, to_person=to_p, relationship_type=rel_type) | Q(
         from_person=to_p, to_person=from_p, relationship_type=inv_rel_type
     )
-    existing_rel = PersonRelationship.objects.filter(rel_q).order_by('id').first()
+    existing_rel = (
+        PersonRelationship.objects.filter(
+            rel_q,
+            start_date_jdn=inc_s_jdn,
+            end_date_jdn=inc_e_jdn,
+        )
+        .order_by('id')
+        .first()
+    )
+    if existing_rel is None and (inc_s_jdn is not None or inc_e_jdn is not None):
+        existing_rel = (
+            PersonRelationship.objects.filter(
+                rel_q,
+                start_date_jdn__isnull=True,
+                end_date_jdn__isnull=True,
+            )
+            .order_by('id')
+            .first()
+        )
+    elif existing_rel is None and inc_s_jdn is None and inc_e_jdn is None:
+        existing_rel = PersonRelationship.objects.filter(rel_q).order_by('id').first()
+
     norm_cit_detail = normalize_citation_detail(rec.citation_detail, max_len=255)
     if existing_rel:
         updated_fields = []
@@ -3172,10 +3283,10 @@ def _commit_relationship(
             existing_rel.citation_detail = norm_cit_detail
             updated_fields.append('citation_detail')
         if updated_fields:
-            existing_rel.save(update_fields=list(dict.fromkeys(updated_fields)))
+            existing_rel.save(update_fields=list(dict.fromkeys(updated_fields)), sync_inverse=True)
         else:
-            # Ensure reciprocal row exists even when no scalar fields changed
-            existing_rel.save()
+            # Ensure reciprocal row exists and metadata is synced even when no scalar fields changed
+            existing_rel.save(sync_inverse=True)
         if rel_context is not None:
             rel_context['mode'] = 'relationship'
             rel_context['note'] = None
@@ -3207,7 +3318,7 @@ def _commit_relationship(
         cal_cfg,
         raw_granularity=p.get('end_date_granularity'),
     )
-    rel.save()
+    rel.save(sync_inverse=True)
     if rel_context is not None:
         rel_context['mode'] = 'relationship'
         rel_context['note'] = None
@@ -5390,8 +5501,6 @@ def _expected_granularity_for_iso(raw_val, current_gran):
             return None
         return 'month'
     if len(parts) == 3:
-        if parts[1] == '01' and parts[2] == '01' and current_gran in ('year', 'decade', 'century'):
-            return None
         if current_gran == 'day':
             return None
         return 'day'

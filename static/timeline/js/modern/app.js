@@ -330,6 +330,9 @@
       renderActiveView(opts);
       window.TW.mapOverlays?.loadForActiveTimelines();
       window.TW.mapMarkup?.loadForActiveTimelines();
+      if (!opts.skipInspector && window.TW.inspector?.refreshCurrent) {
+        await window.TW.inspector.refreshCurrent();
+      }
     } catch (err) {
       console.error('TimeWrit refresh error:', err);
     }

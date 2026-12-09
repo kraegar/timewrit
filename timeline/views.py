@@ -8,7 +8,7 @@ import requests
 from django.shortcuts import render, redirect, get_object_or_404
 from django.http import JsonResponse, HttpResponse, FileResponse
 from django.db import models, transaction
-from django.db.models import Count, Q
+from django.db.models import Count, Prefetch, Q
 from fpdf import FPDF
 from fpdf.enums import XPos, YPos
 from django.utils.dateparse import parse_time
@@ -352,6 +352,8 @@ def editor_options_json(request):
                 'raw_name': t.name,
                 'parent_id': t.parent_id,
                 'parent_name': t.parent.name if t.parent else None,
+                'default_window_start': t.default_window_start or '',
+                'default_window_end': t.default_window_end or '',
             }
             for t in tl_qs
         ],
@@ -7641,7 +7643,12 @@ def staging_batch_detail_json(request, batch_id):
     if not can_use_workspace_editor(request.user):
         return JsonResponse({'error': 'Editor access required'}, status=403)
 
-    batch = IngestionBatch.objects.select_related('timeline', 'source', 'owner').prefetch_related('records').filter(pk=batch_id).first()
+    batch = (
+        IngestionBatch.objects.select_related('timeline', 'source', 'owner')
+        .prefetch_related(Prefetch('records', queryset=StagedRecord.objects.select_related('passage')), 'passages')
+        .filter(pk=batch_id)
+        .first()
+    )
     if not batch:
         return JsonResponse({'error': 'Staging batch not found'}, status=404)
     if not _can_access_batch(request.user, batch):
@@ -7706,7 +7713,12 @@ def staging_batch_update_json(request, batch_id):
     if not can_use_workspace_editor(request.user):
         return JsonResponse({'error': 'Editor access required'}, status=403)
 
-    batch = IngestionBatch.objects.select_related('timeline', 'source', 'owner').prefetch_related('records').filter(pk=batch_id).first()
+    batch = (
+        IngestionBatch.objects.select_related('timeline', 'source', 'owner')
+        .prefetch_related(Prefetch('records', queryset=StagedRecord.objects.select_related('passage')), 'passages')
+        .filter(pk=batch_id)
+        .first()
+    )
     if not batch:
         return JsonResponse({'error': 'Staging batch not found'}, status=404)
     if not _can_access_batch(request.user, batch):
@@ -7804,7 +7816,12 @@ def staging_batch_records_bulk_action_json(request, batch_id):
     if not can_use_workspace_editor(request.user):
         return JsonResponse({'error': 'Editor access required'}, status=403)
 
-    batch = IngestionBatch.objects.select_related('timeline', 'source', 'owner').prefetch_related('records').filter(pk=batch_id).first()
+    batch = (
+        IngestionBatch.objects.select_related('timeline', 'source', 'owner')
+        .prefetch_related(Prefetch('records', queryset=StagedRecord.objects.select_related('passage')), 'passages')
+        .filter(pk=batch_id)
+        .first()
+    )
     if not batch:
         return JsonResponse({'error': 'Staging batch not found'}, status=404)
     if not _can_access_batch(request.user, batch):
@@ -8085,7 +8102,7 @@ def staging_batch_reconcile_json(request, batch_id):
 
     batch = (
         IngestionBatch.objects.select_related('timeline', 'source', 'owner')
-        .prefetch_related('records')
+        .prefetch_related(Prefetch('records', queryset=StagedRecord.objects.select_related('passage')), 'passages')
         .filter(pk=batch_id)
         .first()
     )
@@ -8117,7 +8134,12 @@ def staging_batch_reconcile_json(request, batch_id):
     except RuntimeError as exc:
         return JsonResponse({'error': str(exc)}, status=502)
 
-    batch.refresh_from_db()
+    batch = (
+        IngestionBatch.objects.select_related('timeline', 'source', 'owner')
+        .prefetch_related(Prefetch('records', queryset=StagedRecord.objects.select_related('passage')), 'passages')
+        .filter(pk=batch_id)
+        .first()
+    )
     return JsonResponse({
         'status': 'ok',
         'summary': summary,
