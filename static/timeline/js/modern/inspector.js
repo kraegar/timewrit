@@ -556,7 +556,11 @@
               ${disputedBadge}
               ${privateBadge}
             </div>
-            ${canEdit && n.id ? `<button type="button" data-delete-sourced-note="${n.id}" title="Remove entry" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:0 4px;font-size:13px;line-height:1;flex-shrink:0;">&times;</button>` : ''}
+            ${canEdit && n.id ? `
+              <div style="display:inline-flex;align-items:center;gap:2px;flex-shrink:0;">
+                <button type="button" data-edit-sourced-note="${n.id}" title="Edit entry &amp; full passage" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:2px 4px;font-size:10.5px;"><i class="fa-solid fa-pen"></i></button>
+                <button type="button" data-delete-sourced-note="${n.id}" title="Remove entry" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:0 4px;font-size:13px;line-height:1;">&times;</button>
+              </div>` : ''}
           </div>` : ''}
         <div class="tw-sn-body tw-prose">${renderMarkdown(n.text || '')}</div>
         ${linkedDisputesHtml}
@@ -642,7 +646,9 @@
 
     const addWidget = canEdit ? `
       <form id="m-add-sn-form" class="hidden" style="margin-top:8px;padding:10px;background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:8px;display:flex;flex-direction:column;gap:7px;">
-        <div style="font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase;">Add Sourced Fact or Quote</div>
+        <input type="hidden" name="note_id" value="">
+        <input type="hidden" name="batch_id" value="">
+        <div id="m-sn-form-heading" style="font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase;">Add Sourced Fact or Quote</div>
         <div class="tw-sn-editor-top" style="grid-template-columns:115px 1fr 110px;">
           <select name="note_type" class="tw-select" style="width:100%;font-size:12px;">
             <option value="fact">Statement / Fact</option>
@@ -663,13 +669,23 @@
           <input type="text" name="citation_detail" class="tw-input" placeholder="Page / pinpoint (e.g. p. 42, col. 3)" style="padding:5px 8px;font-size:12px;">
         </div>
         <input type="text" name="dispute_group" class="tw-input" placeholder="Competing accounts group (optional — give 2+ quotes the same tag, e.g. who-fired-first, to compare side-by-side)" style="padding:5px 8px;font-size:11.5px;">
+        <details id="m-sn-fulltext-details" class="tw-sn-fulltext-details">
+          <summary><i class="fa-solid fa-book-open" style="font-size:9.5px;margin-right:4px;color:var(--accent);"></i>Full Source Passage &amp; Metadata (Optional)</summary>
+          <div class="tw-sn-fulltext-body">
+            <textarea name="full_quote" rows="3" class="tw-textarea" placeholder="Optional full source passage / extended verbatim quote..." style="font-size:12px;"></textarea>
+            <div class="tw-form-row">
+              <input type="text" name="page_range" class="tw-input" placeholder="Page range (e.g. pp. 34–35)" style="padding:4px 8px;font-size:11.5px;">
+              <input type="text" name="passage_id" class="tw-input" placeholder="Passage ID (e.g. P1)" style="padding:4px 8px;font-size:11.5px;">
+            </div>
+          </div>
+        </details>
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
           <label class="tw-check-row" style="padding:0;font-size:11.5px;" title="Hide this note from public/unauthenticated views and exports">
             <input type="checkbox" name="is_private"> Private note
           </label>
           <div style="display:flex;gap:6px;">
             <button type="button" id="m-add-sn-cancel" class="tw-btn" style="padding:4px 9px;font-size:11.5px;">Cancel</button>
-            <button type="submit" class="tw-btn tw-btn-primary" style="padding:4px 10px;font-size:11.5px;">Save Entry</button>
+            <button type="submit" id="m-add-sn-submit" class="tw-btn tw-btn-primary" style="padding:4px 10px;font-size:11.5px;">Save Entry</button>
           </div>
         </div>
       </form>` : '';
@@ -754,34 +770,62 @@
     }
   }
 
-  function _wireSourcedNotesWidget(entityType, entityId, onChanged) {
+  function _wireSourcedNotesWidget(entityType, entityId, onChanged, notes = []) {
     const toggleBtn = document.getElementById('m-toggle-add-sn');
     const form = document.getElementById('m-add-sn-form');
+    const noteById = new Map((notes || []).filter(n => n && n.id).map(n => [Number(n.id), n]));
+    const _populateSourceSelect = async (selectedSrcId = null) => {
+      const sel = document.getElementById('m-sn-source-select');
+      if (!sel) return;
+      try {
+        const opts = await window.TW.editor.loadEditorOptions();
+        sel.innerHTML = window.TW.editor.buildEntityOptionsHtml(opts.sources || [], selectedSrcId, '— Optional Source —', '+ Add New Source…');
+        window.TW.editor.wireQuickCreateSelect(sel, 'source');
+      } catch {
+        sel.innerHTML = '<option value="">Optional source...</option>';
+      }
+    };
+    const _resetSnForm = () => {
+      if (!form) return;
+      form.reset();
+      if (form.note_id) form.note_id.value = '';
+      if (form.batch_id) form.batch_id.value = '';
+      const heading = document.getElementById('m-sn-form-heading');
+      if (heading) heading.textContent = 'Add Sourced Fact or Quote';
+      const submitBtn = document.getElementById('m-add-sn-submit');
+      if (submitBtn) submitBtn.textContent = 'Save Entry';
+      const ftDetails = document.getElementById('m-sn-fulltext-details');
+      if (ftDetails) ftDetails.open = false;
+    };
+
     if (toggleBtn && form) {
       toggleBtn.onclick = async () => {
-        form.classList.toggle('hidden');
-        if (!form.classList.contains('hidden')) {
-          const sel = document.getElementById('m-sn-source-select');
-          try {
-            const opts = await window.TW.editor.loadEditorOptions();
-            sel.innerHTML = window.TW.editor.buildEntityOptionsHtml(opts.sources || [], null, '— Optional Source —', '+ Add New Source…');
-            window.TW.editor.wireQuickCreateSelect(sel, 'source');
-          } catch {
-            if (sel) sel.innerHTML = '<option value="">Optional source...</option>';
-          }
+        const opening = form.classList.contains('hidden') || Boolean(form.note_id?.value);
+        _resetSnForm();
+        if (opening) {
+          form.classList.remove('hidden');
+          await _populateSourceSelect(null);
           form.querySelector('textarea[name="text"]')?.focus();
+        } else {
+          form.classList.add('hidden');
         }
       };
-      document.getElementById('m-add-sn-cancel')?.addEventListener('click', () => form.classList.add('hidden'));
+      document.getElementById('m-add-sn-cancel')?.addEventListener('click', () => {
+        _resetSnForm();
+        form.classList.add('hidden');
+      });
       form.onsubmit = async (e) => {
         e.preventDefault();
         const btn = form.querySelector('button[type="submit"]');
         btn.disabled = true;
         try {
+          const noteId = form.note_id?.value ? Number(form.note_id.value) : null;
+          const batchId = form.batch_id?.value && /^\d+$/.test(form.batch_id.value) ? Number(form.batch_id.value) : null;
           const resp = await fetch(window.TIMEWRIT_CONFIG.urls.saveSourcedNote, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.TW.utils.getCsrfToken() },
             body: JSON.stringify({
+              id: noteId || undefined,
               entity_type: entityType,
               entity_id: entityId,
               note_type: form.note_type.value,
@@ -792,11 +836,15 @@
               citation_detail: form.citation_detail.value,
               dispute_group: form.dispute_group ? form.dispute_group.value : '',
               is_private: Boolean(form.is_private?.checked),
+              full_quote: form.full_quote ? form.full_quote.value : '',
+              page_range: form.page_range ? form.page_range.value : '',
+              passage_id: form.passage_id ? form.passage_id.value : '',
+              batch_id: batchId,
             }),
           });
           const data = await resp.json();
           if (!resp.ok) throw new Error(data.error || 'Could not save entry');
-          if (window.TW.editor) window.TW.editor.showToast('Sourced entry added!');
+          if (window.TW.editor) window.TW.editor.showToast(noteId ? 'Sourced entry updated!' : 'Sourced entry added!');
           if (onChanged) await onChanged();
         } catch (err) {
           if (window.TW.editor) window.TW.editor.showToast(err.message, true);
@@ -804,6 +852,39 @@
         }
       };
     }
+
+    document.querySelectorAll('[data-edit-sourced-note]').forEach(editBtn => {
+      editBtn.onclick = async (e) => {
+        e.stopPropagation();
+        if (!form) return;
+        const noteId = Number(editBtn.dataset.editSourcedNote);
+        const n = noteById.get(noteId);
+        if (!n) return;
+        const prov = (n.passage_provenance && typeof n.passage_provenance === 'object') ? n.passage_provenance : {};
+        form.classList.remove('hidden');
+        if (form.note_id) form.note_id.value = String(n.id);
+        if (form.batch_id) form.batch_id.value = prov.batch_id ? String(prov.batch_id) : '';
+        form.note_type.value = n.note_type || 'fact';
+        form.label.value = n.label || '';
+        form.date_context.value = n.date_context || '';
+        form.text.value = n.text || '';
+        form.citation_detail.value = n.citation_detail || '';
+        if (form.dispute_group) form.dispute_group.value = n.dispute_group || '';
+        if (form.is_private) form.is_private.checked = Boolean(n.is_private);
+        if (form.full_quote) form.full_quote.value = prov.full_quote || '';
+        if (form.page_range) form.page_range.value = prov.page_range || '';
+        if (form.passage_id) form.passage_id.value = prov.passage_id || '';
+        const ftDetails = document.getElementById('m-sn-fulltext-details');
+        if (ftDetails) ftDetails.open = Boolean(prov.full_quote || prov.page_range || prov.passage_id);
+        const heading = document.getElementById('m-sn-form-heading');
+        if (heading) heading.textContent = 'Edit Sourced Entry';
+        const submitBtn = document.getElementById('m-add-sn-submit');
+        if (submitBtn) submitBtn.textContent = 'Save Changes';
+        await _populateSourceSelect(n.source_id || (n.source && n.source.id) || null);
+        form.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        form.querySelector('textarea[name="text"]')?.focus();
+      };
+    });
 
     document.querySelectorAll('[data-jump-dispute]').forEach(btn => {
       btn.onclick = (e) => {
@@ -1296,7 +1377,7 @@
     _wireSourcedNotesWidget('timelineevent', ev.id, async () => {
       if (window.TW.app) await window.TW.app.refresh({ preserveWindow: true });
       openEvent(ev.id);
-    });
+    }, ev.sourced_notes || []);
 
     _wireResearchQuestionsWidget('timelineevent', ev.id, async () => {
       if (window.TW.app) await window.TW.app.refresh({ preserveWindow: true });
@@ -1765,7 +1846,7 @@
       _wireFilterableEventsList('Timeline Appearances', 'm-person-events-filter', 'm-person-events-list', 'm-person-events-label', relatedEvents.length);
       _wireAddDisputeWidget('person', p.id, () => openPerson(p.id));
       _wireDisputedFactDeletes(() => openPerson(p.id));
-      _wireSourcedNotesWidget('person', p.id, () => openPerson(p.id));
+      _wireSourcedNotesWidget('person', p.id, () => openPerson(p.id), p.sourced_notes || []);
       _wireResearchQuestionsWidget('person', p.id, () => openPerson(p.id));
       _applyInspectorHighlight(opts);
     } catch (err) {
@@ -1899,7 +1980,7 @@
       _wireFilterableEventsList('Events at this Location', 'm-loc-events-filter', 'm-loc-events-list', 'm-loc-events-label', relatedEvents.length);
       _wireAddDisputeWidget('location', loc.id, () => openLocation(loc.id));
       _wireDisputedFactDeletes(() => openLocation(loc.id));
-      _wireSourcedNotesWidget('location', loc.id, () => openLocation(loc.id));
+      _wireSourcedNotesWidget('location', loc.id, () => openLocation(loc.id), loc.sourced_notes || []);
       _wireResearchQuestionsWidget('location', loc.id, () => openLocation(loc.id));
       _applyInspectorHighlight(opts);
     } catch (err) {

@@ -482,9 +482,6 @@ def save_event_json(request):
         payload.get('end_date_granularity'),
         calendar_config=cal_cfg,
     )
-    event.set_historical_date('end_date', end_jdn)
-    event.end_date_precision = end_prec if end_jdn is not None else None
-    event.end_date_granularity = end_gran if end_jdn is not None else None
     event.location_id = payload.get('location_id') or None
     event.end_location_id = payload.get('end_location_id') or None
     if 'is_approximate_route' in payload:
@@ -507,6 +504,13 @@ def save_event_json(request):
             event.end_time = parsed_et
         else:
             event.end_time = None
+    if end_jdn is not None and end_jdn == start_jdn and (not event.end_time or event.end_time == event.start_time):
+        end_jdn = None
+        end_prec = None
+        end_gran = None
+    event.set_historical_date('end_date', end_jdn)
+    event.end_date_precision = end_prec if end_jdn is not None else None
+    event.end_date_granularity = end_gran if end_jdn is not None else None
     if 'day_order' in payload:
         raw_do = payload.get('day_order')
         if raw_do in (None, ''):
@@ -577,6 +581,8 @@ def save_event_json(request):
         _sync_entity_citations(event, payload.get('citations'))
     if 'sourced_notes' in payload:
         _sync_entity_sourced_notes(event, payload.get('sourced_notes'), request.user)
+    if isinstance(payload.get('inline_note'), dict):
+        _add_or_dedupe_inline_note(event, payload.get('inline_note'), request.user)
 
     from django.core.cache import cache
     cache.clear()
@@ -667,6 +673,8 @@ def save_person_json(request):
         _sync_person_aliases(person, payload.get('aliases'))
     if 'sourced_notes' in payload:
         _sync_entity_sourced_notes(person, payload.get('sourced_notes'), request.user)
+    if isinstance(payload.get('inline_note'), dict):
+        _add_or_dedupe_inline_note(person, payload.get('inline_note'), request.user)
 
     from django.core.cache import cache
     cache.clear()
@@ -758,6 +766,8 @@ def save_location_json(request):
         _sync_entity_citations(loc, payload.get('citations'))
     if 'sourced_notes' in payload:
         _sync_entity_sourced_notes(loc, payload.get('sourced_notes'), request.user)
+    if isinstance(payload.get('inline_note'), dict):
+        _add_or_dedupe_inline_note(loc, payload.get('inline_note'), request.user)
     if 'aliases' in payload:
         _sync_location_aliases(loc, payload.get('aliases'))
 
@@ -1321,16 +1331,161 @@ def unlink_attachment_json(request, att_id):
     return JsonResponse({'status': 'ok'})
 
 
+def _normalize_inline_citation_detail(raw_val):
+    from .ingestion_normalizer import normalize_citation_detail
+    return normalize_citation_detail(raw_val, max_len=255)
+
+
+def _normalize_note_ws(text):
+    return ' '.join(str(text or '').split())
+
+
+def _clean_meta_str(val, max_len=None):
+    if val is None:
+        return ''
+    s = str(val).strip()
+    if s.lower() in ('undefined', 'null'):
+        return ''
+    if max_len is not None and len(s) > max_len:
+        return s[:max_len]
+    return s
+
+
+def _clean_passage_meta_input(row, existing_meta=None, citation_detail=None):
+    """
+    Merges `passage_meta` (and top-level `full_quote`, `page_range`, `passage_id`, `batch_id`)
+    onto `existing_meta` without dropping existing provenance keys on partial updates.
+    """
+    meta = dict(existing_meta) if isinstance(existing_meta, dict) else {}
+    raw_pm = row.get('passage_meta') if isinstance(row, dict) else None
+    if isinstance(raw_pm, dict):
+        for k in ('full_quote', 'page_range', 'passage_id', 'citation_detail'):
+            if k in raw_pm:
+                max_l = 120 if k == 'page_range' else (80 if k == 'passage_id' else (255 if k == 'citation_detail' else None))
+                cleaned = _clean_meta_str(raw_pm.get(k), max_len=max_l)
+                if cleaned:
+                    meta[k] = cleaned
+                else:
+                    meta.pop(k, None)
+        if 'batch_id' in raw_pm:
+            b_val = raw_pm.get('batch_id')
+            if b_val not in (None, '') and str(b_val).isdigit():
+                meta['batch_id'] = int(b_val)
+            elif b_val in (None, ''):
+                meta.pop('batch_id', None)
+
+    if isinstance(row, dict):
+        for k, max_l in (('full_quote', None), ('page_range', 120), ('passage_id', 80)):
+            if k in row:
+                cleaned = _clean_meta_str(row.get(k), max_len=max_l)
+                if cleaned:
+                    meta[k] = cleaned
+                else:
+                    meta.pop(k, None)
+        if 'batch_id' in row:
+            b_val = row.get('batch_id')
+            if b_val not in (None, '') and str(b_val).isdigit():
+                meta['batch_id'] = int(b_val)
+            elif b_val in (None, ''):
+                meta.pop('batch_id', None)
+
+    cit_clean = _clean_meta_str(citation_detail, max_len=255)
+    if cit_clean and meta:
+        meta['citation_detail'] = cit_clean
+
+    cleaned_meta = {}
+    for k, v in meta.items():
+        if v not in (None, ''):
+            cleaned_meta[k] = v
+    return cleaned_meta
+
+
+def _find_duplicate_entity_note(ct, object_id, source, citation_detail, text, exclude_id=None):
+    norm_text = _normalize_note_ws(text)
+    if not norm_text or not object_id:
+        return None
+    norm_detail = _normalize_note_ws(citation_detail)
+    qs = SourcedNote.objects.filter(content_type=ct, object_id=object_id, source=source).order_by('id')
+    if exclude_id is not None:
+        qs = qs.exclude(pk=exclude_id)
+    for existing in qs:
+        if (
+            _normalize_note_ws(existing.text) == norm_text
+            and _normalize_note_ws(existing.citation_detail) == norm_detail
+        ):
+            return existing
+    return None
+
+
+def _add_or_dedupe_inline_note(obj, raw_note, user):
+    """Adds or deduplicates a single inline `SourcedNote` (preserving existing notes)."""
+    if not obj or not obj.pk or not isinstance(raw_note, dict):
+        return None
+    text = (raw_note.get('text') or '').strip()
+    if not text:
+        return None
+    ct = ContentType.objects.get_for_model(obj.__class__)
+    valid_types = {c[0] for c in SourcedNote._meta.get_field('note_type').choices}
+    note_type = (raw_note.get('note_type') or 'fact').strip()
+    if note_type not in valid_types:
+        note_type = 'fact'
+    label = (raw_note.get('label') or '').strip()[:100] or None
+    date_context = (raw_note.get('date_context') or '').strip()[:100] or None
+    citation_detail = _normalize_inline_citation_detail(raw_note.get('citation_detail')) or None
+    dispute_group = (raw_note.get('dispute_group') or '').strip()[:100] or None
+    is_private = bool(raw_note.get('is_private', False))
+    raw_src = raw_note.get('source_id') or None
+    src_obj = Source.objects.filter(pk=raw_src).first() if raw_src else None
+
+    existing = _find_duplicate_entity_note(ct, obj.pk, src_obj, citation_detail, text)
+    if existing is not None:
+        merged_meta = _clean_passage_meta_input(raw_note, existing_meta=existing.passage_meta, citation_detail=citation_detail)
+        update_fields = []
+        if merged_meta != (existing.passage_meta or {}):
+            existing.passage_meta = merged_meta
+            update_fields.append('passage_meta')
+        if label and not existing.label:
+            existing.label = label
+            update_fields.append('label')
+        if date_context and not existing.date_context:
+            existing.date_context = date_context
+            update_fields.append('date_context')
+        if update_fields:
+            existing.save(update_fields=update_fields)
+        return existing
+
+    max_seq = SourcedNote.objects.filter(content_type=ct, object_id=obj.pk).aggregate(m=models.Max('sequence'))['m']
+    next_seq = 0 if max_seq is None else max_seq + 1
+    p_meta = _clean_passage_meta_input(raw_note, citation_detail=citation_detail)
+    return SourcedNote.objects.create(
+        content_type=ct,
+        object_id=obj.pk,
+        note_type=note_type,
+        label=label,
+        date_context=date_context,
+        text=text,
+        source=src_obj,
+        citation_detail=citation_detail,
+        dispute_group=dispute_group,
+        sequence=next_seq,
+        is_private=is_private,
+        passage_meta=p_meta,
+        owner=user,
+    )
+
+
 def _sync_entity_sourced_notes(obj, raw_notes, user):
     """
     Replaces/syncs ordered SourcedNote rows for a Person, Location, or TimelineEvent.
-    Updates existing rows matching IDs on the same entity, creates new rows, and
-    removes any rows omitted from `raw_notes`.
+    Updates existing rows matching IDs on the same entity, creates new rows (deduplicating
+    identical `(source, citation_detail, text)`), preserves `passage_meta`, and removes
+    any rows omitted from `raw_notes`.
     """
     ct = ContentType.objects.get_for_model(obj.__class__)
     existing = {n.id: n for n in SourcedNote.objects.filter(content_type=ct, object_id=obj.pk)}
     valid_types = {c[0] for c in SourcedNote._meta.get_field('note_type').choices}
     kept_ids = set()
+    kept_dedupe_map = {}
 
     for idx, row in enumerate(raw_notes or []):
         if not isinstance(row, dict):
@@ -1343,11 +1498,12 @@ def _sync_entity_sourced_notes(obj, raw_notes, user):
             note_type = 'fact'
         label = (row.get('label') or '').strip()[:100] or None
         date_context = (row.get('date_context') or '').strip()[:100] or None
-        citation_detail = (row.get('citation_detail') or '').strip()[:255] or None
+        citation_detail = _normalize_inline_citation_detail(row.get('citation_detail')) or None
         dispute_group = (row.get('dispute_group') or '').strip()[:100] or None
         is_private = bool(row.get('is_private', False))
         raw_src = row.get('source_id')
         src_obj = Source.objects.filter(pk=raw_src).first() if raw_src else None
+        dedupe_key = (src_obj.id if src_obj else None, _normalize_note_ws(citation_detail), _normalize_note_ws(text))
 
         raw_id = row.get('id')
         note_obj = None
@@ -1364,23 +1520,49 @@ def _sync_entity_sourced_notes(obj, raw_notes, user):
             note_obj.dispute_group = dispute_group
             note_obj.sequence = idx
             note_obj.is_private = is_private
+            note_obj.passage_meta = _clean_passage_meta_input(
+                row, existing_meta=note_obj.passage_meta, citation_detail=citation_detail
+            )
             note_obj.save()
         else:
-            note_obj = SourcedNote.objects.create(
-                content_type=ct,
-                object_id=obj.pk,
-                note_type=note_type,
-                label=label,
-                date_context=date_context,
-                text=text,
-                source=src_obj,
-                citation_detail=citation_detail,
-                dispute_group=dispute_group,
-                sequence=idx,
-                is_private=is_private,
-                owner=user,
+            dup_note = kept_dedupe_map.get(dedupe_key) or _find_duplicate_entity_note(
+                ct, obj.pk, src_obj, citation_detail, text
             )
+            if dup_note is not None:
+                merged_meta = _clean_passage_meta_input(
+                    row, existing_meta=dup_note.passage_meta, citation_detail=citation_detail
+                )
+                update_fields = []
+                if merged_meta != (dup_note.passage_meta or {}):
+                    dup_note.passage_meta = merged_meta
+                    update_fields.append('passage_meta')
+                if label and not dup_note.label:
+                    dup_note.label = label
+                    update_fields.append('label')
+                if date_context and not dup_note.date_context:
+                    dup_note.date_context = date_context
+                    update_fields.append('date_context')
+                if update_fields:
+                    dup_note.save(update_fields=update_fields)
+                note_obj = dup_note
+            else:
+                note_obj = SourcedNote.objects.create(
+                    content_type=ct,
+                    object_id=obj.pk,
+                    note_type=note_type,
+                    label=label,
+                    date_context=date_context,
+                    text=text,
+                    source=src_obj,
+                    citation_detail=citation_detail,
+                    dispute_group=dispute_group,
+                    sequence=idx,
+                    is_private=is_private,
+                    passage_meta=_clean_passage_meta_input(row, citation_detail=citation_detail),
+                    owner=user,
+                )
         kept_ids.add(note_obj.id)
+        kept_dedupe_map[dedupe_key] = note_obj
 
     for old_id, old_note in existing.items():
         if old_id not in kept_ids:
@@ -1424,7 +1606,7 @@ def save_sourced_note_json(request):
         note_type = 'fact'
     label = (payload.get('label') or '').strip()[:100] or None
     date_context = (payload.get('date_context') or '').strip()[:100] or None
-    citation_detail = (payload.get('citation_detail') or '').strip()[:255] or None
+    citation_detail = _normalize_inline_citation_detail(payload.get('citation_detail')) or None
     dispute_group = (payload.get('dispute_group') or '').strip()[:100] or None
     is_private = bool(payload.get('is_private', False))
     source_id = payload.get('source_id') or None
@@ -1432,6 +1614,7 @@ def save_sourced_note_json(request):
 
     ct = ContentType.objects.get_for_model(ModelClass)
     note_id = payload.get('id')
+    deduplicated = False
     if note_id:
         note = get_object_or_404(SourcedNote, pk=note_id, content_type=ct, object_id=obj.pk)
         note.note_type = note_type
@@ -1442,30 +1625,59 @@ def save_sourced_note_json(request):
         note.citation_detail = citation_detail
         note.dispute_group = dispute_group
         note.is_private = is_private
+        note.passage_meta = _clean_passage_meta_input(
+            payload, existing_meta=note.passage_meta, citation_detail=citation_detail
+        )
         note.save()
     else:
-        max_seq = SourcedNote.objects.filter(content_type=ct, object_id=obj.pk).aggregate(
-            m=models.Max('sequence')
-        )['m']
-        next_seq = 0 if max_seq is None else max_seq + 1
-        note = SourcedNote.objects.create(
-            content_type=ct,
-            object_id=obj.pk,
-            note_type=note_type,
-            label=label,
-            date_context=date_context,
-            text=text,
-            source=source_obj,
-            citation_detail=citation_detail,
-            dispute_group=dispute_group,
-            sequence=next_seq,
-            is_private=is_private,
-            owner=request.user,
-        )
+        dup_note = _find_duplicate_entity_note(ct, obj.pk, source_obj, citation_detail, text)
+        if dup_note is not None:
+            merged_meta = _clean_passage_meta_input(
+                payload, existing_meta=dup_note.passage_meta, citation_detail=citation_detail
+            )
+            update_fields = []
+            if merged_meta != (dup_note.passage_meta or {}):
+                dup_note.passage_meta = merged_meta
+                update_fields.append('passage_meta')
+            if label and not dup_note.label:
+                dup_note.label = label
+                update_fields.append('label')
+            if date_context and not dup_note.date_context:
+                dup_note.date_context = date_context
+                update_fields.append('date_context')
+            if update_fields:
+                dup_note.save(update_fields=update_fields)
+            note = dup_note
+            deduplicated = True
+        else:
+            max_seq = SourcedNote.objects.filter(content_type=ct, object_id=obj.pk).aggregate(
+                m=models.Max('sequence')
+            )['m']
+            next_seq = 0 if max_seq is None else max_seq + 1
+            note = SourcedNote.objects.create(
+                content_type=ct,
+                object_id=obj.pk,
+                note_type=note_type,
+                label=label,
+                date_context=date_context,
+                text=text,
+                source=source_obj,
+                citation_detail=citation_detail,
+                dispute_group=dispute_group,
+                sequence=next_seq,
+                is_private=is_private,
+                passage_meta=_clean_passage_meta_input(payload, citation_detail=citation_detail),
+                owner=request.user,
+            )
 
     from django.core.cache import cache
     cache.clear()
-    return JsonResponse({'status': 'ok', 'id': note.id, 'dispute_group': note.dispute_group or ''})
+    return JsonResponse({
+        'status': 'ok',
+        'id': note.id,
+        'deduplicated': deduplicated,
+        'dispute_group': note.dispute_group or '',
+    })
 
 
 def delete_sourced_note_json(request, note_id):
