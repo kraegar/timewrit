@@ -4032,10 +4032,10 @@ class SecurityPrivacyAndRegressionTests(TestCase):
         self.assertEqual(rel_create.status_code, 200)
         rel_id = rel_create.json()['id']
 
-        # Edit from inverse side (p2's inspector viewing p1)
+        # Edit from p2's side (reciprocal row now exists directly on p2)
         p2_det = self.client.get(reverse('person_detail_json', args=[p2.id])).json()['person']
-        inv_rel = next(r for r in p2_det['relationships'] if r['id'] == rel_id)
-        self.assertFalse(inv_rel['is_from_self'])
+        inv_rel = next(r for r in p2_det['relationships'] if r['to_person_id'] == p1.id and r['type'] == 'spouse')
+        self.assertTrue(inv_rel['is_from_self'])
         self.assertEqual(inv_rel['raw_type'], 'spouse')
 
         rel_edit_inv = self.client.post(
@@ -5984,7 +5984,7 @@ class EntityMergeTestCase(TestCase):
         preview = preview_merge('person', p_surv, p_abs, user=self.owner)
         self.assertEqual(preview['summary']['events'], 2)
         self.assertEqual(preview['summary']['aliases'], 2)  # 'Wyatt Berry Stapp Earp' + 'Lion of Tombstone'
-        self.assertEqual(preview['summary']['relationships'], 1)
+        self.assertEqual(preview['summary']['relationships'], 2)
         self.assertIn('birth_date', preview['fields_to_fill'])
         self.assertNotIn('description', preview['fields_to_fill'])
 
@@ -8140,7 +8140,7 @@ class StagingWorkflowTests(TestCase):
         self.assertIsNone(ev_year.end_date)
         self.assertIsNone(ev_year.end_date_jdn)
         self.assertEqual(ev_year.start_date_granularity, 'year')
-        self.assertEqual(ev_year.start_date_precision, 'year')
+        self.assertEqual(ev_year.start_date_precision, 'circa')
 
         ev_circa = TimelineEvent.objects.get(title='Visit To Lamar', owner=self.user)
         self.assertEqual(ev_circa.start_date_granularity, 'year')
@@ -8148,17 +8148,17 @@ class StagingWorkflowTests(TestCase):
 
         nicholas = Person.objects.get(name='Nicholas Porter Earp', owner=self.user)
         self.assertEqual(nicholas.birth_date_granularity, 'year')
-        self.assertEqual(nicholas.birth_date_precision, 'year')
+        self.assertEqual(nicholas.birth_date_precision, 'circa')
         self.assertEqual(nicholas.death_date_granularity, 'month')
         self.assertEqual(nicholas.death_date_precision, 'month')
 
         loc = Location.objects.get(name='Van Buren, Arkansas', owner=self.user)
         self.assertEqual(loc.established_date_granularity, 'year')
-        self.assertEqual(loc.established_date_precision, 'year')
+        self.assertEqual(loc.established_date_precision, 'circa')
 
         rel = PersonRelationship.objects.get(from_person=nicholas, relationship_type='spouse')
         self.assertEqual(rel.start_date_granularity, 'year')
-        self.assertEqual(rel.start_date_precision, 'year')
+        self.assertEqual(rel.start_date_precision, 'circa')
 
     def test_alias_hygiene_cross_person_dedup_and_relationship_note_dedup(self):
         from .models import EventParticipant, PersonAlias, PersonRelationship, SourcedNote
@@ -13103,13 +13103,13 @@ class PassageGroupedIngestionTests(TestCase):
         batch2 = create_staging_batch(self.editor, raw2, timeline_id=self.tl.id, source_id=self.source.id)
         commit_batch(batch2, self.editor)
 
-        self.assertEqual(PersonRelationship.objects.filter(relationship_type='spouse').count(), 1)
-        self.assertEqual(PersonRelationship.objects.filter(relationship_type='sibling').count(), 1)
-        self.assertEqual(PersonRelationship.objects.filter(relationship_type='friend').count(), 1)
+        self.assertEqual(PersonRelationship.objects.filter(relationship_type='spouse').count(), 2)
+        self.assertEqual(PersonRelationship.objects.filter(relationship_type='sibling').count(), 2)
+        self.assertEqual(PersonRelationship.objects.filter(relationship_type='friend').count(), 2)
 
-        spouse_rel = PersonRelationship.objects.get(relationship_type='spouse')
-        self.assertEqual(spouse_rel.notes, 'Married in Lamar.')
-        self.assertIsNotNone(spouse_rel.start_date_jdn)
+        for spouse_rel in PersonRelationship.objects.filter(relationship_type='spouse'):
+            self.assertEqual(spouse_rel.notes, 'Married in Lamar.')
+            self.assertIsNotNone(spouse_rel.start_date_jdn)
 
     def test_get_staging_schema_payload_includes_extractor_prompt_without_secrets(self):
         from django.test import override_settings
@@ -14301,3 +14301,343 @@ class PassageGroupedIngestionTests(TestCase):
         res = commit_batch(batch, self.editor)
         self.assertEqual(res['batch_status'], 'committed')
         self.assertTrue(Person.objects.filter(name='Ike Clanton').exists())
+
+
+class InverseRelationshipAndCoarseDateHygieneTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(username='hygiene_owner', password='pw', is_staff=True)
+        self.tl = Timeline.objects.create(name='Hygiene Timeline', owner=self.owner)
+        self.source = Source.objects.create(title='Archival Ledger', owner=self.owner)
+
+    def test_staging_commit_inverse_relationships_and_citation_detail_normalization(self):
+        from .models import PersonRelationship
+        from .staging import commit_batch, create_staging_batch
+
+        raw = {
+            'title': 'Inverse Rels & Citations',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'quote': 'Nicholas was father of Wyatt; Wyatt married Mattie; Wyatt and Virgil were siblings; Doc was an associate of Wyatt.',
+                    'citation_detail': '24',
+                    'relevance': 'high',
+                    'extractions': [
+                        {'record_type': 'person', 'payload': {'name': 'Nicholas Earp'}},
+                        {'record_type': 'person', 'payload': {'name': 'Wyatt Earp'}},
+                        {'record_type': 'person', 'payload': {'name': 'Mattie Blaylock'}},
+                        {'record_type': 'person', 'payload': {'name': 'Virgil Earp'}},
+                        {'record_type': 'person', 'payload': {'name': 'Doc Holliday'}},
+                        {
+                            'record_type': 'relationship',
+                            'citation_detail': '24',
+                            'payload': {
+                                'from_person': 'Nicholas Earp',
+                                'to_person': 'Wyatt Earp',
+                                'relationship_type': 'parent',
+                                'notes': 'Father and son.',
+                            },
+                        },
+                        {
+                            'record_type': 'relationship',
+                            'citation_detail': '32-33',
+                            'payload': {
+                                'from_person': 'Wyatt Earp',
+                                'to_person': 'Mattie Blaylock',
+                                'relationship_type': 'spouse',
+                                'start_date': '1870',
+                            },
+                        },
+                        {
+                            'record_type': 'relationship',
+                            'citation_detail': 'ch. 4, p. 50',
+                            'payload': {
+                                'from_person': 'Wyatt Earp',
+                                'to_person': 'Virgil Earp',
+                                'relationship_type': 'sibling',
+                            },
+                        },
+                        {
+                            'record_type': 'relationship',
+                            'payload': {
+                                'from_person': 'Doc Holliday',
+                                'to_person': 'Wyatt Earp',
+                                'relationship_type': 'associate',
+                            },
+                        },
+                    ],
+                }
+            ],
+        }
+        batch = create_staging_batch(self.owner, raw, timeline_id=self.tl.id, source_id=self.source.id)
+        commit_batch(batch, self.owner)
+
+        nicholas = Person.objects.get(name='Nicholas Earp')
+        wyatt = Person.objects.get(name='Wyatt Earp')
+        mattie = Person.objects.get(name='Mattie Blaylock')
+        virgil = Person.objects.get(name='Virgil Earp')
+        doc = Person.objects.get(name='Doc Holliday')
+
+        # Reciprocal edges exist and citations are normalized
+        parent_rel = PersonRelationship.objects.get(from_person=nicholas, to_person=wyatt, relationship_type='parent')
+        child_rel = PersonRelationship.objects.get(from_person=wyatt, to_person=nicholas, relationship_type='child')
+        self.assertEqual(parent_rel.citation_detail, 'p. 24')
+        self.assertEqual(child_rel.citation_detail, 'p. 24')
+        self.assertEqual(child_rel.notes, 'Father and son.')
+
+        spouse_a = PersonRelationship.objects.get(from_person=wyatt, to_person=mattie, relationship_type='spouse')
+        spouse_b = PersonRelationship.objects.get(from_person=mattie, to_person=wyatt, relationship_type='spouse')
+        self.assertEqual(spouse_a.citation_detail, 'pp. 32–33')
+        self.assertEqual(spouse_b.citation_detail, 'pp. 32–33')
+        self.assertEqual(spouse_b.start_date_granularity, 'year')
+        self.assertEqual(spouse_b.start_date_precision, 'circa')
+
+        self.assertTrue(PersonRelationship.objects.filter(from_person=virgil, to_person=wyatt, relationship_type='sibling').exists())
+        self.assertEqual(
+            PersonRelationship.objects.get(from_person=virgil, to_person=wyatt, relationship_type='sibling').citation_detail,
+            'ch. 4, p. 50',
+        )
+        self.assertTrue(PersonRelationship.objects.filter(from_person=wyatt, to_person=doc, relationship_type='associate').exists())
+
+    def test_manual_relationship_create_update_delete_syncs_inverse(self):
+        from .models import PersonRelationship
+
+        p1 = Person.objects.create(name='Bat Masterson', owner=self.owner)
+        p2 = Person.objects.create(name='Luke Short', owner=self.owner)
+        self.client.force_login(self.owner)
+
+        # Create
+        resp = self.client.post(
+            reverse('save_relationship_json'),
+            data=json.dumps({
+                'from_person_id': p1.id,
+                'to_person_id': p2.id,
+                'relationship_type': 'mentor',
+                'start_date': '1878',
+                'start_date_granularity': 'year',
+                'source_id': self.source.id,
+                'citation_detail': '19',
+                'notes': 'Dodge City mentor.',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        rel_id = resp.json()['id']
+
+        inv = PersonRelationship.objects.get(from_person=p2, to_person=p1, relationship_type='student')
+        self.assertEqual(inv.start_date_granularity, 'year')
+        self.assertEqual(inv.start_date_precision, 'circa')
+        self.assertEqual(inv.citation_detail, 'p. 19')
+        self.assertEqual(inv.notes, 'Dodge City mentor.')
+
+        # Update
+        resp_upd = self.client.post(
+            reverse('save_relationship_json'),
+            data=json.dumps({
+                'id': rel_id,
+                'from_person_id': p1.id,
+                'to_person_id': p2.id,
+                'relationship_type': 'employer',
+                'start_date': '1879-04',
+                'start_date_granularity': 'month',
+                'source_id': self.source.id,
+                'citation_detail': '20-21',
+                'notes': 'Updated role.',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_upd.status_code, 200)
+        self.assertFalse(PersonRelationship.objects.filter(from_person=p2, to_person=p1, relationship_type='student').exists())
+        inv_upd = PersonRelationship.objects.get(from_person=p2, to_person=p1, relationship_type='employee')
+        self.assertEqual(inv_upd.start_date_granularity, 'month')
+        self.assertEqual(inv_upd.start_date_precision, 'month')
+        self.assertEqual(inv_upd.citation_detail, 'pp. 20–21')
+        self.assertEqual(inv_upd.notes, 'Updated role.')
+
+        # Delete
+        resp_del = self.client.post(reverse('delete_relationship_json', args=[rel_id]))
+        self.assertEqual(resp_del.status_code, 200)
+        self.assertEqual(PersonRelationship.objects.count(), 0)
+
+    def test_v2_export_import_round_trip_and_legacy_one_way_import(self):
+        from .importers.json_importer import JsonEventImporter
+        from .interchange import export_workspace_bundle
+        from .models import PersonRelationship
+
+        p1 = Person.objects.create(name='Henry Clay', birth_date='1777-01-01', birth_date_granularity='year', birth_date_precision='exact', owner=self.owner)
+        p2 = Person.objects.create(name='Thomas Clay', owner=self.owner)
+        p1.timelines.add(self.tl)
+        p2.timelines.add(self.tl)
+        PersonRelationship.objects.create(
+            from_person=p1,
+            to_person=p2,
+            relationship_type='parent',
+            start_date='1803-01-01',
+            start_date_granularity='year',
+            source=self.source,
+            citation_detail='p. 5',
+        )
+        bundle = export_workspace_bundle(self.owner, timeline_ids=[self.tl.id])
+        # Null death_date emits None precision/granularity, coarse year emits circa
+        clay_out = next(p for p in bundle['people'] if p['name'] == 'Henry Clay')
+        self.assertEqual(clay_out['birth_date_granularity'], 'year')
+        self.assertEqual(clay_out['birth_date_precision'], 'circa')
+        self.assertIsNone(clay_out['death_date_precision'])
+        self.assertIsNone(clay_out['death_date_granularity'])
+        self.assertEqual(len(clay_out['relationships']), 1)
+
+        # Round-trip re-import does not duplicate relationships
+        importer = JsonEventImporter(user=self.owner)
+        res = importer.import_bundle(bundle, mode='commit')
+        self.assertTrue(res['ok'], res.get('errors'))
+        self.assertEqual(PersonRelationship.objects.filter(from_person=p1, to_person=p2, relationship_type='parent').count(), 1)
+        self.assertEqual(PersonRelationship.objects.filter(from_person=p2, to_person=p1, relationship_type='child').count(), 1)
+
+        # Legacy one-way export auto-generates missing inverse on import
+        PersonRelationship.objects.all().delete()
+        legacy_bundle = {
+            'schema_version': '2.0',
+            'people': [
+                {
+                    'export_uid': 'person:a',
+                    'name': 'Henry Clay',
+                    'relationships': [
+                        {
+                            'to_person_export_uid': 'person:b',
+                            'to_person_name': 'Thomas Clay',
+                            'relationship_type': 'parent',
+                            'start_date': '1803-01-01',
+                            'start_date_granularity': 'year',
+                        }
+                    ],
+                },
+                {'export_uid': 'person:b', 'name': 'Thomas Clay', 'relationships': []},
+            ],
+        }
+        res_leg = importer.import_bundle(legacy_bundle, mode='commit')
+        self.assertTrue(res_leg['ok'], res_leg.get('errors'))
+        self.assertEqual(PersonRelationship.objects.filter(from_person=p2, to_person=p1, relationship_type='child').count(), 1)
+
+    def test_seasonal_and_coarse_date_normalization_and_formatting(self):
+        from .dates import format_historical_date
+        from .ingestion_normalizer import normalize_ingestion_payload
+        from .models import EntityCitation
+
+        raw = {
+            'title': 'Seasonal Dates',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'quote': 'In spring 1874 they moved; early summer 1877 they camped; by April 1878 they settled; prior to May 12, 1871 they departed.',
+                    'citation_detail': '12',
+                    'relevance': 'high',
+                    'extractions': [
+                        {'record_type': 'event', 'payload': {'title': 'Spring Move', 'start_date': 'spring 1874'}},
+                        {'record_type': 'event', 'payload': {'title': 'Summer Camp', 'start_date': 'early summer 1877'}},
+                        {'record_type': 'event', 'payload': {'title': 'Fall Arrival', 'start_date': 'fall 1877'}},
+                        {'record_type': 'event', 'payload': {'title': 'Winter Stay', 'start_date': 'winter 1876'}},
+                        {'record_type': 'event', 'payload': {'title': 'Settlement', 'start_date': 'by April 1878'}},
+                        {'record_type': 'event', 'payload': {'title': 'Departure', 'start_date': 'prior to May 12, 1871'}},
+                        {'record_type': 'event', 'payload': {'title': 'Year Only', 'start_date': '1868'}},
+                    ],
+                }
+            ],
+        }
+        norm = normalize_ingestion_payload(raw)
+        evs = {r['payload']['title']: r['payload'] for r in norm['records'] if r['record_type'] == 'event'}
+
+        for title, phrase in [
+            ('Spring Move', 'spring 1874'),
+            ('Summer Camp', 'early summer 1877'),
+            ('Fall Arrival', 'fall 1877'),
+            ('Winter Stay', 'winter 1876'),
+        ]:
+            self.assertEqual(evs[title]['start_date_granularity'], 'year')
+            self.assertEqual(evs[title]['start_date_precision'], 'circa')
+            self.assertEqual(evs[title]['date_text'], phrase)
+
+        self.assertEqual(evs['Settlement']['start_date_granularity'], 'month')
+        self.assertEqual(evs['Settlement']['start_date_precision'], 'before')
+        self.assertEqual(evs['Departure']['start_date_granularity'], 'day')
+        self.assertEqual(evs['Departure']['start_date_precision'], 'before')
+        self.assertEqual(evs['Year Only']['start_date_granularity'], 'year')
+        self.assertEqual(evs['Year Only']['start_date_precision'], 'circa')
+
+        # Formatting never emits Jan 1 or YYYY-01-01 for year/month granularity
+        self.assertEqual(format_historical_date('1874-01-01', 'circa', 'year'), 'c. 1874')
+        self.assertEqual(format_historical_date('1878-04-01', 'before', 'month'), 'bef. April 1878')
+        self.assertEqual(format_historical_date('1871-05-12', 'before', 'day'), 'bef. May 12, 1871')
+
+        # source_detail_view renders start_date_display instead of raw Y-m-d / F j, Y
+        ev_obj = TimelineEvent.objects.create(
+            title='Spring 1874 Event',
+            start_date='1874-01-01',
+            start_date_granularity='year',
+            start_date_precision='circa',
+            owner=self.owner,
+        )
+        ev_obj.timelines.add(self.tl)
+        ct_ev = ContentType.objects.get_for_model(TimelineEvent)
+        EntityCitation.objects.create(content_type=ct_ev, object_id=ev_obj.id, field_name='start_date', source=self.source)
+        self.client.force_login(self.owner)
+        resp = self.client.get(reverse('source_detail', args=[self.source.id]))
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode('utf-8')
+        self.assertIn('c. 1874', html)
+        self.assertNotIn('1874-01-01', html)
+        self.assertNotIn('January 1, 1874', html)
+
+    def test_management_commands_backfill_and_normalize_coarse_dates(self):
+        from io import StringIO
+        from django.core.management import call_command
+        from .models import PersonRelationship
+
+        p1 = Person.objects.create(name='Person One', owner=self.owner)
+        p2 = Person.objects.create(name='Person Two', owner=self.owner)
+        rel = PersonRelationship(from_person=p1, to_person=p2, relationship_type='parent')
+        rel.save(sync_inverse=False)
+        self.assertEqual(PersonRelationship.objects.count(), 1)
+
+        out_dry = StringIO()
+        call_command('backfill_inverse_relationships', '--dry-run', stdout=out_dry)
+        self.assertIn('1 would create', out_dry.getvalue())
+        self.assertEqual(PersonRelationship.objects.count(), 1)
+
+        out_live = StringIO()
+        call_command('backfill_inverse_relationships', stdout=out_live)
+        self.assertIn('1 created', out_live.getvalue())
+        self.assertEqual(PersonRelationship.objects.count(), 2)
+        self.assertTrue(PersonRelationship.objects.filter(from_person=p2, to_person=p1, relationship_type='child').exists())
+
+        # Idempotent second run
+        out_again = StringIO()
+        call_command('backfill_inverse_relationships', stdout=out_again)
+        self.assertIn('0 created', out_again.getvalue())
+
+        # Create a YYYY-01-01 event with seasonal context marked exact/day
+        ev = TimelineEvent(
+            title='Seasonal Event',
+            description='Occurred in the spring of 1874.',
+            start_date='1874-01-01',
+            start_date_granularity='day',
+            start_date_precision='exact',
+            owner=self.owner,
+        )
+        ev.save()
+
+        out_date_dry = StringIO()
+        call_command('normalize_coarse_dates', '--dry-run', stdout=out_date_dry)
+        self.assertIn('Would normalize 1 record(s)', out_date_dry.getvalue())
+        ev.refresh_from_db()
+        self.assertEqual(ev.start_date_granularity, 'day')
+
+        out_date_live = StringIO()
+        call_command('normalize_coarse_dates', stdout=out_date_live)
+        self.assertIn('Normalized 1 record(s)', out_date_live.getvalue())
+        ev.refresh_from_db()
+        self.assertEqual(ev.start_date_granularity, 'year')
+        self.assertEqual(ev.start_date_precision, 'circa')
+
+        # Idempotent second run
+        out_date_again = StringIO()
+        call_command('normalize_coarse_dates', stdout=out_date_again)
+        self.assertIn('Normalized 0 record(s)', out_date_again.getvalue())

@@ -11,7 +11,8 @@ from ..models import (
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.db.models import Q
-from ..dates import parse_historical_date
+from ..dates import normalize_coarse_date_fields, parse_historical_date
+from ..ingestion_normalizer import normalize_citation_detail
 from django.db import transaction
 from django.utils.dateparse import parse_date, parse_time
 from django.contrib.contenttypes.models import ContentType
@@ -737,6 +738,9 @@ class JsonEventImporter:
         if raw_prec and raw_prec not in cls._V2_VALID_PRECISIONS:
             raise ValueError(f"Invalid precision for '{field_name}_precision': {raw_prec!r}")
 
+        if jdn is None:
+            return None, None, None
+
         inferred_gran = None
         if iso_val not in (None, ""):
             _, inferred_gran = parse_historical_date(iso_val)
@@ -748,20 +752,7 @@ class JsonEventImporter:
         else:
             eff_gran = default_granularity
 
-        if raw_prec in ("circa", "before", "after", "decade"):
-            eff_prec = raw_prec
-        elif eff_gran == "decade":
-            eff_prec = "decade"
-        elif eff_gran == "century":
-            eff_prec = "circa"
-        elif eff_gran in ("year", "month"):
-            eff_prec = eff_gran
-        elif raw_prec in cls._V2_VALID_PRECISIONS:
-            eff_prec = raw_prec
-        else:
-            eff_prec = "exact"
-
-        return jdn, eff_gran, eff_prec
+        return normalize_coarse_date_fields(jdn, eff_gran, raw_prec)
 
     @staticmethod
     def _v2_detect_parent_cycles(items: List[Dict[str, Any]], kind: str, name_key: str) -> List[str]:
@@ -1022,6 +1013,7 @@ class JsonEventImporter:
                     parent_obj = uid_map["source"].get(s.get("parent_export_uid"))
                     if not parent_obj and s.get("parent_title"):
                         parent_obj = Source.objects.filter(title=s["parent_title"], owner=self.user).first()
+                    orig_jdn, orig_gran, orig_prec = self._v2_resolve_date_meta(s, "original_date")
                     obj, created = Source.objects.update_or_create(
                         title=s["title"],
                         owner=self.user,
@@ -1032,13 +1024,12 @@ class JsonEventImporter:
                             "url": s.get("url") or None,
                             "publication_date": s.get("publication_date") or "",
                             "archive_reference": s.get("archive_reference") or "",
-                            "original_date_precision": s.get("original_date_precision") or "exact",
-                            "original_date_granularity": s.get("original_date_granularity") or "day",
+                            "original_date_precision": orig_prec,
+                            "original_date_granularity": orig_gran,
                             "needs_research": bool(s.get("needs_research", False)),
                             "is_private": bool(s.get("is_private", False)),
                         },
                     )
-                    orig_jdn = self._v2_resolve_jdn(s, "original_date")
                     if orig_jdn is not None:
                         obj.set_historical_date("original_date", orig_jdn)
                         obj.save(update_fields=["original_date", "original_date_jdn"])
@@ -1192,12 +1183,14 @@ class JsonEventImporter:
                             defaults={"alias_type": al.get("alias_type") or "other"},
                         )
                         al_obj.alias_type = al.get("alias_type") or al_obj.alias_type or "other"
-                        al_obj.valid_from_precision = al.get("valid_from_precision") or "exact"
-                        al_obj.valid_from_granularity = al.get("valid_from_granularity") or "day"
-                        al_obj.valid_to_precision = al.get("valid_to_precision") or "exact"
-                        al_obj.valid_to_granularity = al.get("valid_to_granularity") or "day"
-                        al_obj.set_historical_date("valid_from", self._v2_resolve_jdn(al, "valid_from"))
-                        al_obj.set_historical_date("valid_to", self._v2_resolve_jdn(al, "valid_to"))
+                        vf_jdn, vf_gran, vf_prec = self._v2_resolve_date_meta(al, "valid_from")
+                        vt_jdn, vt_gran, vt_prec = self._v2_resolve_date_meta(al, "valid_to")
+                        al_obj.valid_from_precision = vf_prec
+                        al_obj.valid_from_granularity = vf_gran
+                        al_obj.valid_to_precision = vt_prec
+                        al_obj.valid_to_granularity = vt_gran
+                        al_obj.set_historical_date("valid_from", vf_jdn)
+                        al_obj.set_historical_date("valid_to", vt_jdn)
                         al_obj.save()
 
                     _reg("person", p, obj)
@@ -1220,22 +1213,49 @@ class JsonEventImporter:
                         if not rel_src and r.get("source_title"):
                             rel_src = Source.objects.filter(title=r["source_title"], owner=self.user).first()
                         r_type = r.get("relationship_type") or r.get("type")
-                        rel_obj, created = PersonRelationship.objects.update_or_create(
+                        s_jdn, s_gran, s_prec = self._v2_resolve_date_meta(r, "start_date")
+                        e_jdn, e_gran, e_prec = self._v2_resolve_date_meta(r, "end_date")
+                        cit_detail = normalize_citation_detail(r.get("citation_detail")) or None
+
+                        existing_rel = PersonRelationship.objects.filter(
                             from_person=from_p,
                             to_person=to_p,
                             relationship_type=r_type,
-                            defaults={
-                                "start_date_precision": r.get("start_date_precision") or "exact",
-                                "start_date_granularity": r.get("start_date_granularity") or "day",
-                                "end_date_precision": r.get("end_date_precision") or "exact",
-                                "end_date_granularity": r.get("end_date_granularity") or "day",
-                                "notes": r.get("notes") or "",
-                                "source": rel_src,
-                                "citation_detail": r.get("citation_detail") or None,
-                            },
+                            start_date_jdn=s_jdn,
+                            source=rel_src,
+                        ).first()
+                        if existing_rel is None and rel_src is not None:
+                            existing_rel = PersonRelationship.objects.filter(
+                                from_person=from_p,
+                                to_person=to_p,
+                                relationship_type=r_type,
+                                start_date_jdn=s_jdn,
+                                source__isnull=True,
+                            ).first()
+                        if existing_rel is None:
+                            existing_rel = PersonRelationship.objects.filter(
+                                from_person=from_p,
+                                to_person=to_p,
+                                relationship_type=r_type,
+                                start_date_jdn=s_jdn,
+                                end_date_jdn=e_jdn,
+                            ).first()
+
+                        created = existing_rel is None
+                        rel_obj = existing_rel or PersonRelationship(
+                            from_person=from_p,
+                            to_person=to_p,
+                            relationship_type=r_type,
                         )
-                        rel_obj.set_historical_date("start_date", self._v2_resolve_jdn(r, "start_date"))
-                        rel_obj.set_historical_date("end_date", self._v2_resolve_jdn(r, "end_date"))
+                        rel_obj.start_date_precision = s_prec
+                        rel_obj.start_date_granularity = s_gran
+                        rel_obj.end_date_precision = e_prec
+                        rel_obj.end_date_granularity = e_gran
+                        rel_obj.notes = r.get("notes") or ""
+                        rel_obj.source = rel_src
+                        rel_obj.citation_detail = cit_detail
+                        rel_obj.set_historical_date("start_date", s_jdn)
+                        rel_obj.set_historical_date("end_date", e_jdn)
                         rel_obj.save()
                         _bump("relationships", created)
 

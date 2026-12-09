@@ -188,6 +188,52 @@ def _coerce_jdn(val) -> int | None:
     return jdn
 
 
+_VALID_COARSE_GRANULARITIES = frozenset({'day', 'month', 'year', 'decade', 'century'})
+_VALID_COARSE_PRECISIONS = frozenset({'exact', 'circa', 'before', 'after', 'decade'})
+
+
+def normalize_coarse_date_fields(jdn, granularity=None, precision=None, *, allow_exact_year=False):
+    """
+    Enforces consistency between a JDN, `granularity`, and `precision`.
+    Returns `(anchored_jdn, eff_granularity, eff_precision)`:
+      - Year-granularity dates anchor to YYYY-01-01 and default precision to 'circa'
+        (never 'exact' unless `allow_exact_year=True`).
+      - Month-granularity dates anchor to YYYY-MM-01 and default precision to 'month'
+        (unless 'circa'/'before'/'after').
+      - Null JDN returns `(None, None, None)`.
+    """
+    if jdn is None:
+        return None, None, None
+
+    gran = str(granularity or 'day').strip().lower()
+    if gran not in _VALID_COARSE_GRANULARITIES:
+        gran = 'day'
+
+    y, m, _ = jdn_to_astro(int(jdn))
+    if gran in ('year', 'decade', 'century'):
+        jdn = astro_to_jdn(y, 1, 1)
+    elif gran == 'month':
+        jdn = astro_to_jdn(y, m, 1)
+
+    prec = str(precision or '').strip().lower()
+    if prec in ('circa', 'before', 'after'):
+        eff_prec = prec
+    elif gran == 'decade':
+        eff_prec = 'decade'
+    elif gran == 'century':
+        eff_prec = 'circa'
+    elif gran == 'year':
+        eff_prec = 'exact' if (allow_exact_year and prec == 'exact') else 'circa'
+    elif gran == 'month':
+        eff_prec = 'month'
+    elif prec in _VALID_COARSE_PRECISIONS:
+        eff_prec = prec
+    else:
+        eff_prec = 'exact'
+
+    return int(jdn), gran, eff_prec
+
+
 def normalize_calendar_config(raw) -> dict:
     """Validates and normalizes a Timeline's optional custom calendar skin JSON."""
     if not raw or not isinstance(raw, dict):
@@ -363,8 +409,13 @@ def parse_historical_date(val, calendar_config=None) -> tuple[int | None, str | 
         except ValueError:
             return None, None
 
-    # Strip leading uncertainty keywords if user typed "c. 44 BCE" into a date box
-    clean_s = re.sub(r'^(?:c\.|ca\.|circa|bef\.|before|aft\.|after)\s+', '', s, flags=re.I).strip()
+    # Strip leading uncertainty keywords if user typed "c. 44 BCE" or "by April 1878" into a date box
+    clean_s = re.sub(
+        r'^(?:c\.|ca\.|circa|about|approx\.?|around|bef\.|before|by|prior\s+to|aft\.|after|since)\s+',
+        '',
+        s,
+        flags=re.I,
+    ).strip()
 
     # Decade format: "1880s", "40s BCE"
     m = re.fullmatch(r'(\d{1,6})s(?:\s+([A-Za-z][A-Za-z0-9.\s-]{0,30}))?', clean_s, flags=re.I)
@@ -513,6 +564,8 @@ def format_historical_date(val, precision='exact', granularity='day', calendar_c
     suffix_part = f" {suffix}" if suffix else ""
 
     granularity = granularity or 'day'
+    if granularity == 'day' and precision in ('year', 'month'):
+        granularity = precision
     if precision == 'decade' or granularity == 'decade':
         decade = (abs(disp_y) // 10) * 10
         if disp_y < 0 and not is_before:

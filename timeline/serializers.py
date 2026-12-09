@@ -1,6 +1,23 @@
-from .dates import compute_age_jdn
+from .dates import compute_age_jdn, normalize_coarse_date_fields
 from .models import Tag, Source, Location, Person, PersonRelationship, Timeline, TimelineEvent, Story, StoryEvent, Attachment, format_date_with_precision
 from .permissions import can_view_private_record, is_global_researcher
+
+
+def _serialized_date_meta(obj, field_name):
+    """
+    Returns `(precision, granularity)` for serialized output, returning `(None, None)`
+    for null dates and normalizing coarse year/month dates.
+    """
+    jdn = obj.get_historical_jdn(field_name)
+    iso = obj.get_historical_iso(field_name)
+    if jdn is None and iso is None:
+        return None, None
+    raw_prec = getattr(obj, f'{field_name}_precision', None)
+    raw_gran = getattr(obj, f'{field_name}_granularity', None)
+    if jdn is not None:
+        _, eff_gran, eff_prec = normalize_coarse_date_fields(jdn, raw_gran, raw_prec)
+        return eff_prec, eff_gran
+    return raw_prec, raw_gran
 
 
 def _can_serialize_private(obj, include_private=False, request_user=None):
@@ -276,6 +293,7 @@ def serialize_source(source, sources_cache=None, include_private=False, request_
         return None
     
     if sources_cache is not None and source.id not in sources_cache:
+        orig_prec, orig_gran = _serialized_date_meta(source, 'original_date')
         data = {
             'id': source.id,
             'title': source.title,
@@ -286,8 +304,8 @@ def serialize_source(source, sources_cache=None, include_private=False, request_
             'publication_date': source.publication_date,
             'archive_reference': source.archive_reference or '',
             'original_date': source.get_historical_iso('original_date'),
-            'original_date_precision': source.original_date_precision,
-            'original_date_granularity': source.original_date_granularity,
+            'original_date_precision': orig_prec,
+            'original_date_granularity': orig_gran,
             'parent_title': source.parent.title if source.parent else None,
             'tags': serialize_tags(source.tags),
             'attachments': serialize_attachments(source.attachments, include_private),
@@ -409,11 +427,11 @@ def serialize_location(location, sources_cache=None, event_date=None, request_us
         'link': location.link,
         'wikipedia_url': location.wikipedia_url,
         'established_date': location.get_historical_iso('established_date'),
-        'established_date_precision': location.established_date_precision,
-        'established_date_granularity': location.established_date_granularity,
+        'established_date_precision': _serialized_date_meta(location, 'established_date')[0],
+        'established_date_granularity': _serialized_date_meta(location, 'established_date')[1],
         'ceased_date': location.get_historical_iso('ceased_date'),
-        'ceased_date_precision': location.ceased_date_precision,
-        'ceased_date_granularity': location.ceased_date_granularity,
+        'ceased_date_precision': _serialized_date_meta(location, 'ceased_date')[0],
+        'ceased_date_granularity': _serialized_date_meta(location, 'ceased_date')[1],
         'owner': location.owner.username if location.owner else None,
         'timeline_ids': [t.id for t in location.timelines.all()],
         'tags': serialize_tags(location.tags),
@@ -516,13 +534,13 @@ def serialize_person(person, sources_cache=None, include_details=True, relations
             'wikipedia_url': person.wikipedia_url,
             'birth_date': person.get_historical_iso('birth_date'),
             'birth_date_jdn': person.get_historical_jdn('birth_date'),
-            'birth_date_precision': person.birth_date_precision,
-            'birth_date_granularity': person.birth_date_granularity,
+            'birth_date_precision': _serialized_date_meta(person, 'birth_date')[0],
+            'birth_date_granularity': _serialized_date_meta(person, 'birth_date')[1],
             'birth_location_name': person.birth_location.name if person.birth_location else None,
             'death_date': person.get_historical_iso('death_date'),
             'death_date_jdn': person.get_historical_jdn('death_date'),
-            'death_date_precision': person.death_date_precision,
-            'death_date_granularity': person.death_date_granularity,
+            'death_date_precision': _serialized_date_meta(person, 'death_date')[0],
+            'death_date_granularity': _serialized_date_meta(person, 'death_date')[1],
             'death_location_name': person.death_location.name if person.death_location else None,
             'burial_location': person.burial_location,
             'relationships': relationships_data,
@@ -571,16 +589,18 @@ def serialize_timeline(timeline, include_private=False, request_user=None):
     return data
 
 def serialize_person_relationship(rel):
+    s_prec, s_gran = _serialized_date_meta(rel, 'start_date')
+    e_prec, e_gran = _serialized_date_meta(rel, 'end_date')
     return {
         'from_person_name': rel.from_person.name,
         'to_person_name': rel.to_person.name,
         'relationship_type': rel.relationship_type,
         'start_date': rel.get_historical_iso('start_date'),
-        'start_date_precision': rel.start_date_precision,
-        'start_date_granularity': rel.start_date_granularity,
+        'start_date_precision': s_prec,
+        'start_date_granularity': s_gran,
         'end_date': rel.get_historical_iso('end_date'),
-        'end_date_precision': rel.end_date_precision,
-        'end_date_granularity': rel.end_date_granularity,
+        'end_date_precision': e_prec,
+        'end_date_granularity': e_gran,
         'notes': rel.notes,
         'source_id': rel.source_id,
         'source_title': rel.source.title if rel.source else None,
@@ -673,13 +693,13 @@ def serialize_event(event, sources_cache=None, request_user=None, include_privat
         'description': event.description,
         'start_date': start_iso,
         'start_date_jdn': start_jdn,
-        'start_date_precision': event.start_date_precision,
-        'start_date_granularity': event.start_date_granularity,
+        'start_date_precision': _serialized_date_meta(event, 'start_date')[0],
+        'start_date_granularity': _serialized_date_meta(event, 'start_date')[1],
         'start_time': event.start_time.strftime('%H:%M:%S') if event.start_time else None,
         'end_date': end_iso,
         'end_date_jdn': event.get_historical_jdn('end_date'),
-        'end_date_precision': event.end_date_precision,
-        'end_date_granularity': event.end_date_granularity,
+        'end_date_precision': _serialized_date_meta(event, 'end_date')[0],
+        'end_date_granularity': _serialized_date_meta(event, 'end_date')[1],
         'end_time': event.end_time.strftime('%H:%M:%S') if event.end_time else None,
         'day_order': event.day_order,
         'is_era_band': bool(event.is_era_band),

@@ -95,6 +95,30 @@ def _parse_historical_jdn_or_none(val, calendar_config=None):
     return jdn
 
 
+def _parse_and_normalize_date_input(raw_date, raw_prec=None, raw_gran=None, calendar_config=None):
+    """
+    Parses a manual form/JSON date string and returns `(jdn, eff_prec, eff_gran)`.
+    Anchors coarse year/month dates and avoids marking year-only dates as 'exact'.
+    Returns `(None, None, None)` when `raw_date` is empty or unparseable.
+    """
+    from .dates import normalize_coarse_date_fields
+    if raw_date is None or str(raw_date).strip() == '':
+        return None, None, None
+    jdn, inferred_gran = parse_historical_date(raw_date, calendar_config=calendar_config)
+    if jdn is None:
+        return None, None, None
+    valid_gran = {c[0] for c in DATE_GRANULARITY_CHOICES}
+    gran_in = (raw_gran or '').strip().lower()
+    if inferred_gran and inferred_gran != 'day':
+        eff_gran = inferred_gran
+    elif gran_in in valid_gran:
+        eff_gran = gran_in
+    else:
+        eff_gran = inferred_gran or 'day'
+    norm_jdn, norm_gran, norm_prec = normalize_coarse_date_fields(jdn, eff_gran, raw_prec)
+    return norm_jdn, norm_prec, norm_gran
+
+
 def _get_active_calendar_config_for_timelines(timeline_ids):
     ids = [int(x) for x in (timeline_ids or []) if str(x).isdigit()]
     if not ids:
@@ -423,7 +447,12 @@ def save_event_json(request):
 
     tl_ids_for_cal = payload.get('timeline_ids') if 'timeline_ids' in payload else (list(event.timelines.values_list('id', flat=True)) if event.pk else [])
     cal_cfg = _get_active_calendar_config_for_timelines(tl_ids_for_cal)
-    start_jdn = _parse_historical_jdn_or_none(payload.get('start_date'), calendar_config=cal_cfg)
+    start_jdn, start_prec, start_gran = _parse_and_normalize_date_input(
+        payload.get('start_date'),
+        payload.get('start_date_precision'),
+        payload.get('start_date_granularity'),
+        calendar_config=cal_cfg,
+    )
     if not title or start_jdn is None:
         return JsonResponse({'error': 'Title and valid Start Date are required.'}, status=400)
 
@@ -445,12 +474,17 @@ def save_event_json(request):
     event.parent_id = payload.get('parent_id') or None
     event.description = payload.get('description') or ''
     event.set_historical_date('start_date', start_jdn)
-    event.start_date_precision = payload.get('start_date_precision') or 'exact'
-    event.start_date_granularity = payload.get('start_date_granularity') or 'day'
-    end_jdn = _parse_historical_jdn_or_none(payload.get('end_date'), calendar_config=cal_cfg)
+    event.start_date_precision = start_prec or 'exact'
+    event.start_date_granularity = start_gran or 'day'
+    end_jdn, end_prec, end_gran = _parse_and_normalize_date_input(
+        payload.get('end_date'),
+        payload.get('end_date_precision'),
+        payload.get('end_date_granularity'),
+        calendar_config=cal_cfg,
+    )
     event.set_historical_date('end_date', end_jdn)
-    event.end_date_precision = payload.get('end_date_precision') or 'exact'
-    event.end_date_granularity = payload.get('end_date_granularity') or 'day'
+    event.end_date_precision = end_prec if end_jdn is not None else None
+    event.end_date_granularity = end_gran if end_jdn is not None else None
     event.location_id = payload.get('location_id') or None
     event.end_location_id = payload.get('end_location_id') or None
     if 'is_approximate_route' in payload:
@@ -585,13 +619,23 @@ def save_person_json(request):
         person.gender_custom = None
     person.is_private = bool(payload.get('is_private', False))
     person.description = payload.get('description') or ''
-    person.set_historical_date('birth_date', _parse_historical_jdn_or_none(payload.get('birth_date')))
-    person.birth_date_precision = payload.get('birth_date_precision') or 'exact'
-    person.birth_date_granularity = payload.get('birth_date_granularity') or 'day'
+    b_jdn, b_prec, b_gran = _parse_and_normalize_date_input(
+        payload.get('birth_date'),
+        payload.get('birth_date_precision'),
+        payload.get('birth_date_granularity'),
+    )
+    person.set_historical_date('birth_date', b_jdn)
+    person.birth_date_precision = b_prec
+    person.birth_date_granularity = b_gran
     person.birth_location_id = payload.get('birth_location_id') or None
-    person.set_historical_date('death_date', _parse_historical_jdn_or_none(payload.get('death_date')))
-    person.death_date_precision = payload.get('death_date_precision') or 'exact'
-    person.death_date_granularity = payload.get('death_date_granularity') or 'day'
+    d_jdn, d_prec, d_gran = _parse_and_normalize_date_input(
+        payload.get('death_date'),
+        payload.get('death_date_precision'),
+        payload.get('death_date_granularity'),
+    )
+    person.set_historical_date('death_date', d_jdn)
+    person.death_date_precision = d_prec
+    person.death_date_granularity = d_gran
     person.death_location_id = payload.get('death_location_id') or None
     person.burial_location = (payload.get('burial_location') or '').strip() or None
     person.link = (payload.get('link') or '').strip() or None
@@ -664,12 +708,22 @@ def save_location_json(request):
     loc.coordinates = (payload.get('coordinates') or '').strip() or None
     loc.is_private = bool(payload.get('is_private', False))
     loc.description = payload.get('description') or ''
-    loc.set_historical_date('established_date', _parse_historical_jdn_or_none(payload.get('established_date')))
-    loc.established_date_precision = payload.get('established_date_precision') or 'exact'
-    loc.established_date_granularity = payload.get('established_date_granularity') or 'day'
-    loc.set_historical_date('ceased_date', _parse_historical_jdn_or_none(payload.get('ceased_date')))
-    loc.ceased_date_precision = payload.get('ceased_date_precision') or 'exact'
-    loc.ceased_date_granularity = payload.get('ceased_date_granularity') or 'day'
+    est_jdn, est_prec, est_gran = _parse_and_normalize_date_input(
+        payload.get('established_date'),
+        payload.get('established_date_precision'),
+        payload.get('established_date_granularity'),
+    )
+    loc.set_historical_date('established_date', est_jdn)
+    loc.established_date_precision = est_prec
+    loc.established_date_granularity = est_gran
+    ceased_jdn, ceased_prec, ceased_gran = _parse_and_normalize_date_input(
+        payload.get('ceased_date'),
+        payload.get('ceased_date_precision'),
+        payload.get('ceased_date_granularity'),
+    )
+    loc.set_historical_date('ceased_date', ceased_jdn)
+    loc.ceased_date_precision = ceased_prec
+    loc.ceased_date_granularity = ceased_gran
     loc.link = (payload.get('link') or '').strip() or None
     loc.wikipedia_url = (payload.get('wikipedia_url') or '').strip() or None
     loc.needs_research = bool(payload.get('needs_research', False))
@@ -814,16 +868,25 @@ def save_source_json(request):
     if 'original_date' in payload:
         raw_od = (payload.get('original_date') or '').strip()
         if raw_od:
-            orig_jdn = _parse_historical_jdn_or_none(raw_od)
+            orig_jdn, orig_prec, orig_gran = _parse_and_normalize_date_input(
+                raw_od,
+                payload.get('original_date_precision'),
+                payload.get('original_date_granularity'),
+            )
             if orig_jdn is None:
                 return JsonResponse({'error': 'Invalid Original Date format. Try YYYY-MM-DD or e.g. "44 BCE".'}, status=400)
             src.set_historical_date('original_date', orig_jdn)
+            src.original_date_precision = orig_prec
+            src.original_date_granularity = orig_gran
         else:
             src.set_historical_date('original_date', None)
-    if 'original_date_precision' in payload:
-        src.original_date_precision = payload.get('original_date_precision') or 'exact'
-    if 'original_date_granularity' in payload:
-        src.original_date_granularity = payload.get('original_date_granularity') or 'day'
+            src.original_date_precision = None
+            src.original_date_granularity = None
+    elif 'original_date_precision' in payload or 'original_date_granularity' in payload:
+        if 'original_date_precision' in payload:
+            src.original_date_precision = payload.get('original_date_precision') or 'exact'
+        if 'original_date_granularity' in payload:
+            src.original_date_granularity = payload.get('original_date_granularity') or 'day'
     if 'url' in payload or not src.pk:
         src.url = (payload.get('url') or '').strip() or None
     if 'needs_research' in payload:
@@ -1629,24 +1692,21 @@ def save_relationship_json(request):
     if not _can_edit_entity(request.user, from_person):
         return JsonResponse({'error': 'Permission denied'}, status=403)
 
-    start_jdn = _parse_historical_jdn_or_none(payload.get('start_date'))
-    end_jdn = _parse_historical_jdn_or_none(payload.get('end_date'))
-    start_prec = payload.get('start_date_precision') or 'exact'
-    start_gran = payload.get('start_date_granularity') or 'day'
-    end_prec = payload.get('end_date_precision') or 'exact'
-    end_gran = payload.get('end_date_granularity') or 'day'
-    if start_prec not in valid_prec:
-        start_prec = 'exact'
-    if start_gran not in valid_gran:
-        start_gran = 'day'
-    if end_prec not in valid_prec:
-        end_prec = 'exact'
-    if end_gran not in valid_gran:
-        end_gran = 'day'
+    from .ingestion_normalizer import normalize_citation_detail
+    start_jdn, start_prec, start_gran = _parse_and_normalize_date_input(
+        payload.get('start_date'),
+        payload.get('start_date_precision'),
+        payload.get('start_date_granularity'),
+    )
+    end_jdn, end_prec, end_gran = _parse_and_normalize_date_input(
+        payload.get('end_date'),
+        payload.get('end_date_precision'),
+        payload.get('end_date_granularity'),
+    )
 
     source_id = payload.get('source_id') or None
     source_obj = Source.objects.filter(pk=source_id).first() if source_id else None
-    citation_detail = (payload.get('citation_detail') or '').strip()[:255] or None
+    citation_detail = normalize_citation_detail(payload.get('citation_detail'), max_len=255) or None
     notes = (payload.get('notes') or '').strip() or None
 
     rel_id = payload.get('id')
@@ -5005,6 +5065,11 @@ def source_detail_view(request, source_id):
 
         chronology.append({
             'event': ev,
+            'start_date_display': format_date_with_precision(
+                ev.get_historical_jdn('start_date'),
+                ev.start_date_precision,
+                ev.start_date_granularity,
+            ),
             'is_direct': is_direct,
             'via_children': via_children,
             'pinpoints': ev_pinpoints,
@@ -5322,6 +5387,8 @@ def network_graph_api(request):
     )
     people_list = list(people)
     visible_person_ids = {p.pk for p in people_list}
+    seen_symmetric_rel_edges = set()
+    visible_rels = []
     for p in people_list:
         person_node_id = f'person_{p.pk}'
         nodes.append({
@@ -5347,48 +5414,56 @@ def network_graph_api(request):
             edges.append({'from': person_node_id, 'to': f'source_{cit.source_id}', 'label': f'{cit.field_name} sourced'})
              
         for rel in p.relationships_from.all():
-            if rel.to_person_id not in visible_person_ids:
-                continue
-            rtype = rel.relationship_type
-            rlabel = rel.get_relationship_type_display()
-            tip_parts = [f"{p.name} — {rlabel} — {rel.to_person.name}"]
-            if rel.start_date or rel.end_date:
-                s_str = format_date_with_precision(rel.start_date, rel.start_date_precision or 'exact', rel.start_date_granularity or 'day') if rel.start_date else '?'
-                e_str = format_date_with_precision(rel.end_date, rel.end_date_precision or 'exact', rel.end_date_granularity or 'day') if rel.end_date else 'present'
-                tip_parts.append(f"{s_str} – {e_str}")
-            if rel.notes:
-                tip_parts.append(rel.notes)
-            if rel.source and access.can_view(rel.source):
-                tip_parts.append(f"Source: {rel.source.title}")
+            if rel.to_person_id in visible_person_ids:
+                visible_rels.append((p, rel))
 
-            edge = {
-                'from': person_node_id,
-                'to': f'person_{rel.to_person_id}',
-                'label': rlabel,
-                'title': ' | '.join(tip_parts),
-            }
-            if rtype in PersonRelationship.FAMILIAL_TYPES:
-                edge['color'] = {'color': '#10b981', 'highlight': '#059669'}
-                if rtype in ('spouse', 'sibling', 'relative'):
-                    edge['arrows'] = ''
-            elif rtype == 'romantic_partner':
-                edge['color'] = {'color': '#db2777', 'highlight': '#be185d'}
+    for p, rel in sorted(visible_rels, key=lambda pair: pair[1].id):
+        person_node_id = f'person_{p.pk}'
+        rtype = rel.relationship_type
+        if rtype == PersonRelationship.get_inverse_type(rtype):
+            sym_key = (min(p.pk, rel.to_person_id), max(p.pk, rel.to_person_id), rtype)
+            if sym_key in seen_symmetric_rel_edges:
+                continue
+            seen_symmetric_rel_edges.add(sym_key)
+        rlabel = rel.get_relationship_type_display()
+        tip_parts = [f"{p.name} — {rlabel} — {rel.to_person.name}"]
+        if rel.start_date or rel.end_date:
+            s_str = format_date_with_precision(rel.start_date, rel.start_date_precision or 'exact', rel.start_date_granularity or 'day') if rel.start_date else '?'
+            e_str = format_date_with_precision(rel.end_date, rel.end_date_precision or 'exact', rel.end_date_granularity or 'day') if rel.end_date else 'present'
+            tip_parts.append(f"{s_str} – {e_str}")
+        if rel.notes:
+            tip_parts.append(rel.notes)
+        if rel.source and access.can_view(rel.source):
+            tip_parts.append(f"Source: {rel.source.title}")
+
+        edge = {
+            'from': person_node_id,
+            'to': f'person_{rel.to_person_id}',
+            'label': rlabel,
+            'title': ' | '.join(tip_parts),
+        }
+        if rtype in PersonRelationship.FAMILIAL_TYPES:
+            edge['color'] = {'color': '#10b981', 'highlight': '#059669'}
+            if rtype in ('spouse', 'sibling', 'relative'):
                 edge['arrows'] = ''
-            elif rtype == 'rival':
-                edge['color'] = {'color': '#e11d48', 'highlight': '#be123c'}
-                edge['dashes'] = True
-                edge['arrows'] = ''
-            elif rtype in ('friend', 'business_partner', 'ally', 'colleague', 'associate', 'witness'):
-                edge['color'] = {'color': '#2563eb', 'highlight': '#1d4ed8'}
-                edge['dashes'] = [6, 4]
-                edge['arrows'] = ''
-            elif rtype in ('employer', 'employee', 'commanding_officer', 'subordinate', 'mentor', 'student', 'attorney', 'client'):
-                edge['color'] = {'color': '#7c3aed', 'highlight': '#6d28d9'}
-            else:
-                edge['color'] = {'color': '#64748b', 'highlight': '#475569'}
-                edge['dashes'] = [3, 3]
-                edge['arrows'] = ''
-            edges.append(edge)
+        elif rtype == 'romantic_partner':
+            edge['color'] = {'color': '#db2777', 'highlight': '#be185d'}
+            edge['arrows'] = ''
+        elif rtype == 'rival':
+            edge['color'] = {'color': '#e11d48', 'highlight': '#be123c'}
+            edge['dashes'] = True
+            edge['arrows'] = ''
+        elif rtype in ('friend', 'business_partner', 'ally', 'colleague', 'associate', 'witness'):
+            edge['color'] = {'color': '#2563eb', 'highlight': '#1d4ed8'}
+            edge['dashes'] = [6, 4]
+            edge['arrows'] = ''
+        elif rtype in ('employer', 'employee', 'commanding_officer', 'subordinate', 'mentor', 'student', 'attorney', 'client'):
+            edge['color'] = {'color': '#7c3aed', 'highlight': '#6d28d9'}
+        else:
+            edge['color'] = {'color': '#64748b', 'highlight': '#475569'}
+            edge['dashes'] = [3, 3]
+            edge['arrows'] = ''
+        edges.append(edge)
 
     # 3. Locations
     locations = access.filter_locations(

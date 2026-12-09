@@ -107,7 +107,7 @@ class HistoricalDateSyncMixin(models.Model):
             )
 
     def _sync_historical_dates(self):
-        from .dates import date_to_jdn, jdn_to_date_or_none
+        from .dates import astro_to_jdn, date_to_jdn, jdn_to_astro, jdn_to_date_or_none
         orig_map = getattr(self, '_orig_date_state', {})
         for field_name in self.HISTORICAL_DATE_FIELDS:
             jdn_attr = f'{field_name}_jdn'
@@ -126,6 +126,30 @@ class HistoricalDateSyncMixin(models.Model):
                     setattr(self, field_name, ce_d)
             elif cur_d is not None and cur_jdn is None:
                 setattr(self, jdn_attr, date_to_jdn(cur_d))
+
+            # Anchor coarse year/month dates and coerce blank/placeholder precision
+            synced_jdn = self.__dict__.get(jdn_attr)
+            gran_attr = f'{field_name}_granularity'
+            prec_attr = f'{field_name}_precision'
+            if synced_jdn is not None and gran_attr in self.__dict__ and prec_attr in self.__dict__:
+                gran = (self.__dict__.get(gran_attr) or '').strip().lower()
+                prec = (self.__dict__.get(prec_attr) or '').strip().lower()
+                if gran == 'year':
+                    y, _, _ = jdn_to_astro(int(synced_jdn))
+                    anchored = astro_to_jdn(y, 1, 1)
+                    if anchored != int(synced_jdn):
+                        setattr(self, jdn_attr, anchored)
+                        setattr(self, field_name, jdn_to_date_or_none(anchored))
+                    if prec in ('', 'day', 'year'):
+                        setattr(self, prec_attr, 'circa')
+                elif gran == 'month':
+                    y, m, _ = jdn_to_astro(int(synced_jdn))
+                    anchored = astro_to_jdn(y, m, 1)
+                    if anchored != int(synced_jdn):
+                        setattr(self, jdn_attr, anchored)
+                        setattr(self, field_name, jdn_to_date_or_none(anchored))
+                    if prec in ('', 'day'):
+                        setattr(self, prec_attr, 'month')
         self._snapshot_date_state()
 
     def set_historical_date(self, field_name, jdn):
@@ -990,6 +1014,124 @@ class PersonRelationship(HistoricalDateSyncMixin, models.Model):
     )
     created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._snapshot_rel_state()
+
+    def _snapshot_rel_state(self):
+        self._orig_rel_key = (
+            self.__dict__.get('from_person_id'),
+            self.__dict__.get('to_person_id'),
+            self.__dict__.get('relationship_type'),
+            self.__dict__.get('start_date_jdn'),
+            self.__dict__.get('end_date_jdn'),
+        )
+
+    @classmethod
+    def get_inverse_type(cls, rel_type):
+        return cls.INVERSE_TYPES.get(rel_type, rel_type or 'other')
+
+    def save(self, *args, sync_inverse=True, **kwargs):
+        super().save(*args, **kwargs)
+        if (
+            not sync_inverse
+            or getattr(self, '_syncing_inverse', False)
+            or not self.from_person_id
+            or not self.to_person_id
+            or self.from_person_id == self.to_person_id
+        ):
+            self._snapshot_rel_state()
+            return
+
+        self._syncing_inverse = True
+        try:
+            inv_type = self.get_inverse_type(self.relationship_type)
+            orig_from, orig_to, orig_type, orig_s_jdn, orig_e_jdn = getattr(
+                self, '_orig_rel_key', (None, None, None, None, None)
+            )
+            cur_key = (
+                self.from_person_id,
+                self.to_person_id,
+                self.relationship_type,
+                self.start_date_jdn,
+                self.end_date_jdn,
+            )
+
+            inv = None
+            if orig_from and orig_to and orig_type and (orig_from, orig_to, orig_type, orig_s_jdn, orig_e_jdn) != cur_key:
+                inv = PersonRelationship.objects.filter(
+                    from_person_id=orig_to,
+                    to_person_id=orig_from,
+                    relationship_type=self.get_inverse_type(orig_type),
+                    start_date_jdn=orig_s_jdn,
+                    end_date_jdn=orig_e_jdn,
+                ).first()
+            if inv is None:
+                inv = PersonRelationship.objects.filter(
+                    from_person_id=self.to_person_id,
+                    to_person_id=self.from_person_id,
+                    relationship_type=inv_type,
+                    start_date_jdn=self.start_date_jdn,
+                    end_date_jdn=self.end_date_jdn,
+                ).first()
+            if inv is None and (self.start_date_jdn is not None or self.end_date_jdn is not None) and orig_s_jdn is None and orig_e_jdn is None:
+                inv = PersonRelationship.objects.filter(
+                    from_person_id=self.to_person_id,
+                    to_person_id=self.from_person_id,
+                    relationship_type=inv_type,
+                    start_date_jdn__isnull=True,
+                    end_date_jdn__isnull=True,
+                ).first()
+
+            target_vals = {
+                'from_person_id': self.to_person_id,
+                'to_person_id': self.from_person_id,
+                'relationship_type': inv_type,
+                'start_date': self.start_date,
+                'start_date_jdn': self.start_date_jdn,
+                'start_date_precision': self.start_date_precision,
+                'start_date_granularity': self.start_date_granularity,
+                'end_date': self.end_date,
+                'end_date_jdn': self.end_date_jdn,
+                'end_date_precision': self.end_date_precision,
+                'end_date_granularity': self.end_date_granularity,
+                'source_id': self.source_id,
+                'citation_detail': self.citation_detail,
+                'notes': self.notes,
+            }
+
+            if inv is None:
+                inv = PersonRelationship(**target_vals)
+                inv.save(sync_inverse=False)
+            else:
+                changed = any(getattr(inv, k) != v for k, v in target_vals.items())
+                if changed:
+                    for k, v in target_vals.items():
+                        setattr(inv, k, v)
+                    inv.save(sync_inverse=False)
+        finally:
+            self._syncing_inverse = False
+            self._snapshot_rel_state()
+
+    def delete(self, *args, sync_inverse=True, **kwargs):
+        from_id = self.from_person_id
+        to_id = self.to_person_id
+        rel_type = self.relationship_type
+        s_jdn = self.start_date_jdn
+        e_jdn = self.end_date_jdn
+        res = super().delete(*args, **kwargs)
+        if sync_inverse and from_id and to_id and from_id != to_id:
+            inv = PersonRelationship.objects.filter(
+                from_person_id=to_id,
+                to_person_id=from_id,
+                relationship_type=self.get_inverse_type(rel_type),
+                start_date_jdn=s_jdn,
+                end_date_jdn=e_jdn,
+            ).first()
+            if inv is not None:
+                inv.delete(sync_inverse=False)
+        return res
 
     def __str__(self):
         return f"{self.from_person} is {self.get_relationship_type_display()} of {self.to_person}"
