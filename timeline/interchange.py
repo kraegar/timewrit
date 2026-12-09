@@ -15,6 +15,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db.models import Q
 
+from .dates import jdn_to_iso, normalize_coarse_date_fields
 from .models import (
     DisputedFact,
     EntityCitation,
@@ -50,6 +51,24 @@ SCHEMA_VERSION = "2.0"
 
 def export_uid(kind: str, obj_id: int) -> str:
     return f"{kind}:{obj_id}"
+
+
+def _export_date_meta(obj, field_name):
+    """
+    Returns `(iso, jdn, precision, granularity)` for an entity date field.
+    Null dates emit `(None, None, None, None)` instead of `'exact'`/`'day'`.
+    Coarse year/month dates are anchored and never emit `'exact'` precision.
+    """
+    jdn = obj.get_historical_jdn(field_name)
+    iso = obj.get_historical_iso(field_name)
+    if jdn is None and iso is None:
+        return None, None, None, None
+    raw_prec = getattr(obj, f"{field_name}_precision", None)
+    raw_gran = getattr(obj, f"{field_name}_granularity", None)
+    if jdn is not None:
+        norm_jdn, eff_gran, eff_prec = normalize_coarse_date_fields(jdn, raw_gran, raw_prec)
+        return jdn_to_iso(norm_jdn), norm_jdn, eff_prec, eff_gran
+    return iso, None, raw_prec or None, raw_gran or None
 
 
 def _parse_timeline_ids(raw_ids):
@@ -660,6 +679,7 @@ def export_workspace_bundle(user=None, timeline_ids=None):
     sources_out = []
     for s in sorted(source_map.values(), key=lambda x: (x.title.lower(), x.id)):
         parent_ok = s.parent_id and s.parent_id in source_map
+        orig_iso, orig_jdn, orig_prec, orig_gran = _export_date_meta(s, "original_date")
         sources_out.append({
             "export_uid": export_uid("source", s.id),
             "id": s.id,
@@ -671,10 +691,10 @@ def export_workspace_bundle(user=None, timeline_ids=None):
             "url": s.url or "",
             "publication_date": s.publication_date or "",
             "archive_reference": s.archive_reference or "",
-            "original_date": s.get_historical_iso("original_date"),
-            "original_date_jdn": s.get_historical_jdn("original_date"),
-            "original_date_precision": s.original_date_precision or "exact",
-            "original_date_granularity": s.original_date_granularity or "day",
+            "original_date": orig_iso,
+            "original_date_jdn": orig_jdn,
+            "original_date_precision": orig_prec,
+            "original_date_granularity": orig_gran,
             "needs_research": bool(s.needs_research) if is_editor else False,
             "is_private": bool(s.is_private),
             "owner": s.owner.username if s.owner else None,
@@ -689,6 +709,8 @@ def export_workspace_bundle(user=None, timeline_ids=None):
         parent_ok = loc.parent_id and loc.parent_id in location_map
         loc_notes_fmt = _fmt_notes(loc, loc_notes.get(loc.id, []))
         vis_note_ids = {n["id"] for n in loc_notes_fmt}
+        est_iso, est_jdn, est_prec, est_gran = _export_date_meta(loc, "established_date")
+        ceased_iso, ceased_jdn, ceased_prec, ceased_gran = _export_date_meta(loc, "ceased_date")
         locations_out.append({
             "export_uid": export_uid("location", loc.id),
             "id": loc.id,
@@ -703,14 +725,14 @@ def export_workspace_bundle(user=None, timeline_ids=None):
             "image_license": loc.image_license or "",
             "link": loc.link or "",
             "wikipedia_url": loc.wikipedia_url or "",
-            "established_date": loc.get_historical_iso("established_date"),
-            "established_date_jdn": loc.get_historical_jdn("established_date"),
-            "established_date_precision": loc.established_date_precision or "exact",
-            "established_date_granularity": loc.established_date_granularity or "day",
-            "ceased_date": loc.get_historical_iso("ceased_date"),
-            "ceased_date_jdn": loc.get_historical_jdn("ceased_date"),
-            "ceased_date_precision": loc.ceased_date_precision or "exact",
-            "ceased_date_granularity": loc.ceased_date_granularity or "day",
+            "established_date": est_iso,
+            "established_date_jdn": est_jdn,
+            "established_date_precision": est_prec,
+            "established_date_granularity": est_gran,
+            "ceased_date": ceased_iso,
+            "ceased_date_jdn": ceased_jdn,
+            "ceased_date_precision": ceased_prec,
+            "ceased_date_granularity": ceased_gran,
             "needs_research": bool(loc.needs_research) if is_editor else False,
             "is_private": bool(loc.is_private),
             "owner": loc.owner.username if loc.owner else None,
@@ -740,25 +762,51 @@ def export_workspace_bundle(user=None, timeline_ids=None):
         p_notes_fmt = _fmt_notes(p, per_notes.get(p.id, []))
         vis_note_ids = {n["id"] for n in p_notes_fmt}
         rels_out = []
+        seen_rel_keys = set()
         for rel in rels_by_person.get(p.id, []):
             src_ok = rel.source_id and rel.source_id in source_map
+            rs_iso, rs_jdn, rs_prec, rs_gran = _export_date_meta(rel, "start_date")
+            re_iso, re_jdn, re_prec, re_gran = _export_date_meta(rel, "end_date")
+            r_key = (rel.to_person_id, rel.relationship_type, rs_jdn, re_jdn, rel.source_id if src_ok else None)
+            if r_key in seen_rel_keys:
+                continue
+            seen_rel_keys.add(r_key)
             rels_out.append({
                 "export_uid": export_uid("relationship", rel.id),
                 "to_person_export_uid": export_uid("person", rel.to_person_id),
                 "to_person_name": rel.to_person.name,
                 "relationship_type": rel.relationship_type,
-                "start_date": rel.get_historical_iso("start_date"),
-                "start_date_jdn": rel.get_historical_jdn("start_date"),
-                "start_date_precision": rel.start_date_precision or "exact",
-                "start_date_granularity": rel.start_date_granularity or "day",
-                "end_date": rel.get_historical_iso("end_date"),
-                "end_date_jdn": rel.get_historical_jdn("end_date"),
-                "end_date_precision": rel.end_date_precision or "exact",
-                "end_date_granularity": rel.end_date_granularity or "day",
+                "start_date": rs_iso,
+                "start_date_jdn": rs_jdn,
+                "start_date_precision": rs_prec,
+                "start_date_granularity": rs_gran,
+                "end_date": re_iso,
+                "end_date_jdn": re_jdn,
+                "end_date_precision": re_prec,
+                "end_date_granularity": re_gran,
                 "notes": rel.notes or "",
                 "source_export_uid": export_uid("source", rel.source_id) if src_ok else None,
                 "source_title": rel.source.title if src_ok else None,
                 "citation_detail": rel.citation_detail or "",
+            })
+
+        b_iso, b_jdn, b_prec, b_gran = _export_date_meta(p, "birth_date")
+        d_iso, d_jdn, d_prec, d_gran = _export_date_meta(p, "death_date")
+        aliases_out = []
+        for a in p.aliases.all():
+            vf_iso, vf_jdn, vf_prec, vf_gran = _export_date_meta(a, "valid_from")
+            vt_iso, vt_jdn, vt_prec, vt_gran = _export_date_meta(a, "valid_to")
+            aliases_out.append({
+                "name": a.name,
+                "alias_type": a.alias_type or "other",
+                "valid_from": vf_iso,
+                "valid_from_jdn": vf_jdn,
+                "valid_from_precision": vf_prec,
+                "valid_from_granularity": vf_gran,
+                "valid_to": vt_iso,
+                "valid_to_jdn": vt_jdn,
+                "valid_to_precision": vt_prec,
+                "valid_to_granularity": vt_gran,
             })
 
         people_out.append({
@@ -775,16 +823,16 @@ def export_workspace_bundle(user=None, timeline_ids=None):
             "image_license": p.image_license or "",
             "link": p.link or "",
             "wikipedia_url": p.wikipedia_url or "",
-            "birth_date": p.get_historical_iso("birth_date"),
-            "birth_date_jdn": p.get_historical_jdn("birth_date"),
-            "birth_date_precision": p.birth_date_precision or "exact",
-            "birth_date_granularity": p.birth_date_granularity or "day",
+            "birth_date": b_iso,
+            "birth_date_jdn": b_jdn,
+            "birth_date_precision": b_prec,
+            "birth_date_granularity": b_gran,
             "birth_location_export_uid": export_uid("location", p.birth_location_id) if b_loc_ok else None,
             "birth_location_name": p.birth_location.name if b_loc_ok else None,
-            "death_date": p.get_historical_iso("death_date"),
-            "death_date_jdn": p.get_historical_jdn("death_date"),
-            "death_date_precision": p.death_date_precision or "exact",
-            "death_date_granularity": p.death_date_granularity or "day",
+            "death_date": d_iso,
+            "death_date_jdn": d_jdn,
+            "death_date_precision": d_prec,
+            "death_date_granularity": d_gran,
             "death_location_export_uid": export_uid("location", p.death_location_id) if d_loc_ok else None,
             "death_location_name": p.death_location.name if d_loc_ok else None,
             "burial_location": p.burial_location or "",
@@ -794,21 +842,7 @@ def export_workspace_bundle(user=None, timeline_ids=None):
             "timeline_uids": [export_uid("timeline", t.id) for t in p.timelines.all() if t.id in tl_map],
             "tags": _fmt_tags(p),
             "attachments": _fmt_attachments(p),
-            "aliases": [
-                {
-                    "name": a.name,
-                    "alias_type": a.alias_type or "other",
-                    "valid_from": a.get_historical_iso("valid_from"),
-                    "valid_from_jdn": a.get_historical_jdn("valid_from"),
-                    "valid_from_precision": a.valid_from_precision or "exact",
-                    "valid_from_granularity": a.valid_from_granularity or "day",
-                    "valid_to": a.get_historical_iso("valid_to"),
-                    "valid_to_jdn": a.get_historical_jdn("valid_to"),
-                    "valid_to_precision": a.valid_to_precision or "exact",
-                    "valid_to_granularity": a.valid_to_granularity or "day",
-                }
-                for a in p.aliases.all()
-            ],
+            "aliases": aliases_out,
             "relationships": rels_out,
             "sourced_notes": p_notes_fmt,
             "citations": _fmt_citations(per_cits.get(p.id, [])),
@@ -850,6 +884,8 @@ def export_workspace_bundle(user=None, timeline_ids=None):
             if img.image
         ]
 
+        s_iso, s_jdn, s_prec, s_gran = _export_date_meta(ev, "start_date")
+        e_iso, e_jdn, e_prec, e_gran = _export_date_meta(ev, "end_date")
         events_out.append({
             "export_uid": export_uid("event", ev.id),
             "id": ev.id,
@@ -857,15 +893,15 @@ def export_workspace_bundle(user=None, timeline_ids=None):
             "parent_export_uid": export_uid("event", ev.parent_id) if parent_ok else None,
             "parent_title": ev.parent.title if parent_ok else None,
             "description": ev.description or "",
-            "start_date": ev.get_historical_iso("start_date"),
-            "start_date_jdn": ev.get_historical_jdn("start_date"),
-            "start_date_precision": ev.start_date_precision or "exact",
-            "start_date_granularity": ev.start_date_granularity or "day",
+            "start_date": s_iso,
+            "start_date_jdn": s_jdn,
+            "start_date_precision": s_prec,
+            "start_date_granularity": s_gran,
             "start_time": ev.start_time.strftime("%H:%M:%S") if ev.start_time else None,
-            "end_date": ev.get_historical_iso("end_date"),
-            "end_date_jdn": ev.get_historical_jdn("end_date"),
-            "end_date_precision": ev.end_date_precision or "exact",
-            "end_date_granularity": ev.end_date_granularity or "day",
+            "end_date": e_iso,
+            "end_date_jdn": e_jdn,
+            "end_date_precision": e_prec,
+            "end_date_granularity": e_gran,
             "end_time": ev.end_time.strftime("%H:%M:%S") if ev.end_time else None,
             "day_order": ev.day_order,
             "is_era_band": bool(ev.is_era_band),

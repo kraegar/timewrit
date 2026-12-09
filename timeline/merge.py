@@ -581,13 +581,16 @@ def execute_merge(entity_type, survivor, absorbed, user=None):
             new_to = survivor.id if rel.to_person_id == absorbed.id else rel.to_person_id
             key = (new_from, new_to, rel.relationship_type, rel.start_date_jdn, rel.end_date_jdn)
             if new_from == new_to or key in surv_rel_keys:
-                rel.delete()
+                rel.delete(sync_inverse=False)
             else:
                 rel.from_person_id = new_from
                 rel.to_person_id = new_to
-                rel.save(update_fields=['from_person', 'to_person'])
+                rel.save(update_fields=['from_person', 'to_person'], sync_inverse=False)
                 surv_rel_keys.add(key)
                 rel_count += 1
+        for rel in PersonRelationship.objects.filter(Q(from_person=survivor) | Q(to_person=survivor)):
+            if rel.from_person_id != rel.to_person_id:
+                rel.save(sync_inverse=True)
         summary['relationships'] = rel_count
 
         # 4. M2Ms

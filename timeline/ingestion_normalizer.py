@@ -230,7 +230,7 @@ _SPECULATIVE_RE = re.compile(
 )
 
 _SEASONAL_DATE_RE = re.compile(
-    r'^(?:early|mid|late|spring|summer|autumn|fall|winter)\s+(?:of\s+)?(\d{3,5})(?:\s+(bce?|ce|ad))?$',
+    r'^(?:in\s+(?:the\s+)?)?(?:(?:early|mid|late)[\s-]+(?:spring|summer|autumn|fall|winter)|early|mid|late|spring|summer|autumn|fall|winter)\s+(?:of\s+)?(\d{3,5})(?:\s+(bce?|ce|ad))?$',
     re.IGNORECASE,
 )
 
@@ -326,6 +326,28 @@ def _clean_target_name(val):
 
 def _collapse_ws(val):
     return ' '.join(str(val or '').split())
+
+
+_BARE_PAGE_NUM_RE = re.compile(r'^\d+$')
+_BARE_PAGE_RANGE_RE = re.compile(r'^(\d+)\s*[-–—]\s*(\d+)$')
+
+
+def normalize_citation_detail(raw_val, max_len=255):
+    """
+    Normalizes bare numeric `citation_detail` values:
+      - `"24"` -> `"p. 24"`
+      - `"32-33"` -> `"pp. 32–33"`
+    Leaves already-prefixed or archival citations untouched.
+    """
+    s = '' if raw_val is None else str(raw_val).strip()
+    if not s:
+        return ''
+    if _BARE_PAGE_NUM_RE.fullmatch(s):
+        return f"p. {s}"[:max_len]
+    m_rng = _BARE_PAGE_RANGE_RE.fullmatch(s)
+    if m_rng:
+        return f"pp. {m_rng.group(1)}–{m_rng.group(2)}"[:max_len]
+    return s[:max_len]
 
 
 def smart_title_case(text):
@@ -722,8 +744,10 @@ def _normalize_date_value(
         eff_prec = 'decade'
     elif eff_gran == 'century':
         eff_prec = 'circa'
-    elif eff_gran in ('year', 'month'):
-        eff_prec = eff_gran
+    elif eff_gran == 'year':
+        eff_prec = 'circa'
+    elif eff_gran == 'month':
+        eff_prec = 'month'
     elif raw_prec_clean in VALID_PRECISIONS:
         eff_prec = raw_prec_clean
     else:
@@ -960,9 +984,13 @@ def normalize_record_payload(
             'roles': roles,
             'notes': notes_str or None,
         }
+        seasonal_notes = []
         for df in ('birth_date', 'death_date'):
+            raw_df_val = p.get(df)
+            if raw_df_val and _SEASONAL_DATE_RE.fullmatch(_collapse_ws(raw_df_val)):
+                seasonal_notes.append(f"{df.replace('_', ' ').title()}: {_collapse_ws(raw_df_val)}")
             val, jdn, prec, gran, inf = _normalize_date_value(
-                p.get(df),
+                raw_df_val,
                 raw_jdn=p.get(f'{df}_jdn'),
                 raw_precision=p.get(f'{df}_precision'),
                 raw_granularity=p.get(f'{df}_granularity'),
@@ -976,6 +1004,11 @@ def normalize_record_payload(
             out[f'{df}_granularity'] = gran
             if inf:
                 eff_inferred = True
+        if seasonal_notes:
+            existing_notes = out.get('notes') or ''
+            additions = [sn for sn in seasonal_notes if sn.lower() not in existing_notes.lower()]
+            if additions:
+                out['notes'] = f"{existing_notes}\n" + '; '.join(additions) if existing_notes else '; '.join(additions)
         return out, eff_inferred, bool(track_as_record)
 
     if record_type == 'location':
@@ -1008,9 +1041,13 @@ def normalize_record_payload(
             'aliases': _clean_aliases(p.get('aliases'), name, 'location'),
             'notes': notes_str or None,
         }
+        seasonal_notes = []
         for df in ('established_date', 'ceased_date'):
+            raw_df_val = p.get(df)
+            if raw_df_val and _SEASONAL_DATE_RE.fullmatch(_collapse_ws(raw_df_val)):
+                seasonal_notes.append(f"{df.replace('_', ' ').title()}: {_collapse_ws(raw_df_val)}")
             val, jdn, prec, gran, inf = _normalize_date_value(
-                p.get(df),
+                raw_df_val,
                 raw_jdn=p.get(f'{df}_jdn'),
                 raw_precision=p.get(f'{df}_precision'),
                 raw_granularity=p.get(f'{df}_granularity'),
@@ -1024,6 +1061,11 @@ def normalize_record_payload(
             out[f'{df}_granularity'] = gran
             if inf:
                 eff_inferred = True
+        if seasonal_notes:
+            existing_notes = out.get('notes') or ''
+            additions = [sn for sn in seasonal_notes if sn.lower() not in existing_notes.lower()]
+            if additions:
+                out['notes'] = f"{existing_notes}\n" + '; '.join(additions) if existing_notes else '; '.join(additions)
         return out, eff_inferred, bool(track_as_record)
 
     if record_type == 'event':
@@ -1172,6 +1214,12 @@ def normalize_record_payload(
                 raw_end = ext_e
             if dt_inf:
                 eff_inferred = True
+        if raw_start and not date_text:
+            s_raw = _collapse_ws(raw_start)
+            if _DISJUNCTIVE_DATE_RE.fullmatch(s_raw) or _SEASONAL_DATE_RE.fullmatch(s_raw) or (
+                not re.fullmatch(r'[+-]?\d{1,6}(?:-\d{1,2}(?:-\d{1,2})?)?', s_raw)
+            ):
+                date_text = s_raw
 
         s_val, s_jdn, s_prec, s_gran, s_inf = _normalize_date_value(
             raw_start,
@@ -1997,7 +2045,7 @@ def normalize_ingestion_payload(raw_data, default_title=None, existing_locations
             if not isinstance(raw_imgs, list):
                 raw_imgs = [raw_imgs]
             source_images = [_collapse_ws(img)[:255] for img in raw_imgs if _collapse_ws(img)]
-            cit_detail = '' if p_item.get('citation_detail') is None else str(p_item.get('citation_detail')).strip()[:255]
+            cit_detail = normalize_citation_detail(p_item.get('citation_detail'))
             raw_quote = p_item.get('quote') if p_item.get('quote') is not None else p_item.get('verbatim_quote')
             quote = '' if raw_quote is None else str(raw_quote).strip()
             summary = _clean_str(p_item.get('passage_summary') or p_item.get('summary'))
@@ -2033,7 +2081,7 @@ def normalize_ingestion_payload(raw_data, default_title=None, existing_locations
                     'record_type': rtype,
                     'payload': clean_pl,
                     'verbatim_quote': '' if ext_quote is None else str(ext_quote).strip(),
-                    'citation_detail': '' if ext_cit is None else str(ext_cit).strip()[:255],
+                    'citation_detail': normalize_citation_detail(ext_cit),
                     'is_inferred': eff_inf,
                     'track_as_record': eff_track,
                     'coalesce_key': _compute_coalesce_key(rtype, clean_pl),
@@ -2084,7 +2132,7 @@ def normalize_ingestion_payload(raw_data, default_title=None, existing_locations
             raw_vq = item.get('verbatim_quote')
             verbatim_quote = '' if raw_vq is None else str(raw_vq).strip()
             raw_cd = item.get('citation_detail')
-            citation_detail = '' if raw_cd is None else str(raw_cd).strip()[:255]
+            citation_detail = normalize_citation_detail(raw_cd)
 
             clean_pl, eff_inf, eff_track = normalize_record_payload(
                 rtype,

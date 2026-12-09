@@ -11,7 +11,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from .dates import jdn_to_date_or_none, jdn_to_iso, parse_historical_date
+from .dates import jdn_to_date_or_none, jdn_to_iso, normalize_coarse_date_fields, parse_historical_date
 from .duplicates import (
     _classify_tier,
     _haversine_km,
@@ -37,8 +37,10 @@ from .ingestion_normalizer import (
     VALID_RECORD_TYPES,
     VALID_RELATIONSHIP_TYPES,
     VALID_RELEVANCE_LEVELS,
+    _normalize_date_value,
     coalesce_batch_entities,
     match_dispute_to_passage_parent,
+    normalize_citation_detail,
     normalize_ingestion_payload,
     normalize_record_payload,
 )
@@ -1721,37 +1723,24 @@ def update_staged_record(record, user, data):
 
 def _normalize_staged_date_meta(raw_date, raw_precision=None, raw_granularity=None, calendar_config=None):
     """
-    Parses a historical date string and returns `(jdn, granularity, precision)`.
+    Parses a historical date string (including seasonal/circa/before/after phrases)
+    and returns `(jdn, granularity, precision)`.
     Ensures coarse/placeholder dates (`year`, `month`, `decade`, `century`) are not
     marked `exact`.
     """
     if not raw_date:
         return None, 'day', 'exact'
-    jdn, inferred_gran = parse_historical_date(raw_date, calendar_config=calendar_config)
+    _, jdn, eff_prec, eff_gran, _ = _normalize_date_value(
+        raw_date,
+        raw_precision=raw_precision,
+        raw_granularity=raw_granularity,
+        calendar_config=calendar_config,
+        strict_unparseable=False,
+    )
     if jdn is None:
         return None, 'day', 'exact'
-    explicit_gran = _clean_str(raw_granularity).lower()
-    if inferred_gran and inferred_gran != 'day':
-        eff_gran = inferred_gran
-    elif explicit_gran in VALID_GRANULARITIES:
-        eff_gran = explicit_gran
-    else:
-        eff_gran = inferred_gran or 'day'
-
-    prec = _clean_str(raw_precision).lower()
-    if prec in ('circa', 'before', 'after', 'decade'):
-        eff_prec = prec
-    elif eff_gran == 'decade':
-        eff_prec = 'decade'
-    elif eff_gran == 'century':
-        eff_prec = 'circa'
-    elif eff_gran in ('year', 'month'):
-        eff_prec = eff_gran
-    elif prec in VALID_PRECISIONS:
-        eff_prec = prec
-    else:
-        eff_prec = 'exact'
-    return jdn, eff_gran, eff_prec
+    norm_jdn, norm_gran, norm_prec = normalize_coarse_date_fields(jdn, eff_gran, eff_prec)
+    return norm_jdn, (norm_gran or 'day'), (norm_prec or 'exact')
 
 
 def _apply_parsed_date(obj, field_name, raw_date, raw_precision=None, calendar_config=None, raw_granularity=None):
@@ -1776,7 +1765,7 @@ def _attach_citation(obj, field_name, source, citation_detail):
     if not source or not obj or not obj.pk:
         return
     ct = ContentType.objects.get_for_model(obj.__class__)
-    detail = _clean_str(citation_detail, 255)
+    detail = normalize_citation_detail(citation_detail, max_len=255)
     cit, created = EntityCitation.objects.get_or_create(
         content_type=ct,
         object_id=obj.pk,
@@ -1841,7 +1830,8 @@ def _get_or_create_deduped_sourced_note(
     clean_text = (text or '').strip()
     if not clean_text or not obj or not obj.pk:
         return None, False
-    existing = _find_duplicate_sourced_note(obj, source, citation_detail, clean_text)
+    norm_detail_val = normalize_citation_detail(citation_detail, max_len=255)
+    existing = _find_duplicate_sourced_note(obj, source, norm_detail_val, clean_text)
     if existing is not None:
         backfill_fields = []
         if staged_passage is not None and getattr(existing, 'staged_passage_id', None) is None:
@@ -1862,7 +1852,7 @@ def _get_or_create_deduped_sourced_note(
         date_context=_clean_str(date_context, 100) or None,
         text=clean_text,
         source=source,
-        citation_detail=_clean_str(citation_detail, 255) or None,
+        citation_detail=norm_detail_val or None,
         staged_passage=staged_passage,
         passage_meta=passage_meta or {},
         owner=owner,
@@ -2992,10 +2982,12 @@ def _commit_relationship(
     if not to_p:
         return None, False
 
-    rel_q = Q(from_person=from_p, to_person=to_p, relationship_type=rel_type)
-    if rel_type in SYMMETRIC_RELATIONSHIP_TYPES:
-        rel_q |= Q(from_person=to_p, to_person=from_p, relationship_type=rel_type)
+    inv_rel_type = PersonRelationship.get_inverse_type(rel_type)
+    rel_q = Q(from_person=from_p, to_person=to_p, relationship_type=rel_type) | Q(
+        from_person=to_p, to_person=from_p, relationship_type=inv_rel_type
+    )
     existing_rel = PersonRelationship.objects.filter(rel_q).order_by('id').first()
+    norm_cit_detail = normalize_citation_detail(rec.citation_detail, max_len=255)
     if existing_rel:
         updated_fields = []
         for df in ('start_date', 'end_date'):
@@ -3018,11 +3010,14 @@ def _commit_relationship(
         if batch.source and existing_rel.source_id is None:
             existing_rel.source = batch.source
             updated_fields.append('source')
-        if rec.citation_detail and not (existing_rel.citation_detail or '').strip():
-            existing_rel.citation_detail = _clean_str(rec.citation_detail, 255)
+        if norm_cit_detail and not (existing_rel.citation_detail or '').strip():
+            existing_rel.citation_detail = norm_cit_detail
             updated_fields.append('citation_detail')
         if updated_fields:
             existing_rel.save(update_fields=list(dict.fromkeys(updated_fields)))
+        else:
+            # Ensure reciprocal row exists even when no scalar fields changed
+            existing_rel.save()
         if rel_context is not None:
             rel_context['mode'] = 'relationship'
             rel_context['note'] = None
@@ -3036,7 +3031,7 @@ def _commit_relationship(
         relationship_type=rel_type,
         notes=_clean_str(p.get('notes')) or None,
         source=batch.source,
-        citation_detail=_clean_str(rec.citation_detail, 255) or None,
+        citation_detail=norm_cit_detail or None,
     )
     _apply_parsed_date(
         rel,
@@ -3328,7 +3323,7 @@ def _get_or_create_deduped_disputed_fact(
         disputed_note=disputed_note,
         alternative_value=clean_alt,
         source=source,
-        citation_detail=_clean_str(citation_detail, 255) or None,
+        citation_detail=normalize_citation_detail(citation_detail, max_len=255) or None,
         notes=_clean_str(notes) or None,
         owner=owner,
     )

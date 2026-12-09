@@ -1340,7 +1340,15 @@
         ? p.can_edit
         : Boolean(window.TIMEWRIT_CONFIG.canEditWorkspace || window.TIMEWRIT_CONFIG.isStaff);
       const canAddRel = canEditPerson;
-      const allRels = p.relationships || [];
+      const rawRels = p.relationships || [];
+      const seenRelKeys = new Set();
+      const allRels = [];
+      for (const r of rawRels) {
+        const key = `${r.to_person_id}|${r.type}|${r.start_date || ''}|${r.end_date || ''}`;
+        if (seenRelKeys.has(key)) continue;
+        seenRelKeys.add(key);
+        allRels.push(r);
+      }
       const hasRels = allRels.length > 0;
       const isFam = (r) => r.is_familial !== false && ['parent', 'child', 'spouse', 'sibling', 'relative', 'guardian', 'ward'].includes(r.type);
       const familyRels = allRels.filter(isFam);

@@ -332,24 +332,32 @@
     const { dispYear, suffix, isBefore } = _resolveDisplayYear(year, cal);
     const suffixPart = suffix ? ` ${suffix}` : '';
 
-    if (precision === 'decade') {
-      const decade = Math.floor(Math.abs(dispYear) / 10) * 10;
-      if (dispYear < 0 && !isBefore) return `-${decade}s${suffixPart}`;
-      return `${decade}s${suffixPart}`;
+    let effPrec = precision || 'exact';
+    let effGran = granularity || parsed.inferredGranularity || 'day';
+    if (effGran === 'day' && (effPrec === 'year' || effPrec === 'month')) {
+      effGran = effPrec;
     }
 
     let base;
-    if (granularity === 'year') {
+    if (effPrec === 'decade' || effGran === 'decade') {
+      const decade = Math.floor(Math.abs(dispYear) / 10) * 10;
+      base = (dispYear < 0 && !isBefore) ? `-${decade}s${suffixPart}` : `${decade}s${suffixPart}`;
+    } else if (effGran === 'century') {
+      const cNum = Math.floor((Math.max(1, Math.abs(dispYear)) - 1) / 100) + 1;
+      const mod100 = cNum % 100;
+      const ordSuf = (mod100 >= 11 && mod100 <= 13) ? 'th' : ({ 1: 'st', 2: 'nd', 3: 'rd' }[cNum % 10] || 'th');
+      base = `${cNum}${ordSuf} c.${suffixPart}`;
+    } else if (effGran === 'year') {
       base = `${dispYear}${suffixPart}`;
-    } else if (granularity === 'month') {
+    } else if (effGran === 'month') {
       base = `${_monthName(month, cal)} ${dispYear}${suffixPart}`.trim();
     } else {
       base = `${_monthName(month, cal)} ${day}, ${dispYear}${suffixPart}`.trim();
     }
 
-    if (precision === 'circa') return `c. ${base}`;
-    if (precision === 'before') return `bef. ${base}`;
-    if (precision === 'after') return `aft. ${base}`;
+    if (effPrec === 'circa') return `c. ${base}`;
+    if (effPrec === 'before') return `bef. ${base}`;
+    if (effPrec === 'after') return `aft. ${base}`;
     return base;
   }
 
