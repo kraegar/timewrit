@@ -7551,7 +7551,10 @@ def staging_batch_records_bulk_action_json(request, batch_id):
             return JsonResponse({'error': 'record_ids must be a non-empty list for this action.'}, status=400)
         qs = batch.records.filter(id__in=clean_ids).exclude(review_status='committed')
         if action == 'approve':
+            passage_ids = [pid for pid in qs.values_list('passage_id', flat=True).distinct() if pid]
             updated_count = qs.update(review_status='approved')
+            if passage_ids:
+                StagedPassage.objects.filter(id__in=passage_ids, included=False).update(included=True)
         elif action == 'reject':
             updated_count = qs.update(review_status='rejected')
         elif action == 'restore':
@@ -7563,7 +7566,7 @@ def staging_batch_records_bulk_action_json(request, batch_id):
     if updated_count > 0:
         cache.clear()
 
-    batch = IngestionBatch.objects.select_related('timeline', 'source', 'owner').prefetch_related('records').get(pk=batch.pk)
+    batch = IngestionBatch.objects.select_related('timeline', 'source', 'owner').prefetch_related('records', 'passages').get(pk=batch.pk)
     return JsonResponse({
         'status': 'ok',
         'action': action,

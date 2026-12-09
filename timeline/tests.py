@@ -12882,3 +12882,252 @@ class PassageGroupedIngestionTests(TestCase):
         self.assertTrue(
             PersonRelationship.objects.filter(from_person__name='Virgil Earp', to_person__name='Ellen Rysdam', relationship_type='spouse').exists()
         )
+
+    def test_track_as_record_false_never_matches_or_creates_stubs(self):
+        from unittest.mock import patch
+        from .staging import (
+            commit_batch,
+            create_staging_batch,
+            recheck_batch_matches,
+            reconcile_batch_with_llm,
+            update_staged_record,
+        )
+
+        existing_p = Person.objects.create(name='Bystander Bob', owner=self.editor)
+        existing_l = Location.objects.create(name='Side Street', owner=self.editor)
+
+        raw = {
+            'theme': 'Text-Only Isolation',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'quote': 'Bystander Bob stood on Side Street while Wyatt Earp arrived.',
+                    'citation_detail': 'p. 10',
+                    'relevance': 'high',
+                    'extractions': [
+                        {
+                            'record_type': 'person',
+                            'track_as_record': False,
+                            'payload': {'name': 'Bystander Bob'},
+                        },
+                        {
+                            'record_type': 'location',
+                            'track_as_record': False,
+                            'payload': {'name': 'Side Street'},
+                        },
+                        {
+                            'record_type': 'person',
+                            'track_as_record': True,
+                            'payload': {'name': 'Wyatt Earp'},
+                        },
+                        {
+                            'record_type': 'person',
+                            'track_as_record': False,
+                            'payload': {'name': 'Unnamed Clerk'},
+                        },
+                        {
+                            'record_type': 'event',
+                            'payload': {
+                                'title': 'Arrival on Side Street',
+                                'start_date': '1880-05-01',
+                                'location': 'Side Street',
+                                'participants': [
+                                    {'name': 'Wyatt Earp', 'role': 'Traveler'},
+                                    {'name': 'Unnamed Clerk', 'role': 'Witness'},
+                                ],
+                            },
+                        },
+                    ],
+                }
+            ],
+        }
+
+        batch = create_staging_batch(self.editor, raw, timeline_id=self.tl.id, source_id=self.source.id)
+        bob_rec = batch.records.get(record_type='person', payload__name='Bystander Bob')
+        street_rec = batch.records.get(record_type='location', payload__name='Side Street')
+        wyatt_rec = batch.records.get(record_type='person', payload__name='Wyatt Earp')
+        clerk_rec = batch.records.get(record_type='person', payload__name='Unnamed Clerk')
+
+        self.assertIsNone(bob_rec.matched_entity_id)
+        self.assertIsNone(street_rec.matched_entity_id)
+        self.assertIsNone(clerk_rec.matched_entity_id)
+
+        # recheck_batch_matches must keep track_as_record=False unmatched
+        recheck_batch_matches(batch, self.editor, overwrite=True)
+        bob_rec.refresh_from_db()
+        street_rec.refresh_from_db()
+        self.assertIsNone(bob_rec.matched_entity_id)
+        self.assertIsNone(street_rec.matched_entity_id)
+
+        # Linking while track_as_record=False raises ValueError
+        with self.assertRaises(ValueError):
+            update_staged_record(bob_rec, self.editor, {'matched_entity_id': existing_p.id})
+
+        # Toggling track_as_record True -> link -> False clears matched_entity_id and link_existing
+        update_staged_record(wyatt_rec, self.editor, {
+            'matched_entity_id': existing_p.id,
+            'reconcile_meta': {'action': 'link_existing', 'target_id': existing_p.id, 'target_label': 'Bystander Bob'},
+        })
+        update_staged_record(wyatt_rec, self.editor, {'track_as_record': False})
+        wyatt_rec.refresh_from_db()
+        self.assertFalse(wyatt_rec.track_as_record)
+        self.assertIsNone(wyatt_rec.matched_entity_id)
+        self.assertEqual(wyatt_rec.reconcile_meta.get('action'), 'create_new')
+
+        # Restore Wyatt to tracked=True for the event test
+        update_staged_record(wyatt_rec, self.editor, {'track_as_record': True})
+
+        # Mock LLM attempting link_existing on track_as_record=False records
+        fake_llm_resp = (
+            {
+                'recommendations': [
+                    {'record_id': bob_rec.id, 'reconcile_action': 'link_existing', 'target_id': existing_p.id, 'confidence': 0.9, 'reason': 'Name match'},
+                    {'record_id': street_rec.id, 'reconcile_action': 'link_existing', 'target_id': existing_l.id, 'confidence': 0.9, 'reason': 'Place match'},
+                ],
+                'timeline_suggestions': [],
+            },
+            {'model': 'gemini-3.5-flash-lite', 'input_tokens': 10, 'output_tokens': 10, 'thinking_tokens': 0, 'total_tokens': 20, 'estimated_cost_usd': 0.0},
+        )
+        with patch('timeline.staging._call_gemini_json', return_value=fake_llm_resp):
+            reconcile_batch_with_llm(batch, self.editor, api_key='AIzaFakeKey123')
+
+        bob_rec.refresh_from_db()
+        street_rec.refresh_from_db()
+        self.assertIsNone(bob_rec.matched_entity_id)
+        self.assertIsNone(street_rec.matched_entity_id)
+        self.assertEqual(bob_rec.reconcile_meta.get('action'), 'create_new')
+
+        # Commit batch: Unnamed Clerk is never created as a standalone Person
+        commit_batch(batch, self.editor)
+        self.assertTrue(Person.objects.filter(name='Wyatt Earp', owner=self.editor).exists())
+        self.assertFalse(Person.objects.filter(name='Unnamed Clerk').exists())
+
+    def test_inferred_child_location_auto_approves_and_promotes_with_parent_on_partial_commit(self):
+        from .staging import commit_batch, create_staging_batch
+
+        raw = {
+            'theme': 'Westward Migration',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'quote': 'The family settled in Pella, Iowa in 1850.',
+                    'citation_detail': 'p. 14',
+                    'relevance': 'medium',
+                    'extractions': [
+                        {
+                            'record_type': 'location',
+                            'is_inferred': True,
+                            'payload': {'name': 'Pella, Iowa', 'location_type': 'city', 'parent_location': 'Iowa'},
+                        },
+                        {
+                            'record_type': 'event',
+                            'is_inferred': False,
+                            'payload': {
+                                'title': 'Settlement in Pella',
+                                'start_date': '1850',
+                                'location': 'Pella, Iowa',
+                            },
+                        },
+                    ],
+                }
+            ],
+        }
+        batch = create_staging_batch(self.editor, raw, timeline_id=self.tl.id, source_id=self.source.id)
+        pella_rec = batch.records.get(record_type='location', payload__name='Pella, Iowa')
+        iowa_rec = batch.records.get(record_type='location', payload__name='Iowa')
+        event_rec = batch.records.get(record_type='event')
+
+        # Inferred child location with parent_location auto-approves on medium/high relevance
+        self.assertEqual(pella_rec.review_status, 'approved')
+        self.assertEqual(iowa_rec.review_status, 'approved')
+
+        # Simulate user unchecking both location rows and committing ONLY the event
+        pella_rec.review_status = 'pending'
+        pella_rec.save(update_fields=['review_status'])
+        iowa_rec.review_status = 'pending'
+        iowa_rec.save(update_fields=['review_status'])
+
+        commit_batch(batch, self.editor, record_ids=[event_rec.id])
+
+        pella_loc = Location.objects.get(name='Pella, Iowa', owner=self.editor)
+        iowa_loc = Location.objects.get(name='Iowa', owner=self.editor)
+        self.assertEqual(pella_loc.parent_id, iowa_loc.id)
+        ev = TimelineEvent.objects.get(title='Settlement in Pella', owner=self.editor)
+        self.assertEqual(ev.location_id, pella_loc.id)
+
+    def test_commit_relationship_deduplicates_identical_and_symmetric_pairs(self):
+        from .models import PersonRelationship
+        from .staging import commit_batch, create_staging_batch
+
+        raw1 = {
+            'theme': 'Family Ties',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'quote': 'Virgil Earp married Ellen Rysdam; Wyatt and Morgan were brothers; Doc was a friend of Wyatt.',
+                    'citation_detail': 'p. 22',
+                    'relevance': 'high',
+                    'extractions': [
+                        {'record_type': 'person', 'payload': {'name': 'Virgil Earp'}},
+                        {'record_type': 'person', 'payload': {'name': 'Ellen Rysdam'}},
+                        {'record_type': 'person', 'payload': {'name': 'Wyatt Earp'}},
+                        {'record_type': 'person', 'payload': {'name': 'Morgan Earp'}},
+                        {'record_type': 'person', 'payload': {'name': 'Doc Holliday'}},
+                        {'record_type': 'relationship', 'payload': {'from_person': 'Virgil Earp', 'to_person': 'Ellen Rysdam', 'relationship_type': 'spouse'}},
+                        {'record_type': 'relationship', 'payload': {'from_person': 'Wyatt Earp', 'to_person': 'Morgan Earp', 'relationship_type': 'sibling'}},
+                        {'record_type': 'relationship', 'payload': {'from_person': 'Doc Holliday', 'to_person': 'Wyatt Earp', 'relationship_type': 'friend'}},
+                    ],
+                }
+            ],
+        }
+        batch1 = create_staging_batch(self.editor, raw1, timeline_id=self.tl.id, source_id=self.source.id)
+        commit_batch(batch1, self.editor)
+
+        # Second batch with reversed symmetric pairs and new notes/dates
+        raw2 = {
+            'theme': 'Family Ties Follow-up',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'quote': 'Ellen Rysdam was Virgil Earp’s wife in 1870; Morgan and Wyatt were siblings; Wyatt befriended Doc.',
+                    'citation_detail': 'p. 30',
+                    'relevance': 'high',
+                    'extractions': [
+                        {'record_type': 'relationship', 'payload': {'from_person': 'Ellen Rysdam', 'to_person': 'Virgil Earp', 'relationship_type': 'spouse', 'start_date': '1870', 'notes': 'Married in Lamar.'}},
+                        {'record_type': 'relationship', 'payload': {'from_person': 'Morgan Earp', 'to_person': 'Wyatt Earp', 'relationship_type': 'sibling'}},
+                        {'record_type': 'relationship', 'payload': {'from_person': 'Wyatt Earp', 'to_person': 'Doc Holliday', 'relationship_type': 'friend'}},
+                    ],
+                }
+            ],
+        }
+        batch2 = create_staging_batch(self.editor, raw2, timeline_id=self.tl.id, source_id=self.source.id)
+        commit_batch(batch2, self.editor)
+
+        self.assertEqual(PersonRelationship.objects.filter(relationship_type='spouse').count(), 1)
+        self.assertEqual(PersonRelationship.objects.filter(relationship_type='sibling').count(), 1)
+        self.assertEqual(PersonRelationship.objects.filter(relationship_type='friend').count(), 1)
+
+        spouse_rel = PersonRelationship.objects.get(relationship_type='spouse')
+        self.assertEqual(spouse_rel.notes, 'Married in Lamar.')
+        self.assertIsNotNone(spouse_rel.start_date_jdn)
+
+    def test_get_staging_schema_payload_includes_extractor_prompt_without_secrets(self):
+        from django.test import override_settings
+        from .staging import get_staging_schema_payload
+
+        with override_settings(GEMINI_API_KEY='AIzaSecretShouldNeverLeak'):
+            payload = get_staging_schema_payload()
+            prompt = payload.get('extractor_prompt_template', '')
+            self.assertTrue(len(prompt) > 200)
+            self.assertIn('parent_location', prompt)
+            self.assertIn('track_as_record', prompt)
+            self.assertIn('is_inferred', prompt)
+            self.assertNotIn('AIzaSecretShouldNeverLeak', json.dumps(payload))
+
+            self.client.force_login(self.editor)
+            resp = self.client.get('/api/staging/schema/')
+            self.assertEqual(resp.status_code, 200)
+            data = resp.json()
+            self.assertEqual(data['status'], 'ok')
+            self.assertIn('extractor_prompt_template', data)
+            self.assertNotIn('AIzaSecretShouldNeverLeak', resp.content.decode('utf-8'))

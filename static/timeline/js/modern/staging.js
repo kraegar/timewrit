@@ -16,6 +16,7 @@
   let activeMatchFilter = 'all';
   let activeTypeFilter = 'all';
   let searchQuery = '';
+  let cachedExtractorTemplate = null;
 
   function _urls() {
     return (window.TIMEWRIT_CONFIG && window.TIMEWRIT_CONFIG.urls) || {};
@@ -31,6 +32,12 @@
       err: document.getElementById('m-stg-error'),
       ok: document.getElementById('m-stg-success'),
       formatPanel: document.getElementById('m-stg-format-panel'),
+      formatJsonPane: document.getElementById('m-stg-format-json-pane'),
+      formatPromptPane: document.getElementById('m-stg-format-prompt-pane'),
+      tabJson: document.getElementById('m-stg-tab-json'),
+      tabPrompt: document.getElementById('m-stg-tab-prompt'),
+      promptScopeInput: document.getElementById('m-stg-prompt-scope-input'),
+      promptPreview: document.getElementById('m-stg-prompt-preview'),
       setupView: document.getElementById('m-stg-setup-view'),
       reviewView: document.getElementById('m-stg-review-view'),
       draftSelect: document.getElementById('m-stg-draft-select'),
@@ -56,6 +63,8 @@
       acceptAiLabel: document.getElementById('m-stg-accept-ai-label'),
       typeFilterSelect: document.getElementById('m-stg-type-filter'),
       searchInput: document.getElementById('m-stg-search-input'),
+      selectVisibleBtn: document.getElementById('m-stg-select-visible-btn'),
+      deselectVisibleBtn: document.getElementById('m-stg-deselect-visible-btn'),
       countsBar: document.getElementById('m-stg-counts-bar'),
       usageBadge: document.getElementById('m-stg-usage-badge'),
       passagesList: document.getElementById('m-stg-passages-list'),
@@ -457,7 +466,7 @@
       className: 'm-stg-deriv-check',
       checked: isChecked,
       disabled: isCommitted,
-      title: isCommitted ? 'Committed' : 'Include this derivation in commit',
+      title: isCommitted ? 'Locked (Committed)' : 'Include this derivation in commit',
     });
     chk.style.accentColor = 'var(--accent)';
     chk.addEventListener('change', async () => {
@@ -511,15 +520,19 @@
     // Right: track_as_record pill + Match badge / override
     const right = _el('div', { className: 'tw-stg-deriv-controls' });
 
+    const isTextOnly = (rec.record_type === 'person' || rec.record_type === 'location') && rec.track_as_record === false;
+
     if (rec.record_type === 'person' || rec.record_type === 'location') {
       const tracked = rec.track_as_record !== false;
       const trackBtn = _el('button', {
         type: 'button',
         className: `tw-stg-track-pill ${tracked ? 'is-tracked' : 'is-text-only'}`,
         disabled: isCommitted,
-        title: tracked
-          ? 'Tracked as a standalone entity record. Click to keep in text/notes only.'
-          : 'Kept in event/note text only (no standalone record). Click to track as standalone entity.',
+        title: isCommitted
+          ? 'Locked (Committed)'
+          : (tracked
+            ? 'Tracked as a standalone entity record. Click to keep in text/notes only.'
+            : 'Kept in event/note text only (no standalone record). Click to track as standalone entity.'),
       }, tracked ? 'Track as Record' : 'Text / Notes Only');
       trackBtn.addEventListener('click', async () => {
         try {
@@ -533,31 +546,39 @@
     }
 
     if (['person', 'location', 'event'].includes(rec.record_type)) {
-      const isMatched = Boolean(rec.matched_entity_id);
+      const isMatched = !isTextOnly && Boolean(rec.matched_entity_id);
       const matchBadge = _el('span', {
-        className: `tw-stg-match-badge ${isMatched ? 'tw-stg-match-badge--existing' : 'tw-stg-match-badge--new'}`,
-      }, isMatched ? `Matches: ${rec.matched_entity_label || '#' + rec.matched_entity_id}` : 'New');
+        className: `tw-stg-match-badge ${
+          isTextOnly
+            ? 'tw-stg-match-badge--muted'
+            : (isMatched ? 'tw-stg-match-badge--existing' : 'tw-stg-match-badge--new')
+        }`,
+      }, isTextOnly
+        ? 'Not tracked as record'
+        : (isMatched ? `Matches: ${rec.matched_entity_label || '#' + rec.matched_entity_id}` : 'New'));
       right.appendChild(matchBadge);
 
       const sel = _el('select', {
         className: 'tw-select',
         style: 'font-size:11px;max-width:190px;',
-        disabled: isCommitted,
-        title: 'Override matched existing record',
+        disabled: isCommitted || isTextOnly,
+        title: isCommitted
+          ? 'Locked (Committed)'
+          : (isTextOnly ? 'Disabled while set to Text / Notes Only' : 'Override matched existing record'),
       });
       sel.appendChild(_el('option', { value: '' }, `Create New ${rec.record_type}`));
       const cands = rec.match_candidates || [];
       const candIds = new Set(cands.map(c => c.id));
       cands.forEach(c => {
         const opt = _el('option', { value: String(c.id) }, `${c.label} (${Math.round(c.score * 100)}%)`);
-        if (Number(rec.matched_entity_id) === Number(c.id)) opt.selected = true;
+        if (!isTextOnly && Number(rec.matched_entity_id) === Number(c.id)) opt.selected = true;
         sel.appendChild(opt);
       });
       const allOpts = ((currentBatch.existing_options && currentBatch.existing_options[rec.record_type]) || [])
         .filter(o => !candIds.has(o.id));
       allOpts.forEach(o => {
         const opt = _el('option', { value: String(o.id) }, o.label);
-        if (Number(rec.matched_entity_id) === Number(o.id)) opt.selected = true;
+        if (!isTextOnly && Number(rec.matched_entity_id) === Number(o.id)) opt.selected = true;
         sel.appendChild(opt);
       });
       sel.addEventListener('change', async () => {
@@ -640,6 +661,18 @@
     return card;
   }
 
+  function _getVisibleUncommittedRecordIds() {
+    const ids = [];
+    _getVisiblePassages().forEach(p => {
+      (p.extractions || []).forEach(rec => {
+        if (rec.review_status !== 'committed' && _filterExtraction(p, rec)) {
+          ids.push(Number(rec.id));
+        }
+      });
+    });
+    return ids;
+  }
+
   function _renderBatchReview() {
     if (!currentBatch) return;
     const {
@@ -654,6 +687,8 @@
       aiReconcileBtn,
       acceptAiBtn,
       acceptAiLabel,
+      selectVisibleBtn,
+      deselectVisibleBtn,
       passagesList,
     } = _els();
     const records = currentBatch.records || [];
@@ -720,6 +755,10 @@
     document.querySelectorAll('[data-stg-match]').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.stgMatch === activeMatchFilter);
     });
+
+    const visibleUncommittedIds = _getVisibleUncommittedRecordIds();
+    if (selectVisibleBtn) selectVisibleBtn.disabled = isBatchCommitted || visibleUncommittedIds.length === 0;
+    if (deselectVisibleBtn) deselectVisibleBtn.disabled = isBatchCommitted || visibleUncommittedIds.length === 0;
 
     _renderCountsBar(currentBatch.counts);
 
@@ -971,16 +1010,140 @@
     }
   }
 
+  function _normEntityName(name) {
+    return String(name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  }
+
+  function _findDependentUncheckedRecords(checked) {
+    const allRecords = (currentBatch && currentBatch.records) || [];
+    const checkedIds = new Set(checked.map(r => Number(r.id)));
+    const coveredLocs = new Set();
+    const coveredPeople = new Set();
+
+    allRecords.forEach(r => {
+      if (!checkedIds.has(Number(r.id)) && r.review_status !== 'committed') return;
+      const nm = _normEntityName((r.payload || {}).name);
+      if (!nm) return;
+      if (r.record_type === 'location') coveredLocs.add(nm);
+      if (r.record_type === 'person') coveredPeople.add(nm);
+    });
+
+    const uncheckedLocsByName = new Map();
+    const uncheckedPeopleByName = new Map();
+    allRecords.forEach(r => {
+      if (checkedIds.has(Number(r.id))) return;
+      if (r.review_status === 'committed') return;
+      if (r.track_as_record === false) return;
+      const nm = _normEntityName((r.payload || {}).name);
+      if (!nm) return;
+      if (r.record_type === 'location' && !uncheckedLocsByName.has(nm)) {
+        uncheckedLocsByName.set(nm, r);
+      } else if (r.record_type === 'person' && !uncheckedPeopleByName.has(nm)) {
+        uncheckedPeopleByName.set(nm, r);
+      }
+    });
+
+    const depMap = new Map();
+    const queueLocNames = [];
+
+    checked.forEach(rec => {
+      const p = rec.payload || {};
+      if (rec.record_type === 'event') {
+        [p.location, p.end_location].forEach(locName => {
+          const nm = _normEntityName(locName);
+          if (nm && !coveredLocs.has(nm) && uncheckedLocsByName.has(nm)) {
+            const dep = uncheckedLocsByName.get(nm);
+            if (!depMap.has(Number(dep.id))) {
+              depMap.set(Number(dep.id), dep);
+              queueLocNames.push(dep);
+            }
+          }
+        });
+        (p.participants || []).forEach(pt => {
+          const rawName = typeof pt === 'object' ? (pt && pt.name) : pt;
+          const nm = _normEntityName(rawName);
+          if (nm && !coveredPeople.has(nm) && uncheckedPeopleByName.has(nm)) {
+            const dep = uncheckedPeopleByName.get(nm);
+            depMap.set(Number(dep.id), dep);
+          }
+        });
+      } else if (rec.record_type === 'relationship') {
+        [p.from_person, p.to_person].forEach(pName => {
+          const nm = _normEntityName(pName);
+          if (nm && !coveredPeople.has(nm) && uncheckedPeopleByName.has(nm)) {
+            const dep = uncheckedPeopleByName.get(nm);
+            depMap.set(Number(dep.id), dep);
+          }
+        });
+      }
+    });
+
+    // Transitively include unchecked parent_location records for dependent locations
+    while (queueLocNames.length > 0) {
+      const locRec = queueLocNames.shift();
+      const parentName = _normEntityName((locRec.payload || {}).parent_location);
+      if (parentName && !coveredLocs.has(parentName) && uncheckedLocsByName.has(parentName)) {
+        const parentDep = uncheckedLocsByName.get(parentName);
+        if (!depMap.has(Number(parentDep.id))) {
+          depMap.set(Number(parentDep.id), parentDep);
+          queueLocNames.push(parentDep);
+        }
+      }
+    }
+
+    return Array.from(depMap.values());
+  }
+
+  async function _bulkSelectVisible(action) {
+    if (!currentBatch) return;
+    const ids = _getVisibleUncommittedRecordIds();
+    if (!ids.length) return;
+    _showError('');
+    _showSuccess('');
+    try {
+      const base = _urls().stagingBatches || '/api/staging/batches/';
+      const res = await _apiFetch(`${base}${currentBatch.id}/records/bulk-action/`, {
+        method: 'POST',
+        body: JSON.stringify({ action, record_ids: ids }),
+      });
+      _showReviewView(res.batch);
+      const verb = action === 'approve' ? 'Selected' : 'Deselected';
+      _showSuccess(`${verb} ${res.updated_count ?? ids.length} visible derivation(s).`);
+    } catch (err) {
+      _showError(err.message);
+    }
+  }
+
   async function _commitSelected() {
     if (!currentBatch) return;
     const checked = _getCheckedRecords();
     if (!checked.length) return;
     _showError('');
+
+    let commitIds = checked.map(r => Number(r.id));
+    const dependentRecords = _findDependentUncheckedRecords(checked);
+    if (dependentRecords.length > 0) {
+      const depLines = dependentRecords
+        .slice(0, 12)
+        .map(r => `• [${r.record_type}] ${(r.payload && r.payload.name) || '#' + r.id}`)
+        .join('\n');
+      const extraNote = dependentRecords.length > 12 ? `\n...and ${dependentRecords.length - 12} more.` : '';
+      const includeDeps = window.confirm(
+        `Selected events/relationships reference ${dependentRecords.length} unchecked place(s)/person(s) in this batch:\n\n` +
+        `${depLines}${extraNote}\n\n` +
+        'Include these dependent records automatically so their hierarchy, notes, and citations are preserved?'
+      );
+      if (!includeDeps) return;
+      const merged = new Set(commitIds);
+      dependentRecords.forEach(r => merged.add(Number(r.id)));
+      commitIds = Array.from(merged);
+    }
+
     try {
       const base = _urls().stagingBatches || '/api/staging/batches/';
       const res = await _apiFetch(`${base}${currentBatch.id}/commit/`, {
         method: 'POST',
-        body: JSON.stringify({ record_ids: checked.map(r => r.id) }),
+        body: JSON.stringify({ record_ids: commitIds }),
       });
       _showReviewView(res.batch);
       const s = res.summary || {};
@@ -995,6 +1158,117 @@
       }
     } catch (err) {
       _showError(err.message);
+    }
+  }
+
+  async function _fetchSchemaIfNeeded() {
+    if (cachedExtractorTemplate !== null) return cachedExtractorTemplate;
+    const schemaUrl = _urls().stagingSchema || '/api/staging/schema/';
+    const res = await _apiFetch(schemaUrl, { method: 'GET' });
+    cachedExtractorTemplate = String(res.extractor_prompt_template || '');
+    return cachedExtractorTemplate;
+  }
+
+  function _getDefaultPromptScope() {
+    const { promptScopeInput, titleInput, tlSelect } = _els();
+    const typed = (promptScopeInput?.value || '').trim();
+    if (typed) return typed;
+    const titleVal = (titleInput?.value || '').trim();
+    if (titleVal) return titleVal;
+    if (tlSelect && tlSelect.value) {
+      const opt = tlSelect.options[tlSelect.selectedIndex];
+      if (opt && opt.textContent) return opt.textContent.trim();
+    }
+    return '';
+  }
+
+  function _buildTailoredPrompt() {
+    if (!cachedExtractorTemplate) return '';
+    const scope = _getDefaultPromptScope();
+    const scopeBlock = scope ? `\n**Research Scope / Focus:** ${scope}\n` : '';
+    return cachedExtractorTemplate.replace('{{TOPIC_SCOPE}}', scopeBlock);
+  }
+
+  async function _renderPromptPreview() {
+    const { promptPreview, promptScopeInput } = _els();
+    if (!promptPreview) return;
+    if (promptScopeInput && !promptScopeInput.value.trim()) {
+      const inferred = _getDefaultPromptScope();
+      if (inferred) promptScopeInput.placeholder = inferred;
+    }
+    try {
+      await _fetchSchemaIfNeeded();
+      promptPreview.textContent = _buildTailoredPrompt() || 'Extractor prompt template unavailable.';
+    } catch (err) {
+      promptPreview.textContent = `Could not load extractor prompt: ${err.message}`;
+    }
+  }
+
+  function _setFormatTab(tab) {
+    const { formatJsonPane, formatPromptPane, tabJson, tabPrompt } = _els();
+    const isPrompt = tab === 'prompt';
+    if (formatJsonPane) formatJsonPane.classList.toggle('hidden', isPrompt);
+    if (formatPromptPane) formatPromptPane.classList.toggle('hidden', !isPrompt);
+    if (tabJson) tabJson.classList.toggle('active', !isPrompt);
+    if (tabPrompt) tabPrompt.classList.toggle('active', isPrompt);
+    if (isPrompt) {
+      _renderPromptPreview();
+    }
+  }
+
+  async function _copyTextToClipboard(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    document.body.removeChild(ta);
+  }
+
+  async function _copyExtractorPrompt() {
+    _showError('');
+    try {
+      await _fetchSchemaIfNeeded();
+      const text = _buildTailoredPrompt();
+      if (!text) {
+        _showError('Extractor prompt template is empty.');
+        return;
+      }
+      await _copyTextToClipboard(text);
+      _showSuccess('Copied TimeWrit Extractor Prompt to clipboard.');
+    } catch (err) {
+      _showError(`Failed to copy prompt: ${err.message}`);
+    }
+  }
+
+  async function _downloadExtractorSkill() {
+    _showError('');
+    try {
+      await _fetchSchemaIfNeeded();
+      const text = _buildTailoredPrompt();
+      if (!text) {
+        _showError('Extractor prompt template is empty.');
+        return;
+      }
+      const blob = new Blob([text], { type: 'text/markdown;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'timewrit-passage-extractor.md';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      _showSuccess('Downloaded timewrit-passage-extractor.md skill file.');
+    } catch (err) {
+      _showError(`Failed to download skill: ${err.message}`);
     }
   }
 
@@ -1018,11 +1292,30 @@
     document.getElementById('m-stg-close')?.addEventListener('click', close);
     document.getElementById('m-stg-footer-close')?.addEventListener('click', close);
     document.getElementById('m-stg-format-toggle-btn')?.addEventListener('click', () => {
-      _els().formatPanel?.classList.toggle('hidden');
+      const panel = _els().formatPanel;
+      if (!panel) return;
+      const willShow = panel.classList.contains('hidden');
+      panel.classList.toggle('hidden');
+      if (willShow && _els().tabPrompt?.classList.contains('active')) {
+        _renderPromptPreview();
+      }
     });
     document.getElementById('m-stg-format-close-btn')?.addEventListener('click', () => {
       _els().formatPanel?.classList.add('hidden');
     });
+    document.getElementById('m-stg-copy-prompt-btn')?.addEventListener('click', _copyExtractorPrompt);
+    document.getElementById('m-stg-tab-json')?.addEventListener('click', () => _setFormatTab('json'));
+    document.getElementById('m-stg-tab-prompt')?.addEventListener('click', () => _setFormatTab('prompt'));
+    document.getElementById('m-stg-prompt-scope-input')?.addEventListener('input', () => {
+      const { promptPreview } = _els();
+      if (promptPreview && cachedExtractorTemplate) {
+        promptPreview.textContent = _buildTailoredPrompt();
+      }
+    });
+    document.getElementById('m-stg-copy-prompt-panel-btn')?.addEventListener('click', _copyExtractorPrompt);
+    document.getElementById('m-stg-download-skill-btn')?.addEventListener('click', _downloadExtractorSkill);
+    document.getElementById('m-stg-select-visible-btn')?.addEventListener('click', () => _bulkSelectVisible('approve'));
+    document.getElementById('m-stg-deselect-visible-btn')?.addEventListener('click', () => _bulkSelectVisible('reject'));
     document.getElementById('m-stg-ai-settings-btn')?.addEventListener('click', () => {
       _els().aiKeyPopover?.classList.toggle('hidden');
     });
