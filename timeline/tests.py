@@ -14641,3 +14641,221 @@ class InverseRelationshipAndCoarseDateHygieneTests(TestCase):
         out_date_again = StringIO()
         call_command('normalize_coarse_dates', stdout=out_date_again)
         self.assertIn('Normalized 0 record(s)', out_date_again.getvalue())
+
+
+class InlineEditorStagingParityTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(username='inline_owner', password='pw', is_staff=True)
+        self.tl = Timeline.objects.create(name='Inline Parity Timeline', owner=self.owner)
+        self.source = Source.objects.create(title='Primary Chronicle', owner=self.owner)
+        self.parent_loc = Location.objects.create(name='Arizona Territory', owner=self.owner)
+        self.client.force_login(self.owner)
+
+    def test_inline_save_location_person_event_staging_parity_and_partial_updates(self):
+        # 1. Location inline create/update with staging-parity fields + full_quote note
+        resp_loc = self.client.post(
+            reverse('save_location_json'),
+            data=json.dumps({
+                'name': 'Tombstone',
+                'parent_id': self.parent_loc.id,
+                'coordinates': '31.7126, -110.0676',
+                'established_date': '1879',
+                'established_date_granularity': 'year',
+                'ceased_date': '1882-05',
+                'ceased_date_granularity': 'month',
+                'aliases': [{'name': 'Goose Flats', 'valid_from': '1877', 'valid_to': '1879'}],
+                'wikipedia_url': 'https://en.wikipedia.org/wiki/Tombstone,_Arizona',
+                'link': 'https://example.com/tombstone',
+                'needs_research': True,
+                'is_private': False,
+                'timeline_ids': [self.tl.id],
+                'sourced_notes': [
+                    {
+                        'note_type': 'quote',
+                        'label': 'Founding',
+                        'date_context': '1879',
+                        'text': 'Schieffelin staked the Lucky Cuss claim.',
+                        'source_id': self.source.id,
+                        'citation_detail': '34',
+                        'full_quote': 'Ed Schieffelin staked the Lucky Cuss claim in the hills above Goose Flats.',
+                        'page_range': 'pp. 34-35',
+                        'passage_id': 'P1',
+                        'batch_id': 42,
+                    }
+                ],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_loc.status_code, 200)
+        loc = Location.objects.get(pk=resp_loc.json()['id'])
+        self.assertEqual(loc.parent_id, self.parent_loc.id)
+        self.assertEqual(loc.established_date_granularity, 'year')
+        self.assertEqual(loc.established_date_precision, 'circa')
+        self.assertEqual(loc.ceased_date_granularity, 'month')
+        self.assertEqual(loc.ceased_date_precision, 'month')
+        self.assertTrue(loc.needs_research)
+        self.assertEqual(loc.aliases.count(), 1)
+
+        loc_ct = ContentType.objects.get_for_model(Location)
+        loc_note = SourcedNote.objects.get(content_type=loc_ct, object_id=loc.id)
+        self.assertEqual(loc_note.citation_detail, 'p. 34')
+        self.assertEqual(loc_note.passage_meta.get('full_quote'), 'Ed Schieffelin staked the Lucky Cuss claim in the hills above Goose Flats.')
+        self.assertEqual(loc_note.passage_meta.get('batch_id'), 42)
+        self.assertEqual(loc_note.passage_meta.get('passage_id'), 'P1')
+
+        # Partial update without sourced_notes preserves existing note & passage_meta
+        resp_loc_partial = self.client.post(
+            reverse('save_location_json'),
+            data=json.dumps({
+                'id': loc.id,
+                'name': 'Tombstone, Arizona',
+                'parent_id': self.parent_loc.id,
+                'coordinates': '31.7126, -110.0676',
+                'established_date': '1879',
+                'established_date_granularity': 'year',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_loc_partial.status_code, 200)
+        loc_note.refresh_from_db()
+        self.assertEqual(loc_note.passage_meta.get('batch_id'), 42)
+        self.assertEqual(loc_note.passage_meta.get('full_quote'), 'Ed Schieffelin staked the Lucky Cuss claim in the hills above Goose Flats.')
+
+        # 2. Person inline create with disambiguation, gender_custom, burial_location, aliases, and full-text inline_note
+        resp_p = self.client.post(
+            reverse('save_person_json'),
+            data=json.dumps({
+                'name': 'Wyatt Earp',
+                'disambiguation': 'Deputy U.S. Marshal',
+                'gender': 'other',
+                'gender_custom': 'Historical Figure',
+                'birth_date': '1848-03-19',
+                'death_date': '1929',
+                'death_date_granularity': 'year',
+                'burial_location': 'Hills of Eternity Memorial Park',
+                'wikipedia_url': 'https://en.wikipedia.org/wiki/Wyatt_Earp',
+                'needs_research': True,
+                'timeline_ids': [self.tl.id],
+                'aliases': [{'name': 'Lion of Tombstone', 'alias_type': 'nickname'}],
+                'inline_note': {
+                    'note_type': 'quote',
+                    'label': 'Service',
+                    'text': 'Appointed deputy marshal.',
+                    'source_id': self.source.id,
+                    'citation_detail': '12-13',
+                    'full_quote': 'Wyatt Earp was appointed deputy marshal in the spring of 1880.',
+                },
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_p.status_code, 200)
+        person = Person.objects.get(pk=resp_p.json()['id'])
+        self.assertEqual(person.disambiguation, 'Deputy U.S. Marshal')
+        self.assertEqual(person.gender_custom, 'Historical Figure')
+        self.assertEqual(person.death_date_granularity, 'year')
+        self.assertEqual(person.death_date_precision, 'circa')
+        self.assertEqual(person.burial_location, 'Hills of Eternity Memorial Park')
+        p_ct = ContentType.objects.get_for_model(Person)
+        p_note = SourcedNote.objects.get(content_type=p_ct, object_id=person.id)
+        self.assertEqual(p_note.citation_detail, 'pp. 12–13')
+        self.assertIn('appointed deputy marshal', p_note.passage_meta.get('full_quote', ''))
+
+        # 3. Event inline create with point-event end_date normalization & route parity
+        dest_loc = Location.objects.create(name='Tucson', parent=self.parent_loc, owner=self.owner)
+        resp_ev = self.client.post(
+            reverse('save_event_json'),
+            data=json.dumps({
+                'title': 'Ride to Tucson',
+                'start_date': '1881-10-26',
+                'end_date': '1881-10-26',
+                'location_id': loc.id,
+                'end_location_id': dest_loc.id,
+                'is_approximate_route': False,
+                'needs_research': True,
+                'wikipedia_url': 'https://en.wikipedia.org/wiki/Gunfight_at_the_O.K._Corral',
+                'timeline_ids': [self.tl.id],
+                'person_ids': [person.id],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_ev.status_code, 200)
+        ev = TimelineEvent.objects.get(pk=resp_ev.json()['id'])
+        self.assertIsNone(ev.end_date)
+        self.assertIsNone(ev.end_date_jdn)
+        self.assertFalse(ev.is_approximate_route)
+        self.assertEqual(ev.end_location_id, dest_loc.id)
+
+    def test_inline_sourced_note_full_text_dedup_and_v2_round_trip(self):
+        from .importers.json_importer import JsonEventImporter
+        from .interchange import export_workspace_bundle
+
+        ev = TimelineEvent.objects.create(
+            title='O.K. Corral',
+            start_date='1881-10-26',
+            owner=self.owner,
+        )
+        ev.timelines.add(self.tl)
+
+        # Add sourced note inline with blank full_quote (must not store "undefined"/"null")
+        resp1 = self.client.post(
+            reverse('save_sourced_note_json'),
+            data=json.dumps({
+                'entity_type': 'timelineevent',
+                'entity_id': ev.id,
+                'note_type': 'quote',
+                'label': 'Eyewitness',
+                'text': 'Shots were fired near Fly’s Studio.',
+                'source_id': self.source.id,
+                'citation_detail': '45',
+                'full_quote': '',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp1.status_code, 200)
+        note_id = resp1.json()['id']
+        note = SourcedNote.objects.get(pk=note_id)
+        self.assertEqual(note.citation_detail, 'p. 45')
+        self.assertEqual(note.passage_meta, {})
+
+        # Duplicate add with full_quote enriches existing note without creating a second row
+        resp2 = self.client.post(
+            reverse('save_sourced_note_json'),
+            data=json.dumps({
+                'entity_type': 'timelineevent',
+                'entity_id': ev.id,
+                'note_type': 'quote',
+                'text': 'Shots  were  fired  near  Fly’s  Studio.',
+                'source_id': self.source.id,
+                'citation_detail': 'p. 45',
+                'full_quote': 'Thirty shots were fired in thirty seconds near Fly’s Studio.',
+                'page_range': 'pp. 45–46',
+                'passage_id': 'P9',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp2.status_code, 200)
+        self.assertTrue(resp2.json()['deduplicated'])
+        self.assertEqual(resp2.json()['id'], note_id)
+        ev_ct = ContentType.objects.get_for_model(TimelineEvent)
+        self.assertEqual(SourcedNote.objects.filter(content_type=ev_ct, object_id=ev.id).count(), 1)
+
+        # Partial edit preserving passage_meta.full_quote
+        note.refresh_from_db()
+        self.assertEqual(note.passage_meta.get('passage_id'), 'P9')
+        self.assertEqual(note.passage_meta.get('full_quote'), 'Thirty shots were fired in thirty seconds near Fly’s Studio.')
+
+        # Export v2 JSON -> delete -> re-import v2 JSON preserves full_quote and passage_meta
+        bundle = export_workspace_bundle(self.owner, timeline_ids=[self.tl.id])
+        ev_bundle = next(e for e in bundle['events'] if e['title'] == 'O.K. Corral')
+        self.assertEqual(ev_bundle['sourced_notes'][0]['passage_meta']['full_quote'], 'Thirty shots were fired in thirty seconds near Fly’s Studio.')
+
+        SourcedNote.objects.all().delete()
+        TimelineEvent.objects.all().delete()
+
+        importer = JsonEventImporter(user=self.owner)
+        res_imp = importer.import_bundle(bundle, mode='commit')
+        self.assertTrue(res_imp['ok'], res_imp.get('errors'))
+        restored_ev = TimelineEvent.objects.get(title='O.K. Corral', owner=self.owner)
+        restored_note = SourcedNote.objects.get(content_type=ev_ct, object_id=restored_ev.id)
+        self.assertEqual(restored_note.passage_meta.get('full_quote'), 'Thirty shots were fired in thirty seconds near Fly’s Studio.')
+        self.assertEqual(restored_note.passage_meta.get('passage_id'), 'P9')

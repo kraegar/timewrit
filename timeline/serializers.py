@@ -235,7 +235,7 @@ def serialize_sourced_notes(notes_manager, sources_cache=None, include_private=F
                 'batch_id': sp.batch_id,
             }
         passage_provenance = None
-        if p_meta and (p_meta.get('full_quote') or p_meta.get('passage_id')):
+        if p_meta and (p_meta.get('full_quote') or p_meta.get('passage_id') or p_meta.get('page_range')):
             passage_provenance = {
                 'passage_id': p_meta.get('passage_id') or '',
                 'citation_detail': p_meta.get('citation_detail') or (note.citation_detail or ''),

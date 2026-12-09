@@ -361,8 +361,16 @@
     const { escapeHtml } = window.TW.utils;
     const n = note || {};
     const typeVal = n.note_type || 'fact';
+    const prov = (n.passage_provenance && typeof n.passage_provenance === 'object')
+      ? n.passage_provenance
+      : ((n.passage_meta && typeof n.passage_meta === 'object') ? n.passage_meta : {});
+    const fullQuote = prov.full_quote || '';
+    const pageRange = prov.page_range || '';
+    const passageId = prov.passage_id || '';
+    const batchId = prov.batch_id ? Number(prov.batch_id) : '';
+    const hasFullMeta = Boolean(fullQuote || pageRange || passageId);
     return `
-      <div class="tw-sn-editor-row" data-sn-id="${n.id ? Number(n.id) : ''}">
+      <div class="tw-sn-editor-row" data-sn-id="${n.id ? Number(n.id) : ''}" data-sn-batch-id="${batchId || ''}">
         <div class="tw-sn-editor-top">
           <select class="tw-select m-sn-type" style="width:100%;font-size:11.5px;padding:4px 6px;">
             <option value="fact" ${typeVal === 'fact' ? 'selected' : ''}>Fact / Claim</option>
@@ -388,6 +396,19 @@
           </label>
         </div>
         <input type="text" class="tw-input m-sn-dispute-group" value="${escapeHtml(n.dispute_group || '')}" placeholder="Competing accounts group (optional — give 2+ quotes the same tag, e.g. who-fired-first, to compare side-by-side)" style="padding:4px 8px;font-size:11.5px;">
+        <details class="tw-sn-fulltext-details" ${hasFullMeta ? 'open' : ''}>
+          <summary>
+            <span><i class="fa-solid fa-book-open" style="font-size:9.5px;margin-right:4px;color:var(--accent);"></i>Full Source Passage &amp; Metadata</span>
+            ${fullQuote ? '<span class="tw-chip" style="font-size:9.5px;padding:1px 6px;">Full text</span>' : ''}
+          </summary>
+          <div class="tw-sn-fulltext-body">
+            <textarea rows="3" class="tw-textarea m-sn-full-quote" placeholder="Optional full source passage / extended verbatim quote..." style="font-size:12px;">${escapeHtml(fullQuote)}</textarea>
+            <div class="tw-form-row">
+              <input type="text" class="tw-input m-sn-page-range" value="${escapeHtml(pageRange)}" placeholder="Page range (e.g. pp. 34–35)" style="padding:4px 8px;font-size:11.5px;">
+              <input type="text" class="tw-input m-sn-passage-id" value="${escapeHtml(passageId)}" placeholder="Passage ID (e.g. P1)" style="padding:4px 8px;font-size:11.5px;">
+            </div>
+          </div>
+        </details>
       </div>`;
   }
 
@@ -458,7 +479,11 @@
       const text = (row.querySelector('.m-sn-text')?.value || '').trim();
       if (!text) return;
       const rawId = row.dataset.snId;
+      const rawBatchId = row.dataset.snBatchId;
       const srcVal = row.querySelector('.m-sn-source')?.value || '';
+      const fullQuote = (row.querySelector('.m-sn-full-quote')?.value || '').trim();
+      const pageRange = (row.querySelector('.m-sn-page-range')?.value || '').trim();
+      const passageId = (row.querySelector('.m-sn-passage-id')?.value || '').trim();
       items.push({
         id: rawId && /^\d+$/.test(rawId) ? Number(rawId) : null,
         note_type: row.querySelector('.m-sn-type')?.value || 'fact',
@@ -469,6 +494,10 @@
         citation_detail: row.querySelector('.m-sn-detail')?.value || '',
         dispute_group: row.querySelector('.m-sn-dispute-group')?.value || '',
         is_private: Boolean(row.querySelector('.m-sn-private')?.checked),
+        full_quote: fullQuote,
+        page_range: pageRange,
+        passage_id: passageId,
+        batch_id: rawBatchId && /^\d+$/.test(rawBatchId) ? Number(rawBatchId) : null,
       });
     });
     return items;

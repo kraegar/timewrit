@@ -1344,7 +1344,7 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
 .tw-inspector-body.is-editing,
 .tw-inspector-body:has(.tw-edit-form) {
   padding: 18px 20px 0;
-  scroll-padding-bottom: 84px;
+  scroll-padding-bottom: 96px;
 }
 
 .tw-section-label {
@@ -1476,6 +1476,7 @@ button, input, select, textarea { font-family: inherit; color: inherit; }
   flex-direction: column;
   gap: 12px;
   min-height: 100%;
+  padding-bottom: 12px;
 }
 .tw-form-field {
   display: flex;
@@ -3871,6 +3872,29 @@ html.dark .leaflet-container.tw-canvas-blank {
   color: var(--text-secondary);
   font-size: 11.5px;
   line-height: 1.45;
+}
+
+.tw-sn-fulltext-details {
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px dashed var(--border-subtle);
+  background: var(--bg-surface);
+  font-size: 11.5px;
+}
+.tw-sn-fulltext-details > summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.tw-sn-fulltext-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
 }
 
 /* Nested Timeline Switcher, Roll-Up Toggle & Sub-Timeline Badges */
