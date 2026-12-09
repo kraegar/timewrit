@@ -8126,6 +8126,110 @@ def staging_batch_reconcile_json(request, batch_id):
     })
 
 
+def _load_staging_hygiene_request_payload(request):
+    """Parses JSON body and optional batch for staging validate-selection / final-pass-review."""
+    data = {}
+    if request.body:
+        try:
+            parsed = json.loads(request.body.decode('utf-8'))
+            if not isinstance(parsed, dict):
+                return None, None, JsonResponse({'error': 'JSON object required'}, status=400)
+            data = parsed
+        except Exception:
+            return None, None, JsonResponse({'error': 'Invalid JSON payload'}, status=400)
+
+    batch = None
+    batch_id = data.get('batch_id')
+    if batch_id not in (None, ''):
+        try:
+            bid = int(batch_id)
+        except (TypeError, ValueError):
+            return None, None, JsonResponse({'error': 'Invalid batch_id'}, status=400)
+        batch = (
+            IngestionBatch.objects.select_related('timeline', 'source', 'owner')
+            .prefetch_related('records', 'passages')
+            .filter(pk=bid)
+            .first()
+        )
+        if not batch:
+            return None, None, JsonResponse({'error': 'Staging batch not found'}, status=404)
+    return data, batch, None
+
+
+def staging_validate_selection_json(request):
+    """Stage A: Deterministic Python validation and repair pass over current staging state."""
+    from .staging import validate_staging_selection
+
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not can_use_workspace_editor(request.user):
+        return JsonResponse({'error': 'Editor access required'}, status=403)
+
+    data, batch, err_resp = _load_staging_hygiene_request_payload(request)
+    if err_resp is not None:
+        return err_resp
+
+    try:
+        result = validate_staging_selection(
+            records_data=data.get('records'),
+            passages_data=data.get('passages'),
+            batch=batch,
+            user=request.user,
+        )
+    except PermissionError as exc:
+        return JsonResponse({'error': str(exc)}, status=403)
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=400)
+
+    return JsonResponse({
+        'status': 'ok',
+        'findings': result['findings'],
+        'repaired_records': result['repaired_records'],
+        'summary': result['summary'],
+    })
+
+
+@sensitive_post_parameters('api_key')
+def staging_final_pass_review_json(request):
+    """Stage B: Two-stage pre-commit hygiene pass (Python validation + semantic AI review)."""
+    from .staging import final_pass_review_staging
+
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not can_use_workspace_editor(request.user):
+        return JsonResponse({'error': 'Editor access required'}, status=403)
+
+    data, batch, err_resp = _load_staging_hygiene_request_payload(request)
+    if err_resp is not None:
+        return err_resp
+
+    try:
+        result = final_pass_review_staging(
+            records_data=data.get('records'),
+            passages_data=data.get('passages'),
+            batch=batch,
+            user=request.user,
+            api_key=data.get('api_key'),
+            model=data.get('model'),
+        )
+    except PermissionError as exc:
+        return JsonResponse({'error': str(exc)}, status=403)
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=400)
+
+    return JsonResponse({
+        'status': 'ok',
+        'llm_executed': result['llm_executed'],
+        'fallback_reason': result['fallback_reason'],
+        'python_findings': result['python_findings'],
+        'ai_findings': result['ai_findings'],
+        'findings': result['findings'],
+        'repaired_records': result['repaired_records'],
+        'usage': result['usage'],
+        'summary': result['summary'],
+    })
+
+
 @sensitive_post_parameters('api_key')
 def synthesize_sourced_notes_json(request):
     """Calls Gemini to synthesize an entity's SourcedNotes into concise chronological fact previews."""

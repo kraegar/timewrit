@@ -1,3 +1,4 @@
+import copy
 import json
 import os
 import re
@@ -26,6 +27,7 @@ from .duplicates import (
     _strip_accents_and_punct,
 )
 from .ingestion_normalizer import (
+    FIXED_PAYLOAD_SCHEMAS,
     PASSAGE_INGESTION_JSON_SCHEMA,
     SYMMETRIC_RELATIONSHIP_TYPES,
     VALID_ALIAS_TYPES,
@@ -1561,6 +1563,10 @@ def update_staged_record(record, user, data):
         if not isinstance(payload, dict):
             raise ValueError("payload must be a JSON object.")
         merged_input = dict(payload)
+        if 'sourced_notes' in merged_input and 'notes' not in merged_input:
+            merged_input['notes'] = merged_input.get('sourced_notes')
+        if 'sourced_notes' in data and 'notes' not in merged_input:
+            merged_input['notes'] = data.get('sourced_notes')
         if record.record_type == 'event':
             existing_pl = record.payload or {}
             if 'quote_snippets' not in merged_input and existing_pl.get('quote_snippets') is not None:
@@ -1687,6 +1693,24 @@ def update_staged_record(record, user, data):
                 urt = _clean_str(raw_meta.get('upgraded_relationship_type')).lower()
                 if urt in VALID_RELATIONSHIP_TYPES:
                     clean_meta['upgraded_relationship_type'] = urt
+            if 'staged_disputes' in raw_meta and isinstance(raw_meta.get('staged_disputes'), list):
+                cleaned_disputes = []
+                for item in raw_meta.get('staged_disputes'):
+                    if not isinstance(item, dict):
+                        continue
+                    fname = _clean_str(item.get('field_name'), 50)
+                    alt_val = _clean_str(item.get('alternative_value'))
+                    if not fname or fname not in VALID_DISPUTE_FIELDS:
+                        fname = 'other'
+                    if not alt_val:
+                        continue
+                    cleaned_disputes.append({
+                        'field_name': fname,
+                        'claim_label': _clean_str(item.get('claim_label'), 120) or 'Final Pass AI Review',
+                        'alternative_value': alt_val,
+                        'notes': _clean_str(item.get('notes'), 500) or '',
+                    })
+                clean_meta['staged_disputes'] = cleaned_disputes
             record.reconcile_meta = clean_meta
         updated_fields.append('reconcile_meta')
 
@@ -2352,6 +2376,7 @@ def _commit_location(rec, batch, user, resolved_map, cal_cfg, extra_records=None
             loc.description = _clean_str(rp.get('description'))
             loc.save(update_fields=['description'])
 
+    _attach_staged_disputes_from_meta(loc, rec, batch, user)
     if batch.timeline_id:
         loc.timelines.add(batch.timeline)
     if before_snap is not None:
@@ -2500,6 +2525,7 @@ def _commit_person(rec, batch, user, resolved_map, cal_cfg, extra_records=None, 
             person.description = _clean_str(rp.get('description'))
             person.save(update_fields=['description'])
 
+    _attach_staged_disputes_from_meta(person, rec, batch, user)
     if batch.timeline_id:
         person.timelines.add(batch.timeline)
     if before_snap is not None:
@@ -2962,6 +2988,7 @@ def _commit_event(
             label='Extracted Note',
             owner=user,
         )
+    _attach_staged_disputes_from_meta(ev, rec, batch, user)
     if before_snap is not None:
         _record_staging_merge_audit_log('event', ev, rec, batch, user, before_snap)
     resolved_map['event'][_strip_accents_and_punct(title)] = ev
@@ -3415,6 +3442,35 @@ def _commit_sourced_note(
         passage_meta=_build_passage_meta(rec, batch),
     )
     return note, created
+
+
+def _attach_staged_disputes_from_meta(target, rec, batch, user):
+    """Commits any `reconcile_meta.staged_disputes` entries via `_get_or_create_deduped_disputed_fact`."""
+    if target is None or rec is None:
+        return
+    meta = rec.reconcile_meta or {}
+    staged_disputes = meta.get('staged_disputes')
+    if not isinstance(staged_disputes, list):
+        return
+    for item in staged_disputes:
+        if not isinstance(item, dict):
+            continue
+        alt_val = _clean_str(item.get('alternative_value'))
+        if not alt_val:
+            continue
+        fname = _clean_str(item.get('field_name'), 50)
+        if not fname or fname not in VALID_DISPUTE_FIELDS:
+            fname = 'other'
+        _get_or_create_deduped_disputed_fact(
+            target,
+            field_name=fname,
+            alternative_value=alt_val,
+            source=batch.source,
+            claim_label=_clean_str(item.get('claim_label'), 120) or 'Final Pass AI Review',
+            citation_detail=rec.citation_detail,
+            notes=_clean_str(item.get('notes'), 500) or _clean_str(rec.verbatim_quote, 300) or None,
+            owner=user,
+        )
 
 
 def _get_or_create_deduped_disputed_fact(
@@ -5154,4 +5210,900 @@ def synthesize_entity_notes_with_llm(entity_type, entity_id, user, api_key=None,
         'synthesized_notes': cleaned,
         'usage': usage,
         'model': clean_model,
+    }
+
+
+_ISO_DATE_STRICT_RE = re.compile(r'^-?\d{4}(?:-\d{2}(?:-\d{2})?)?$')
+_DATE_PAIRS_BY_TYPE = {
+    'event': ('start_date', 'end_date'),
+    'person': ('birth_date', 'death_date'),
+    'location': ('established_date', 'ceased_date'),
+    'relationship': ('start_date', 'end_date'),
+}
+_VALID_FINAL_PASS_PRECISIONS = ('exact', 'circa', 'before', 'after')
+_VALID_FINAL_PASS_CATEGORIES = (
+    'precision_mismatch',
+    'selection_contradiction',
+    'alias_or_dispute',
+    'location_specificity',
+)
+
+
+def _coerce_record_id(raw_id):
+    if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+        return raw_id
+    s = _clean_str(raw_id)
+    if s.isdigit():
+        return int(s)
+    return raw_id
+
+
+def _validation_record_label(rec):
+    rtype = rec.get('record_type') or ''
+    p = rec.get('payload') or {}
+    if rtype in ('person', 'location'):
+        return _clean_str(p.get('name'), 255) or f"{rtype.title()} #{rec.get('id')}"
+    if rtype == 'event':
+        return _clean_str(p.get('title'), 255) or f"Event #{rec.get('id')}"
+    if rtype == 'relationship':
+        fp = _clean_str(p.get('from_person'), 120) or '?'
+        tp = _clean_str(p.get('to_person'), 120) or '?'
+        rt = _clean_str(p.get('relationship_type'), 60) or 'associate'
+        return f"{fp} —[{rt}]→ {tp}"
+    if rtype == 'dispute':
+        return _clean_str(p.get('claim_label') or p.get('target_name'), 255) or f"Dispute #{rec.get('id')}"
+    if rtype == 'sourced_note':
+        return _clean_str(p.get('label') or p.get('target_name'), 255) or f"Note #{rec.get('id')}"
+    return f"Record #{rec.get('id')}"
+
+
+def _extract_staging_validation_state(records_data=None, passages_data=None, batch=None):
+    """
+    Normalizes staging records and passages from client-submitted JSON or DB batch
+    and determines which records are currently checked/active.
+    """
+    records = []
+    if isinstance(records_data, list):
+        for idx, raw in enumerate(records_data, start=1):
+            if not isinstance(raw, dict):
+                continue
+            item = copy.deepcopy(raw)
+            if 'id' not in item or item['id'] is None:
+                item['id'] = idx
+            else:
+                item['id'] = _coerce_record_id(item['id'])
+            if not isinstance(item.get('payload'), dict):
+                item['payload'] = {}
+            if not isinstance(item.get('reconcile_meta'), dict):
+                item['reconcile_meta'] = {}
+            item['record_type'] = _clean_str(item.get('record_type')).lower()
+            item['review_status'] = _clean_str(item.get('review_status') or 'pending').lower()
+            item['track_as_record'] = item.get('track_as_record', True) is not False
+            records.append(item)
+    elif batch is not None:
+        qs = batch.records.select_related('passage').order_by('order', 'id')
+        for rec in qs:
+            records.append({
+                'id': rec.id,
+                'batch_id': rec.batch_id,
+                'passage_pk': rec.passage_id,
+                'passage_id': rec.passage.passage_id if rec.passage_id and rec.passage else None,
+                'record_type': rec.record_type,
+                'payload': copy.deepcopy(rec.payload or {}),
+                'verbatim_quote': rec.verbatim_quote or '',
+                'citation_detail': rec.citation_detail or '',
+                'is_inferred': bool(rec.is_inferred),
+                'track_as_record': bool(rec.track_as_record),
+                'coalesce_key': rec.coalesce_key or '',
+                'matched_entity_id': rec.matched_entity_id,
+                'reconcile_meta': copy.deepcopy(rec.reconcile_meta or {}),
+                'review_status': rec.review_status,
+                'reviewer_notes': rec.reviewer_notes or '',
+            })
+
+    passages_included = {}
+    passages_quotes = {}
+    if isinstance(passages_data, list):
+        for p in passages_data:
+            if not isinstance(p, dict):
+                continue
+            pid = p.get('id')
+            if pid is not None:
+                passages_included[_coerce_record_id(pid)] = p.get('included', True) is not False
+                passages_quotes[_coerce_record_id(pid)] = _clean_str(p.get('quote'))
+    elif batch is not None:
+        for p in batch.passages.all():
+            passages_included[p.id] = bool(p.included)
+            passages_quotes[p.id] = p.quote or ''
+
+    by_id = {r['id']: r for r in records}
+
+    def _is_active(rec):
+        if rec.get('review_status') != 'approved':
+            return False
+        p_pk = rec.get('passage_pk')
+        if p_pk is not None and p_pk in passages_included and not passages_included[p_pk]:
+            return False
+        seen = {rec['id']}
+        curr = rec
+        while curr.get('nested_parent_id') is not None:
+            pid = _coerce_record_id(curr.get('nested_parent_id'))
+            if pid in seen or pid not in by_id:
+                break
+            seen.add(pid)
+            parent = by_id[pid]
+            if parent.get('review_status') not in ('approved', 'committed'):
+                return False
+            curr = parent
+        return True
+
+    active_records = [r for r in records if _is_active(r)]
+    return records, active_records, passages_quotes
+
+
+def _apply_patch_to_record_dict(rec, patch):
+    """Applies a single finding patch to an in-memory record dict."""
+    if not isinstance(patch, dict):
+        return
+    rec_updates = patch.get('record_updates') or {}
+    for k, v in rec_updates.items():
+        if k == 'review_status':
+            rec['review_status'] = v
+        elif k == 'track_as_record':
+            rec['track_as_record'] = bool(v)
+        elif k == 'relationship_mode':
+            rec['relationship_mode'] = v
+            rec['track_as_record'] = (v != 'note_only')
+        elif k == 'is_inferred':
+            rec['is_inferred'] = bool(v)
+        elif k == 'matched_entity_id':
+            rec['matched_entity_id'] = v
+
+    payload_updates = patch.get('payload_updates') or {}
+    if payload_updates:
+        pl = dict(rec.get('payload') or {})
+        for k, v in payload_updates.items():
+            pl[k] = v
+        rec['payload'] = pl
+
+    dispute = patch.get('dispute')
+    if isinstance(dispute, dict) and dispute.get('alternative_value'):
+        meta = dict(rec.get('reconcile_meta') or {})
+        existing = list(meta.get('staged_disputes') or [])
+        existing.append(dispute)
+        meta['staged_disputes'] = existing
+        rec['reconcile_meta'] = meta
+
+
+def _expected_granularity_for_iso(raw_val, current_gran):
+    s = _clean_str(raw_val)
+    if not s or not _ISO_DATE_STRICT_RE.fullmatch(s):
+        return None
+    unsigned = s[1:] if s.startswith('-') else s
+    parts = unsigned.split('-')
+    if len(parts) == 1:
+        if current_gran in ('year', 'decade', 'century'):
+            return None
+        return 'year'
+    if len(parts) == 2:
+        if current_gran == 'month':
+            return None
+        return 'month'
+    if len(parts) == 3:
+        if parts[1] == '01' and parts[2] == '01' and current_gran in ('year', 'decade', 'century'):
+            return None
+        if current_gran == 'day':
+            return None
+        return 'day'
+    return None
+
+
+def validate_staging_selection(records_data=None, passages_data=None, batch=None, user=None):
+    """
+    Stage A deterministic Python validation and repair pass over the current
+    (possibly mutated) staging state. Returns findings + in-memory repaired_records.
+    """
+    if batch is not None and user is not None and not _can_access_batch(user, batch):
+        raise PermissionError("You do not have permission to validate this staging batch.")
+
+    cal_cfg = (batch.timeline.calendar_config or None) if (batch and batch.timeline_id and batch.timeline) else None
+    records, active_records, _ = _extract_staging_validation_state(
+        records_data=records_data,
+        passages_data=passages_data,
+        batch=batch,
+    )
+
+    findings = []
+    finding_seq = 0
+
+    def _add_finding(
+        *,
+        category,
+        severity,
+        safe_auto_fix,
+        rec,
+        title,
+        message,
+        fix_label=None,
+        patch=None,
+    ):
+        nonlocal finding_seq
+        finding_seq += 1
+        findings.append({
+            'id': f"py-{finding_seq}",
+            'stage': 'deterministic',
+            'category': category,
+            'severity': severity,
+            'safe_auto_fix': bool(safe_auto_fix),
+            'record_id': rec.get('id'),
+            'record_type': rec.get('record_type'),
+            'record_label': _validation_record_label(rec),
+            'title': title,
+            'message': message,
+            'fix_label': fix_label,
+            'patch': patch,
+        })
+
+    # Build entity coverage indices across batch
+    active_tracked_locs = set()
+    active_tracked_people = set()
+    inactive_or_untracked_locs = {}
+    inactive_or_untracked_people = {}
+
+    for rec in records:
+        rtype = rec.get('record_type')
+        name = _clean_str((rec.get('payload') or {}).get('name'), 255)
+        if not name:
+            continue
+        is_active = rec.get('review_status') in ('approved', 'committed') and rec in active_records
+        if rtype == 'location':
+            norm = _normalize_location_name(name)
+            if not norm:
+                continue
+            if is_active and rec.get('track_as_record', True):
+                active_tracked_locs.add(norm)
+            elif rec.get('review_status') != 'committed':
+                inactive_or_untracked_locs.setdefault(norm, rec)
+        elif rtype == 'person':
+            norm = _normalize_person_name(name)
+            if not norm:
+                continue
+            if is_active and rec.get('track_as_record', True):
+                active_tracked_people.add(norm)
+            elif rec.get('review_status') != 'committed':
+                inactive_or_untracked_people.setdefault(norm, rec)
+
+    # Also include already-committed records in active coverage
+    for rec in records:
+        if rec.get('review_status') == 'committed' and rec.get('track_as_record', True):
+            name = _clean_str((rec.get('payload') or {}).get('name'), 255)
+            if rec.get('record_type') == 'location' and name:
+                active_tracked_locs.add(_normalize_location_name(name))
+            elif rec.get('record_type') == 'person' and name:
+                active_tracked_people.add(_normalize_person_name(name))
+
+    # 1. Selection Cascades: Checked events -> locations (and transitive parents)
+    flagged_loc_ids = set()
+    loc_queue = []
+    for rec in active_records:
+        rtype = rec.get('record_type')
+        p = rec.get('payload') or {}
+        if rtype == 'event':
+            for field_name in ('location', 'end_location'):
+                loc_name = _clean_str(p.get(field_name), 255)
+                norm = _normalize_location_name(loc_name)
+                if not norm or norm in active_tracked_locs:
+                    continue
+                target_loc = inactive_or_untracked_locs.get(norm)
+                if target_loc and target_loc['id'] not in flagged_loc_ids:
+                    flagged_loc_ids.add(target_loc['id'])
+                    loc_queue.append(target_loc)
+                    _add_finding(
+                        category='selection_cascade',
+                        severity='warning',
+                        safe_auto_fix=True,
+                        rec=target_loc,
+                        title='Unchecked location referenced by checked event',
+                        message=(
+                            f"Checked event '{_validation_record_label(rec)}' references location "
+                            f"'{loc_name}', which is currently unchecked or Text-Only."
+                        ),
+                        fix_label='Include & Track Location',
+                        patch={
+                            'record_id': target_loc['id'],
+                            'action': 'approve_record',
+                            'record_updates': {'review_status': 'approved', 'track_as_record': True},
+                            'payload_updates': {},
+                        },
+                    )
+        elif rtype == 'location' and rec.get('track_as_record', True):
+            loc_queue.append(rec)
+
+    seen_parent_checks = set()
+    while loc_queue:
+        curr_loc = loc_queue.pop(0)
+        if curr_loc['id'] in seen_parent_checks:
+            continue
+        seen_parent_checks.add(curr_loc['id'])
+        parent_name = _clean_str((curr_loc.get('payload') or {}).get('parent_location'), 255)
+        norm_p = _normalize_location_name(parent_name)
+        if not norm_p or norm_p in active_tracked_locs:
+            continue
+        parent_rec = inactive_or_untracked_locs.get(norm_p)
+        if parent_rec and parent_rec['id'] not in flagged_loc_ids:
+            flagged_loc_ids.add(parent_rec['id'])
+            loc_queue.append(parent_rec)
+            _add_finding(
+                category='selection_cascade',
+                severity='warning',
+                safe_auto_fix=True,
+                rec=parent_rec,
+                title='Unchecked parent location',
+                message=(
+                    f"Location '{_validation_record_label(curr_loc)}' references parent location "
+                    f"'{parent_name}', which is currently unchecked or Text-Only."
+                ),
+                fix_label='Include & Track Parent Location',
+                patch={
+                    'record_id': parent_rec['id'],
+                    'action': 'approve_record',
+                    'record_updates': {'review_status': 'approved', 'track_as_record': True},
+                    'payload_updates': {},
+                },
+            )
+
+    # 2. Selection Cascades & Bidirectional/Inverse Checks on Relationships
+    seen_sym_rels = {}
+    seen_directed_rels = {}
+
+    for rec in active_records:
+        if rec.get('record_type') != 'relationship':
+            continue
+        p = rec.get('payload') or {}
+        from_name = _clean_str(p.get('from_person'), 255)
+        to_name = _clean_str(p.get('to_person'), 255)
+        from_norm = _normalize_person_name(from_name)
+        to_norm = _normalize_person_name(to_name)
+        rel_type = _clean_str(p.get('relationship_type')).lower() or 'associate'
+        if rel_type not in VALID_RELATIONSHIP_TYPES:
+            rel_type = 'other'
+        is_tracked_rel = rec.get('track_as_record', True)
+
+        # Self-referential check
+        if from_norm and to_norm and from_norm == to_norm:
+            _add_finding(
+                category='relationship',
+                severity='error',
+                safe_auto_fix=True,
+                rec=rec,
+                title='Self-referential relationship',
+                message=f"Relationship '{_validation_record_label(rec)}' links '{from_name}' to themselves.",
+                fix_label='Skip Self-Relationship',
+                patch={
+                    'record_id': rec['id'],
+                    'action': 'reject_duplicate',
+                    'record_updates': {'review_status': 'rejected'},
+                    'payload_updates': {},
+                },
+            )
+            continue
+
+        # Endpoint selection cascade (only for tracked relationships)
+        if is_tracked_rel:
+            from_missing = bool(from_norm and from_norm not in active_tracked_people and from_norm in inactive_or_untracked_people)
+            to_missing = bool(to_norm and to_norm not in active_tracked_people and to_norm in inactive_or_untracked_people)
+            if from_missing or to_missing:
+                if not from_missing and to_missing:
+                    _add_finding(
+                        category='selection_cascade',
+                        severity='warning',
+                        safe_auto_fix=True,
+                        rec=rec,
+                        title='Relationship target is unchecked or Text-Only',
+                        message=(
+                            f"Target person '{to_name}' is unchecked or Text-Only. "
+                            f"Downgrade this relationship to a Sourced Note on '{from_name}' to avoid an orphan link."
+                        ),
+                        fix_label='Downgrade to Note Only',
+                        patch={
+                            'record_id': rec['id'],
+                            'action': 'downgrade_relationship',
+                            'record_updates': {'track_as_record': False, 'relationship_mode': 'note_only'},
+                            'payload_updates': {},
+                        },
+                    )
+                else:
+                    missing_names = [nm for flag, nm in ((from_missing, from_name), (to_missing, to_name)) if flag]
+                    _add_finding(
+                        category='selection_cascade',
+                        severity='error',
+                        safe_auto_fix=False,
+                        rec=rec,
+                        title='Orphan relationship endpoint(s)',
+                        message=(
+                            f"Endpoint(s) {', '.join(missing_names)} are unchecked or Text-Only. "
+                            "Include the person record(s) or skip this relationship."
+                        ),
+                        fix_label='Skip Orphan Relationship',
+                        patch={
+                            'record_id': rec['id'],
+                            'action': 'reject_orphan',
+                            'record_updates': {'review_status': 'rejected'},
+                            'payload_updates': {},
+                        },
+                    )
+
+            # Symmetric duplicate / asymmetric check
+            if from_norm and to_norm:
+                if rel_type in SYMMETRIC_RELATIONSHIP_TYPES:
+                    sym_key = (min(from_norm, to_norm), max(from_norm, to_norm), rel_type)
+                    if sym_key in seen_sym_rels:
+                        _add_finding(
+                            category='relationship',
+                            severity='warning',
+                            safe_auto_fix=True,
+                            rec=rec,
+                            title='Duplicate symmetric relationship',
+                            message=(
+                                f"Symmetric '{rel_type}' relationship between '{from_name}' and '{to_name}' "
+                                "duplicates an earlier selected relationship in this batch."
+                            ),
+                            fix_label='Skip Duplicate',
+                            patch={
+                                'record_id': rec['id'],
+                                'action': 'reject_duplicate',
+                                'record_updates': {'review_status': 'rejected'},
+                                'payload_updates': {},
+                            },
+                        )
+                    else:
+                        seen_sym_rels[sym_key] = rec
+                else:
+                    inv_type = PersonRelationship.INVERSE_TYPES.get(rel_type, rel_type)
+                    rev_inv_key = (to_norm, from_norm, inv_type)
+                    rev_same_key = (to_norm, from_norm, rel_type)
+                    if inv_type != rel_type and rev_inv_key in seen_directed_rels:
+                        _add_finding(
+                            category='relationship',
+                            severity='warning',
+                            safe_auto_fix=True,
+                            rec=rec,
+                            title='Redundant inverse relationship',
+                            message=(
+                                f"'{from_name} —[{rel_type}]→ {to_name}' is the automatic inverse of "
+                                f"an already-selected '{inv_type}' relationship. TimeWrit syncs inverses automatically."
+                            ),
+                            fix_label='Skip Redundant Inverse',
+                            patch={
+                                'record_id': rec['id'],
+                                'action': 'reject_duplicate',
+                                'record_updates': {'review_status': 'rejected'},
+                                'payload_updates': {},
+                            },
+                        )
+                    elif inv_type != rel_type and rev_same_key in seen_directed_rels:
+                        _add_finding(
+                            category='relationship',
+                            severity='error',
+                            safe_auto_fix=False,
+                            rec=rec,
+                            title='Contradictory inverse relationship',
+                            message=(
+                                f"Both '{from_name} —[{rel_type}]→ {to_name}' and "
+                                f"'{to_name} —[{rel_type}]→ {from_name}' are selected."
+                            ),
+                            fix_label=None,
+                            patch=None,
+                        )
+                    seen_directed_rels[(from_norm, to_norm, rel_type)] = rec
+
+    # 3. Date Format, Granularity & Point-Event Spans
+    for rec in active_records:
+        rtype = rec.get('record_type')
+        date_fields = _DATE_PAIRS_BY_TYPE.get(rtype)
+        if not date_fields:
+            continue
+        p = rec.get('payload') or {}
+        parsed_jdns = {}
+
+        for df in date_fields:
+            raw_val = p.get(df)
+            if raw_val in (None, ''):
+                continue
+            val_str = _clean_str(raw_val)
+            if not _ISO_DATE_STRICT_RE.fullmatch(val_str):
+                _add_finding(
+                    category='date_hygiene',
+                    severity='error',
+                    safe_auto_fix=False,
+                    rec=rec,
+                    title=f"Invalid {df.replace('_', ' ')} format",
+                    message=f"{df} '{val_str}' must be YYYY, YYYY-MM, or YYYY-MM-DD (optional leading '-' for BCE).",
+                    fix_label=None,
+                    patch=None,
+                )
+                continue
+
+            jdn, _ = parse_historical_date(val_str, calendar_config=cal_cfg)
+            if jdn is None:
+                _add_finding(
+                    category='date_hygiene',
+                    severity='error',
+                    safe_auto_fix=False,
+                    rec=rec,
+                    title=f"Invalid calendar {df.replace('_', ' ')}",
+                    message=f"{df} '{val_str}' is not a valid calendar date.",
+                    fix_label=None,
+                    patch=None,
+                )
+                continue
+            parsed_jdns[df] = jdn
+
+            cur_gran = _clean_str(p.get(f'{df}_granularity')).lower()
+            expected_gran = _expected_granularity_for_iso(val_str, cur_gran)
+            if expected_gran:
+                _add_finding(
+                    category='date_hygiene',
+                    severity='warning',
+                    safe_auto_fix=True,
+                    rec=rec,
+                    title=f"Granularity mismatch on {df.replace('_', ' ')}",
+                    message=f"{df} '{val_str}' has granularity '{cur_gran or 'unset'}'; expected '{expected_gran}'.",
+                    fix_label=f"Set granularity to {expected_gran}",
+                    patch={
+                        'record_id': rec['id'],
+                        'action': 'update_payload',
+                        'record_updates': {},
+                        'payload_updates': {f'{df}_granularity': expected_gran},
+                    },
+                )
+
+        start_f, end_f = date_fields
+        start_val = _clean_str(p.get(start_f))
+        end_val = _clean_str(p.get(end_f))
+
+        # Point-event span check: end_date == start_date on events
+        if rtype == 'event' and start_val and end_val:
+            same_str = start_val == end_val
+            same_jdn = (
+                start_f in parsed_jdns
+                and end_f in parsed_jdns
+                and parsed_jdns[start_f] == parsed_jdns[end_f]
+                and _clean_str(p.get('start_date_granularity') or 'day') == _clean_str(p.get('end_date_granularity') or 'day')
+            )
+            if same_str or same_jdn:
+                _add_finding(
+                    category='date_hygiene',
+                    severity='warning',
+                    safe_auto_fix=True,
+                    rec=rec,
+                    title='Point event duplicates start_date into end_date',
+                    message=f"Event '{_validation_record_label(rec)}' has end_date equal to start_date ({start_val}); point events should have end_date: null.",
+                    fix_label='Clear end date',
+                    patch={
+                        'record_id': rec['id'],
+                        'action': 'update_payload',
+                        'record_updates': {},
+                        'payload_updates': {
+                            'end_date': None,
+                            'end_date_jdn': None,
+                            'end_date_precision': 'exact',
+                            'end_date_granularity': 'day',
+                        },
+                    },
+                )
+
+        # Chronological span check: start <= end
+        if start_f in parsed_jdns and end_f in parsed_jdns and parsed_jdns[end_f] < parsed_jdns[start_f]:
+            _add_finding(
+                category='date_hygiene',
+                severity='error',
+                safe_auto_fix=False,
+                rec=rec,
+                title='Inverted date span',
+                message=f"{end_f} ({end_val}) is earlier than {start_f} ({start_val}).",
+                fix_label=None,
+                patch=None,
+            )
+
+    # Produce repaired_records by applying all safe_auto_fix patches in memory
+    repaired_records = copy.deepcopy(records)
+    repaired_by_id = {r['id']: r for r in repaired_records}
+    for f in findings:
+        if f.get('safe_auto_fix') and isinstance(f.get('patch'), dict):
+            target = repaired_by_id.get(f['patch'].get('record_id'))
+            if target is not None:
+                _apply_patch_to_record_dict(target, f['patch'])
+
+    error_count = sum(1 for f in findings if f['severity'] == 'error')
+    warning_count = sum(1 for f in findings if f['severity'] == 'warning')
+    info_count = sum(1 for f in findings if f['severity'] == 'info')
+    auto_fixable_count = sum(1 for f in findings if f['safe_auto_fix'] and f.get('patch'))
+
+    return {
+        'findings': findings,
+        'repaired_records': repaired_records,
+        'summary': {
+            'checked_count': len(active_records),
+            'total_findings': len(findings),
+            'error_count': error_count,
+            'warning_count': warning_count,
+            'info_count': info_count,
+            'auto_fixable_count': auto_fixable_count,
+        },
+    }
+
+
+STAGING_FINAL_PASS_PROMPT = """You are a rigorous historiographical final-pass reviewer for TimeWrit.
+You receive `active_records` (the checked/selected items after deterministic Python repair), `unchecked_summary` (items excluded or set to Text-Only), and `passage_quotes` (the verbatim source quotes).
+
+Review ONLY for semantic issues Python cannot reliably judge:
+1. `precision_mismatch`: `exact` vs. `circa` / `before` / `after` precision mismatches against quote wording (e.g. "about 1854", "around October", "roughly", "probably" marked `exact`, or an explicit exact date in the quote marked `circa`).
+2. `selection_contradiction`: Timeline or evidentiary contradictions caused by partial selection/unchecking of related records or quotes.
+3. `alias_or_dispute`: Subtle alias/entity conflicts or competing claims that should be routed to a `DisputedFact` (`action: "add_dispute"`) rather than silent overwrite.
+4. `location_specificity`: Location hierarchy or venue specificity mismatches among checked items (e.g., an event saying "Oriental Saloon" in the quote but tagged only with a broad state/country when a more specific venue/city is available, or vice versa).
+
+Return ONLY valid JSON (no markdown fences):
+{
+  "findings": [
+    {
+      "record_id": 123,
+      "category": "precision_mismatch | selection_contradiction | alias_or_dispute | location_specificity",
+      "severity": "warning | info | error",
+      "safe_auto_fix": false,
+      "title": "Short issue title",
+      "message": "Concise 1-2 sentence explanation grounded in the quote/context.",
+      "fix_label": "Short button label (e.g. 'Set precision to circa')",
+      "patch": {
+        "record_id": 123,
+        "action": "update_payload | add_dispute | approve_record | downgrade_relationship",
+        "payload_updates": {},
+        "record_updates": {},
+        "dispute": null
+      }
+    }
+  ]
+}
+"""
+
+
+def _sanitize_final_pass_ai_findings(raw_findings, records_by_id):
+    cleaned = []
+    seq = 0
+    if not isinstance(raw_findings, list):
+        return cleaned
+
+    for item in raw_findings:
+        if not isinstance(item, dict):
+            continue
+        rid = _coerce_record_id(item.get('record_id'))
+        rec = records_by_id.get(rid)
+        if not rec:
+            continue
+        rtype = rec.get('record_type')
+        allowed_fields = set(FIXED_PAYLOAD_SCHEMAS.get(rtype, ()))
+
+        cat = _clean_str(item.get('category')).lower()
+        if cat not in _VALID_FINAL_PASS_CATEGORIES:
+            cat = 'precision_mismatch'
+        sev = _clean_str(item.get('severity')).lower()
+        if sev not in ('error', 'warning', 'info'):
+            sev = 'warning'
+
+        title = _clean_str(item.get('title'), 140)
+        message = _clean_str(item.get('message'), 500)
+        if not title or not message:
+            continue
+
+        raw_patch = item.get('patch')
+        clean_patch = None
+        if isinstance(raw_patch, dict):
+            p_rid = _coerce_record_id(raw_patch.get('record_id') or rid)
+            target_rec = records_by_id.get(p_rid)
+            if target_rec:
+                t_type = target_rec.get('record_type')
+                t_allowed = set(FIXED_PAYLOAD_SCHEMAS.get(t_type, ()))
+                p_action = _clean_str(raw_patch.get('action')).lower() or 'update_payload'
+
+                clean_payload_updates = {}
+                raw_pu = raw_patch.get('payload_updates')
+                if isinstance(raw_pu, dict):
+                    for k, v in raw_pu.items():
+                        if k not in t_allowed:
+                            continue
+                        if k.endswith('_precision'):
+                            pv = _clean_str(v).lower()
+                            if pv in _VALID_FINAL_PASS_PRECISIONS:
+                                clean_payload_updates[k] = pv
+                        elif k.endswith('_granularity'):
+                            gv = _clean_str(v).lower()
+                            if gv in VALID_GRANULARITIES:
+                                clean_payload_updates[k] = gv
+                        else:
+                            clean_payload_updates[k] = v
+
+                clean_rec_updates = {}
+                raw_ru = raw_patch.get('record_updates')
+                if isinstance(raw_ru, dict):
+                    if 'review_status' in raw_ru and raw_ru['review_status'] in ('approved', 'rejected', 'pending'):
+                        clean_rec_updates['review_status'] = raw_ru['review_status']
+                    if 'track_as_record' in raw_ru:
+                        clean_rec_updates['track_as_record'] = bool(raw_ru['track_as_record'])
+                    if 'is_inferred' in raw_ru:
+                        clean_rec_updates['is_inferred'] = bool(raw_ru['is_inferred'])
+
+                clean_dispute = None
+                raw_disp = raw_patch.get('dispute')
+                if isinstance(raw_disp, dict):
+                    alt_val = _clean_str(raw_disp.get('alternative_value'), 500)
+                    if alt_val:
+                        fname = _clean_str(raw_disp.get('field_name'), 50)
+                        if fname not in VALID_DISPUTE_FIELDS:
+                            fname = 'other'
+                        clean_dispute = {
+                            'field_name': fname,
+                            'claim_label': _clean_str(raw_disp.get('claim_label'), 120) or 'Final Pass AI Review',
+                            'alternative_value': alt_val,
+                            'notes': _clean_str(raw_disp.get('notes'), 500) or '',
+                        }
+
+                if clean_payload_updates or clean_rec_updates or clean_dispute:
+                    clean_patch = {
+                        'record_id': p_rid,
+                        'action': p_action,
+                        'payload_updates': clean_payload_updates,
+                        'record_updates': clean_rec_updates,
+                    }
+                    if clean_dispute:
+                        clean_patch['dispute'] = clean_dispute
+
+        seq += 1
+        safe_fix = bool(item.get('safe_auto_fix')) and clean_patch is not None and not clean_patch.get('dispute')
+        cleaned.append({
+            'id': f"ai-{seq}",
+            'stage': 'ai',
+            'category': cat,
+            'severity': sev,
+            'safe_auto_fix': safe_fix,
+            'record_id': rid,
+            'record_type': rtype,
+            'record_label': _validation_record_label(rec),
+            'title': title,
+            'message': message,
+            'fix_label': _clean_str(item.get('fix_label'), 60) or ('Apply Fix' if clean_patch else None),
+            'patch': clean_patch,
+        })
+    return cleaned
+
+
+def final_pass_review_staging(
+    records_data=None,
+    passages_data=None,
+    batch=None,
+    user=None,
+    api_key=None,
+    model=None,
+):
+    """
+    Two-stage pre-commit hygiene pass:
+      1. Runs Stage A deterministic Python validation/repair on the mutated staging state.
+      2. Runs Stage B semantic AI review on the post-Python-repair active records,
+         falling back cleanly to Stage A results if no API key is configured or LLM fails.
+    """
+    py_result = validate_staging_selection(
+        records_data=records_data,
+        passages_data=passages_data,
+        batch=batch,
+        user=user,
+    )
+    python_findings = py_result['findings']
+    repaired_records = py_result['repaired_records']
+
+    _, active_repaired, passage_quotes = _extract_staging_validation_state(
+        records_data=repaired_records,
+        passages_data=passages_data,
+        batch=batch,
+    )
+
+    if not active_repaired:
+        return {
+            'llm_executed': False,
+            'fallback_reason': 'No checked derivations to review with AI.',
+            'python_findings': python_findings,
+            'ai_findings': [],
+            'findings': python_findings,
+            'repaired_records': repaired_records,
+            'usage': None,
+            'summary': py_result['summary'],
+        }
+
+    try:
+        clean_key, clean_model = _resolve_llm_credentials(api_key=api_key, model=model or DEFAULT_GEMINI_MODEL)
+    except ValueError:
+        return {
+            'llm_executed': False,
+            'fallback_reason': 'No Gemini API key configured. Showing deterministic Python validation results.',
+            'python_findings': python_findings,
+            'ai_findings': [],
+            'findings': python_findings,
+            'repaired_records': repaired_records,
+            'usage': None,
+            'summary': py_result['summary'],
+        }
+
+    active_ids = {r['id'] for r in active_repaired}
+    unchecked_summary = [
+        {
+            'id': r['id'],
+            'record_type': r.get('record_type'),
+            'label': _validation_record_label(r),
+            'review_status': r.get('review_status'),
+            'track_as_record': r.get('track_as_record', True),
+        }
+        for r in repaired_records
+        if r['id'] not in active_ids
+    ][:40]
+
+    active_context = []
+    for r in active_repaired[:60]:
+        active_context.append({
+            'id': r['id'],
+            'record_type': r.get('record_type'),
+            'passage_id': r.get('passage_id'),
+            'is_inferred': bool(r.get('is_inferred')),
+            'track_as_record': r.get('track_as_record', True),
+            'citation_detail': r.get('citation_detail') or '',
+            'verbatim_quote': _clean_str(r.get('verbatim_quote'), 500),
+            'payload': r.get('payload') or {},
+        })
+
+    llm_payload = {
+        'active_records': active_context,
+        'unchecked_summary': unchecked_summary,
+        'passage_quotes': {str(k): _clean_str(v, 500) for k, v in list(passage_quotes.items())[:25] if v},
+    }
+
+    try:
+        parsed, usage = _call_gemini_json(
+            api_key=clean_key,
+            model=clean_model,
+            system_prompt=STAGING_FINAL_PASS_PROMPT,
+            user_text=json.dumps(llm_payload, ensure_ascii=False),
+            timeout=60,
+        )
+    except (RuntimeError, ValueError) as exc:
+        return {
+            'llm_executed': False,
+            'fallback_reason': f'AI review unavailable ({exc}). Showing deterministic Python validation results.',
+            'python_findings': python_findings,
+            'ai_findings': [],
+            'findings': python_findings,
+            'repaired_records': repaired_records,
+            'usage': None,
+            'summary': py_result['summary'],
+        }
+
+    records_by_id = {r['id']: r for r in repaired_records}
+    raw_ai_findings = parsed.get('findings') if isinstance(parsed, dict) else []
+    ai_findings = _sanitize_final_pass_ai_findings(raw_ai_findings, records_by_id)
+    combined = python_findings + ai_findings
+
+    summary = dict(py_result['summary'])
+    summary['ai_findings'] = len(ai_findings)
+    summary['total_findings'] = len(combined)
+    summary['error_count'] = sum(1 for f in combined if f['severity'] == 'error')
+    summary['warning_count'] = sum(1 for f in combined if f['severity'] == 'warning')
+    summary['info_count'] = sum(1 for f in combined if f['severity'] == 'info')
+    summary['auto_fixable_count'] = sum(1 for f in combined if f['safe_auto_fix'] and f.get('patch'))
+
+    return {
+        'llm_executed': True,
+        'fallback_reason': None,
+        'python_findings': python_findings,
+        'ai_findings': ai_findings,
+        'findings': combined,
+        'repaired_records': repaired_records,
+        'usage': usage,
+        'model': clean_model,
+        'summary': summary,
     }

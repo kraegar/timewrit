@@ -15244,3 +15244,331 @@ class StagingHardeningRegressionTests(TestCase):
         importer = JsonEventImporter(user=self.owner)
         res = importer.import_bundle(bundle, mode='commit')
         self.assertTrue(res['ok'], res.get('errors'))
+
+
+class StagingPreCommitHygieneTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(username='hygiene_owner', password='pw')
+        self.tl = Timeline.objects.create(name='Hygiene Timeline', owner=self.owner)
+        self.source = Source.objects.create(title='Archival Ledger', owner=self.owner)
+        self.client.force_login(self.owner)
+
+    def _create_batch(self, passages):
+        from .staging import create_staging_batch
+        return create_staging_batch(
+            self.owner,
+            {'source': {'title': self.source.title}, 'passages': passages},
+            timeline_id=self.tl.id,
+            source_id=self.source.id,
+        )
+
+    def test_inline_drawer_edits_persist_through_commit(self):
+        from .staging import commit_batch
+        batch = self._create_batch([
+            {
+                'passage_id': 'P1',
+                'citation_detail': 'p. 10',
+                'quote': 'Wyatt Earp met Doc Holliday at Oriental Saloon in 1881.',
+                'relevance': 'high',
+                'extractions': [
+                    {
+                        'record_type': 'location',
+                        'payload': {'name': 'Oriental Saloon', 'location_type': 'saloon'},
+                    },
+                    {
+                        'record_type': 'person',
+                        'payload': {'name': 'Wyatt Earp', 'birth_date': '1848'},
+                    },
+                    {
+                        'record_type': 'event',
+                        'payload': {
+                            'title': 'Initial Title',
+                            'start_date': '1881',
+                            'end_date': '1881',
+                            'location': 'Oriental Saloon',
+                            'participants': [{'name': 'Wyatt Earp'}],
+                            'description': 'Initial desc',
+                        },
+                    },
+                ],
+            }
+        ])
+        loc_rec = batch.records.get(record_type='location')
+        per_rec = batch.records.get(record_type='person')
+        ev_rec = batch.records.get(record_type='event')
+
+        # Inline edit Location
+        r1 = self.client.patch(
+            f'/api/staging/records/{loc_rec.id}/',
+            data=json.dumps({
+                'review_status': 'approved',
+                'payload': {
+                    'name': 'Oriental Saloon, Tombstone',
+                    'parent_location': 'Tombstone, Arizona',
+                    'location_type': 'building',
+                    'description': 'Historic saloon',
+                    'coordinates': '31.7129, -110.0676',
+                    'sourced_notes': 'Located on Allen Street',
+                },
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(r1.status_code, 200)
+
+        # Inline edit Person
+        r2 = self.client.patch(
+            f'/api/staging/records/{per_rec.id}/',
+            data=json.dumps({
+                'review_status': 'approved',
+                'track_as_record': True,
+                'payload': {
+                    'name': 'Wyatt Berry Stapp Earp',
+                    'aliases': ['Wyatt Earp'],
+                    'birth_date': '1848-03-19',
+                    'birth_date_precision': 'exact',
+                    'birth_date_granularity': 'day',
+                    'death_date': '1929',
+                    'death_date_precision': 'circa',
+                    'death_date_granularity': 'year',
+                    'description': 'Frontier lawman',
+                    'notes': 'Served as deputy marshal',
+                },
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(r2.status_code, 200)
+
+        # Inline edit Event
+        r3 = self.client.patch(
+            f'/api/staging/records/{ev_rec.id}/',
+            data=json.dumps({
+                'review_status': 'approved',
+                'payload': {
+                    'title': 'Meeting at Oriental Saloon',
+                    'start_date': '1881-10',
+                    'start_date_granularity': 'month',
+                    'start_date_precision': 'circa',
+                    'end_date': None,
+                    'location': 'Oriental Saloon, Tombstone',
+                    'participants': [{'name': 'Wyatt Berry Stapp Earp', 'role': 'deputy'}],
+                    'description': 'Edited event description',
+                    'notes': 'Event sourced note text',
+                },
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(r3.status_code, 200)
+
+        batch.refresh_from_db()
+        commit_batch(batch, self.owner)
+
+        ev = TimelineEvent.objects.get(title='Meeting at Oriental Saloon')
+        self.assertIsNone(ev.end_date)
+        self.assertEqual(ev.start_date_granularity, 'month')
+        self.assertEqual(ev.start_date_precision, 'circa')
+        self.assertEqual(ev.description, 'Edited event description')
+        self.assertEqual(ev.location.name, 'Oriental Saloon, Tombstone')
+        self.assertEqual(ev.location.coordinates, '31.7129, -110.0676')
+        self.assertTrue(SourcedNote.objects.filter(object_id=ev.id, text='Event sourced note text').exists())
+
+        person = Person.objects.get(name='Wyatt Berry Stapp Earp')
+        self.assertEqual(person.birth_date_granularity, 'day')
+        self.assertEqual(person.death_date_precision, 'circa')
+        self.assertTrue(PersonAlias.objects.filter(person=person, name='Wyatt Earp').exists())
+        self.assertTrue(EventParticipant.objects.filter(event=ev, person=person, role='deputy').exists())
+        self.assertTrue(SourcedNote.objects.filter(object_id=person.id, text='Served as deputy marshal').exists())
+
+    def test_stage_a_validate_selection_catches_and_repairs_issues(self):
+        records_payload = [
+            {
+                'id': 1,
+                'record_type': 'location',
+                'review_status': 'rejected',
+                'track_as_record': True,
+                'payload': {'name': 'Tombstone'},
+            },
+            {
+                'id': 2,
+                'record_type': 'event',
+                'review_status': 'approved',
+                'track_as_record': True,
+                'payload': {
+                    'title': 'Gunfight',
+                    'start_date': '1881-10-26',
+                    'start_date_granularity': 'year',  # mismatch
+                    'end_date': '1881-10-26',  # point event duplicate
+                    'location': 'Tombstone',
+                },
+            },
+            {
+                'id': 3,
+                'record_type': 'person',
+                'review_status': 'approved',
+                'track_as_record': True,
+                'payload': {'name': 'Alice'},
+            },
+            {
+                'id': 4,
+                'record_type': 'person',
+                'review_status': 'approved',
+                'track_as_record': False,
+                'payload': {'name': 'Bob'},
+            },
+            {
+                'id': 5,
+                'record_type': 'person',
+                'review_status': 'approved',
+                'track_as_record': True,
+                'payload': {'name': 'Carol'},
+            },
+            {
+                'id': 6,
+                'record_type': 'relationship',
+                'review_status': 'approved',
+                'track_as_record': True,
+                'payload': {'from_person': 'Alice', 'to_person': 'Bob', 'relationship_type': 'associate'},
+            },
+            {
+                'id': 7,
+                'record_type': 'relationship',
+                'review_status': 'approved',
+                'track_as_record': True,
+                'payload': {'from_person': 'Alice', 'to_person': 'Carol', 'relationship_type': 'spouse'},
+            },
+            {
+                'id': 8,
+                'record_type': 'relationship',
+                'review_status': 'approved',
+                'track_as_record': True,
+                'payload': {'from_person': 'Carol', 'to_person': 'Alice', 'relationship_type': 'spouse'},
+            },
+            {
+                'id': 9,
+                'record_type': 'relationship',
+                'review_status': 'approved',
+                'track_as_record': True,
+                'payload': {'from_person': 'Alice', 'to_person': 'Carol', 'relationship_type': 'parent'},
+            },
+            {
+                'id': 10,
+                'record_type': 'relationship',
+                'review_status': 'approved',
+                'track_as_record': True,
+                'payload': {'from_person': 'Carol', 'to_person': 'Alice', 'relationship_type': 'child'},
+            },
+        ]
+        resp = self.client.post(
+            '/timeline/staging/validate-selection/',
+            data=json.dumps({'records': records_payload}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        titles = [f['title'] for f in data['findings']]
+        self.assertIn('Unchecked location referenced by checked event', titles)
+        self.assertIn('Relationship target is unchecked or Text-Only', titles)
+        self.assertIn('Duplicate symmetric relationship', titles)
+        self.assertIn('Redundant inverse relationship', titles)
+        self.assertIn('Granularity mismatch on start date', titles)
+        self.assertIn('Point event duplicates start_date into end_date', titles)
+
+        repaired = {r['id']: r for r in data['repaired_records']}
+        self.assertEqual(repaired[1]['review_status'], 'approved')
+        self.assertEqual(repaired[2]['payload']['start_date_granularity'], 'day')
+        self.assertIsNone(repaired[2]['payload']['end_date'])
+        self.assertFalse(repaired[6]['track_as_record'])
+        self.assertEqual(repaired[8]['review_status'], 'rejected')
+        self.assertEqual(repaired[10]['review_status'], 'rejected')
+
+    def test_stage_b_final_pass_review_and_fallback(self):
+        from unittest import mock
+        from django.test import override_settings
+        records_payload = [
+            {
+                'id': 1,
+                'record_type': 'event',
+                'review_status': 'approved',
+                'track_as_record': True,
+                'verbatim_quote': 'He arrived in town about 1880.',
+                'payload': {
+                    'title': 'Arrival',
+                    'start_date': '1880',
+                    'start_date_precision': 'exact',
+                    'start_date_granularity': 'year',
+                    'end_date': '1880',
+                },
+            }
+        ]
+        # 1. Deterministic fallback when no API key is configured
+        with override_settings(GEMINI_API_KEY=''):
+            resp_fb = self.client.post(
+                '/timeline/staging/final-pass-review/',
+                data=json.dumps({'records': records_payload}),
+                content_type='application/json',
+            )
+        self.assertEqual(resp_fb.status_code, 200)
+        fb_data = resp_fb.json()
+        self.assertFalse(fb_data['llm_executed'])
+        self.assertIn('No Gemini API key', fb_data['fallback_reason'])
+        self.assertGreaterEqual(len(fb_data['python_findings']), 1)
+        self.assertIn('Point event duplicates start_date into end_date', [f['title'] for f in fb_data['python_findings']])
+
+        # 2. Mocked Gemini returning precision mismatch + dispute finding without leaking api_key
+        fake_llm_resp = {
+            'findings': [
+                {
+                    'record_id': 1,
+                    'category': 'precision_mismatch',
+                    'severity': 'warning',
+                    'safe_auto_fix': True,
+                    'title': 'Precision should be circa',
+                    'message': 'Quote says "about 1880", so precision should be circa.',
+                    'fix_label': 'Set circa',
+                    'patch': {
+                        'record_id': 1,
+                        'action': 'update_payload',
+                        'payload_updates': {'start_date_precision': 'circa'},
+                        'record_updates': {},
+                    },
+                },
+                {
+                    'record_id': 1,
+                    'category': 'alias_or_dispute',
+                    'severity': 'info',
+                    'safe_auto_fix': False,
+                    'title': 'Competing arrival year',
+                    'message': 'Another source cites 1879.',
+                    'fix_label': 'Log DisputedFact',
+                    'patch': {
+                        'record_id': 1,
+                        'action': 'add_dispute',
+                        'payload_updates': {},
+                        'record_updates': {},
+                        'dispute': {
+                            'field_name': 'start_date',
+                            'claim_label': 'Alternative account',
+                            'alternative_value': '1879',
+                        },
+                    },
+                },
+            ]
+        }
+        with mock.patch('timeline.staging._call_gemini_json', return_value=(fake_llm_resp, {'total_tokens': 120, 'estimated_cost_usd': 0.0001})):
+            resp_ai = self.client.post(
+                '/timeline/staging/final-pass-review/',
+                data=json.dumps({'records': records_payload, 'api_key': 'secret-byok-key-123', 'model': 'gemini-3.5-flash-lite'}),
+                content_type='application/json',
+            )
+        self.assertEqual(resp_ai.status_code, 200)
+        ai_data = resp_ai.json()
+        self.assertTrue(ai_data['llm_executed'])
+        self.assertEqual(len(ai_data['ai_findings']), 2)
+        self.assertNotIn('secret-byok-key-123', json.dumps(ai_data))
+
+    def test_modal_html_contains_final_pass_controls(self):
+        resp = self.client.get('/')
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode('utf-8')
+        self.assertIn('id="m-stg-final-pass-btn"', html)
+        self.assertIn('id="m-stg-final-pass-panel"', html)
+
