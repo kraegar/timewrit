@@ -38,6 +38,7 @@ from .ingestion_normalizer import (
     VALID_RELATIONSHIP_TYPES,
     VALID_RELEVANCE_LEVELS,
     coalesce_batch_entities,
+    match_dispute_to_passage_parent,
     normalize_ingestion_payload,
     normalize_record_payload,
 )
@@ -838,6 +839,18 @@ def create_staging_batch(user, raw_data, title=None, timeline_id=None, source_id
                 )
                 rec_order += 1
         StagedRecord.objects.bulk_create(staged_rows)
+        created_rows = list(batch.records.all())
+        nested_parent_map, _ = _build_passage_dispute_parent_map(created_rows)
+        for rec in created_rows:
+            parent_rec = nested_parent_map.get(rec.id)
+            if not parent_rec:
+                continue
+            if rec.review_status == 'approved' and parent_rec.review_status != 'approved':
+                meta = dict(rec.reconcile_meta or {})
+                meta['nested_dispute_prev_status'] = 'approved'
+                rec.reconcile_meta = meta
+                rec.review_status = 'rejected' if parent_rec.review_status == 'rejected' else 'pending'
+                rec.save(update_fields=['review_status', 'reconcile_meta'])
 
     return batch
 
@@ -953,13 +966,62 @@ def serialize_batch_summary(batch):
     }
 
 
-def _serialize_staged_record_item(rec, entity_pool, label_index, include_candidates=True):
+def _resolve_nested_dispute_parent(dispute_rec, passage_records):
+    """Returns the matching parent `relationship` or `sourced_note` StagedRecord in the same passage."""
+    if not dispute_rec or dispute_rec.record_type != 'dispute' or not dispute_rec.passage_id:
+        return None
+    return match_dispute_to_passage_parent(dispute_rec, passage_records)
+
+
+def _build_passage_dispute_parent_map(records):
+    """
+    Groups `records` by `passage_id` and returns `(parent_by_dispute_id, children_by_parent_id)`
+    mapping each nested dispute ID to its parent `relationship` / `sourced_note` StagedRecord.
+    """
+    by_passage = {}
+    for rec in (records or []):
+        if rec.passage_id:
+            by_passage.setdefault(rec.passage_id, []).append(rec)
+
+    parent_by_dispute_id = {}
+    children_by_parent_id = {}
+    for p_recs in by_passage.values():
+        for rec in p_recs:
+            if rec.record_type != 'dispute':
+                continue
+            parent_rec = _resolve_nested_dispute_parent(rec, p_recs)
+            if parent_rec is not None:
+                parent_by_dispute_id[rec.id] = parent_rec
+                children_by_parent_id.setdefault(parent_rec.id, []).append(rec)
+    return parent_by_dispute_id, children_by_parent_id
+
+
+def _describe_nested_dispute_target(dispute_rec, parent_rec):
+    """Formats a clear human-readable target label for a nested dispute."""
+    if not parent_rec:
+        return None
+    pl = parent_rec.payload or {}
+    if parent_rec.record_type == 'relationship':
+        from_p = _clean_str(pl.get('from_person'), 255) or 'Person'
+        to_p = _clean_str(pl.get('to_person'), 255) or 'Person'
+        rel_type = _clean_str(pl.get('relationship_type')) or 'associate'
+        if parent_rec.track_as_record:
+            return f"Disputes relationship: {from_p} —[{rel_type}]→ {to_p}"
+        return f"Disputes note on {from_p}"
+    if parent_rec.record_type == 'sourced_note':
+        tname = _clean_str(pl.get('target_name'), 255)
+        return f"Disputes note on {tname}" if tname else "Disputes passage note"
+    return None
+
+
+def _serialize_staged_record_item(rec, entity_pool, label_index, include_candidates=True, nested_parent_map=None):
     cands = find_match_candidates(rec.record_type, rec.payload, entity_pool, limit=5) if include_candidates else []
     matched_label = None
     if rec.matched_entity_id and rec.record_type in label_index:
         matched_label = label_index[rec.record_type].get(rec.matched_entity_id)
     match_status = 'existing_match' if rec.matched_entity_id else 'new'
-    return {
+    parent_rec = (nested_parent_map or {}).get(rec.id)
+    item = {
         'id': rec.id,
         'batch_id': rec.batch_id,
         'passage_pk': rec.passage_id,
@@ -979,7 +1041,13 @@ def _serialize_staged_record_item(rec, entity_pool, label_index, include_candida
         'reconcile_meta': rec.reconcile_meta or {},
         'review_status': rec.review_status,
         'reviewer_notes': rec.reviewer_notes,
+        'nested_parent_id': parent_rec.id if parent_rec else None,
+        'nested_parent_type': parent_rec.record_type if parent_rec else None,
+        'nested_target_label': _describe_nested_dispute_target(rec, parent_rec) if parent_rec else None,
     }
+    if rec.record_type == 'relationship':
+        item['relationship_mode'] = 'relationship' if rec.track_as_record else 'note_only'
+    return item
 
 
 def serialize_batch(batch, user, include_candidates=True):
@@ -990,11 +1058,18 @@ def serialize_batch(batch, user, include_candidates=True):
         for etype, objs in entity_pool.items()
     }
 
-    records_qs = batch.records.select_related('passage').all()
+    records_list = list(batch.records.select_related('passage').all())
+    nested_parent_map, _ = _build_passage_dispute_parent_map(records_list)
     records_out = []
     by_passage_pk = {}
-    for rec in records_qs:
-        item = _serialize_staged_record_item(rec, entity_pool, label_index, include_candidates=include_candidates)
+    for rec in records_list:
+        item = _serialize_staged_record_item(
+            rec,
+            entity_pool,
+            label_index,
+            include_candidates=include_candidates,
+            nested_parent_map=nested_parent_map,
+        )
         records_out.append(item)
         by_passage_pk.setdefault(rec.passage_id, []).append(item)
 
@@ -1266,6 +1341,12 @@ def update_staged_record(record, user, data):
         status = _clean_str(data.get('review_status')).lower()
         if status not in ('pending', 'approved', 'rejected'):
             raise ValueError("review_status must be 'pending', 'approved', or 'rejected'.")
+        if status == 'approved' and record.record_type == 'dispute' and record.passage_id:
+            p_recs = list(record.batch.records.filter(passage_id=record.passage_id))
+            nested_parent_map, _ = _build_passage_dispute_parent_map(p_recs)
+            parent_rec = nested_parent_map.get(record.id)
+            if parent_rec and parent_rec.review_status not in ('approved', 'committed'):
+                raise ValueError("Enable the parent relationship or note before including this nested dispute.")
         if record.record_type == 'event' and _cascade_event_snippet_state(record, status):
             for f in ('payload', 'reconcile_meta'):
                 if f not in updated_fields:
@@ -1275,6 +1356,13 @@ def update_staged_record(record, user, data):
         if status == 'approved' and record.passage_id and record.passage and not record.passage.included:
             record.passage.included = True
             record.passage.save(update_fields=['included'])
+
+    if 'relationship_mode' in data and record.record_type == 'relationship':
+        rmode = _clean_str(data.get('relationship_mode')).lower()
+        if rmode not in ('relationship', 'note_only'):
+            raise ValueError("relationship_mode must be 'relationship' or 'note_only'.")
+        data = dict(data)
+        data['track_as_record'] = (rmode == 'relationship')
 
     if 'track_as_record' in data:
         record.track_as_record = bool(data.get('track_as_record'))
@@ -1438,6 +1526,24 @@ def update_staged_record(record, user, data):
 
     if updated_fields:
         record.save(update_fields=updated_fields)
+
+    if 'review_status' in data and record.record_type in ('relationship', 'sourced_note') and record.passage_id:
+        p_recs = list(record.batch.records.filter(passage_id=record.passage_id))
+        _, children_by_parent = _build_passage_dispute_parent_map(p_recs)
+        for child_disp in children_by_parent.get(record.id, []):
+            if child_disp.review_status == 'committed':
+                continue
+            d_meta = dict(child_disp.reconcile_meta or {})
+            if record.review_status in ('rejected', 'pending'):
+                if child_disp.review_status != 'rejected':
+                    d_meta['nested_dispute_prev_status'] = child_disp.review_status
+                    child_disp.reconcile_meta = d_meta
+                    child_disp.review_status = 'rejected'
+                    child_disp.save(update_fields=['review_status', 'reconcile_meta'])
+            elif record.review_status == 'approved':
+                if d_meta.get('nested_dispute_prev_status') == 'approved' and child_disp.review_status != 'approved':
+                    child_disp.review_status = 'approved'
+                    child_disp.save(update_fields=['review_status'])
 
     if record.record_type == 'person' and 'track_as_record' in data and bool(record.track_as_record) != prev_track:
         _sync_person_tracking_to_staged_events(
@@ -2598,6 +2704,61 @@ def _commit_relationship(
     p = rec.payload or {}
     meta = rec.reconcile_meta or {}
     untracked_people = (untracked_keys or {}).get('person') or set()
+
+    if not rec.track_as_record:
+        from_name = _clean_str(p.get('from_person'), 255)
+        to_name = _clean_str(p.get('to_person'), 255)
+        rel_type = _clean_str(p.get('relationship_type')).lower() or 'associate'
+        if rel_type not in VALID_RELATIONSHIP_TYPES:
+            rel_type = 'other'
+        rel_type_label = rel_type.replace('_', ' ')
+        from_p = _resolve_or_promote_person(
+            from_name,
+            batch,
+            user,
+            resolved_map,
+            cal_cfg,
+            untracked_people=untracked_people,
+            batch_uncommitted_entities=batch_uncommitted_entities,
+            promotion_stats=promotion_stats,
+        )
+        if not from_p and from_name:
+            from_p = _resolve_named_entity(Person, from_name, resolved_map, 'person')
+            if not from_p:
+                from_p = Person.objects.create(name=from_name, owner=user)
+                if batch.timeline_id:
+                    from_p.timelines.add(batch.timeline)
+                resolved_map['person'][_strip_accents_and_punct(from_name)] = from_p
+        if not from_p:
+            return None, False
+
+        notes_val = _clean_str(p.get('notes'))
+        quote_val = (rec.verbatim_quote or '').strip()
+        if notes_val:
+            note_text = f"{from_name} — {to_name} ({rel_type_label}): {notes_val}"
+        else:
+            note_text = quote_val or f"{from_name} — {to_name} ({rel_type_label})"
+        note_label = f"Relationship: {to_name} ({rel_type_label})"[:100] if to_name else "Relationship Note"
+        date_ctx = _clean_str(p.get('date_text') or p.get('start_date'), 100) or None
+        note, note_created = _get_or_create_deduped_sourced_note(
+            from_p,
+            source=batch.source,
+            citation_detail=rec.citation_detail,
+            text=note_text,
+            note_type='note',
+            label=note_label,
+            date_context=date_ctx,
+            owner=user,
+            staged_passage=rec.passage,
+            passage_meta=_build_passage_meta(rec, batch),
+        )
+        if rel_context is not None:
+            rel_context['mode'] = 'note_only'
+            rel_context['note'] = note
+            rel_context['from_person'] = from_p
+            rel_context['person_ids'] = (from_p.pk, None)
+        return from_p, note_created
+
     if meta.get('action') == 'upgrade_relationship' and rec.matched_entity_id and meta.get('apply_enrichment', True):
         rel = PersonRelationship.objects.select_related('from_person', 'to_person').filter(pk=rec.matched_entity_id).first()
         if not rel:
@@ -2630,6 +2791,9 @@ def _commit_relationship(
         if updated_fields:
             rel.save(update_fields=list(dict.fromkeys(updated_fields)))
         if rel_context is not None:
+            rel_context['mode'] = 'relationship'
+            rel_context['note'] = None
+            rel_context['from_person'] = rel.from_person
             rel_context['person_ids'] = (rel.from_person_id, rel.to_person_id)
         return rel.from_person, False
 
@@ -2696,6 +2860,9 @@ def _commit_relationship(
         if updated_fields:
             existing_rel.save(update_fields=list(dict.fromkeys(updated_fields)))
         if rel_context is not None:
+            rel_context['mode'] = 'relationship'
+            rel_context['note'] = None
+            rel_context['from_person'] = existing_rel.from_person
             rel_context['person_ids'] = (existing_rel.from_person_id, existing_rel.to_person_id)
         return existing_rel.from_person, False
 
@@ -2725,61 +2892,169 @@ def _commit_relationship(
     )
     rel.save()
     if rel_context is not None:
+        rel_context['mode'] = 'relationship'
+        rel_context['note'] = None
+        rel_context['from_person'] = from_p
         rel_context['person_ids'] = (from_p.pk, to_p.pk)
     return from_p, True
 
 
-def _resolve_target_entity(p, resolved_map, batch, user, untracked_keys=None, passage_event_map=None, rec=None):
+def _passage_context_fallback_target(
+    rec,
+    resolved_map,
+    batch,
+    user,
+    passage_event_map=None,
+    passage_person_map=None,
+    passage_location_map=None,
+    passage_rel_map=None,
+):
+    """Resolves a fallback target entity from the same passage's committed or staged entities."""
+    if not rec or not rec.passage_id:
+        return None
+    pid = rec.passage_id
+    for pmap in (passage_event_map, passage_person_map, passage_location_map, passage_rel_map):
+        if pmap and pid in pmap and pmap[pid]:
+            return pmap[pid]
+
+    # Inspect same-passage StagedRecords as a last resort (event -> person -> relationship.from_person -> location)
+    p_recs = list(batch.records.filter(passage_id=pid).order_by('order', 'id'))
+    for rt_pref in ('event', 'person', 'relationship', 'location'):
+        for cand in p_recs:
+            if cand.record_type != rt_pref:
+                continue
+            cpl = cand.payload or {}
+            if rt_pref == 'event':
+                ename = _clean_str(cpl.get('title'), 255)
+                if ename:
+                    obj = _resolve_named_entity(TimelineEvent, ename, resolved_map, 'event')
+                    if obj:
+                        return obj
+            elif rt_pref == 'person':
+                pname = _clean_str(cpl.get('name'), 255)
+                if pname:
+                    obj = _resolve_named_entity(Person, pname, resolved_map, 'person')
+                    if obj:
+                        return obj
+            elif rt_pref == 'relationship':
+                from_p = _clean_str(cpl.get('from_person'), 255)
+                if from_p:
+                    obj = _resolve_named_entity(Person, from_p, resolved_map, 'person')
+                    if not obj:
+                        obj = Person.objects.create(name=from_p, owner=user)
+                        if batch.timeline_id:
+                            obj.timelines.add(batch.timeline)
+                        resolved_map['person'][_strip_accents_and_punct(from_p)] = obj
+                    return obj
+            elif rt_pref == 'location':
+                lname = _clean_str(cpl.get('name'), 255)
+                if lname:
+                    obj = _resolve_named_entity(Location, lname, resolved_map, 'location')
+                    if obj:
+                        return obj
+    return None
+
+
+def _resolve_target_entity(
+    p,
+    resolved_map,
+    batch,
+    user,
+    untracked_keys=None,
+    passage_event_map=None,
+    passage_person_map=None,
+    passage_location_map=None,
+    passage_rel_map=None,
+    rec=None,
+):
     ttype = _clean_str(p.get('target_type')).lower() or 'event'
     tname = _clean_str(p.get('target_name'), 255)
+    if tname == '?':
+        tname = ''
     untracked_people = (untracked_keys or {}).get('person') or set()
     untracked_locs = (untracked_keys or {}).get('location') or set()
 
     if ttype == 'person':
-        obj = _resolve_named_entity(Person, tname, resolved_map, 'person')
+        obj = _resolve_named_entity(Person, tname, resolved_map, 'person') if tname else None
         if obj:
             return obj
-        if _normalize_person_name(tname) in untracked_people:
-            if rec and rec.passage_id and passage_event_map and rec.passage_id in passage_event_map:
-                return passage_event_map[rec.passage_id]
+        if tname and _normalize_person_name(tname) in untracked_people:
+            fb = _passage_context_fallback_target(
+                rec, resolved_map, batch, user,
+                passage_event_map=passage_event_map,
+                passage_person_map=passage_person_map,
+                passage_location_map=passage_location_map,
+                passage_rel_map=passage_rel_map,
+            )
+            if fb:
+                return fb
             return None
         if tname:
             obj = Person.objects.create(name=tname, owner=user)
             if batch.timeline_id:
                 obj.timelines.add(batch.timeline)
             resolved_map['person'][_strip_accents_and_punct(tname)] = obj
-        return obj
-    if ttype == 'location':
-        obj = _resolve_named_entity(Location, tname, resolved_map, 'location')
+            return obj
+    elif ttype == 'location':
+        obj = _resolve_named_entity(Location, tname, resolved_map, 'location') if tname else None
         if obj:
             return obj
-        if _normalize_location_name(tname) in untracked_locs:
-            if rec and rec.passage_id and passage_event_map and rec.passage_id in passage_event_map:
-                return passage_event_map[rec.passage_id]
+        if tname and _normalize_location_name(tname) in untracked_locs:
+            fb = _passage_context_fallback_target(
+                rec, resolved_map, batch, user,
+                passage_event_map=passage_event_map,
+                passage_person_map=passage_person_map,
+                passage_location_map=passage_location_map,
+                passage_rel_map=passage_rel_map,
+            )
+            if fb:
+                return fb
             return None
         if tname:
             obj = Location.objects.create(name=tname, owner=user)
             if batch.timeline_id:
                 obj.timelines.add(batch.timeline)
             resolved_map['location'][_strip_accents_and_punct(tname)] = obj
-        return obj
-    obj = _resolve_named_entity(TimelineEvent, tname, resolved_map, 'event')
-    if not obj and tname:
-        obj = TimelineEvent.objects.create(title=tname, owner=user)
-        if batch.timeline_id:
-            obj.timelines.add(batch.timeline)
-        resolved_map['event'][_strip_accents_and_punct(tname)] = obj
-    if not obj and not tname and rec and rec.passage_id and passage_event_map and rec.passage_id in passage_event_map:
-        return passage_event_map[rec.passage_id]
-    return obj
+            return obj
+    else:
+        obj = _resolve_named_entity(TimelineEvent, tname, resolved_map, 'event') if tname else None
+        if obj:
+            return obj
+        if tname:
+            obj = TimelineEvent.objects.create(title=tname, owner=user)
+            if batch.timeline_id:
+                obj.timelines.add(batch.timeline)
+            resolved_map['event'][_strip_accents_and_punct(tname)] = obj
+            return obj
+
+    return _passage_context_fallback_target(
+        rec, resolved_map, batch, user,
+        passage_event_map=passage_event_map,
+        passage_person_map=passage_person_map,
+        passage_location_map=passage_location_map,
+        passage_rel_map=passage_rel_map,
+    )
 
 
-def _commit_sourced_note(rec, batch, user, resolved_map, untracked_keys=None, passage_event_map=None):
+def _commit_sourced_note(
+    rec,
+    batch,
+    user,
+    resolved_map,
+    untracked_keys=None,
+    passage_event_map=None,
+    passage_person_map=None,
+    passage_location_map=None,
+    passage_rel_map=None,
+):
     p = rec.payload or {}
     target = _resolve_target_entity(
         p, resolved_map, batch, user,
         untracked_keys=untracked_keys,
         passage_event_map=passage_event_map,
+        passage_person_map=passage_person_map,
+        passage_location_map=passage_location_map,
+        passage_rel_map=passage_rel_map,
         rec=rec,
     )
     if not target:
@@ -2797,6 +3072,8 @@ def _commit_sourced_note(rec, batch, user, resolved_map, untracked_keys=None, pa
         label=_clean_str(p.get('label'), 100) or None,
         date_context=_clean_str(p.get('date_context'), 100) or None,
         owner=user,
+        staged_passage=rec.passage,
+        passage_meta=_build_passage_meta(rec, batch),
     )
     return note, created
 
@@ -2810,6 +3087,7 @@ def _get_or_create_deduped_disputed_fact(
     claim_label=None,
     citation_detail=None,
     notes=None,
+    disputed_note=None,
     owner=None,
 ):
     """Creates a DisputedFact unless an identical claim from the same source already exists."""
@@ -2825,12 +3103,16 @@ def _get_or_create_deduped_disputed_fact(
         source=source,
     ).order_by('id'):
         if _normalize_note_whitespace(existing.alternative_value).lower() == norm_alt:
+            if disputed_note is not None and existing.disputed_note_id is None:
+                existing.disputed_note = disputed_note
+                existing.save(update_fields=['disputed_note'])
             return existing, False
     df = DisputedFact.objects.create(
         content_type=ct,
         object_id=target.pk,
         field_name=field_name,
         claim_label=_clean_str(claim_label, 120) or None,
+        disputed_note=disputed_note,
         alternative_value=clean_alt,
         source=source,
         citation_detail=_clean_str(citation_detail, 255) or None,
@@ -2840,14 +3122,47 @@ def _get_or_create_deduped_disputed_fact(
     return df, True
 
 
-def _commit_dispute(rec, batch, user, resolved_map, untracked_keys=None, passage_event_map=None):
+def _commit_dispute(
+    rec,
+    batch,
+    user,
+    resolved_map,
+    untracked_keys=None,
+    passage_event_map=None,
+    passage_person_map=None,
+    passage_location_map=None,
+    passage_rel_map=None,
+    parent_info=None,
+):
     p = rec.payload or {}
-    target = _resolve_target_entity(
-        p, resolved_map, batch, user,
-        untracked_keys=untracked_keys,
-        passage_event_map=passage_event_map,
-        rec=rec,
-    )
+    target = None
+    disputed_note = None
+    claim_label = _clean_str(p.get('claim_label'), 120) or None
+    notes = _clean_str(p.get('notes')) or None
+
+    if parent_info:
+        target = parent_info.get('target')
+        if parent_info.get('mode') in ('note_only', 'sourced_note') and parent_info.get('note') is not None:
+            disputed_note = parent_info['note']
+        rel_summary = _clean_str(parent_info.get('summary'))
+        if parent_info.get('mode') == 'relationship' and rel_summary:
+            if not claim_label:
+                claim_label = rel_summary[:120]
+            if not notes:
+                notes = rel_summary
+            elif rel_summary.lower() not in notes.lower():
+                notes = f"{rel_summary}\n{notes}"
+
+    if not target:
+        target = _resolve_target_entity(
+            p, resolved_map, batch, user,
+            untracked_keys=untracked_keys,
+            passage_event_map=passage_event_map,
+            passage_person_map=passage_person_map,
+            passage_location_map=passage_location_map,
+            passage_rel_map=passage_rel_map,
+            rec=rec,
+        )
     if not target:
         raise ValueError(f"Could not resolve target entity for staged dispute #{rec.id}.")
     field_name = _clean_str(p.get('field_name')).lower() or 'claim'
@@ -2858,9 +3173,10 @@ def _commit_dispute(rec, batch, user, resolved_map, untracked_keys=None, passage
         field_name=field_name,
         alternative_value=p.get('alternative_value'),
         source=batch.source,
-        claim_label=p.get('claim_label'),
+        claim_label=claim_label,
         citation_detail=rec.citation_detail,
-        notes=p.get('notes'),
+        notes=notes,
+        disputed_note=disputed_note,
         owner=user,
     )
     return target, created
@@ -3072,6 +3388,12 @@ def commit_batch(batch, user, record_ids=None):
         resolved_map = {'person': {}, 'location': {}, 'location_uid': {}, 'event': {}}
         untracked_keys = {'person': set(), 'location': set()}
         passage_event_map = {}
+        passage_person_map = {}
+        passage_location_map = {}
+        passage_rel_map = {}
+        committed_parent_info = {}
+        all_batch_records = list(batch.records.all())
+        nested_parent_map, _ = _build_passage_dispute_parent_map(all_batch_records)
         passage_event_has_snippets = set()
         created_count = 0
         enriched_count = 0
@@ -3119,6 +3441,8 @@ def commit_batch(batch, user, record_ids=None):
             else:
                 enriched_count += 1
             for r_item in group:
+                if r_item.passage_id:
+                    passage_location_map.setdefault(r_item.passage_id, target)
                 r_item.matched_entity_id = target.pk
                 if (r_item.verbatim_quote or '').strip():
                     _, note_created = _attach_verbatim_quote_note(target, r_item, batch, user)
@@ -3158,6 +3482,8 @@ def commit_batch(batch, user, record_ids=None):
             else:
                 enriched_count += 1
             for r_item in group:
+                if r_item.passage_id:
+                    passage_person_map.setdefault(r_item.passage_id, target)
                 r_item.matched_entity_id = target.pk
                 if (r_item.verbatim_quote or '').strip():
                     _, note_created = _attach_verbatim_quote_note(target, r_item, batch, user)
@@ -3268,10 +3594,27 @@ def commit_batch(batch, user, record_ids=None):
                     batch_uncommitted_entities=batch_uncommitted_entities,
                     promotion_stats=promotion_stats,
                 )
+                r_pl = rec.payload or {}
+                from_p_name = _clean_str(r_pl.get('from_person'), 255)
+                to_p_name = _clean_str(r_pl.get('to_person'), 255)
+                rel_type_val = _clean_str(r_pl.get('relationship_type')) or 'associate'
+                rel_summary = f"Relationship: {from_p_name} —[{rel_type_val}]→ {to_p_name}" if (from_p_name and to_p_name) else ''
+                if target is not None and rec.passage_id:
+                    passage_rel_map.setdefault(rec.passage_id, target)
+                    passage_person_map.setdefault(rec.passage_id, target)
+                committed_parent_info[rec.id] = {
+                    'type': 'relationship',
+                    'mode': rel_ctx.get('mode') or ('relationship' if rec.track_as_record else 'note_only'),
+                    'target': rel_ctx.get('from_person') or target,
+                    'note': rel_ctx.get('note'),
+                    'summary': rel_summary,
+                }
+                if rel_ctx.get('mode') == 'note_only':
+                    skip_auto_quote_note = True
                 rel_pids = rel_ctx.get('person_ids')
                 rel_q = _normalize_note_whitespace(rec.verbatim_quote)
                 rel_d = _normalize_note_whitespace(rec.citation_detail)
-                if rel_q and rel_pids and len(rel_pids) == 2:
+                if rel_q and rel_pids and len(rel_pids) == 2 and rel_pids[1] is not None:
                     from_pid, to_pid = rel_pids
                     if any(
                         eq == rel_q and ed == rel_d and from_pid in pids and to_pid in pids
@@ -3283,12 +3626,34 @@ def commit_batch(batch, user, record_ids=None):
                     rec, batch, user, resolved_map,
                     untracked_keys=untracked_keys,
                     passage_event_map=passage_event_map,
+                    passage_person_map=passage_person_map,
+                    passage_location_map=passage_location_map,
+                    passage_rel_map=passage_rel_map,
                 )
+                if target is not None:
+                    committed_parent_info[rec.id] = {
+                        'type': 'sourced_note',
+                        'mode': 'sourced_note',
+                        'target': target.content_object,
+                        'note': target,
+                        'summary': '',
+                    }
             else:  # dispute
+                parent_rec = nested_parent_map.get(rec.id)
+                if parent_rec and parent_rec.id not in committed_parent_info and parent_rec.review_status != 'committed':
+                    if rec.review_status != 'rejected':
+                        rec.review_status = 'rejected'
+                        rec.save(update_fields=['review_status'])
+                    continue
+                p_info = committed_parent_info.get(parent_rec.id) if parent_rec else None
                 target, is_new = _commit_dispute(
                     rec, batch, user, resolved_map,
                     untracked_keys=untracked_keys,
                     passage_event_map=passage_event_map,
+                    passage_person_map=passage_person_map,
+                    passage_location_map=passage_location_map,
+                    passage_rel_map=passage_rel_map,
+                    parent_info=p_info,
                 )
 
             if is_new:

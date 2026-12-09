@@ -319,6 +319,11 @@ def _clean_str(val, max_len=None):
     return text
 
 
+def _clean_target_name(val):
+    s = _collapse_ws(val)[:255]
+    return '' if s in ('', '?') else s
+
+
 def _collapse_ws(val):
     return ' '.join(str(val or '').split())
 
@@ -854,6 +859,7 @@ def normalize_record_payload(
     if 'track_as_record' in p and track_as_record is True:
         track_as_record = bool(p.get('track_as_record'))
 
+    claim_from_name_or_title = False
     # Map common input aliases before enforcing fixed schema keys
     if record_type in ('person', 'location') and not _clean_str(p.get('name')) and _clean_str(p.get('name_or_title')):
         p['name'] = p.get('name_or_title')
@@ -862,8 +868,8 @@ def normalize_record_payload(
     elif record_type == 'event' and not _clean_str(p.get('title')) and _clean_str(p.get('name')):
         p['title'] = p.get('name')
     elif record_type == 'sourced_note':
-        if not _clean_str(p.get('target_name')) and _clean_str(p.get('target')):
-            p['target_name'] = p.get('target')
+        tname = _clean_target_name(p.get('target_name')) or _clean_target_name(p.get('target'))
+        p['target_name'] = tname
         if not _clean_str(p.get('label')):
             p['label'] = p.get('title') or p.get('topic') or p.get('name_or_title') or ''
         if not _clean_str(p.get('date_context')) and _clean_str(p.get('date_text') or p.get('date')):
@@ -881,16 +887,17 @@ def normalize_record_payload(
             raw_note_text = '\n'.join(_clean_str(x) for x in raw_note_text if _clean_str(x))
         p['text'] = raw_note_text
     elif record_type == 'dispute':
-        if not _clean_str(p.get('target_name')) and _clean_str(p.get('target')):
-            p['target_name'] = p.get('target')
+        tname = _clean_target_name(p.get('target_name')) or _clean_target_name(p.get('target'))
+        p['target_name'] = tname
         if not _clean_str(p.get('claim_label')):
-            p['claim_label'] = (
-                p.get('topic')
-                or p.get('title')
-                or p.get('label')
-                or p.get('name_or_title')
-                or ''
-            )
+            explicit_label = p.get('topic') or p.get('title') or p.get('label')
+            if _clean_str(explicit_label):
+                p['claim_label'] = explicit_label
+            elif _clean_str(p.get('name_or_title')):
+                p['claim_label'] = p.get('name_or_title')
+                claim_from_name_or_title = True
+            else:
+                p['claim_label'] = ''
         if not _clean_str(p.get('field_name')) and _clean_str(p.get('field') or p.get('disputed_field')):
             p['field_name'] = p.get('field') or p.get('disputed_field')
         formatted_positions = _format_dispute_positions(p.get('positions'))
@@ -1216,10 +1223,10 @@ def normalize_record_payload(
         if fname not in VALID_DISPUTE_FIELDS:
             fname = 'claim'
         raw_cl = _collapse_ws(p.get('claim_label'))
-        claim_label = (smart_title_case(raw_cl) if 'name_or_title' in raw_payload else raw_cl)[:120] or None
+        claim_label = (smart_title_case(raw_cl) if claim_from_name_or_title else raw_cl)[:120] or None
         out = {
             'target_type': ttype,
-            'target_name': _collapse_ws(p.get('target_name'))[:255] or '',
+            'target_name': _clean_target_name(p.get('target_name')),
             'field_name': fname,
             'claim_label': claim_label,
             'alternative_value': alt_val,
@@ -1239,7 +1246,7 @@ def normalize_record_payload(
         ntype = 'fact'
     out = {
         'target_type': ttype,
-        'target_name': _collapse_ws(p.get('target_name'))[:255] or '',
+        'target_name': _clean_target_name(p.get('target_name')),
         'note_type': ntype,
         'label': _collapse_ws(p.get('label'))[:100] or None,
         'date_context': _collapse_ws(p.get('date_context'))[:100] or None,
@@ -1668,12 +1675,126 @@ def _hoist_outer_extraction_fields(item, raw_payload, rtype, idx):
     return pl, related
 
 
+_REL_KEYWORD_RE = re.compile(
+    r'\b(?:wife|husband|spouse|married|marriage|partner|relationship|friend|ally|rival|sibling|brother|sister|parent|father|mother|child|son|daughter|colleague|associate)\b',
+    re.IGNORECASE,
+)
+
+
+def _item_attr(item, key, default=None):
+    if isinstance(item, dict):
+        return item.get(key, default)
+    return getattr(item, key, default)
+
+
+def _text_mentions_person(hay_norm, hay_tokens, person_name):
+    pk = _strip_accents_and_punct(person_name)
+    if not pk:
+        return False
+    if pk in hay_norm:
+        return True
+    p_tokens = [t for t in pk.split() if len(t) >= 3]
+    return any(t in hay_tokens for t in p_tokens)
+
+
+def match_dispute_to_passage_parent(dispute_item, passage_items):
+    """
+    Deterministically matches a `dispute` extraction/record to a same-passage
+    `relationship` or `sourced_note` item when appropriate, returning the
+    matching parent item or `None`.
+    """
+    if _item_attr(dispute_item, 'record_type') != 'dispute':
+        return None
+    d_pl = _item_attr(dispute_item, 'payload') or {}
+    d_target_name = _clean_target_name(d_pl.get('target_name'))
+    d_target_key = _strip_accents_and_punct(d_target_name)
+    d_hay_raw = ' '.join(
+        str(x) for x in (
+            d_target_name,
+            d_pl.get('claim_label') or '',
+            d_pl.get('alternative_value') or '',
+            d_pl.get('notes') or '',
+            _item_attr(dispute_item, 'verbatim_quote') or '',
+        ) if x
+    )
+    d_hay = _strip_accents_and_punct(d_hay_raw)
+    d_tokens = set(d_hay.split())
+
+    rels = [x for x in (passage_items or []) if _item_attr(x, 'record_type') == 'relationship']
+    events = [x for x in (passage_items or []) if _item_attr(x, 'record_type') == 'event']
+    notes = [x for x in (passage_items or []) if _item_attr(x, 'record_type') == 'sourced_note']
+
+    event_title_keys = {
+        _strip_accents_and_punct((_item_attr(ev, 'payload') or {}).get('title') or '')
+        for ev in events
+    } - {''}
+
+    best_rel = None
+    best_rel_score = 0
+    for rel in rels:
+        r_pl = _item_attr(rel, 'payload') or {}
+        from_p = _clean_str(r_pl.get('from_person'), 255)
+        to_p = _clean_str(r_pl.get('to_person'), 255)
+        rel_type = _clean_str(r_pl.get('relationship_type')).lower()
+        fk = _strip_accents_and_punct(from_p)
+        tk = _strip_accents_and_punct(to_p)
+        if not fk and not tk:
+            continue
+
+        mentions_from = _text_mentions_person(d_hay, d_tokens, from_p)
+        mentions_to = _text_mentions_person(d_hay, d_tokens, to_p)
+        rel_kw = bool(_REL_KEYWORD_RE.search(d_hay_raw)) or (
+            rel_type and rel_type.replace('_', ' ') in d_hay
+        )
+
+        score = 0
+        if mentions_from and mentions_to:
+            score = 3
+        elif d_target_key and d_target_key in (fk, tk) and (
+            rel_kw or (len(rels) == 1 and d_target_key not in event_title_keys)
+        ):
+            score = 2
+        elif len(rels) == 1 and not d_target_key and not events:
+            score = 1
+
+        if score > best_rel_score:
+            best_rel_score = score
+            best_rel = rel
+
+    if best_rel is not None and best_rel_score >= 1:
+        return best_rel
+
+    # Check same-passage sourced_note items
+    best_note = None
+    best_note_score = 0
+    for sn in notes:
+        sn_pl = _item_attr(sn, 'payload') or {}
+        sn_target_key = _strip_accents_and_punct(_clean_target_name(sn_pl.get('target_name')))
+        sn_label_key = _strip_accents_and_punct(sn_pl.get('label') or '')
+        sn_label_tokens = {t for t in sn_label_key.split() if len(t) >= 3}
+
+        score = 0
+        if d_target_key and sn_target_key and d_target_key == sn_target_key:
+            if sn_label_tokens and (sn_label_tokens & d_tokens):
+                score = 3
+            elif len(notes) == 1 and not events and not rels:
+                score = 2
+        elif len(notes) == 1 and not d_target_key and not events and not rels:
+            score = 1
+
+        if score > best_note_score:
+            best_note_score = score
+            best_note = sn
+
+    return best_note if best_note_score >= 1 else None
+
+
 def _resolve_note_and_dispute_targets(passages, existing_locations=None):
     """
     Populates missing `target_name` / `target_type` on `sourced_note` and `dispute`
-    extractions from `_related_entities` (matching same-passage or batch entities,
-    preferring `track_as_record=True`) or falling back to the passage's primary
-    event/person/location, then strips `_related_entities`.
+    extractions from `_related_entities`, matching same-passage `relationship` /
+    `sourced_note` items, or falling back to the passage's primary event/person/location,
+    then strips `_related_entities`.
     """
     batch_index = {}
     passage_index = {}
@@ -1685,11 +1806,19 @@ def _resolve_note_and_dispute_targets(passages, existing_locations=None):
         first_event = None
         first_tracked_person = None
         first_tracked_loc = None
+        first_rel_from_person = None
+        first_any_person = None
+        first_any_loc = None
         for ext in p_obj.get('extractions', []):
             rt = ext.get('record_type')
+            pl = ext.get('payload') or {}
+            if rt == 'relationship':
+                from_p = _clean_str(pl.get('from_person'), 255)
+                if from_p and first_rel_from_person is None:
+                    first_rel_from_person = ('person', from_p)
+                continue
             if rt not in ('person', 'location', 'event'):
                 continue
-            pl = ext.get('payload') or {}
             cname = pl.get('title') if rt == 'event' else pl.get('name')
             if not cname:
                 continue
@@ -1703,21 +1832,37 @@ def _resolve_note_and_dispute_targets(passages, existing_locations=None):
                     batch_index[key] = entry
             if rt == 'event' and first_event is None:
                 first_event = ('event', cname)
-            elif rt == 'person' and tracked and first_tracked_person is None:
-                first_tracked_person = ('person', cname)
-            elif rt == 'location' and tracked and first_tracked_loc is None:
-                first_tracked_loc = ('location', cname)
-        passage_fallback[pid] = first_event or first_tracked_person or first_tracked_loc
+            elif rt == 'person':
+                if first_any_person is None:
+                    first_any_person = ('person', cname)
+                if tracked and first_tracked_person is None:
+                    first_tracked_person = ('person', cname)
+            elif rt == 'location':
+                if first_any_loc is None:
+                    first_any_loc = ('location', cname)
+                if tracked and first_tracked_loc is None:
+                    first_tracked_loc = ('location', cname)
+        passage_fallback[pid] = (
+            first_event
+            or first_tracked_person
+            or first_rel_from_person
+            or first_tracked_loc
+            or first_any_person
+            or first_any_loc
+        )
 
     for p_obj in passages:
         pid = p_obj.get('passage_id') or ''
         p_map = passage_index.get(pid, {})
-        for ext in p_obj.get('extractions', []):
+        p_exts = p_obj.get('extractions', [])
+        p_rels = [e for e in p_exts if e.get('record_type') == 'relationship']
+        for ext in p_exts:
             related = ext.pop('_related_entities', None) or []
-            if ext.get('record_type') not in ('sourced_note', 'dispute'):
+            rt = ext.get('record_type')
+            if rt not in ('sourced_note', 'dispute'):
                 continue
             pl = ext.get('payload') or {}
-            if _clean_str(pl.get('target_name')):
+            if _clean_target_name(pl.get('target_name')):
                 continue
 
             chosen = None
@@ -1736,15 +1881,66 @@ def _resolve_note_and_dispute_targets(passages, existing_locations=None):
                         best_any = (hit[0], hit[1])
             chosen = best_tracked or best_any
 
-            # 2. If related_entities didn't match a staged entity, use first related_entity name
+            # 2. Match dispute to same-passage relationship / sourced_note, or sourced_note to relationship
+            if not chosen and rt == 'dispute':
+                parent_ext = match_dispute_to_passage_parent(ext, p_exts)
+                if parent_ext:
+                    p_pl = parent_ext.get('payload') or {}
+                    if parent_ext.get('record_type') == 'relationship':
+                        from_p = _clean_str(p_pl.get('from_person'), 255)
+                        if from_p:
+                            chosen = ('person', from_p)
+                    elif parent_ext.get('record_type') == 'sourced_note':
+                        sn_tname = _clean_target_name(p_pl.get('target_name'))
+                        sn_ttype = _clean_str(p_pl.get('target_type')).lower() or 'event'
+                        if sn_tname:
+                            chosen = (sn_ttype, sn_tname)
+            elif not chosen and rt == 'sourced_note' and p_rels:
+                note_hay_raw = ' '.join(
+                    str(x) for x in (
+                        pl.get('label') or '',
+                        pl.get('text') or '',
+                        ext.get('verbatim_quote') or '',
+                    ) if x
+                )
+                note_hay = _strip_accents_and_punct(note_hay_raw)
+                note_tokens = set(note_hay.split())
+                for rel in p_rels:
+                    r_pl = rel.get('payload') or {}
+                    from_p = _clean_str(r_pl.get('from_person'), 255)
+                    to_p = _clean_str(r_pl.get('to_person'), 255)
+                    if from_p and _text_mentions_person(note_hay, note_tokens, from_p) and (
+                        not to_p or _text_mentions_person(note_hay, note_tokens, to_p)
+                    ):
+                        chosen = ('person', from_p)
+                        break
+
+            # 3. If related_entities didn't match a staged entity, use first related_entity name
             if not chosen and related:
                 first_rel = related[0]
                 ttype = 'location' if _location_exists_in_db(first_rel, existing_locations) else 'person'
                 chosen = (ttype, first_rel[:255])
 
-            # 3. Fallback to primary event / tracked person / tracked location in same passage
+            # 4. Fallback to primary event / tracked person / relationship from_person / tracked location in same passage
             if not chosen:
                 chosen = passage_fallback.get(pid)
+
+            # 5. Last resort: scan batch_index for any entity name mentioned in text/quote
+            if not chosen and batch_index:
+                hay = _strip_accents_and_punct(' '.join(
+                    str(x) for x in (
+                        pl.get('claim_label') or '',
+                        pl.get('alternative_value') or '',
+                        pl.get('label') or '',
+                        pl.get('text') or '',
+                        pl.get('notes') or '',
+                        ext.get('verbatim_quote') or '',
+                    ) if x
+                ))
+                for key, entry in batch_index.items():
+                    if key and key in hay:
+                        chosen = (entry[0], entry[1])
+                        break
 
             if chosen:
                 pl['target_type'] = chosen[0]

@@ -532,6 +532,19 @@
       footerHtml = `<div class="tw-sn-footer"><span class="tw-sn-unsourced">Unsourced entry</span>${passageChipHtml}</div>`;
     }
 
+    const linkedDisputesHtml = (n.disputes && n.disputes.length)
+      ? `<div style="margin-top:6px;padding:6px 8px;border-radius:6px;border:1px solid rgba(225,29,72,.22);background:rgba(225,29,72,.03);display:flex;flex-direction:column;gap:4px;">
+           ${n.disputes.map(d => `
+             <div style="font-size:11px;display:flex;align-items:flex-start;justify-content:space-between;gap:6px;">
+               <div style="min-width:0;flex:1;color:var(--text-secondary);">
+                 <strong style="color:var(--rose);"><i class="fa-solid fa-scale-unbalanced" style="font-size:9.5px;margin-right:3px;"></i>${escapeHtml(d.claim_label || 'Competing Account')}</strong>:
+                 <span>${escapeHtml((d.alternative_value || '').slice(0, 140))}${(d.alternative_value || '').length > 140 ? '…' : ''}</span>
+               </div>
+               <button type="button" data-jump-dispute="${d.id}" class="tw-btn tw-btn-ghost" style="padding:1px 6px;font-size:10px;color:var(--rose);flex-shrink:0;">View</button>
+             </div>`).join('')}
+         </div>`
+      : '';
+
     return `
       <div class="tw-sn-card ${typeCls}"${n.id ? ` id="m-sn-${n.id}"` : ''}>
         ${(n.label || n.date_context || typeBadge || disputedBadge || privateBadge || canEdit) ? `
@@ -546,6 +559,7 @@
             ${canEdit && n.id ? `<button type="button" data-delete-sourced-note="${n.id}" title="Remove entry" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:0 4px;font-size:13px;line-height:1;flex-shrink:0;">&times;</button>` : ''}
           </div>` : ''}
         <div class="tw-sn-body tw-prose">${renderMarkdown(n.text || '')}</div>
+        ${linkedDisputesHtml}
         ${passageBacklinkHtml}
         ${footerHtml}
       </div>`;
@@ -798,6 +812,18 @@
         if (target) {
           target.scrollIntoView({ behavior: 'smooth', block: 'center' });
           target.style.boxShadow = '0 0 0 2px var(--rose)';
+          setTimeout(() => { target.style.boxShadow = ''; }, 1400);
+        }
+      };
+    });
+
+    document.querySelectorAll('[data-jump-note]').forEach(btn => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const target = document.getElementById(`m-sn-${btn.dataset.jumpNote}`);
+        if (target) {
+          target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          target.style.boxShadow = '0 0 0 2px var(--accent)';
           setTimeout(() => { target.style.boxShadow = ''; }, 1400);
         }
       };
@@ -1159,6 +1185,7 @@
       ['end_location', 'End Location'],
       ['title', 'Title'],
       ['description', 'Description'],
+      ['claim', 'Specific Claim / Detail'],
     ], canEditEv, hasEvDisputes);
 
     const locChips = [];
@@ -1228,6 +1255,7 @@
         ${(ev.description || !(ev.sourced_notes && ev.sourced_notes.length)) ? `<div class="tw-prose">${renderMarkdown(ev.description || '<em>No overview provided.</em>')}</div>` : ''}
         ${_renderSourcedNotesSection('timelineevent', ev.id, ev.sourced_notes, canEditEv)}
         ${renderDisputedFacts(ev.disputed_facts, 'description', canEditEv)}
+        ${renderDisputedFacts(ev.disputed_facts, 'claim', canEditEv)}
         ${addDisputeHtml}
         ${_renderResolvedDisputesSection(ev.resolved_disputed_facts, canEditEv)}
         ${(ev.link || ev.wikipedia_url) ? `
@@ -1552,11 +1580,13 @@
           ${(p.description || !(p.sourced_notes && p.sourced_notes.length)) ? `<div class="tw-prose">${renderMarkdown(p.description || '<em>No biography recorded.</em>')}</div>` : ''}
           ${_renderSourcedNotesSection('person', p.id, p.sourced_notes, canEditPerson)}
           ${renderDisputedFacts(p.disputed_facts, 'description', canEditPerson)}
+          ${renderDisputedFacts(p.disputed_facts, 'claim', canEditPerson)}
           ${_renderAddDisputeWidget([
             ['birth_date', 'Birth Date'],
             ['death_date', 'Death Date'],
             ['name', 'Name'],
             ['description', 'Biography'],
+            ['claim', 'Specific Claim / Detail'],
           ], canEditPerson, hasPersonDisputes)}
           ${_renderResolvedDisputesSection(p.resolved_disputed_facts, canEditPerson)}
           ${(p.link || p.wikipedia_url) ? `
@@ -1828,11 +1858,13 @@
           ${(loc.description || !(loc.sourced_notes && loc.sourced_notes.length)) ? `<div class="tw-prose">${renderMarkdown(loc.description || '<em>No description recorded.</em>')}</div>` : ''}
           ${_renderSourcedNotesSection('location', loc.id, loc.sourced_notes, canEditLoc)}
           ${renderDisputedFacts(loc.disputed_facts, 'description', canEditLoc)}
+          ${renderDisputedFacts(loc.disputed_facts, 'claim', canEditLoc)}
           ${_renderAddDisputeWidget([
             ['established_date', 'Established Date'],
             ['ceased_date', 'Ceased Date'],
             ['name', 'Name'],
             ['description', 'Description'],
+            ['claim', 'Specific Claim / Detail'],
           ], canEditLoc, hasLocDisputes)}
           ${_renderResolvedDisputesSection(loc.resolved_disputed_facts, canEditLoc)}
           ${(loc.link || loc.wikipedia_url) ? `

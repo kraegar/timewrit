@@ -2871,7 +2871,7 @@ def person_detail_json(request, person_id):
     Used by the frontend to fetch current person data on demand when clicking
     a person card, bypassing the stale JS dict built at page load.
     """
-    person = get_object_or_404(Person.objects.prefetch_related('timelines__parent', 'aliases', 'attachments', 'disputed_facts__source', 'disputed_facts__disputed_note', 'research_questions', 'sourced_notes__source', 'sourced_notes__disputes__source', 'citations__source'), pk=person_id)
+    person = get_object_or_404(Person.objects.prefetch_related('timelines__parent', 'aliases', 'attachments', 'disputed_facts__source', 'disputed_facts__disputed_note', 'research_questions', 'sourced_notes__source', 'sourced_notes__staged_passage', 'sourced_notes__disputes__source', 'citations__source'), pk=person_id)
     if not _can_view_private_record(person, request.user):
         return JsonResponse({'error': 'Private person'}, status=403)
     sources_cache = {}
@@ -2898,7 +2898,7 @@ def location_detail_json(request, location_id):
     Returns a freshly serialized Location object for the given ID.
     Used by the frontend to fetch current location data on demand.
     """
-    location = get_object_or_404(Location.objects.select_related('parent', 'parent__parent').prefetch_related('timelines__parent', 'aliases', 'attachments', 'disputed_facts__source', 'disputed_facts__disputed_note', 'research_questions', 'sourced_notes__source', 'sourced_notes__disputes__source', 'citations__source'), pk=location_id)
+    location = get_object_or_404(Location.objects.select_related('parent', 'parent__parent').prefetch_related('timelines__parent', 'aliases', 'attachments', 'disputed_facts__source', 'disputed_facts__disputed_note', 'research_questions', 'sourced_notes__source', 'sourced_notes__staged_passage', 'sourced_notes__disputes__source', 'citations__source'), pk=location_id)
     if not _can_view_private_record(location, request.user):
         return JsonResponse({'error': 'Private location'}, status=403)
     sources_cache = {}
@@ -7502,7 +7502,12 @@ def staging_batch_delete_json(request, batch_id):
 def staging_batch_records_bulk_action_json(request, batch_id):
     """Applies bulk triage actions (approve, reject, restore, delete, recheck_matches) to StagedRecords."""
     from django.core.cache import cache
-    from .staging import _can_access_batch, recheck_batch_matches, serialize_batch
+    from .staging import (
+        _build_passage_dispute_parent_map,
+        _can_access_batch,
+        recheck_batch_matches,
+        serialize_batch,
+    )
 
     if request.method != 'POST':
         return JsonResponse({'error': 'POST required'}, status=405)
@@ -7550,13 +7555,30 @@ def staging_batch_records_bulk_action_json(request, batch_id):
         if not clean_ids:
             return JsonResponse({'error': 'record_ids must be a non-empty list for this action.'}, status=400)
         qs = batch.records.filter(id__in=clean_ids).exclude(review_status='committed')
+        all_recs = list(batch.records.all())
+        nested_parent_map, children_by_parent = _build_passage_dispute_parent_map(all_recs)
+        clean_id_set = set(clean_ids)
         if action == 'approve':
-            passage_ids = [pid for pid in qs.values_list('passage_id', flat=True).distinct() if pid]
-            updated_count = qs.update(review_status='approved')
+            allowed_ids = []
+            for r in qs:
+                if r.record_type == 'dispute' and r.id in nested_parent_map:
+                    parent_rec = nested_parent_map[r.id]
+                    if parent_rec.review_status not in ('approved', 'committed') and parent_rec.id not in clean_id_set:
+                        continue
+                allowed_ids.append(r.id)
+            approve_qs = batch.records.filter(id__in=allowed_ids).exclude(review_status='committed')
+            passage_ids = [pid for pid in approve_qs.values_list('passage_id', flat=True).distinct() if pid]
+            updated_count = approve_qs.update(review_status='approved')
             if passage_ids:
                 StagedPassage.objects.filter(id__in=passage_ids, included=False).update(included=True)
         elif action == 'reject':
-            updated_count = qs.update(review_status='rejected')
+            reject_ids = {r.id for r in qs}
+            for r in list(qs):
+                if r.record_type in ('relationship', 'sourced_note'):
+                    for child_disp in children_by_parent.get(r.id, []):
+                        if child_disp.review_status != 'committed':
+                            reject_ids.add(child_disp.id)
+            updated_count = batch.records.filter(id__in=reject_ids).exclude(review_status='committed').update(review_status='rejected')
         elif action == 'restore':
             updated_count = qs.update(review_status='pending')
         else:  # delete
