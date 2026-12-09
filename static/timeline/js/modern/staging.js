@@ -1273,6 +1273,7 @@
     _renderCountsBar(currentBatch.counts);
 
     if (passagesList) {
+      const prevScrollTop = passagesList.scrollTop;
       passagesList.innerHTML = '';
       const visiblePassages = _getVisiblePassages();
       if (!visiblePassages.length) {
@@ -1284,6 +1285,7 @@
           passagesList.appendChild(_buildPassageCard(p, isBatchCommitted));
         });
       }
+      passagesList.scrollTop = prevScrollTop;
     }
   }
 
@@ -1311,27 +1313,50 @@
       method: 'PATCH',
       body: JSON.stringify(body),
     });
+    const _mergePatchedRecord = (targetRec, updated) => {
+      const prevCandidates = targetRec.match_candidates;
+      const prevLabel = targetRec.matched_entity_label;
+      const prevMatchedId = targetRec.matched_entity_id;
+      Object.assign(targetRec, updated);
+      if ((!Array.isArray(updated.match_candidates) || !updated.match_candidates.length) && Array.isArray(prevCandidates) && prevCandidates.length) {
+        targetRec.match_candidates = prevCandidates;
+      }
+      if (updated.matched_entity_id && !updated.matched_entity_label && Number(updated.matched_entity_id) === Number(prevMatchedId) && prevLabel) {
+        targetRec.matched_entity_label = prevLabel;
+      }
+    };
+
     if (Array.isArray(res.records)) {
       const byId = new Map(res.records.map(r => [Number(r.id), r]));
       (currentBatch.records || []).forEach(r => {
         const updated = byId.get(Number(r.id));
-        if (updated) Object.assign(r, updated);
+        if (updated) _mergePatchedRecord(r, updated);
       });
       (currentBatch.passages || []).forEach(p => {
         (p.extractions || []).forEach(ext => {
           const updated = byId.get(Number(ext.id));
-          if (updated) Object.assign(ext, updated);
+          if (updated) _mergePatchedRecord(ext, updated);
         });
       });
     } else {
       const localRec = _findRecord(recId);
       if (localRec && res.record) {
-        Object.assign(localRec, res.record);
+        _mergePatchedRecord(localRec, res.record);
         (currentBatch.passages || []).forEach(p => {
           const pExt = (p.extractions || []).find(e => Number(e.id) === Number(recId));
-          if (pExt) Object.assign(pExt, res.record);
+          if (pExt) _mergePatchedRecord(pExt, res.record);
         });
       }
+    }
+    if (Array.isArray(res.passages)) {
+      const pById = new Map(res.passages.map(p => [Number(p.id), p]));
+      (currentBatch.passages || []).forEach(p => {
+        const updP = pById.get(Number(p.id));
+        if (updP) {
+          if ('included' in updP) p.included = Boolean(updP.included);
+          if ('relevance' in updP && updP.relevance) p.relevance = updP.relevance;
+        }
+      });
     }
     if (res.counts) {
       currentBatch.counts = res.counts;

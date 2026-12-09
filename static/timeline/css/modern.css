@@ -3349,6 +3349,8 @@ html.dark .leaflet-container.tw-canvas-blank {
   flex-direction: column;
   gap: 8px;
   flex-shrink: 0;
+  max-height: 38vh;
+  overflow-y: auto;
 }
 
 .tw-stg-triage-bar {

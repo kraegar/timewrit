@@ -1176,13 +1176,29 @@ def _serialize_staged_record_item(
 
 def serialize_batch(batch, user, include_candidates=True):
     summary = serialize_batch_summary(batch)
-    entity_pool = _build_entity_pool(user) if include_candidates else {'person': [], 'location': [], 'event': []}
-    label_index = {
-        etype: {obj.id: _entity_label(etype, obj) for obj in objs}
-        for etype, objs in entity_pool.items()
-    }
-
     records_list = list(batch.records.select_related('passage').all())
+    if include_candidates:
+        entity_pool = _build_entity_pool(user)
+        label_index = {
+            etype: {obj.id: _entity_label(etype, obj) for obj in objs}
+            for etype, objs in entity_pool.items()
+        }
+    else:
+        entity_pool = {'person': [], 'location': [], 'event': []}
+        matched_ids = {'person': set(), 'location': set(), 'event': set()}
+        for rec in records_list:
+            if rec.matched_entity_id and rec.record_type in matched_ids:
+                matched_ids[rec.record_type].add(rec.matched_entity_id)
+        label_index = {'person': {}, 'location': {}, 'event': {}}
+        if matched_ids['person']:
+            for pid, obj in Person.objects.in_bulk(matched_ids['person']).items():
+                label_index['person'][pid] = _entity_label('person', obj)
+        if matched_ids['location']:
+            for lid, obj in Location.objects.in_bulk(matched_ids['location']).items():
+                label_index['location'][lid] = _entity_label('location', obj)
+        if matched_ids['event']:
+            for eid, obj in TimelineEvent.objects.in_bulk(matched_ids['event']).items():
+                label_index['event'][eid] = _entity_label('event', obj)
     nested_parent_map, _ = _build_passage_nesting_map(records_list)
     raw_by_passage = {}
     for rec in records_list:
@@ -1251,13 +1267,16 @@ def serialize_batch(batch, user, include_candidates=True):
     return summary
 
 
-def _find_checked_events_using_location(batch, location_name):
+def _find_checked_events_using_location(batch, location_name, exclude_event_ids=None):
     """Returns titles of checked (approved) staged events in `batch` that reference `location_name`."""
     target_norm = _normalize_location_name(location_name)
     if not target_norm:
         return []
+    excl = set(exclude_event_ids or ())
     conflicts = []
     for ev in batch.records.select_related('passage').filter(record_type='event', review_status='approved'):
+        if ev.id in excl:
+            continue
         if ev.passage_id and ev.passage and not ev.passage.included:
             continue
         pl = ev.payload or {}
@@ -1548,12 +1567,18 @@ def update_staged_record(record, user, data):
                 merged_input['quote_snippets'] = existing_pl.get('quote_snippets')
             if 'quote_snippet_attachments' not in merged_input and existing_pl.get('quote_snippet_attachments') is not None:
                 merged_input['quote_snippet_attachments'] = existing_pl.get('quote_snippet_attachments')
+        cal_cfg = (
+            (record.batch.timeline.calendar_config or None)
+            if (record.batch and record.batch.timeline_id and record.batch.timeline)
+            else None
+        )
         clean_pl, _, _ = normalize_record_payload(
             record.record_type,
             merged_input,
             verbatim_quote=record.verbatim_quote,
             is_inferred=record.is_inferred,
             track_as_record=record.track_as_record,
+            calendar_config=cal_cfg,
             strict_dates=True,
             idx=record.id or 1,
         )
@@ -1786,7 +1811,7 @@ def _find_duplicate_sourced_note(obj, source, citation_detail, text):
     norm_text = _normalize_note_whitespace(text)
     if not norm_text or not obj or not obj.pk:
         return None
-    norm_detail = _normalize_note_whitespace(citation_detail)
+    norm_detail = _normalize_note_whitespace(normalize_citation_detail(citation_detail, max_len=255))
     ct = ContentType.objects.get_for_model(obj.__class__)
     for existing in SourcedNote.objects.filter(
         content_type=ct,
@@ -1795,7 +1820,7 @@ def _find_duplicate_sourced_note(obj, source, citation_detail, text):
     ).order_by('id'):
         if (
             _normalize_note_whitespace(existing.text) == norm_text
-            and _normalize_note_whitespace(existing.citation_detail) == norm_detail
+            and _normalize_note_whitespace(normalize_citation_detail(existing.citation_detail, max_len=255)) == norm_detail
         ):
             return existing
     return None
@@ -2118,9 +2143,13 @@ def _snapshot_entity_for_merge(entity_type, obj):
             'disambiguation': obj.disambiguation,
             'description': obj.description,
             'birth_date': jdn_to_iso(obj.get_historical_jdn('birth_date')),
+            'birth_date_precision': obj.birth_date_precision,
+            'birth_date_granularity': obj.birth_date_granularity,
             'death_date': jdn_to_iso(obj.get_historical_jdn('death_date')),
-            'aliases': list(obj.aliases.values_list('name', flat=True)),
-            'timelines': list(obj.timelines.values_list('id', flat=True)),
+            'death_date_precision': obj.death_date_precision,
+            'death_date_granularity': obj.death_date_granularity,
+            'aliases': sorted(obj.aliases.values_list('name', flat=True)),
+            'timelines': sorted(obj.timelines.values_list('id', flat=True)),
         }
     if entity_type == 'location':
         return {
@@ -2130,9 +2159,13 @@ def _snapshot_entity_for_merge(entity_type, obj):
             'coordinates': obj.coordinates,
             'description': obj.description,
             'established_date': jdn_to_iso(obj.get_historical_jdn('established_date')),
+            'established_date_precision': obj.established_date_precision,
+            'established_date_granularity': obj.established_date_granularity,
             'ceased_date': jdn_to_iso(obj.get_historical_jdn('ceased_date')),
-            'aliases': list(obj.aliases.values_list('name', flat=True)),
-            'timelines': list(obj.timelines.values_list('id', flat=True)),
+            'ceased_date_precision': obj.ceased_date_precision,
+            'ceased_date_granularity': obj.ceased_date_granularity,
+            'aliases': sorted(obj.aliases.values_list('name', flat=True)),
+            'timelines': sorted(obj.timelines.values_list('id', flat=True)),
         }
     # event
     return {
@@ -2140,15 +2173,30 @@ def _snapshot_entity_for_merge(entity_type, obj):
         'title': obj.title,
         'description': obj.description,
         'start_date': jdn_to_iso(obj.get_historical_jdn('start_date')),
+        'start_date_precision': obj.start_date_precision,
+        'start_date_granularity': obj.start_date_granularity,
         'end_date': jdn_to_iso(obj.get_historical_jdn('end_date')),
+        'end_date_precision': obj.end_date_precision,
+        'end_date_granularity': obj.end_date_granularity,
         'location_id': obj.location_id,
         'end_location_id': obj.end_location_id,
-        'timelines': list(obj.timelines.values_list('id', flat=True)),
+        'is_approximate_route': bool(obj.is_approximate_route),
+        'participants': sorted(obj.participants.values_list('person_id', flat=True)),
+        'timelines': sorted(obj.timelines.values_list('id', flat=True)),
     }
+
+
+def _snapshots_equivalent(before_snap, after_snap):
+    """Returns True when before/after snapshots are both empty or identical."""
+    if not before_snap and not after_snap:
+        return True
+    return before_snap == after_snap
 
 
 def _record_staging_merge_audit_log(entity_type, obj, rec, batch, user, before_snap, summary=None):
     after_snap = _snapshot_entity_for_merge(entity_type, obj)
+    if _snapshots_equivalent(before_snap, after_snap):
+        return None
     surv_label = _entity_label(entity_type, obj)
     rec_name = _clean_str((rec.payload or {}).get('title' if entity_type == 'event' else 'name'), 200) or f'#{rec.id}'
     return MergeAuditLog.objects.create(
@@ -2325,7 +2373,14 @@ def _apply_person_enrichment(person, meta, cal_cfg, batch=None, user=None):
         updated_fields.append('description')
     for df in ('birth_date', 'death_date'):
         if enrich_fields.get(df) and person.get_historical_jdn(df) is None:
-            _apply_parsed_date(person, df, enrich_fields[df], enrich_fields.get(f'{df}_precision'), cal_cfg)
+            _apply_parsed_date(
+                person,
+                df,
+                enrich_fields[df],
+                enrich_fields.get(f'{df}_precision'),
+                cal_cfg,
+                raw_granularity=enrich_fields.get(f'{df}_granularity'),
+            )
             if person.get_historical_jdn(df) is not None:
                 updated_fields.extend([df, f'{df}_jdn', f'{df}_precision', f'{df}_granularity'])
 
@@ -2675,6 +2730,64 @@ def _resolve_or_promote_person(
     return p_obj
 
 
+def _fill_blank_event_locations(
+    ev,
+    p,
+    batch,
+    user,
+    resolved_map,
+    cal_cfg,
+    untracked_locs=None,
+    batch_uncommitted_entities=None,
+    committed_locations=None,
+    promotion_stats=None,
+):
+    """Fills blank `location` / `end_location` on an existing TimelineEvent from staged payload."""
+    updated_fields = []
+    loc_name = _clean_str(p.get('location'), 255)
+    if ev.location_id is None and loc_name:
+        loc_obj = _resolve_or_promote_location(
+            loc_name,
+            batch,
+            user,
+            resolved_map,
+            cal_cfg,
+            untracked_locs=untracked_locs,
+            batch_uncommitted_entities=batch_uncommitted_entities,
+            committed_locations=committed_locations,
+            promotion_stats=promotion_stats,
+        )
+        if loc_obj is not None:
+            ev.location = loc_obj
+            updated_fields.append('location')
+
+    end_loc_name = _clean_str(p.get('end_location'), 255)
+    if ev.end_location_id is None and end_loc_name:
+        end_loc_obj = _resolve_or_promote_location(
+            end_loc_name,
+            batch,
+            user,
+            resolved_map,
+            cal_cfg,
+            untracked_locs=untracked_locs,
+            batch_uncommitted_entities=batch_uncommitted_entities,
+            committed_locations=committed_locations,
+            promotion_stats=promotion_stats,
+        )
+        if end_loc_obj is not None and (ev.location_id is None or end_loc_obj.pk != ev.location_id):
+            ev.end_location = end_loc_obj
+            updated_fields.append('end_location')
+            if 'is_approximate_route' in p and p['is_approximate_route'] is not None:
+                ev.is_approximate_route = bool(p['is_approximate_route'])
+            else:
+                ev.is_approximate_route = True
+            updated_fields.append('is_approximate_route')
+
+    if updated_fields:
+        ev.save(update_fields=list(dict.fromkeys(updated_fields)))
+    return bool(updated_fields)
+
+
 def _commit_event(
     rec,
     batch,
@@ -2707,6 +2820,18 @@ def _commit_event(
                 ev, 'start_date', p.get('start_date'), p.get('start_date_precision'), p.get('start_date_granularity'),
                 cal_cfg, batch, rec, user,
             )
+        if p.get('end_date') and _clean_str(p.get('end_date')) != _clean_str(p.get('start_date')):
+            _route_date_conflict_to_dispute(
+                ev, 'end_date', p.get('end_date'), p.get('end_date_precision'), p.get('end_date_granularity'),
+                cal_cfg, batch, rec, user,
+            )
+        _fill_blank_event_locations(
+            ev, p, batch, user, resolved_map, cal_cfg,
+            untracked_locs=untracked_locs,
+            batch_uncommitted_entities=batch_uncommitted_entities,
+            committed_locations=committed_locations,
+            promotion_stats=promotion_stats,
+        )
         if p.get('location') and ev.location_id and ev.location:
             if _normalize_location_name(p['location']) != _normalize_location_name(ev.location.name):
                 _get_or_create_deduped_disputed_fact(
@@ -2929,7 +3054,8 @@ def _commit_relationship(
             val = enrich_fields.get(df) or p.get(df)
             if val and rel.get_historical_jdn(df) is None:
                 prec_val = enrich_fields.get(f'{df}_precision') or p.get(f'{df}_precision')
-                _apply_parsed_date(rel, df, val, prec_val, cal_cfg)
+                gran_val = enrich_fields.get(f'{df}_granularity') or p.get(f'{df}_granularity')
+                _apply_parsed_date(rel, df, val, prec_val, cal_cfg, raw_granularity=gran_val)
                 if rel.get_historical_jdn(df) is not None:
                     updated_fields.extend([df, f'{df}_jdn', f'{df}_precision', f'{df}_granularity'])
         notes_val = enrich_fields.get('notes') or p.get('notes')
@@ -2939,8 +3065,9 @@ def _commit_relationship(
         if batch.source and rel.source_id is None:
             rel.source = batch.source
             updated_fields.append('source')
-        if rec.citation_detail and not (rel.citation_detail or '').strip():
-            rel.citation_detail = _clean_str(rec.citation_detail, 255)
+        norm_upgrade_cit = normalize_citation_detail(rec.citation_detail, max_len=255)
+        if norm_upgrade_cit and not (rel.citation_detail or '').strip():
+            rel.citation_detail = norm_upgrade_cit
             updated_fields.append('citation_detail')
         if updated_fields:
             rel.save(update_fields=list(dict.fromkeys(updated_fields)))
@@ -2957,29 +3084,33 @@ def _commit_relationship(
     if rel_type not in VALID_RELATIONSHIP_TYPES:
         rel_type = 'other'
 
-    from_p = _resolve_or_promote_person(
-        from_name,
-        batch,
-        user,
-        resolved_map,
-        cal_cfg,
-        untracked_people=untracked_people,
-        batch_uncommitted_entities=batch_uncommitted_entities,
-        promotion_stats=promotion_stats,
-    )
+    def _ensure_rel_person(pname):
+        if not pname:
+            return None
+        p_obj = _resolve_or_promote_person(
+            pname,
+            batch,
+            user,
+            resolved_map,
+            cal_cfg,
+            untracked_people=untracked_people,
+            batch_uncommitted_entities=batch_uncommitted_entities,
+            promotion_stats=promotion_stats,
+        )
+        if not p_obj:
+            p_obj = _resolve_named_entity(Person, pname, resolved_map, 'person')
+            if not p_obj:
+                p_obj = Person.objects.create(name=pname, owner=user)
+                if batch.timeline_id:
+                    p_obj.timelines.add(batch.timeline)
+                resolved_map['person'][_strip_accents_and_punct(pname)] = p_obj
+        return p_obj
+
+    from_p = _ensure_rel_person(from_name)
     if not from_p:
         return None, False
-    to_p = _resolve_or_promote_person(
-        to_name,
-        batch,
-        user,
-        resolved_map,
-        cal_cfg,
-        untracked_people=untracked_people,
-        batch_uncommitted_entities=batch_uncommitted_entities,
-        promotion_stats=promotion_stats,
-    )
-    if not to_p:
+    to_p = _ensure_rel_person(to_name)
+    if not to_p or from_p.pk == to_p.pk:
         return None, False
 
     inv_rel_type = PersonRelationship.get_inverse_type(rel_type)
@@ -3466,6 +3597,10 @@ def _enrich_existing_event(
         )
     else:
         _maybe_upgrade_event_dates(ev, p, cal_cfg, source=batch.source, citation_detail=rec.citation_detail)
+        _fill_blank_event_locations(
+            ev, p, batch, user, resolved_map, cal_cfg,
+            untracked_locs=(untracked_keys or {}).get('location'),
+        )
         if p.get('quote_snippets') and target_for_annotation is ev:
             snip_created = _attach_event_snippet_quote_notes(ev, rec, batch, user)
             note_created_inline = snip_created > 0

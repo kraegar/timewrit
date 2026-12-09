@@ -7792,6 +7792,8 @@ def staging_batch_records_bulk_action_json(request, batch_id):
     from .staging import (
         _build_passage_nesting_map,
         _can_access_batch,
+        _cascade_event_snippet_state,
+        _find_checked_events_using_location,
         _get_nested_descendants,
         recheck_batch_matches,
         serialize_batch,
@@ -7864,17 +7866,57 @@ def staging_batch_records_bulk_action_json(request, batch_id):
                         continue
                 allowed_ids.append(r.id)
             approve_qs = batch.records.filter(id__in=allowed_ids).exclude(review_status='committed')
-            passage_ids = [pid for pid in approve_qs.values_list('passage_id', flat=True).distinct() if pid]
-            updated_count = approve_qs.update(review_status='approved')
+            passage_ids = []
+            updated_count = 0
+            for rec in approve_qs:
+                upd_fields = []
+                if rec.record_type == 'event' and _cascade_event_snippet_state(rec, 'approved'):
+                    upd_fields.extend(['payload', 'reconcile_meta'])
+                if rec.review_status != 'approved':
+                    rec.review_status = 'approved'
+                    upd_fields.append('review_status')
+                if upd_fields:
+                    rec.save(update_fields=upd_fields)
+                    updated_count += 1
+                if rec.passage_id:
+                    passage_ids.append(rec.passage_id)
             if passage_ids:
-                StagedPassage.objects.filter(id__in=passage_ids, included=False).update(included=True)
+                StagedPassage.objects.filter(id__in=set(passage_ids), included=False).update(included=True)
         elif action == 'reject':
             reject_ids = {r.id for r in qs}
             for r in list(qs):
                 for desc in _get_nested_descendants(r.id, children_by_parent):
                     if desc.review_status != 'committed':
                         reject_ids.add(desc.id)
-            updated_count = batch.records.filter(id__in=reject_ids).exclude(review_status='committed').update(review_status='rejected')
+            for r in qs:
+                if r.record_type == 'location' and r.review_status == 'approved':
+                    loc_name = str((r.payload or {}).get('name') or '').strip()[:255]
+                    conflicts = _find_checked_events_using_location(batch, loc_name, exclude_event_ids=reject_ids)
+                    if conflicts:
+                        return JsonResponse(
+                            {'error': f"Cannot remove {loc_name} as a location while it is used in {', '.join(conflicts)}."},
+                            status=400,
+                        )
+            reject_qs = batch.records.filter(id__in=reject_ids).exclude(review_status='committed')
+            updated_count = 0
+            for rec in reject_qs:
+                upd_fields = []
+                if rec.id in nested_parent_map and rec.review_status != 'rejected':
+                    d_meta = dict(rec.reconcile_meta or {})
+                    d_meta['nested_child_prev_status'] = rec.review_status
+                    d_meta['nested_dispute_prev_status'] = rec.review_status
+                    rec.reconcile_meta = d_meta
+                    upd_fields.append('reconcile_meta')
+                if rec.record_type == 'event' and _cascade_event_snippet_state(rec, 'rejected'):
+                    for f in ('payload', 'reconcile_meta'):
+                        if f not in upd_fields:
+                            upd_fields.append(f)
+                if rec.review_status != 'rejected':
+                    rec.review_status = 'rejected'
+                    upd_fields.append('review_status')
+                if upd_fields:
+                    rec.save(update_fields=upd_fields)
+                    updated_count += 1
         elif action == 'restore':
             updated_count = qs.update(review_status='pending')
         else:  # delete
@@ -7979,6 +8021,10 @@ def staging_record_patch_json(request, record_id):
             'reviewer_notes': record.reviewer_notes,
         },
         'records': batch_ser['records'],
+        'passages': [
+            {'id': p['id'], 'included': p['included'], 'relevance': p['relevance']}
+            for p in batch_ser['passages']
+        ],
         'coalesced_entities': batch_ser['coalesced_entities'],
         'counts': batch_ser['counts'],
     })

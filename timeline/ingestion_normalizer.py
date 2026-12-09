@@ -46,6 +46,8 @@ VALID_DISPUTE_FIELDS = {c[0] for c in DisputedFact.DISPUTED_FIELD_CHOICES}
 SYMMETRIC_RELATIONSHIP_TYPES = frozenset({
     'spouse',
     'sibling',
+    'relative',
+    'romantic_partner',
     'rival',
     'ally',
     'friend',
@@ -234,6 +236,11 @@ _SEASONAL_DATE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_MODIFIED_MONTH_DATE_RE = re.compile(
+    r'^(?:in\s+)?(?:early|mid|late)[\s-]+([A-Za-z]+)\s+(\d{3,5})(?:\s+(bce?|ce|ad))?$',
+    re.IGNORECASE,
+)
+
 _DISJUNCTIVE_DATE_RE = re.compile(
     r'^(?:circa|ca\.?|c\.)?\s*(\d{3,5})\s*(?:or|/)\s*(\d{3,5})(?:\s+(bce?|ce|ad))?$',
     re.IGNORECASE,
@@ -245,7 +252,7 @@ _RANGE_YEAR_RE = re.compile(
 )
 
 _ROUTE_HINT_RE = re.compile(
-    r'\b(?:route|journey|march|expedition|wagon\s+train|multi-stop|travels?|traveled|travelled|voyage|trek|trail)\b|\bvia\s+',
+    r'\b(?:route|journey|march|expedition|wagon\s+train|multi-stop|travels?|traveled|travelled|voyage|trek|trail|relocat(?:e|ed|ing|ion)|mov(?:e|ed|ing)|migrat(?:e|ed|ing|ion)|depart(?:ed|ure))\b|\bvia\s+',
     re.IGNORECASE,
 )
 
@@ -709,6 +716,19 @@ def _normalize_date_value(
             raise ValueError(f"{label_for_error} has mismatched date ({s!r} -> JDN {jdn}) and jdn ({raw_jdn}).")
         return anchor_str, jdn, 'circa', 'year', True
 
+    # Sub-month modifier: "late October 1881", "early May 1877" -> month granularity, circa
+    m_mod_mo = _MODIFIED_MONTH_DATE_RE.fullmatch(s)
+    if m_mod_mo:
+        era_part = f" {m_mod_mo.group(3)}" if m_mod_mo.group(3) else ''
+        month_yr_str = f"{m_mod_mo.group(1)} {m_mod_mo.group(2)}{era_part}"
+        jdn, inferred_gran = parse_historical_date(month_yr_str, calendar_config=calendar_config)
+        if jdn is not None and inferred_gran == 'month':
+            if raw_jdn is not None and raw_jdn != jdn:
+                raise ValueError(f"{label_for_error} has mismatched date ({s!r} -> JDN {jdn}) and jdn ({raw_jdn}).")
+            y, mo, _ = jdn_to_astro(jdn)
+            clean_out = f"{y:04d}-{mo:02d}" if (y > 0 and not m_mod_mo.group(3)) else month_yr_str
+            return clean_out, jdn, 'circa', 'month', True
+
     # Range like "1861-1865" -> handled as anchor start year unless handled by caller
     m_rng = _RANGE_YEAR_RE.fullmatch(s)
     if m_rng and len(m_rng.group(2)) >= 3:
@@ -718,7 +738,8 @@ def _normalize_date_value(
         jdn, _ = parse_historical_date(anchor_str, calendar_config=calendar_config)
         return anchor_str, jdn, 'circa', 'year', True
 
-    jdn, inferred_gran = parse_historical_date(s, calendar_config=calendar_config)
+    s_parse = re.sub(r'^(?:in\s+(?:the\s+)?|on\s+)', '', s, flags=re.IGNORECASE).strip()
+    jdn, inferred_gran = parse_historical_date(s_parse, calendar_config=calendar_config)
     if jdn is None:
         if strict_unparseable:
             raise ValueError(f"{label_for_error} has unparseable date: {raw_date!r}.")
@@ -1088,6 +1109,36 @@ def normalize_record_payload(
             if dt_inf:
                 eff_inferred = True
 
+        # Preserve explicit month/day hints from date_text when start_date is a coarse year or YYYY-01-01 placeholder
+        start_jdn_override = p.get('start_date_jdn')
+        start_gran_override = p.get('start_date_granularity')
+        if raw_start and date_text and _clean_str(start_gran_override).lower() in ('', 'year'):
+            s_raw_chk = _collapse_ws(raw_start)
+            is_coarse_placeholder = bool(
+                re.fullmatch(r'[+-]?\d{1,6}(?:\s*(?:bce?|ce|ad))?', s_raw_chk, re.IGNORECASE)
+                or re.fullmatch(r'[+-]?\d{1,6}-01-01', s_raw_chk)
+            )
+            if is_coarse_placeholder:
+                _, raw_jdn_chk, _, _, _ = _normalize_date_value(
+                    s_raw_chk, calendar_config=calendar_config, strict_unparseable=False
+                )
+                ext_s, _, dt_inf = _extract_dates_from_date_text(date_text, calendar_config=calendar_config)
+                cand_str = ext_s or date_text
+                _, cand_jdn, _, cand_gran, cand_inf = _normalize_date_value(
+                    cand_str, calendar_config=calendar_config, strict_unparseable=False
+                )
+                if (
+                    raw_jdn_chk is not None
+                    and cand_jdn is not None
+                    and cand_gran in ('month', 'day')
+                    and jdn_to_astro(cand_jdn)[0] == jdn_to_astro(raw_jdn_chk)[0]
+                ):
+                    raw_start = cand_str
+                    start_jdn_override = None
+                    start_gran_override = None
+                    if dt_inf or cand_inf:
+                        eff_inferred = True
+
         # Preserve prose date strings in date_text when start_date contains non-ISO prose
         if raw_start and not date_text:
             s_raw = _collapse_ws(raw_start)
@@ -1111,9 +1162,9 @@ def normalize_record_payload(
 
         s_val, s_jdn, s_prec, s_gran, s_inf = _normalize_date_value(
             raw_start,
-            raw_jdn=p.get('start_date_jdn'),
+            raw_jdn=start_jdn_override,
             raw_precision=p.get('start_date_precision'),
-            raw_granularity=p.get('start_date_granularity'),
+            raw_granularity=start_gran_override,
             date_text=date_text,
             calendar_config=calendar_config,
             strict_unparseable=strict_dates,
@@ -1140,7 +1191,8 @@ def normalize_record_payload(
             e_gran = None
 
         loc_name = _collapse_ws(p.get('location'))[:255] or None
-        end_loc_name = _collapse_ws(p.get('end_location'))[:255] or None
+        raw_end_loc = p.get('end_location') or p.get('destination') or p.get('to_location')
+        end_loc_name = _collapse_ws(raw_end_loc)[:255] or None
         explicit_route = p.get('is_approximate_route')
 
         if explicit_route is False:
@@ -1502,8 +1554,8 @@ def _resolve_location_hierarchies(passages, existing_locations=None, is_flat_mod
 def _dedup_and_symmetrize_relationships(passages):
     """
     Deduplicates equivalent (from_person, to_person, relationship_type) pairs
-    across the batch and synthesizes symmetrical `parent` links when married
-    parents are present.
+    and reciprocal inverse edges across the batch, and synthesizes symmetrical
+    `parent` links when married parents are present.
     """
     seen_rels = set()
     spouse_of = {}
@@ -1521,14 +1573,20 @@ def _dedup_and_symmetrize_relationships(passages):
             rtype = pl['relationship_type']
             if not fk or not tk:
                 continue
+            inv_type = PersonRelationship.get_inverse_type(rtype)
             if rtype in SYMMETRIC_RELATIONSHIP_TYPES:
                 pair = tuple(sorted((fk, tk)))
                 dedup_key = (pair[0], pair[1], rtype)
+                if dedup_key in seen_rels:
+                    continue
+                seen_rels.add(dedup_key)
+                seen_rels.add((fk, tk, rtype))
+                seen_rels.add((tk, fk, rtype))
             else:
-                dedup_key = (fk, tk, rtype)
-            if dedup_key in seen_rels:
-                continue
-            seen_rels.add(dedup_key)
+                if (fk, tk, rtype) in seen_rels or (tk, fk, inv_type) in seen_rels:
+                    continue
+                seen_rels.add((fk, tk, rtype))
+                seen_rels.add((tk, fk, inv_type))
             kept.append(ext)
 
             if rtype == 'spouse':
@@ -1538,6 +1596,8 @@ def _dedup_and_symmetrize_relationships(passages):
                     spouse_of.setdefault(tk, []).append((fk, pl['from_person']))
             elif rtype == 'parent':
                 parent_children.append((p_obj, ext, fk, tk, pl['to_person']))
+            elif rtype == 'child':
+                parent_children.append((p_obj, ext, tk, fk, pl['from_person']))
         p_obj['extractions'] = kept
 
     # Symmetrize parent links for married couples
@@ -1548,19 +1608,25 @@ def _dedup_and_symmetrize_relationships(passages):
         other_k, other_name = spouses[0]
         if other_k == child_k:
             continue
-        dedup_key = (other_k, child_k, 'parent')
-        if dedup_key in seen_rels:
+        if (other_k, child_k, 'parent') in seen_rels or (child_k, other_k, 'child') in seen_rels:
             continue
-        seen_rels.add(dedup_key)
+        seen_rels.add((other_k, child_k, 'parent'))
+        seen_rels.add((child_k, other_k, 'child'))
+        src_pl = src_ext['payload']
         synth_payload, _, _ = normalize_record_payload(
             'relationship',
             {
                 'from_person': other_name,
                 'to_person': child_name,
                 'relationship_type': 'parent',
-                'date_text': src_ext['payload'].get('date_text'),
-                'start_date': src_ext['payload'].get('start_date'),
-                'notes': src_ext['payload'].get('notes'),
+                'date_text': src_pl.get('date_text'),
+                'start_date': src_pl.get('start_date'),
+                'start_date_precision': src_pl.get('start_date_precision'),
+                'start_date_granularity': src_pl.get('start_date_granularity'),
+                'end_date': src_pl.get('end_date'),
+                'end_date_precision': src_pl.get('end_date_precision'),
+                'end_date_granularity': src_pl.get('end_date_granularity'),
+                'notes': src_pl.get('notes'),
             },
             verbatim_quote=src_ext['verbatim_quote'],
             is_inferred=True,
