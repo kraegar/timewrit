@@ -241,6 +241,9 @@
         </div>
       </div>
 
+      <!-- Final Pass Review Findings Panel -->
+      <div id="m-stg-final-pass-panel" class="tw-stg-final-pass-panel hidden"></div>
+
       <!-- Scrollable Passage Cards Container (generous bottom padding for sticky footer) -->
       <div id="m-stg-passages-list" class="tw-stg-passages-scroll"></div>
 
@@ -252,8 +255,11 @@
             0 derivations selected for commit
           </span>
         </div>
-        <div style="display:flex;align-items:center;gap:8px;">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           <button type="button" id="m-stg-footer-close" class="tw-btn">Close</button>
+          <button type="button" id="m-stg-final-pass-btn" class="tw-btn tw-btn-soft" title="Run deterministic Python validation + semantic AI final-pass review before commit">
+            <i class="fa-solid fa-stethoscope" style="color:var(--accent);"></i><span id="m-stg-final-pass-label">Final Pass Review</span>
+          </button>
           <button type="button" id="m-stg-commit-btn" class="tw-btn tw-btn-primary">
             <i class="fa-solid fa-database"></i><span id="m-stg-commit-label">Commit Selected (0)</span>
           </button>

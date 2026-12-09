@@ -17,6 +17,9 @@
   let activeTypeFilter = 'all';
   let searchQuery = '';
   let cachedExtractorTemplate = null;
+  let openDrawerIds = new Set();
+  let dirtyRecordIds = new Set();
+  let finalPassState = null;
 
   function _urls() {
     return (window.TIMEWRIT_CONFIG && window.TIMEWRIT_CONFIG.urls) || {};
@@ -69,6 +72,9 @@
       countsBar: document.getElementById('m-stg-counts-bar'),
       usageBadge: document.getElementById('m-stg-usage-badge'),
       passagesList: document.getElementById('m-stg-passages-list'),
+      finalPassPanel: document.getElementById('m-stg-final-pass-panel'),
+      finalPassBtn: document.getElementById('m-stg-final-pass-btn'),
+      finalPassLabel: document.getElementById('m-stg-final-pass-label'),
       stickySummary: document.getElementById('m-stg-sticky-summary'),
       commitBtn: document.getElementById('m-stg-commit-btn'),
       commitLabel: document.getElementById('m-stg-commit-label'),
@@ -267,6 +273,9 @@
       activeMatchFilter = 'all';
       activeTypeFilter = 'all';
       searchQuery = '';
+      openDrawerIds = new Set();
+      dirtyRecordIds = new Set();
+      finalPassState = null;
       lastReconcileUsage = (batch && batch.reconcile_meta && batch.reconcile_meta.last_usage) || null;
       const { typeFilterSelect, searchInput } = _els();
       if (typeFilterSelect) typeFilterSelect.value = 'all';
@@ -279,6 +288,7 @@
     if (setupView) setupView.classList.add('hidden');
     if (reviewView) reviewView.classList.remove('hidden');
     _renderUsageBadge();
+    _renderFinalPassPanel();
     _renderBatchReview();
   }
 
@@ -360,6 +370,8 @@
 
     if (commitLabel) commitLabel.textContent = `Commit Selected (${checkedCount})`;
     if (commitBtn) commitBtn.disabled = checkedCount === 0 || (currentBatch && currentBatch.status === 'committed');
+    const { finalPassBtn } = _els();
+    if (finalPassBtn) finalPassBtn.disabled = checkedCount === 0 || (currentBatch && currentBatch.status === 'committed');
     if (stickySummary) {
       stickySummary.textContent = `${checkedCount} derivation(s) selected for commit · Verbatim quotes preserved as Sourced Notes`;
     }
@@ -559,6 +571,445 @@
     right.appendChild(sel);
   }
 
+  const GRANULARITY_CHOICES = ['day', 'month', 'year', 'decade', 'century'];
+  const PRECISION_CHOICES = ['exact', 'circa', 'before', 'after'];
+
+  function _syncRecordCopies(recId, mutator) {
+    const rid = Number(recId);
+    let primary = null;
+    (currentBatch?.records || []).forEach(r => {
+      if (Number(r.id) === rid) {
+        mutator(r);
+        primary = r;
+      }
+    });
+    (currentBatch?.passages || []).forEach(p => {
+      (p.extractions || []).forEach(ext => {
+        if (Number(ext.id) === rid) {
+          mutator(ext);
+          if (!primary) primary = ext;
+        }
+      });
+    });
+    return primary;
+  }
+
+  function _mutateLocalRecord(recId, { payloadUpdates, recordUpdates, reconcileMetaUpdates } = {}) {
+    const rid = Number(recId);
+    const updated = _syncRecordCopies(rid, rec => {
+      if (recordUpdates && typeof recordUpdates === 'object') {
+        Object.entries(recordUpdates).forEach(([k, v]) => {
+          rec[k] = v;
+        });
+      }
+      if (payloadUpdates && typeof payloadUpdates === 'object') {
+        rec.payload = Object.assign({}, rec.payload || {}, payloadUpdates);
+      }
+      if (reconcileMetaUpdates && typeof reconcileMetaUpdates === 'object') {
+        rec.reconcile_meta = Object.assign({}, rec.reconcile_meta || {}, reconcileMetaUpdates);
+      }
+    });
+    dirtyRecordIds.add(rid);
+    if (updated) {
+      const row = document.querySelector(`[data-rec-id="${rid}"]`);
+      if (row) {
+        const lblEl = row.querySelector('.m-stg-primary-label');
+        if (lblEl) lblEl.textContent = _derivationPrimaryLabel(updated);
+        const detEl = row.querySelector('.m-stg-detail-text');
+        if (detEl) detEl.textContent = _derivationDetailText(updated);
+        const chkEl = row.querySelector('.m-stg-deriv-check');
+        if (chkEl && recordUpdates && 'review_status' in recordUpdates) {
+          chkEl.checked = updated.review_status === 'approved' || updated.review_status === 'committed';
+        }
+      }
+      _renderCountsBar(currentBatch.counts);
+    }
+    return updated;
+  }
+
+  async function _flushDirtyRecords() {
+    if (!currentBatch || !dirtyRecordIds.size) return;
+    const ids = Array.from(dirtyRecordIds);
+    for (const rid of ids) {
+      const rec = _findRecord(rid);
+      if (!rec || rec.review_status === 'committed') {
+        dirtyRecordIds.delete(rid);
+        continue;
+      }
+      const body = {
+        review_status: rec.review_status,
+        track_as_record: rec.track_as_record !== false,
+        payload: rec.payload || {},
+        reconcile_meta: rec.reconcile_meta || {},
+      };
+      if (rec.record_type === 'relationship') {
+        body.relationship_mode = rec.track_as_record !== false ? 'relationship' : 'note_only';
+      }
+      await _patchRecord(rid, body);
+      dirtyRecordIds.delete(rid);
+    }
+  }
+
+  function _getLocationChoices(excludeName) {
+    const seen = new Map();
+    const excl = _normLocKey(excludeName || '');
+    (currentBatch?.records || []).forEach(r => {
+      if (r.record_type !== 'location') return;
+      const nm = String((r.payload && r.payload.name) || '').trim();
+      const k = _normLocKey(nm);
+      if (!nm || !k || k === excl) return;
+      if (!seen.has(k)) seen.set(k, nm);
+    });
+    ((currentBatch?.existing_options && currentBatch.existing_options.location) || []).forEach(o => {
+      const nm = String(o.label || '').trim();
+      const k = _normLocKey(nm);
+      if (!nm || !k || k === excl) return;
+      if (!seen.has(k)) seen.set(k, nm);
+    });
+    return Array.from(seen.values()).sort((a, b) => a.localeCompare(b));
+  }
+
+  function _getPeopleChoices() {
+    const seen = new Map();
+    (currentBatch?.records || []).forEach(r => {
+      if (r.record_type !== 'person') return;
+      const nm = String((r.payload && r.payload.name) || '').trim();
+      const k = nm.toLowerCase();
+      if (nm && !seen.has(k)) seen.set(k, nm);
+    });
+    ((currentBatch?.existing_options && currentBatch.existing_options.person) || []).forEach(o => {
+      const nm = String(o.label || '').replace(/\s*\([^)]*\)\s*$/, '').trim();
+      const k = nm.toLowerCase();
+      if (nm && !seen.has(k)) seen.set(k, nm);
+    });
+    return Array.from(seen.values()).sort((a, b) => a.localeCompare(b));
+  }
+
+  function _makeDrawerField(labelText, inputEl) {
+    const wrap = _el('div', { className: 'tw-stg-drawer-field' });
+    wrap.appendChild(_el('label', null, labelText));
+    wrap.appendChild(inputEl);
+    return wrap;
+  }
+
+  function _makeSelect(options, currentVal, emptyLabel, disabled) {
+    const sel = _el('select', { className: 'tw-select', style: 'font-size:12px;', disabled });
+    if (emptyLabel !== null && emptyLabel !== undefined) {
+      sel.appendChild(_el('option', { value: '' }, emptyLabel));
+    }
+    let matched = false;
+    options.forEach(optVal => {
+      const val = typeof optVal === 'object' ? optVal.value : optVal;
+      const lbl = typeof optVal === 'object' ? optVal.label : optVal;
+      const opt = _el('option', { value: val }, lbl);
+      if (String(val) === String(currentVal || '')) {
+        opt.selected = true;
+        matched = true;
+      }
+      sel.appendChild(opt);
+    });
+    if (currentVal && !matched) {
+      const custom = _el('option', { value: currentVal }, `${currentVal} (custom)`);
+      custom.selected = true;
+      sel.appendChild(custom);
+    }
+    return sel;
+  }
+
+  function _buildEventEditDrawer(rec, isCommitted, cardDescArea) {
+    const p = rec.payload || {};
+    const drawer = _el('div', { className: 'tw-stg-edit-drawer', 'data-drawer-for': rec.id });
+
+    const grid = _el('div', { className: 'tw-stg-drawer-grid' });
+
+    const titleInp = _el('input', { type: 'text', className: 'tw-input', style: 'font-size:12px;', value: p.title || '', disabled: isCommitted });
+    titleInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { title: titleInp.value } }));
+    titleInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+    grid.appendChild(_makeDrawerField('Title', titleInp));
+
+    const startInp = _el('input', { type: 'text', className: 'tw-input', style: 'font-size:12px;', placeholder: 'YYYY, YYYY-MM, or YYYY-MM-DD', value: p.start_date || '', disabled: isCommitted });
+    const endInp = _el('input', { type: 'text', className: 'tw-input', style: 'font-size:12px;', placeholder: 'Optional end date', value: p.end_date || '', disabled: isCommitted });
+
+    const clearEndBtn = _el('button', {
+      type: 'button',
+      className: 'tw-stg-point-event-btn',
+      disabled: isCommitted,
+      style: p.end_date ? '' : 'display:none;',
+    }, 'Clear end date (point event)');
+
+    const syncClearEndBtn = () => {
+      const hasEnd = Boolean((endInp.value || '').trim());
+      clearEndBtn.style.display = hasEnd ? '' : 'none';
+      const isDup = hasEnd && (endInp.value || '').trim() === (startInp.value || '').trim();
+      clearEndBtn.textContent = isDup ? 'Clear duplicate end date (point event)' : 'Clear end date (point event)';
+    };
+
+    startInp.addEventListener('input', () => {
+      _mutateLocalRecord(rec.id, { payloadUpdates: { start_date: startInp.value.trim() || null } });
+      syncClearEndBtn();
+    });
+    startInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+
+    endInp.addEventListener('input', () => {
+      _mutateLocalRecord(rec.id, { payloadUpdates: { end_date: endInp.value.trim() || null } });
+      syncClearEndBtn();
+    });
+    endInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+
+    clearEndBtn.addEventListener('click', () => {
+      endInp.value = '';
+      _mutateLocalRecord(rec.id, {
+        payloadUpdates: {
+          end_date: null,
+          end_date_jdn: null,
+          end_date_precision: 'exact',
+          end_date_granularity: 'day',
+        },
+      });
+      syncClearEndBtn();
+      _flushDirtyRecords().catch(e => _showError(e.message));
+    });
+
+    const startGranSel = _makeSelect(GRANULARITY_CHOICES, p.start_date_granularity || 'day', null, isCommitted);
+    startGranSel.addEventListener('change', () => {
+      _mutateLocalRecord(rec.id, { payloadUpdates: { start_date_granularity: startGranSel.value } });
+      _flushDirtyRecords().catch(e => _showError(e.message));
+    });
+
+    const startPrecSel = _makeSelect(PRECISION_CHOICES, p.start_date_precision || 'exact', null, isCommitted);
+    startPrecSel.addEventListener('change', () => {
+      _mutateLocalRecord(rec.id, { payloadUpdates: { start_date_precision: startPrecSel.value } });
+      _flushDirtyRecords().catch(e => _showError(e.message));
+    });
+
+    const locSel = _makeSelect(_getLocationChoices(), p.location || '', '— No Location —', isCommitted);
+    locSel.addEventListener('change', () => {
+      _mutateLocalRecord(rec.id, { payloadUpdates: { location: locSel.value || null } });
+      _flushDirtyRecords().catch(e => _showError(e.message));
+    });
+
+    grid.appendChild(_makeDrawerField('Start Date', startInp));
+    grid.appendChild(_makeDrawerField('Granularity', startGranSel));
+    grid.appendChild(_makeDrawerField('Precision', startPrecSel));
+    grid.appendChild(_makeDrawerField('End Date', endInp));
+    grid.appendChild(_makeDrawerField('Location', locSel));
+    drawer.appendChild(grid);
+    drawer.appendChild(clearEndBtn);
+
+    // Tagged People (Participants)
+    const partsWrap = _el('div', { className: 'tw-stg-drawer-field' });
+    partsWrap.appendChild(_el('label', null, 'Tagged People'));
+    const chipsRow = _el('div', { className: 'tw-stg-drawer-chips' });
+    const renderChips = () => {
+      chipsRow.innerHTML = '';
+      const curList = Array.isArray((_findRecord(rec.id)?.payload || {}).participants)
+        ? (_findRecord(rec.id).payload.participants)
+        : [];
+      curList.forEach((pt, idx) => {
+        const ptName = typeof pt === 'object' ? (pt && pt.name) : pt;
+        const ptRole = typeof pt === 'object' ? (pt && pt.role) : '';
+        if (!ptName) return;
+        const chip = _el('span', { className: 'tw-stg-drawer-chip' });
+        chip.appendChild(_el('span', null, ptRole ? `${ptName} (${ptRole})` : ptName));
+        if (!isCommitted) {
+          const rmBtn = _el('button', { type: 'button', title: 'Remove person' }, '×');
+          rmBtn.addEventListener('click', () => {
+            const next = curList.slice();
+            next.splice(idx, 1);
+            _mutateLocalRecord(rec.id, { payloadUpdates: { participants: next } });
+            renderChips();
+            _flushDirtyRecords().catch(e => _showError(e.message));
+          });
+          chip.appendChild(rmBtn);
+        }
+        chipsRow.appendChild(chip);
+      });
+    };
+    renderChips();
+    partsWrap.appendChild(chipsRow);
+    if (!isCommitted) {
+      const addRow = _el('div', { style: 'display:flex;gap:6px;flex-wrap:wrap;margin-top:4px;' });
+      const peopleSel = _makeSelect(_getPeopleChoices(), '', '— Add Person —', false);
+      peopleSel.style.maxWidth = '200px';
+      const roleInp = _el('input', { type: 'text', className: 'tw-input', style: 'font-size:11.5px;max-width:140px;', placeholder: 'Optional role' });
+      const addBtn = _el('button', { type: 'button', className: 'tw-btn tw-btn-soft', style: 'font-size:11px;padding:3px 8px;' }, '+ Tag');
+      addBtn.addEventListener('click', () => {
+        const pname = (peopleSel.value || '').trim();
+        if (!pname) return;
+        const curList = Array.isArray((_findRecord(rec.id)?.payload || {}).participants)
+          ? (_findRecord(rec.id).payload.participants).slice()
+          : [];
+        if (!curList.some(pt => ((typeof pt === 'object' ? pt.name : pt) || '').toLowerCase() === pname.toLowerCase())) {
+          curList.push({ name: pname, role: roleInp.value.trim() || null });
+          _mutateLocalRecord(rec.id, { payloadUpdates: { participants: curList } });
+          renderChips();
+          _flushDirtyRecords().catch(e => _showError(e.message));
+        }
+        peopleSel.value = '';
+        roleInp.value = '';
+      });
+      addRow.appendChild(peopleSel);
+      addRow.appendChild(roleInp);
+      addRow.appendChild(addBtn);
+      partsWrap.appendChild(addRow);
+    }
+    drawer.appendChild(partsWrap);
+
+    const descInp = _el('textarea', { className: 'tw-input', rows: 2, style: 'font-size:12px;', disabled: isCommitted, placeholder: 'Event description...' });
+    descInp.value = p.description || '';
+    descInp.addEventListener('input', () => {
+      _mutateLocalRecord(rec.id, { payloadUpdates: { description: descInp.value } });
+      if (cardDescArea) cardDescArea.value = descInp.value;
+    });
+    descInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+    drawer.appendChild(_makeDrawerField('Description', descInp));
+
+    const notesInp = _el('textarea', { className: 'tw-input', rows: 2, style: 'font-size:12px;', disabled: isCommitted, placeholder: 'Sourced notes attached on commit...' });
+    notesInp.value = p.notes || '';
+    notesInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { notes: notesInp.value || null } }));
+    notesInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+    drawer.appendChild(_makeDrawerField('Sourced Notes', notesInp));
+
+    return drawer;
+  }
+
+  function _buildPersonEditDrawer(rec, isCommitted) {
+    const p = rec.payload || {};
+    const drawer = _el('div', { className: 'tw-stg-edit-drawer', 'data-drawer-for': rec.id });
+    const grid = _el('div', { className: 'tw-stg-drawer-grid' });
+
+    const nameInp = _el('input', { type: 'text', className: 'tw-input', style: 'font-size:12px;', value: p.name || '', disabled: isCommitted });
+    nameInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { name: nameInp.value } }));
+    nameInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+    grid.appendChild(_makeDrawerField('Name', nameInp));
+
+    const aliasesStr = (p.aliases || []).map(a => (typeof a === 'object' ? a.name : a)).filter(Boolean).join(', ');
+    const aliasesInp = _el('input', { type: 'text', className: 'tw-input', style: 'font-size:12px;', placeholder: 'Comma-separated aliases', value: aliasesStr, disabled: isCommitted });
+    aliasesInp.addEventListener('input', () => {
+      const list = aliasesInp.value.split(',').map(s => s.trim()).filter(Boolean);
+      _mutateLocalRecord(rec.id, { payloadUpdates: { aliases: list } });
+    });
+    aliasesInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+    grid.appendChild(_makeDrawerField('Aliases', aliasesInp));
+
+    const bDateInp = _el('input', { type: 'text', className: 'tw-input', style: 'font-size:12px;', placeholder: 'YYYY or YYYY-MM-DD', value: p.birth_date || '', disabled: isCommitted });
+    bDateInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { birth_date: bDateInp.value.trim() || null } }));
+    bDateInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+    const bPrecSel = _makeSelect(PRECISION_CHOICES, p.birth_date_precision || 'exact', null, isCommitted);
+    bPrecSel.addEventListener('change', () => {
+      _mutateLocalRecord(rec.id, { payloadUpdates: { birth_date_precision: bPrecSel.value } });
+      _flushDirtyRecords().catch(e => _showError(e.message));
+    });
+    const bGranSel = _makeSelect(GRANULARITY_CHOICES, p.birth_date_granularity || 'day', null, isCommitted);
+    bGranSel.addEventListener('change', () => {
+      _mutateLocalRecord(rec.id, { payloadUpdates: { birth_date_granularity: bGranSel.value } });
+      _flushDirtyRecords().catch(e => _showError(e.message));
+    });
+
+    const dDateInp = _el('input', { type: 'text', className: 'tw-input', style: 'font-size:12px;', placeholder: 'YYYY or YYYY-MM-DD', value: p.death_date || '', disabled: isCommitted });
+    dDateInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { death_date: dDateInp.value.trim() || null } }));
+    dDateInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+    const dPrecSel = _makeSelect(PRECISION_CHOICES, p.death_date_precision || 'exact', null, isCommitted);
+    dPrecSel.addEventListener('change', () => {
+      _mutateLocalRecord(rec.id, { payloadUpdates: { death_date_precision: dPrecSel.value } });
+      _flushDirtyRecords().catch(e => _showError(e.message));
+    });
+    const dGranSel = _makeSelect(GRANULARITY_CHOICES, p.death_date_granularity || 'day', null, isCommitted);
+    dGranSel.addEventListener('change', () => {
+      _mutateLocalRecord(rec.id, { payloadUpdates: { death_date_granularity: dGranSel.value } });
+      _flushDirtyRecords().catch(e => _showError(e.message));
+    });
+
+    grid.appendChild(_makeDrawerField('Birth Date', bDateInp));
+    grid.appendChild(_makeDrawerField('Birth Precision', bPrecSel));
+    grid.appendChild(_makeDrawerField('Birth Granularity', bGranSel));
+    grid.appendChild(_makeDrawerField('Death Date', dDateInp));
+    grid.appendChild(_makeDrawerField('Death Precision', dPrecSel));
+    grid.appendChild(_makeDrawerField('Death Granularity', dGranSel));
+    drawer.appendChild(grid);
+
+    const trackLbl = _el('label', { style: 'display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:var(--text-secondary);cursor:pointer;' });
+    const trackChk = _el('input', { type: 'checkbox', checked: rec.track_as_record !== false, disabled: isCommitted });
+    trackChk.style.accentColor = 'var(--accent)';
+    trackChk.addEventListener('change', async () => {
+      try {
+        await _patchRecord(rec.id, { track_as_record: trackChk.checked });
+        _renderBatchReview();
+      } catch (err) {
+        trackChk.checked = !trackChk.checked;
+        _showError(err.message);
+      }
+    });
+    trackLbl.appendChild(trackChk);
+    trackLbl.appendChild(_el('span', null, 'Track as standalone Person record'));
+    drawer.appendChild(trackLbl);
+
+    const descInp = _el('textarea', { className: 'tw-input', rows: 2, style: 'font-size:12px;', disabled: isCommitted, placeholder: 'Biographical description...' });
+    descInp.value = p.description || '';
+    descInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { description: descInp.value || null } }));
+    descInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+    drawer.appendChild(_makeDrawerField('Description', descInp));
+
+    const notesInp = _el('textarea', { className: 'tw-input', rows: 2, style: 'font-size:12px;', disabled: isCommitted, placeholder: 'Sourced notes attached on commit...' });
+    notesInp.value = p.notes || '';
+    notesInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { notes: notesInp.value || null } }));
+    notesInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+    drawer.appendChild(_makeDrawerField('Sourced Notes', notesInp));
+
+    return drawer;
+  }
+
+  function _buildLocationEditDrawer(rec, isCommitted) {
+    const p = rec.payload || {};
+    const drawer = _el('div', { className: 'tw-stg-edit-drawer', 'data-drawer-for': rec.id });
+    const grid = _el('div', { className: 'tw-stg-drawer-grid' });
+
+    const nameInp = _el('input', { type: 'text', className: 'tw-input', style: 'font-size:12px;', value: p.name || '', disabled: isCommitted });
+    nameInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { name: nameInp.value } }));
+    nameInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+    grid.appendChild(_makeDrawerField('Name', nameInp));
+
+    const parentSel = _makeSelect(_getLocationChoices(p.name), p.parent_location || '', '— No Parent Location —', isCommitted);
+    parentSel.addEventListener('change', () => {
+      _mutateLocalRecord(rec.id, { payloadUpdates: { parent_location: parentSel.value || null } });
+      _flushDirtyRecords().catch(e => _showError(e.message));
+    });
+    grid.appendChild(_makeDrawerField('Parent Location', parentSel));
+
+    const typeInp = _el('input', { type: 'text', className: 'tw-input', style: 'font-size:12px;', placeholder: 'e.g., city, building, region', value: p.location_type || '', disabled: isCommitted });
+    typeInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { location_type: typeInp.value.trim() || null } }));
+    typeInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+    grid.appendChild(_makeDrawerField('Location Type', typeInp));
+
+    const coordsInp = _el('input', { type: 'text', className: 'tw-input', style: 'font-size:12px;', placeholder: 'lat, lng (optional)', value: p.coordinates || '', disabled: isCommitted });
+    coordsInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { coordinates: coordsInp.value.trim() || null } }));
+    coordsInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+    grid.appendChild(_makeDrawerField('Coordinates', coordsInp));
+
+    drawer.appendChild(grid);
+
+    const descInp = _el('textarea', { className: 'tw-input', rows: 2, style: 'font-size:12px;', disabled: isCommitted, placeholder: 'Location description...' });
+    descInp.value = p.description || '';
+    descInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { description: descInp.value || null } }));
+    descInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+    drawer.appendChild(_makeDrawerField('Description', descInp));
+
+    const notesInp = _el('textarea', { className: 'tw-input', rows: 2, style: 'font-size:12px;', disabled: isCommitted, placeholder: 'Sourced notes attached on commit...' });
+    notesInp.value = p.notes || '';
+    notesInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { notes: notesInp.value || null } }));
+    notesInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+    drawer.appendChild(_makeDrawerField('Sourced Notes', notesInp));
+
+    return drawer;
+  }
+
+  function _buildInlineEditDrawer(rec, isCommitted, cardDescArea) {
+    if (rec.record_type === 'event') return _buildEventEditDrawer(rec, isCommitted, cardDescArea);
+    if (rec.record_type === 'person') return _buildPersonEditDrawer(rec, isCommitted);
+    if (rec.record_type === 'location') return _buildLocationEditDrawer(rec, isCommitted);
+    return null;
+  }
+
   function _buildDerivationRow(rec, isBatchCommitted) {
     const isCommitted = isBatchCommitted || rec.review_status === 'committed';
     const isChecked = rec.review_status === 'approved' || rec.review_status === 'committed';
@@ -605,7 +1056,7 @@
 
     const textCol = _el('div', { style: 'min-width:0;flex:1;' });
     const titleRow = _el('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;' });
-    titleRow.appendChild(_el('strong', { style: 'font-size:12.5px;color:var(--text-primary);' }, _derivationPrimaryLabel(rec)));
+    titleRow.appendChild(_el('strong', { className: 'm-stg-primary-label', style: 'font-size:12.5px;color:var(--text-primary);' }, _derivationPrimaryLabel(rec)));
 
     if (rec.is_inferred) {
       titleRow.appendChild(_el('span', { className: 'tw-stg-inferred-badge' }, 'Inferred'));
@@ -616,9 +1067,10 @@
 
     textCol.appendChild(titleRow);
     const detail = _derivationDetailText(rec);
-    if (detail) {
-      textCol.appendChild(_el('div', { style: 'font-size:11.5px;color:var(--text-secondary);margin-top:2px;line-height:1.4;' }, detail));
-    }
+    textCol.appendChild(_el('div', {
+      className: 'm-stg-detail-text',
+      style: detail ? 'font-size:11.5px;color:var(--text-secondary);margin-top:2px;line-height:1.4;' : 'font-size:11.5px;color:var(--text-secondary);margin-top:2px;line-height:1.4;display:none;',
+    }, detail || ''));
 
     // Optional AI Semantic Review note
     const rmeta = rec.reconcile_meta || {};
@@ -717,7 +1169,41 @@
     }
 
     _buildMatchControls(rec, right, isCommitted, isTextOnly);
+
+    let drawerHost = null;
+    if (rec.record_type === 'person' || rec.record_type === 'location') {
+      const isOpen = openDrawerIds.has(Number(rec.id));
+      const editToggle = _el('button', {
+        type: 'button',
+        className: 'tw-stg-edit-toggle',
+        'aria-expanded': isOpen ? 'true' : 'false',
+        title: 'Expand or collapse full-field edit drawer',
+      }, isOpen ? 'Hide Fields' : 'Edit Fields');
+      drawerHost = _el('div', { style: 'width:100%;' });
+      if (isOpen) {
+        const dEl = _buildInlineEditDrawer(rec, isCommitted);
+        if (dEl) drawerHost.appendChild(dEl);
+      }
+      editToggle.addEventListener('click', () => {
+        const rid = Number(rec.id);
+        const nowOpen = !openDrawerIds.has(rid);
+        if (nowOpen) {
+          openDrawerIds.add(rid);
+          drawerHost.innerHTML = '';
+          const dEl = _buildInlineEditDrawer(_findRecord(rid) || rec, isCommitted);
+          if (dEl) drawerHost.appendChild(dEl);
+        } else {
+          openDrawerIds.delete(rid);
+          drawerHost.innerHTML = '';
+        }
+        editToggle.setAttribute('aria-expanded', nowOpen ? 'true' : 'false');
+        editToggle.textContent = nowOpen ? 'Hide Fields' : 'Edit Fields';
+      });
+      right.appendChild(editToggle);
+    }
+
     row.appendChild(right);
+    if (drawerHost) row.appendChild(drawerHost);
     return row;
   }
 
@@ -919,7 +1405,7 @@
       className: 'tw-chip',
       style: 'text-transform:uppercase;font-size:10px;font-weight:700;background:var(--accent-soft);color:var(--accent-text);border-color:transparent;',
     }, 'Create Tracked Event'));
-    titleRow.appendChild(_el('strong', { style: 'font-size:12.5px;color:var(--text-primary);' }, _derivationPrimaryLabel(rec)));
+    titleRow.appendChild(_el('strong', { className: 'm-stg-primary-label', style: 'font-size:12.5px;color:var(--text-primary);' }, _derivationPrimaryLabel(rec)));
     if (rec.is_inferred) {
       titleRow.appendChild(_el('span', { className: 'tw-stg-inferred-badge' }, 'Inferred'));
     }
@@ -941,9 +1427,10 @@
     if (Array.isArray(p.participants) && p.participants.length) {
       metaParts.push(`Participants: ${p.participants.map(pt => pt.role ? `${pt.name} (${pt.role})` : pt.name).join(', ')}`);
     }
-    if (metaParts.length) {
-      titleCol.appendChild(_el('div', { style: 'font-size:11.5px;color:var(--text-secondary);margin-top:3px;line-height:1.4;' }, metaParts.join(' · ')));
-    }
+    titleCol.appendChild(_el('div', {
+      className: 'm-stg-detail-text',
+      style: metaParts.length ? 'font-size:11.5px;color:var(--text-secondary);margin-top:3px;line-height:1.4;' : 'font-size:11.5px;color:var(--text-secondary);margin-top:3px;line-height:1.4;display:none;',
+    }, metaParts.join(' · ')));
     const rmeta = rec.reconcile_meta || {};
     if (rmeta.action) {
       const aiNote = _el('div', { className: 'tw-stg-ai-hint' });
@@ -958,8 +1445,19 @@
 
     const right = _el('div', { className: 'tw-stg-deriv-controls' });
     _buildMatchControls(rec, right, isCommitted, false);
+    const isEvDrawerOpen = openDrawerIds.has(Number(rec.id));
+    const evEditToggle = _el('button', {
+      type: 'button',
+      className: 'tw-stg-edit-toggle',
+      'aria-expanded': isEvDrawerOpen ? 'true' : 'false',
+      title: 'Expand or collapse full-field event edit drawer',
+    }, isEvDrawerOpen ? 'Hide Fields' : 'Edit Fields');
+    right.appendChild(evEditToggle);
     header.appendChild(right);
     card.appendChild(header);
+
+    const evDrawerHost = _el('div', { style: 'width:100%;' });
+    card.appendChild(evDrawerHost);
 
     // Editable Event Description
     const descWrap = _el('div', { style: 'margin-top:8px;' });
@@ -973,18 +1471,40 @@
       placeholder: 'Concise event description...',
     });
     descArea.value = p.description || '';
+    descArea.addEventListener('input', () => {
+      _mutateLocalRecord(rec.id, { payloadUpdates: { description: descArea.value } });
+      const drawerDesc = evDrawerHost.querySelector('textarea');
+      if (drawerDesc && drawerDesc !== descArea) drawerDesc.value = descArea.value;
+    });
     descArea.addEventListener('change', async () => {
-      const nextDesc = descArea.value;
-      if ((p.description || '') === nextDesc) return;
       try {
-        const nextPayload = Object.assign({}, rec.payload || {}, { description: nextDesc });
-        await _patchRecord(rec.id, { payload: nextPayload });
+        await _flushDirtyRecords();
       } catch (err) {
         _showError(err.message);
       }
     });
     descWrap.appendChild(descArea);
     card.appendChild(descWrap);
+
+    if (isEvDrawerOpen) {
+      const dEl = _buildInlineEditDrawer(rec, isCommitted, descArea);
+      if (dEl) evDrawerHost.appendChild(dEl);
+    }
+    evEditToggle.addEventListener('click', () => {
+      const rid = Number(rec.id);
+      const nowOpen = !openDrawerIds.has(rid);
+      if (nowOpen) {
+        openDrawerIds.add(rid);
+        evDrawerHost.innerHTML = '';
+        const dEl = _buildInlineEditDrawer(_findRecord(rid) || rec, isCommitted, descArea);
+        if (dEl) evDrawerHost.appendChild(dEl);
+      } else {
+        openDrawerIds.delete(rid);
+        evDrawerHost.innerHTML = '';
+      }
+      evEditToggle.setAttribute('aria-expanded', nowOpen ? 'true' : 'false');
+      evEditToggle.textContent = nowOpen ? 'Hide Fields' : 'Edit Fields';
+    });
 
     // Nested Quote Snippets
     let snippets = Array.isArray(p.quote_snippets) ? p.quote_snippets.slice() : [];
@@ -1667,11 +2187,210 @@
     }
   }
 
+  function _applyFinalPassPatch(finding) {
+    if (!finding || !finding.patch || !currentBatch) return false;
+    const p = finding.patch;
+    const rid = Number(p.record_id || finding.record_id);
+    const rec = _findRecord(rid);
+    if (!rec || rec.review_status === 'committed') return false;
+
+    const recUpdates = Object.assign({}, p.record_updates || {});
+    if ('relationship_mode' in recUpdates) {
+      recUpdates.track_as_record = recUpdates.relationship_mode !== 'note_only';
+    }
+    const payloadUpdates = Object.assign({}, p.payload_updates || {});
+    let reconcileMetaUpdates = null;
+    if (p.dispute && p.dispute.alternative_value) {
+      const existingDisputes = Array.isArray((rec.reconcile_meta || {}).staged_disputes)
+        ? rec.reconcile_meta.staged_disputes.slice()
+        : [];
+      existingDisputes.push(p.dispute);
+      reconcileMetaUpdates = { staged_disputes: existingDisputes };
+    }
+
+    _mutateLocalRecord(rid, {
+      payloadUpdates: Object.keys(payloadUpdates).length ? payloadUpdates : null,
+      recordUpdates: Object.keys(recUpdates).length ? recUpdates : null,
+      reconcileMetaUpdates,
+    });
+
+    if (finalPassState && finalPassState.appliedIds) {
+      finalPassState.appliedIds.add(finding.id);
+    }
+    return true;
+  }
+
+  function _renderFinalPassPanel() {
+    const { finalPassPanel } = _els();
+    if (!finalPassPanel) return;
+    if (!finalPassState) {
+      finalPassPanel.classList.add('hidden');
+      finalPassPanel.innerHTML = '';
+      return;
+    }
+    finalPassPanel.classList.remove('hidden');
+    finalPassPanel.innerHTML = '';
+
+    const findings = finalPassState.findings || [];
+    const appliedIds = finalPassState.appliedIds || new Set();
+    const safeFixable = findings.filter(f => f.safe_auto_fix && f.patch && !appliedIds.has(f.id));
+
+    const header = _el('div', { className: 'tw-stg-fp-header' });
+    const titleWrap = _el('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;' });
+    titleWrap.appendChild(_el('strong', { style: 'font-size:12.5px;color:var(--text-primary);' }, `Final Pass Review (${findings.length} finding${findings.length === 1 ? '' : 's'})`));
+    if (finalPassState.llm_executed) {
+      titleWrap.appendChild(_el('span', { className: 'tw-stg-fp-badge tw-stg-fp-badge--ai' }, 'Python + AI Reviewed'));
+    } else {
+      titleWrap.appendChild(_el('span', { className: 'tw-stg-fp-badge tw-stg-fp-badge--info' }, 'Deterministic Python Only'));
+    }
+    header.appendChild(titleWrap);
+
+    const actions = _el('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;' });
+    if (safeFixable.length > 0) {
+      const applyAllBtn = _el('button', {
+        type: 'button',
+        className: 'tw-btn tw-btn-primary',
+        style: 'font-size:11.5px;padding:4px 10px;',
+      }, `Apply All Safe Fixes (${safeFixable.length})`);
+      applyAllBtn.addEventListener('click', () => {
+        safeFixable.forEach(f => _applyFinalPassPatch(f));
+        _renderBatchReview();
+        _renderFinalPassPanel();
+        _showSuccess(`Applied ${safeFixable.length} safe fix(es) in memory. Click Commit Selected when ready.`);
+      });
+      actions.appendChild(applyAllBtn);
+    }
+    const dismissBtn = _el('button', {
+      type: 'button',
+      className: 'tw-btn tw-btn-ghost',
+      style: 'font-size:11.5px;padding:3px 8px;',
+    }, 'Dismiss');
+    dismissBtn.addEventListener('click', () => {
+      finalPassState = null;
+      _renderFinalPassPanel();
+    });
+    actions.appendChild(dismissBtn);
+    header.appendChild(actions);
+    finalPassPanel.appendChild(header);
+
+    if (finalPassState.fallback_reason) {
+      finalPassPanel.appendChild(_el('div', { className: 'tw-stg-fp-fallback' }, finalPassState.fallback_reason));
+    }
+
+    if (!findings.length) {
+      finalPassPanel.appendChild(
+        _el('div', { style: 'font-size:12px;color:var(--emerald);font-weight:600;' }, 'No pre-commit issues found on checked derivations.')
+      );
+      return;
+    }
+
+    const list = _el('div', { className: 'tw-stg-fp-list' });
+    findings.forEach(f => {
+      const isApplied = appliedIds.has(f.id);
+      const item = _el('div', { className: `tw-stg-fp-item${isApplied ? ' is-applied' : ''}` });
+
+      const left = _el('div', { style: 'min-width:0;flex:1;display:flex;flex-direction:column;gap:3px;' });
+      const top = _el('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;' });
+      const sevCls = f.severity === 'error' ? 'tw-stg-fp-badge--error' : (f.severity === 'info' ? 'tw-stg-fp-badge--info' : 'tw-stg-fp-badge--warning');
+      top.appendChild(_el('span', { className: `tw-stg-fp-badge ${sevCls}` }, f.severity || 'warning'));
+      top.appendChild(_el('span', { className: 'tw-stg-fp-badge', style: 'background:var(--bg-subtle);color:var(--text-secondary);' }, f.stage === 'ai' ? 'AI' : 'Python'));
+      top.appendChild(_el('strong', { style: 'font-size:12px;color:var(--text-primary);' }, `${f.record_label || '#' + f.record_id}: ${f.title}`));
+      left.appendChild(top);
+      left.appendChild(_el('div', { style: 'font-size:11.5px;color:var(--text-secondary);line-height:1.4;' }, f.message || ''));
+      item.appendChild(left);
+
+      if (f.patch) {
+        const fixBtn = _el('button', {
+          type: 'button',
+          className: 'tw-btn tw-btn-soft',
+          style: 'font-size:11px;padding:4px 9px;flex-shrink:0;',
+          disabled: isApplied,
+        }, isApplied ? 'Applied' : (f.fix_label || 'Apply Fix'));
+        fixBtn.addEventListener('click', () => {
+          if (_applyFinalPassPatch(f)) {
+            _renderBatchReview();
+            _renderFinalPassPanel();
+          }
+        });
+        item.appendChild(fixBtn);
+      }
+      list.appendChild(item);
+    });
+    finalPassPanel.appendChild(list);
+  }
+
+  async function _runFinalPassReview() {
+    if (!currentBatch) return;
+    const { finalPassBtn, finalPassLabel, modelSelect } = _els();
+    _showError('');
+    _showSuccess('');
+    _persistApiKey();
+    if (finalPassBtn) finalPassBtn.disabled = true;
+    if (finalPassLabel) finalPassLabel.textContent = 'Running Final Pass...';
+
+    try {
+      await _flushDirtyRecords();
+      const valUrl = _urls().stagingValidateSelection || '/timeline/staging/validate-selection/';
+      const fpUrl = _urls().stagingFinalPassReview || '/timeline/staging/final-pass-review/';
+
+      const stageA = await _apiFetch(valUrl, {
+        method: 'POST',
+        body: JSON.stringify({
+          batch_id: currentBatch.id,
+          records: currentBatch.records || [],
+          passages: currentBatch.passages || [],
+        }),
+      });
+
+      const stageB = await _apiFetch(fpUrl, {
+        method: 'POST',
+        body: JSON.stringify({
+          batch_id: currentBatch.id,
+          records: stageA.repaired_records || currentBatch.records || [],
+          passages: currentBatch.passages || [],
+          api_key: _getSavedApiKey(),
+          model: modelSelect?.value || DEFAULT_GEMINI_MODEL,
+        }),
+      });
+
+      if (stageB.usage) {
+        lastReconcileUsage = stageB.usage;
+        _renderUsageBadge();
+      }
+
+      const pyFindings = stageA.findings || [];
+      const aiFindings = stageB.ai_findings || [];
+      finalPassState = {
+        llm_executed: Boolean(stageB.llm_executed),
+        fallback_reason: stageB.fallback_reason || null,
+        python_findings: pyFindings,
+        ai_findings: aiFindings,
+        findings: pyFindings.concat(aiFindings),
+        appliedIds: new Set(),
+      };
+      _renderFinalPassPanel();
+    } catch (err) {
+      _showError(err.message);
+    } finally {
+      if (finalPassLabel) finalPassLabel.textContent = 'Final Pass Review';
+      if (finalPassBtn) {
+        finalPassBtn.disabled = _getCheckedRecords().length === 0 || (currentBatch && currentBatch.status === 'committed');
+      }
+    }
+  }
+
   async function _commitSelected() {
     if (!currentBatch) return;
     const checked = _getCheckedRecords();
     if (!checked.length) return;
     _showError('');
+
+    try {
+      await _flushDirtyRecords();
+    } catch (err) {
+      _showError(err.message);
+      return;
+    }
 
     let commitIds = checked.map(r => Number(r.id));
     const dependentRecords = _findDependentUncheckedRecords(checked);
@@ -1916,6 +2635,7 @@
       searchQuery = e.target.value || '';
       _renderBatchReview();
     });
+    document.getElementById('m-stg-final-pass-btn')?.addEventListener('click', _runFinalPassReview);
     document.getElementById('m-stg-commit-btn')?.addEventListener('click', _commitSelected);
     document.getElementById('m-stg-file-input')?.addEventListener('change', (e) => {
       const file = e.target.files && e.target.files[0];
