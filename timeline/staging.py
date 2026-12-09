@@ -840,16 +840,19 @@ def create_staging_batch(user, raw_data, title=None, timeline_id=None, source_id
                 rec_order += 1
         StagedRecord.objects.bulk_create(staged_rows)
         created_rows = list(batch.records.all())
-        nested_parent_map, _ = _build_passage_dispute_parent_map(created_rows)
+        nested_parent_map, _ = _build_passage_nesting_map(created_rows)
         for rec in created_rows:
             parent_rec = nested_parent_map.get(rec.id)
             if not parent_rec:
                 continue
-            if rec.review_status == 'approved' and parent_rec.review_status != 'approved':
+            if rec.review_status == 'approved' and _has_ignored_ancestor(rec.id, nested_parent_map):
+                # Find immediate parent status to decide rejected vs pending
+                eff_status = 'rejected' if parent_rec.review_status == 'rejected' else 'pending'
                 meta = dict(rec.reconcile_meta or {})
+                meta['nested_child_prev_status'] = 'approved'
                 meta['nested_dispute_prev_status'] = 'approved'
                 rec.reconcile_meta = meta
-                rec.review_status = 'rejected' if parent_rec.review_status == 'rejected' else 'pending'
+                rec.review_status = eff_status
                 rec.save(update_fields=['review_status', 'reconcile_meta'])
 
     return batch
@@ -966,41 +969,127 @@ def serialize_batch_summary(batch):
     }
 
 
+def _entity_match_keys(record_type, name):
+    keys = []
+    if not name:
+        return keys
+    if record_type == 'person':
+        nk = _normalize_person_name(name)
+        if nk:
+            keys.append(nk)
+    elif record_type == 'location':
+        nk = _normalize_location_name(name)
+        if nk:
+            keys.append(nk)
+    sk = _strip_accents_and_punct(name)
+    if sk and sk not in keys:
+        keys.append(sk)
+    return keys
+
+
+def _match_record_to_passage_entity(child_rec, passage_records):
+    """Matches a `sourced_note` or `dispute` to a same-passage `event`, `person`, or `location` by target_type/target_name."""
+    pl = child_rec.payload or {}
+    ttype = _clean_str(pl.get('target_type')).lower()
+    tname = _clean_str(pl.get('target_name'), 255)
+    if tname == '?':
+        tname = ''
+    if ttype not in ('event', 'person', 'location') or not tname:
+        return None
+    target_keys = set(_entity_match_keys(ttype, tname))
+    if not target_keys:
+        return None
+
+    best = None
+    for cand in passage_records:
+        if cand.record_type != ttype:
+            continue
+        cpl = cand.payload or {}
+        cname = cpl.get('title') if ttype == 'event' else cpl.get('name')
+        cand_keys = set(_entity_match_keys(ttype, cname))
+        if target_keys & cand_keys:
+            if cand.track_as_record:
+                return cand
+            if best is None:
+                best = cand
+    return best
+
+
 def _resolve_nested_dispute_parent(dispute_rec, passage_records):
-    """Returns the matching parent `relationship` or `sourced_note` StagedRecord in the same passage."""
+    """Returns the matching parent StagedRecord for a `dispute` in the same passage."""
     if not dispute_rec or dispute_rec.record_type != 'dispute' or not dispute_rec.passage_id:
         return None
-    return match_dispute_to_passage_parent(dispute_rec, passage_records)
+    parent = match_dispute_to_passage_parent(dispute_rec, passage_records)
+    if parent is not None:
+        return parent
+    return _match_record_to_passage_entity(dispute_rec, passage_records)
 
 
-def _build_passage_dispute_parent_map(records):
+def _build_passage_nesting_map(records):
     """
-    Groups `records` by `passage_id` and returns `(parent_by_dispute_id, children_by_parent_id)`
-    mapping each nested dispute ID to its parent `relationship` / `sourced_note` StagedRecord.
+    Groups `records` by `passage_id` and returns `(parent_by_child_id, children_by_parent_id)`
+    mapping nested `sourced_note` and `dispute` records to their parent `relationship`,
+    `sourced_note`, `event`, `person`, or `location` StagedRecord.
     """
     by_passage = {}
     for rec in (records or []):
         if rec.passage_id:
             by_passage.setdefault(rec.passage_id, []).append(rec)
 
-    parent_by_dispute_id = {}
+    parent_by_child_id = {}
     children_by_parent_id = {}
     for p_recs in by_passage.values():
         for rec in p_recs:
-            if rec.record_type != 'dispute':
-                continue
-            parent_rec = _resolve_nested_dispute_parent(rec, p_recs)
-            if parent_rec is not None:
-                parent_by_dispute_id[rec.id] = parent_rec
+            parent_rec = None
+            if rec.record_type == 'sourced_note':
+                parent_rec = _match_record_to_passage_entity(rec, p_recs)
+            elif rec.record_type == 'dispute':
+                parent_rec = _resolve_nested_dispute_parent(rec, p_recs)
+            if parent_rec is not None and parent_rec.id != rec.id:
+                parent_by_child_id[rec.id] = parent_rec
                 children_by_parent_id.setdefault(parent_rec.id, []).append(rec)
-    return parent_by_dispute_id, children_by_parent_id
+    return parent_by_child_id, children_by_parent_id
 
 
-def _describe_nested_dispute_target(dispute_rec, parent_rec):
-    """Formats a clear human-readable target label for a nested dispute."""
+_build_passage_dispute_parent_map = _build_passage_nesting_map
+
+
+def _get_nested_descendants(parent_id, children_by_parent):
+    """Returns all nested descendant StagedRecords of `parent_id` in breadth-first order."""
+    out = []
+    seen = {parent_id}
+    queue = list(children_by_parent.get(parent_id, []))
+    while queue:
+        child = queue.pop(0)
+        if child.id in seen:
+            continue
+        seen.add(child.id)
+        out.append(child)
+        queue.extend(children_by_parent.get(child.id, []))
+    return out
+
+
+def _has_ignored_ancestor(rec_id, parent_by_child):
+    """Returns True if any ancestor of `rec_id` is not `approved` or `committed`."""
+    seen = {rec_id}
+    curr = parent_by_child.get(rec_id)
+    while curr is not None:
+        if curr.id in seen:
+            break
+        seen.add(curr.id)
+        if curr.review_status not in ('approved', 'committed'):
+            return True
+        curr = parent_by_child.get(curr.id)
+    return False
+
+
+def _describe_nested_child_target(child_rec, parent_rec, passage_records=None):
+    """Formats a clear human-readable target label for a nested `dispute` or `sourced_note`."""
     if not parent_rec:
         return None
     pl = parent_rec.payload or {}
+    is_dispute = child_rec.record_type == 'dispute'
+
     if parent_rec.record_type == 'relationship':
         from_p = _clean_str(pl.get('from_person'), 255) or 'Person'
         to_p = _clean_str(pl.get('to_person'), 255) or 'Person'
@@ -1008,13 +1097,38 @@ def _describe_nested_dispute_target(dispute_rec, parent_rec):
         if parent_rec.track_as_record:
             return f"Disputes relationship: {from_p} —[{rel_type}]→ {to_p}"
         return f"Disputes note on {from_p}"
+
     if parent_rec.record_type == 'sourced_note':
         tname = _clean_str(pl.get('target_name'), 255)
         return f"Disputes note on {tname}" if tname else "Disputes passage note"
+
+    if parent_rec.record_type == 'event':
+        etitle = _clean_str(pl.get('title'), 255) or 'Event'
+        return f"Disputes event: {etitle}" if is_dispute else f"Note on event: {etitle}"
+
+    if parent_rec.record_type in ('person', 'location'):
+        ename = _clean_str(pl.get('name'), 255) or parent_rec.record_type.title()
+        if parent_rec.track_as_record:
+            return f"Disputes {ename}" if is_dispute else f"Note on {ename}"
+        # Parent is set to Text / Notes Only: check if passage has an active event fallback
+        ev_recs = [r for r in (passage_records or []) if r.record_type == 'event']
+        active_ev = next((r for r in ev_recs if r.review_status in ('approved', 'committed')), None)
+        if active_ev:
+            ev_title = _clean_str((active_ev.payload or {}).get('title'), 255) or 'Passage Event'
+            return f"Attaches to passage event: {ev_title}"
+        return "Skipped — no tracked target in passage"
+
     return None
 
 
-def _serialize_staged_record_item(rec, entity_pool, label_index, include_candidates=True, nested_parent_map=None):
+def _serialize_staged_record_item(
+    rec,
+    entity_pool,
+    label_index,
+    include_candidates=True,
+    nested_parent_map=None,
+    passage_records=None,
+):
     cands = find_match_candidates(rec.record_type, rec.payload, entity_pool, limit=5) if include_candidates else []
     matched_label = None
     if rec.matched_entity_id and rec.record_type in label_index:
@@ -1043,7 +1157,7 @@ def _serialize_staged_record_item(rec, entity_pool, label_index, include_candida
         'reviewer_notes': rec.reviewer_notes,
         'nested_parent_id': parent_rec.id if parent_rec else None,
         'nested_parent_type': parent_rec.record_type if parent_rec else None,
-        'nested_target_label': _describe_nested_dispute_target(rec, parent_rec) if parent_rec else None,
+        'nested_target_label': _describe_nested_child_target(rec, parent_rec, passage_records=passage_records) if parent_rec else None,
     }
     if rec.record_type == 'relationship':
         item['relationship_mode'] = 'relationship' if rec.track_as_record else 'note_only'
@@ -1059,7 +1173,10 @@ def serialize_batch(batch, user, include_candidates=True):
     }
 
     records_list = list(batch.records.select_related('passage').all())
-    nested_parent_map, _ = _build_passage_dispute_parent_map(records_list)
+    nested_parent_map, _ = _build_passage_nesting_map(records_list)
+    raw_by_passage = {}
+    for rec in records_list:
+        raw_by_passage.setdefault(rec.passage_id, []).append(rec)
     records_out = []
     by_passage_pk = {}
     for rec in records_list:
@@ -1069,6 +1186,7 @@ def serialize_batch(batch, user, include_candidates=True):
             label_index,
             include_candidates=include_candidates,
             nested_parent_map=nested_parent_map,
+            passage_records=raw_by_passage.get(rec.passage_id),
         )
         records_out.append(item)
         by_passage_pk.setdefault(rec.passage_id, []).append(item)
@@ -1274,20 +1392,50 @@ def update_staged_passage(passage, user, data):
         new_inc = bool(data.get('included'))
         passage.included = new_inc
         updated_fields.append('included')
-        uncommitted = passage.extractions.exclude(review_status='committed')
+        uncommitted = list(passage.extractions.exclude(review_status='committed').order_by('order', 'id'))
+        nested_parent_map, _ = _build_passage_nesting_map(uncommitted)
         if new_inc:
-            target_qs = uncommitted.filter(review_status__in=('rejected', 'pending'))
-            for ev_rec in target_qs.filter(record_type='event'):
-                if _cascade_event_snippet_state(ev_rec, 'approved'):
-                    ev_rec.review_status = 'approved'
-                    ev_rec.save(update_fields=['review_status', 'payload', 'reconcile_meta'])
-            target_qs.exclude(record_type='event').update(review_status='approved')
+            approved_ids = set()
+            # First pass: approve top-level (non-nested) records
+            for rec_item in uncommitted:
+                if rec_item.id in nested_parent_map:
+                    continue
+                if rec_item.review_status in ('rejected', 'pending'):
+                    if rec_item.record_type == 'event' and _cascade_event_snippet_state(rec_item, 'approved'):
+                        rec_item.review_status = 'approved'
+                        rec_item.save(update_fields=['review_status', 'payload', 'reconcile_meta'])
+                    else:
+                        rec_item.review_status = 'approved'
+                        rec_item.save(update_fields=['review_status'])
+                if rec_item.review_status == 'approved':
+                    approved_ids.add(rec_item.id)
+            # Second pass: restore/approve nested children whose parent is approved
+            for rec_item in uncommitted:
+                if rec_item.id not in nested_parent_map:
+                    continue
+                parent_rec = nested_parent_map[rec_item.id]
+                if parent_rec.review_status != 'approved' and parent_rec.id not in approved_ids:
+                    continue
+                meta = dict(rec_item.reconcile_meta or {})
+                prev_snap = meta.get('nested_child_prev_status') or meta.get('nested_dispute_prev_status')
+                if prev_snap in (None, 'approved') and rec_item.review_status in ('rejected', 'pending'):
+                    rec_item.review_status = 'approved'
+                    rec_item.save(update_fields=['review_status'])
         else:
-            for ev_rec in uncommitted.filter(record_type='event'):
-                if _cascade_event_snippet_state(ev_rec, 'rejected'):
-                    ev_rec.review_status = 'rejected'
-                    ev_rec.save(update_fields=['review_status', 'payload', 'reconcile_meta'])
-            uncommitted.exclude(record_type='event').update(review_status='rejected')
+            for rec_item in uncommitted:
+                if rec_item.id in nested_parent_map and rec_item.review_status != 'rejected':
+                    meta = dict(rec_item.reconcile_meta or {})
+                    meta['nested_child_prev_status'] = rec_item.review_status
+                    meta['nested_dispute_prev_status'] = rec_item.review_status
+                    rec_item.reconcile_meta = meta
+                    rec_item.review_status = 'rejected'
+                    rec_item.save(update_fields=['review_status', 'reconcile_meta'])
+                elif rec_item.record_type == 'event' and _cascade_event_snippet_state(rec_item, 'rejected'):
+                    rec_item.review_status = 'rejected'
+                    rec_item.save(update_fields=['review_status', 'payload', 'reconcile_meta'])
+                elif rec_item.review_status != 'rejected':
+                    rec_item.review_status = 'rejected'
+                    rec_item.save(update_fields=['review_status'])
 
     if 'relevance' in data:
         rel = _clean_str(data.get('relevance')).lower()
@@ -1341,12 +1489,11 @@ def update_staged_record(record, user, data):
         status = _clean_str(data.get('review_status')).lower()
         if status not in ('pending', 'approved', 'rejected'):
             raise ValueError("review_status must be 'pending', 'approved', or 'rejected'.")
-        if status == 'approved' and record.record_type == 'dispute' and record.passage_id:
+        if status == 'approved' and record.record_type in ('dispute', 'sourced_note') and record.passage_id:
             p_recs = list(record.batch.records.filter(passage_id=record.passage_id))
-            nested_parent_map, _ = _build_passage_dispute_parent_map(p_recs)
-            parent_rec = nested_parent_map.get(record.id)
-            if parent_rec and parent_rec.review_status not in ('approved', 'committed'):
-                raise ValueError("Enable the parent relationship or note before including this nested dispute.")
+            nested_parent_map, _ = _build_passage_nesting_map(p_recs)
+            if record.id in nested_parent_map and _has_ignored_ancestor(record.id, nested_parent_map):
+                raise ValueError("Enable the parent item before including this nested note or dispute.")
         if record.record_type == 'event' and _cascade_event_snippet_state(record, status):
             for f in ('payload', 'reconcile_meta'):
                 if f not in updated_fields:
@@ -1527,23 +1674,32 @@ def update_staged_record(record, user, data):
     if updated_fields:
         record.save(update_fields=updated_fields)
 
-    if 'review_status' in data and record.record_type in ('relationship', 'sourced_note') and record.passage_id:
+    if 'review_status' in data and record.record_type in ('person', 'location', 'event', 'relationship', 'sourced_note') and record.passage_id:
         p_recs = list(record.batch.records.filter(passage_id=record.passage_id))
-        _, children_by_parent = _build_passage_dispute_parent_map(p_recs)
-        for child_disp in children_by_parent.get(record.id, []):
-            if child_disp.review_status == 'committed':
-                continue
-            d_meta = dict(child_disp.reconcile_meta or {})
-            if record.review_status in ('rejected', 'pending'):
-                if child_disp.review_status != 'rejected':
-                    d_meta['nested_dispute_prev_status'] = child_disp.review_status
-                    child_disp.reconcile_meta = d_meta
-                    child_disp.review_status = 'rejected'
-                    child_disp.save(update_fields=['review_status', 'reconcile_meta'])
-            elif record.review_status == 'approved':
-                if d_meta.get('nested_dispute_prev_status') == 'approved' and child_disp.review_status != 'approved':
-                    child_disp.review_status = 'approved'
-                    child_disp.save(update_fields=['review_status'])
+        _, children_by_parent = _build_passage_nesting_map(p_recs)
+        if record.review_status in ('rejected', 'pending'):
+            for desc in _get_nested_descendants(record.id, children_by_parent):
+                if desc.review_status == 'committed':
+                    continue
+                if desc.review_status != 'rejected':
+                    d_meta = dict(desc.reconcile_meta or {})
+                    d_meta['nested_child_prev_status'] = desc.review_status
+                    d_meta['nested_dispute_prev_status'] = desc.review_status
+                    desc.reconcile_meta = d_meta
+                    desc.review_status = 'rejected'
+                    desc.save(update_fields=['review_status', 'reconcile_meta'])
+        elif record.review_status == 'approved':
+            restored_ids = {record.id}
+            for desc in _get_nested_descendants(record.id, children_by_parent):
+                if desc.review_status == 'committed':
+                    restored_ids.add(desc.id)
+                    continue
+                d_meta = dict(desc.reconcile_meta or {})
+                prev_snap = d_meta.get('nested_child_prev_status') or d_meta.get('nested_dispute_prev_status')
+                if prev_snap == 'approved' and desc.review_status != 'approved':
+                    desc.review_status = 'approved'
+                    desc.save(update_fields=['review_status'])
+                    restored_ids.add(desc.id)
 
     if record.record_type == 'person' and 'track_as_record' in data and bool(record.track_as_record) != prev_track:
         _sync_person_tracking_to_staged_events(
@@ -3164,6 +3320,15 @@ def _commit_dispute(
             rec=rec,
         )
     if not target:
+        tname = _clean_str(p.get('target_name'), 255)
+        ttype = _clean_str(p.get('target_type')).lower()
+        untracked_people = (untracked_keys or {}).get('person') or set()
+        untracked_locs = (untracked_keys or {}).get('location') or set()
+        if (
+            (ttype == 'person' and _normalize_person_name(tname) in untracked_people)
+            or (ttype == 'location' and _normalize_location_name(tname) in untracked_locs)
+        ):
+            return None, False
         raise ValueError(f"Could not resolve target entity for staged dispute #{rec.id}.")
     field_name = _clean_str(p.get('field_name')).lower() or 'claim'
     if field_name not in VALID_DISPUTE_FIELDS:
@@ -3392,8 +3557,9 @@ def commit_batch(batch, user, record_ids=None):
         passage_location_map = {}
         passage_rel_map = {}
         committed_parent_info = {}
+        committed_record_ids = set()
         all_batch_records = list(batch.records.all())
-        nested_parent_map, _ = _build_passage_dispute_parent_map(all_batch_records)
+        nested_parent_map, _ = _build_passage_nesting_map(all_batch_records)
         passage_event_has_snippets = set()
         created_count = 0
         enriched_count = 0
@@ -3430,6 +3596,7 @@ def commit_batch(batch, user, record_ids=None):
                     lname = _clean_str((r_item.payload or {}).get('name'), 255)
                     if lname:
                         untracked_keys['location'].add(_normalize_location_name(lname))
+                    committed_record_ids.add(r_item.id)
                     deferred_untracked_recs.append(r_item)
                 continue
             primary = next((r for r in group if r.matched_entity_id), group[0])
@@ -3450,6 +3617,7 @@ def commit_batch(batch, user, record_ids=None):
                         notes_attached += 1
                 r_item.review_status = 'committed'
                 r_item.save(update_fields=['review_status', 'matched_entity_id'])
+                committed_record_ids.add(r_item.id)
 
         if committed_locations:
             _run_location_parent_pass(committed_locations, resolved_map)
@@ -3472,6 +3640,7 @@ def commit_batch(batch, user, record_ids=None):
                     pname = _clean_str((r_item.payload or {}).get('name'), 255)
                     if pname:
                         untracked_keys['person'].add(_normalize_person_name(pname))
+                    committed_record_ids.add(r_item.id)
                     deferred_untracked_recs.append(r_item)
                 continue
             primary = next((r for r in group if r.matched_entity_id), group[0])
@@ -3491,6 +3660,7 @@ def commit_batch(batch, user, record_ids=None):
                         notes_attached += 1
                 r_item.review_status = 'committed'
                 r_item.save(update_fields=['review_status', 'matched_entity_id'])
+                committed_record_ids.add(r_item.id)
 
         # Build lookup of unselected (pending/rejected) person & location records in the same batch
         batch_uncommitted_entities = {'location': {}, 'location_uid': {}, 'person': {}}
@@ -3622,6 +3792,12 @@ def commit_batch(batch, user, record_ids=None):
                     ):
                         skip_auto_quote_note = True
             elif rec.record_type == 'sourced_note':
+                parent_rec = nested_parent_map.get(rec.id)
+                if parent_rec and parent_rec.id not in committed_record_ids and parent_rec.review_status != 'committed':
+                    if rec.review_status != 'rejected':
+                        rec.review_status = 'rejected'
+                        rec.save(update_fields=['review_status'])
+                    continue
                 target, is_new = _commit_sourced_note(
                     rec, batch, user, resolved_map,
                     untracked_keys=untracked_keys,
@@ -3638,9 +3814,10 @@ def commit_batch(batch, user, record_ids=None):
                         'note': target,
                         'summary': '',
                     }
+                    committed_record_ids.add(rec.id)
             else:  # dispute
                 parent_rec = nested_parent_map.get(rec.id)
-                if parent_rec and parent_rec.id not in committed_parent_info and parent_rec.review_status != 'committed':
+                if parent_rec and parent_rec.id not in committed_record_ids and parent_rec.review_status != 'committed':
                     if rec.review_status != 'rejected':
                         rec.review_status = 'rejected'
                         rec.save(update_fields=['review_status'])
@@ -3666,6 +3843,7 @@ def commit_batch(batch, user, record_ids=None):
                 if note_created:
                     notes_attached += 1
 
+            committed_record_ids.add(rec.id)
             rec.review_status = 'committed'
             rec.save(update_fields=['review_status', 'matched_entity_id'])
 

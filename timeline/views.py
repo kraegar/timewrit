@@ -7503,8 +7503,9 @@ def staging_batch_records_bulk_action_json(request, batch_id):
     """Applies bulk triage actions (approve, reject, restore, delete, recheck_matches) to StagedRecords."""
     from django.core.cache import cache
     from .staging import (
-        _build_passage_dispute_parent_map,
+        _build_passage_nesting_map,
         _can_access_batch,
+        _get_nested_descendants,
         recheck_batch_matches,
         serialize_batch,
     )
@@ -7556,14 +7557,23 @@ def staging_batch_records_bulk_action_json(request, batch_id):
             return JsonResponse({'error': 'record_ids must be a non-empty list for this action.'}, status=400)
         qs = batch.records.filter(id__in=clean_ids).exclude(review_status='committed')
         all_recs = list(batch.records.all())
-        nested_parent_map, children_by_parent = _build_passage_dispute_parent_map(all_recs)
+        nested_parent_map, children_by_parent = _build_passage_nesting_map(all_recs)
         clean_id_set = set(clean_ids)
         if action == 'approve':
             allowed_ids = []
             for r in qs:
-                if r.record_type == 'dispute' and r.id in nested_parent_map:
-                    parent_rec = nested_parent_map[r.id]
-                    if parent_rec.review_status not in ('approved', 'committed') and parent_rec.id not in clean_id_set:
+                if r.id in nested_parent_map:
+                    # Check entire ancestor chain
+                    blocked = False
+                    curr = nested_parent_map.get(r.id)
+                    seen = {r.id}
+                    while curr is not None and curr.id not in seen:
+                        seen.add(curr.id)
+                        if curr.review_status not in ('approved', 'committed') and curr.id not in clean_id_set:
+                            blocked = True
+                            break
+                        curr = nested_parent_map.get(curr.id)
+                    if blocked:
                         continue
                 allowed_ids.append(r.id)
             approve_qs = batch.records.filter(id__in=allowed_ids).exclude(review_status='committed')
@@ -7574,10 +7584,9 @@ def staging_batch_records_bulk_action_json(request, batch_id):
         elif action == 'reject':
             reject_ids = {r.id for r in qs}
             for r in list(qs):
-                if r.record_type in ('relationship', 'sourced_note'):
-                    for child_disp in children_by_parent.get(r.id, []):
-                        if child_disp.review_status != 'committed':
-                            reject_ids.add(child_disp.id)
+                for desc in _get_nested_descendants(r.id, children_by_parent):
+                    if desc.review_status != 'committed':
+                        reject_ids.add(desc.id)
             updated_count = batch.records.filter(id__in=reject_ids).exclude(review_status='committed').update(review_status='rejected')
         elif action == 'restore':
             updated_count = qs.update(review_status='pending')

@@ -13812,3 +13812,228 @@ class PassageGroupedIngestionTests(TestCase):
         p_ct = ContentType.objects.get_for_model(Person)
         self.assertTrue(SourcedNote.objects.filter(content_type=p_ct, object_id=wyatt.pk, text='Fallback note text.').exists())
         self.assertTrue(DisputedFact.objects.filter(content_type=p_ct, object_id=wyatt.pk, alternative_value='Spring 1876').exists())
+
+    def test_person_and_location_nested_notes_disputes_cascade_and_commit_guard(self):
+        from .staging import commit_batch, create_staging_batch, serialize_batch, update_staged_record
+
+        raw = {
+            'title': 'Entity Nesting Batch',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'quote': 'Morgan Earp lived in Dodge City.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {'record_type': 'person', 'payload': {'name': 'Morgan Earp'}},
+                        {'record_type': 'location', 'payload': {'name': 'Dodge City, Kansas'}},
+                        {
+                            'record_type': 'sourced_note',
+                            'payload': {
+                                'target_type': 'person',
+                                'target_name': 'Morgan Earp',
+                                'label': 'Residence',
+                                'text': 'Lived on Second Avenue.',
+                            },
+                        },
+                        {
+                            'record_type': 'dispute',
+                            'payload': {
+                                'target_type': 'location',
+                                'target_name': 'Dodge City, Kansas',
+                                'field_name': 'established_date',
+                                'claim_label': 'Founding Year',
+                                'alternative_value': '1872',
+                            },
+                        },
+                    ],
+                }
+            ],
+        }
+        batch = create_staging_batch(self.editor, raw, timeline_id=self.tl.id, source_id=self.source.id)
+        p_rec = batch.records.get(record_type='person')
+        l_rec = batch.records.get(record_type='location')
+        sn_rec = batch.records.get(record_type='sourced_note')
+        disp_rec = batch.records.get(record_type='dispute')
+
+        ser = serialize_batch(batch, self.editor)
+        sn_ser = next(r for r in ser['records'] if r['id'] == sn_rec.id)
+        disp_ser = next(r for r in ser['records'] if r['id'] == disp_rec.id)
+        self.assertEqual(sn_ser['nested_parent_id'], p_rec.id)
+        self.assertEqual(sn_ser['nested_target_label'], 'Note on Morgan Earp')
+        self.assertEqual(disp_ser['nested_parent_id'], l_rec.id)
+        self.assertEqual(disp_ser['nested_target_label'], 'Disputes Dodge City, Kansas')
+
+        # Unchecking parent person/location auto-rejects nested note/dispute and blocks re-approval
+        update_staged_record(p_rec, self.editor, {'review_status': 'rejected'})
+        update_staged_record(l_rec, self.editor, {'review_status': 'rejected'})
+        sn_rec.refresh_from_db()
+        disp_rec.refresh_from_db()
+        self.assertEqual(sn_rec.review_status, 'rejected')
+        self.assertEqual(disp_rec.review_status, 'rejected')
+
+        with self.assertRaises(ValueError):
+            update_staged_record(sn_rec, self.editor, {'review_status': 'approved'})
+        with self.assertRaises(ValueError):
+            update_staged_record(disp_rec, self.editor, {'review_status': 'approved'})
+
+        # Committing while parents are unchecked creates zero stray records
+        commit_batch(batch, self.editor)
+        self.assertFalse(Person.objects.filter(name='Morgan Earp').exists())
+        self.assertFalse(Location.objects.filter(name='Dodge City, Kansas').exists())
+        self.assertEqual(SourcedNote.objects.count(), 0)
+        self.assertEqual(DisputedFact.objects.count(), 0)
+
+        # Re-approving parents restores nested children cleanly
+        update_staged_record(p_rec, self.editor, {'review_status': 'approved'})
+        update_staged_record(l_rec, self.editor, {'review_status': 'approved'})
+        sn_rec.refresh_from_db()
+        disp_rec.refresh_from_db()
+        self.assertEqual(sn_rec.review_status, 'approved')
+        self.assertEqual(disp_rec.review_status, 'approved')
+
+    def test_event_nested_notes_and_disputes_cascade_and_prevent_stray_event(self):
+        from .staging import commit_batch, create_staging_batch, serialize_batch, update_staged_record
+
+        raw = {
+            'title': 'Event Nesting Batch',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'quote': 'The shootout occurred near the corral.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {
+                            'record_type': 'event',
+                            'payload': {
+                                'title': 'Corral Skirmish',
+                                'description': 'Brief gunfire near the corral.',
+                                'quote_snippets': ['The shootout occurred near the corral.'],
+                                'start_date': '1881-10-26',
+                            },
+                        },
+                        {
+                            'record_type': 'sourced_note',
+                            'payload': {
+                                'target_type': 'event',
+                                'target_name': 'Corral Skirmish',
+                                'label': 'Weaponry',
+                                'text': 'Colt revolvers were used.',
+                            },
+                        },
+                        {
+                            'record_type': 'dispute',
+                            'payload': {
+                                'target_type': 'event',
+                                'target_name': 'Corral Skirmish',
+                                'field_name': 'claim',
+                                'claim_label': 'Who Fired First',
+                                'alternative_value': 'McLaury fired first.',
+                            },
+                        },
+                    ],
+                }
+            ],
+        }
+        batch = create_staging_batch(self.editor, raw, timeline_id=self.tl.id, source_id=self.source.id)
+        ev_rec = batch.records.get(record_type='event')
+        sn_rec = batch.records.get(record_type='sourced_note')
+        disp_rec = batch.records.get(record_type='dispute')
+
+        ser = serialize_batch(batch, self.editor)
+        sn_ser = next(r for r in ser['records'] if r['id'] == sn_rec.id)
+        disp_ser = next(r for r in ser['records'] if r['id'] == disp_rec.id)
+        self.assertEqual(sn_ser['nested_parent_id'], ev_rec.id)
+        self.assertEqual(sn_ser['nested_target_label'], 'Note on event: Corral Skirmish')
+        self.assertEqual(disp_ser['nested_parent_id'], ev_rec.id)
+        self.assertEqual(disp_ser['nested_target_label'], 'Disputes event: Corral Skirmish')
+
+        # Uncheck parent event -> cascades to snippet, note, and dispute
+        update_staged_record(ev_rec, self.editor, {'review_status': 'rejected'})
+        sn_rec.refresh_from_db()
+        disp_rec.refresh_from_db()
+        self.assertEqual(sn_rec.review_status, 'rejected')
+        self.assertEqual(disp_rec.review_status, 'rejected')
+
+        commit_batch(batch, self.editor)
+        self.assertFalse(TimelineEvent.objects.filter(title='Corral Skirmish').exists())
+        self.assertEqual(SourcedNote.objects.count(), 0)
+        self.assertEqual(DisputedFact.objects.count(), 0)
+
+        # Re-checking event restores nested note & dispute
+        update_staged_record(ev_rec, self.editor, {'review_status': 'approved'})
+        sn_rec.refresh_from_db()
+        disp_rec.refresh_from_db()
+        self.assertEqual(sn_rec.review_status, 'approved')
+        self.assertEqual(disp_rec.review_status, 'approved')
+
+    def test_text_only_person_nested_note_and_dispute_with_and_without_event(self):
+        from .staging import commit_batch, create_staging_batch, serialize_batch
+
+        # Case A: Text / Notes Only person WITH a passage event -> attaches cleanly to event, no Person created
+        raw_with_event = {
+            'title': 'Text-Only Person With Event',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'quote': 'Bystander John Doe watched the parade in 1880.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {'record_type': 'person', 'track_as_record': False, 'payload': {'name': 'John Doe'}},
+                        {'record_type': 'event', 'payload': {'title': 'Parade of 1880', 'start_date': '1880'}},
+                        {
+                            'record_type': 'dispute',
+                            'payload': {
+                                'target_type': 'person',
+                                'target_name': 'John Doe',
+                                'field_name': 'claim',
+                                'claim_label': 'Presence',
+                                'alternative_value': 'May have been in another town.',
+                            },
+                        },
+                    ],
+                }
+            ],
+        }
+        batch_a = create_staging_batch(self.editor, raw_with_event, timeline_id=self.tl.id, source_id=self.source.id)
+        ser_a = serialize_batch(batch_a, self.editor)
+        disp_a_ser = next(r for r in ser_a['records'] if r['record_type'] == 'dispute')
+        self.assertEqual(disp_a_ser['nested_target_label'], 'Attaches to passage event: Parade of 1880')
+
+        commit_batch(batch_a, self.editor)
+        self.assertFalse(Person.objects.filter(name='John Doe').exists())
+        ev = TimelineEvent.objects.get(title='Parade of 1880')
+        ev_ct = ContentType.objects.get_for_model(TimelineEvent)
+        self.assertTrue(DisputedFact.objects.filter(content_type=ev_ct, object_id=ev.pk, claim_label='Presence').exists())
+
+        # Case B: Text / Notes Only person WITHOUT a passage event -> skips gracefully, no crash, no Person created
+        raw_no_event = {
+            'title': 'Text-Only Person Without Event',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'quote': 'Bystander Jane Roe was mentioned in passing.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {'record_type': 'person', 'track_as_record': False, 'payload': {'name': 'Jane Roe'}},
+                        {
+                            'record_type': 'dispute',
+                            'payload': {
+                                'target_type': 'person',
+                                'target_name': 'Jane Roe',
+                                'field_name': 'claim',
+                                'claim_label': 'Spelling',
+                                'alternative_value': 'Also spelled Jane Rowe.',
+                            },
+                        },
+                    ],
+                }
+            ],
+        }
+        batch_b = create_staging_batch(self.editor, raw_no_event, timeline_id=self.tl.id, source_id=self.source.id)
+        ser_b = serialize_batch(batch_b, self.editor)
+        disp_b_ser = next(r for r in ser_b['records'] if r['record_type'] == 'dispute')
+        self.assertEqual(disp_b_ser['nested_target_label'], 'Skipped — no tracked target in passage')
+
+        res_b = commit_batch(batch_b, self.editor)
+        self.assertEqual(res_b['batch_status'], 'committed')
+        self.assertFalse(Person.objects.filter(name='Jane Roe').exists())
