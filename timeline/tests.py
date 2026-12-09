@@ -14859,3 +14859,388 @@ class InlineEditorStagingParityTests(TestCase):
         restored_note = SourcedNote.objects.get(content_type=ev_ct, object_id=restored_ev.id)
         self.assertEqual(restored_note.passage_meta.get('full_quote'), 'Thirty shots were fired in thirty seconds near Fly’s Studio.')
         self.assertEqual(restored_note.passage_meta.get('passage_id'), 'P9')
+
+
+class StagingHardeningRegressionTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(username='stg_hard_owner', password='pw', is_staff=True)
+        self.tl = Timeline.objects.create(name='Hardening Timeline', owner=self.owner)
+        self.source = Source.objects.create(title='Primary Frontier Chronicle', owner=self.owner)
+        self.client.force_login(self.owner)
+
+    def test_relationship_promotion_reciprocal_dedup_and_normalized_note_dedup(self):
+        from .ingestion_normalizer import normalize_ingestion_payload
+        from .models import PersonRelationship, SourcedNote
+        from .staging import commit_batch, create_staging_batch
+
+        raw = {
+            'title': 'Rel & Note Dedup',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'citation_detail': '24',
+                    'quote': 'Nicholas was parent of Wyatt, Wyatt was child of Nicholas, and Bat was a relative of Wyatt.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {'record_type': 'person', 'track_as_record': True, 'payload': {'name': 'Nicholas Earp'}},
+                        # Even if endpoint person is text-only, an approved relationship in relationship mode promotes it
+                        {'record_type': 'person', 'track_as_record': False, 'payload': {'name': 'Wyatt Earp'}},
+                        {'record_type': 'person', 'track_as_record': True, 'payload': {'name': 'Bat Masterson'}},
+                        {
+                            'record_type': 'relationship',
+                            'track_as_record': True,
+                            'payload': {'from_person': 'Nicholas Earp', 'to_person': 'Wyatt Earp', 'relationship_type': 'parent'},
+                        },
+                        {
+                            'record_type': 'relationship',
+                            'track_as_record': True,
+                            'payload': {'from_person': 'Wyatt Earp', 'to_person': 'Nicholas Earp', 'relationship_type': 'child'},
+                        },
+                        {
+                            'record_type': 'relationship',
+                            'track_as_record': True,
+                            'payload': {'from_person': 'Bat Masterson', 'to_person': 'Wyatt Earp', 'relationship_type': 'relative'},
+                        },
+                        {
+                            'record_type': 'relationship',
+                            'track_as_record': True,
+                            'payload': {'from_person': 'Wyatt Earp', 'to_person': 'Bat Masterson', 'relationship_type': 'relative'},
+                        },
+                    ],
+                }
+            ],
+        }
+        norm = normalize_ingestion_payload(raw)
+        rels = [r for r in norm['records'] if r['record_type'] == 'relationship']
+        self.assertEqual(len(rels), 2)
+
+        batch1 = create_staging_batch(self.owner, raw, timeline_id=self.tl.id, source_id=self.source.id)
+        commit_batch(batch1, self.owner)
+
+        nicholas = Person.objects.get(name='Nicholas Earp')
+        wyatt = Person.objects.get(name='Wyatt Earp')
+        bat = Person.objects.get(name='Bat Masterson')
+        self.assertEqual(PersonRelationship.objects.filter(from_person=nicholas, to_person=wyatt, relationship_type='parent').count(), 1)
+        self.assertEqual(PersonRelationship.objects.filter(from_person=wyatt, to_person=nicholas, relationship_type='child').count(), 1)
+        self.assertEqual(PersonRelationship.objects.filter(from_person=bat, to_person=wyatt, relationship_type='relative').count(), 1)
+        self.assertEqual(PersonRelationship.objects.filter(from_person=wyatt, to_person=bat, relationship_type='relative').count(), 1)
+
+        # Re-commit same quote with citation_detail formatted differently ("p. 24" vs "24") -> SourcedNote deduplicates
+        raw_repeat = {
+            'title': 'Rel & Note Repeat',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'citation_detail': 'p. 24',
+                    'quote': 'Nicholas was parent of Wyatt, Wyatt was child of Nicholas, and Bat was a relative of Wyatt.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {'record_type': 'person', 'payload': {'name': 'Nicholas Earp'}},
+                        {
+                            'record_type': 'sourced_note',
+                            'payload': {
+                                'target_type': 'person',
+                                'target_name': 'Nicholas Earp',
+                                'note_type': 'quote',
+                                'text': 'Nicholas   was parent of Wyatt.',
+                            },
+                        },
+                    ],
+                },
+                {
+                    'passage_id': 'P2',
+                    'citation_detail': '32-33',
+                    'quote': 'Second citation.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {
+                            'record_type': 'sourced_note',
+                            'payload': {
+                                'target_type': 'person',
+                                'target_name': 'Nicholas Earp',
+                                'note_type': 'fact',
+                                'text': 'Range citation fact.',
+                            },
+                        },
+                    ],
+                },
+                {
+                    'passage_id': 'P3',
+                    'citation_detail': 'pp. 32–33',
+                    'quote': 'Second citation.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {
+                            'record_type': 'sourced_note',
+                            'payload': {
+                                'target_type': 'person',
+                                'target_name': 'Nicholas Earp',
+                                'note_type': 'fact',
+                                'text': 'Range citation fact.',
+                            },
+                        },
+                    ],
+                },
+            ],
+        }
+        batch2 = create_staging_batch(self.owner, raw_repeat, timeline_id=self.tl.id, source_id=self.source.id)
+        commit_batch(batch2, self.owner)
+        p_ct = ContentType.objects.get_for_model(Person)
+        self.assertEqual(
+            SourcedNote.objects.filter(content_type=p_ct, object_id=nicholas.id, text__icontains='Range citation fact').count(),
+            1,
+        )
+        self.assertEqual(
+            SourcedNote.objects.filter(content_type=p_ct, object_id=nicholas.id, text__icontains='Nicholas was parent of Wyatt').count(),
+            1,
+        )
+
+    def test_event_dates_granularity_precision_and_route_endpoints(self):
+        from .ingestion_normalizer import normalize_ingestion_payload
+        from .staging import commit_batch, create_staging_batch
+
+        raw = {
+            'title': 'Dates & Routes',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'citation_detail': '15',
+                    'quote': 'In late October 1881, they met. In May 1877, they relocated from Dodge City, Kansas to Deadwood, Dakota Territory.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {
+                            'record_type': 'event',
+                            'payload': {
+                                'title': 'Late October Meeting',
+                                'start_date': 'late October 1881',
+                                'end_date': 'late October 1881',
+                            },
+                        },
+                        {
+                            'record_type': 'event',
+                            'payload': {
+                                'title': 'Relocation to Deadwood',
+                                'date_text': 'in May 1877',
+                                'start_date': '1877-01-01',
+                                'location': 'Dodge City, Kansas',
+                                'end_location': 'Deadwood, Dakota Territory',
+                            },
+                        },
+                    ],
+                }
+            ],
+        }
+        norm = normalize_ingestion_payload(raw)
+        evs = {r['payload']['title']: r['payload'] for r in norm['records'] if r['record_type'] == 'event'}
+
+        oct_ev = evs['Late October Meeting']
+        self.assertEqual(oct_ev['start_date'], '1881-10')
+        self.assertEqual(oct_ev['start_date_granularity'], 'month')
+        self.assertEqual(oct_ev['start_date_precision'], 'circa')
+        self.assertIsNone(oct_ev['end_date'])
+
+        reloc_ev = evs['Relocation to Deadwood']
+        self.assertEqual(reloc_ev['start_date'], '1877-05')
+        self.assertEqual(reloc_ev['start_date_granularity'], 'month')
+        self.assertEqual(reloc_ev['location'], 'Dodge City, Kansas')
+        self.assertEqual(reloc_ev['end_location'], 'Deadwood, Dakota Territory')
+        self.assertTrue(reloc_ev['is_approximate_route'])
+
+        batch = create_staging_batch(self.owner, raw, timeline_id=self.tl.id, source_id=self.source.id)
+        commit_batch(batch, self.owner)
+
+        db_reloc = TimelineEvent.objects.get(title='Relocation to Deadwood', owner=self.owner)
+        self.assertEqual(db_reloc.start_date_granularity, 'month')
+        self.assertEqual(db_reloc.location.name, 'Dodge City, Kansas')
+        self.assertEqual(db_reloc.end_location.name, 'Deadwood, Dakota Territory')
+        self.assertTrue(db_reloc.is_approximate_route)
+
+        # Matched existing event with blank end_location gets enriched cleanly
+        blank_ev = TimelineEvent.objects.create(title='Wagon Trip North', owner=self.owner)
+        blank_ev.timelines.add(self.tl)
+        raw_enrich = {
+            'title': 'Enrich Route',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'citation_detail': '18',
+                    'quote': 'Wagon trip from Dodge City, Kansas to Deadwood, Dakota Territory.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {
+                            'record_type': 'event',
+                            'payload': {
+                                'title': 'Wagon Trip North',
+                                'location': 'Dodge City, Kansas',
+                                'end_location': 'Deadwood, Dakota Territory',
+                            },
+                        }
+                    ],
+                }
+            ],
+        }
+        batch2 = create_staging_batch(self.owner, raw_enrich, timeline_id=self.tl.id, source_id=self.source.id)
+        rec2 = batch2.records.get(record_type='event')
+        self.assertEqual(rec2.matched_entity_id, blank_ev.id)
+        commit_batch(batch2, self.owner)
+        blank_ev.refresh_from_db()
+        self.assertEqual(blank_ev.location.name, 'Dodge City, Kansas')
+        self.assertEqual(blank_ev.end_location.name, 'Deadwood, Dakota Territory')
+        self.assertTrue(blank_ev.is_approximate_route)
+
+    def test_staging_ui_bulk_actions_snippet_cascade_location_guard_and_patch_parity(self):
+        from .staging import create_staging_batch
+
+        existing_p = Person.objects.create(name='Wyatt Earp', owner=self.owner)
+        raw = {
+            'title': 'Bulk UI Controls',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'citation_detail': '40',
+                    'quote': 'Wyatt Earp arrived at Tombstone.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {'record_type': 'person', 'payload': {'name': 'Wyatt Earp'}},
+                        {'record_type': 'location', 'payload': {'name': 'Tombstone, Arizona Territory'}},
+                        {
+                            'record_type': 'event',
+                            'payload': {
+                                'title': 'Arrival in Tombstone',
+                                'description': 'Earp arrived in town.',
+                                'quote_snippets': ['Wyatt Earp arrived at Tombstone.'],
+                                'location': 'Tombstone, Arizona Territory',
+                            },
+                        },
+                    ],
+                },
+                {
+                    'passage_id': 'P2',
+                    'citation_detail': '41',
+                    'quote': 'Skipped passage.',
+                    'relevance': 'low',
+                    'included': False,
+                    'extractions': [
+                        {'record_type': 'person', 'payload': {'name': 'Minor Witness'}},
+                    ],
+                },
+            ],
+        }
+        batch = create_staging_batch(self.owner, raw, timeline_id=self.tl.id, source_id=self.source.id)
+        loc_rec = batch.records.get(record_type='location')
+        ev_rec = batch.records.get(record_type='event')
+        p_rec = batch.records.get(record_type='person', passage__passage_id='P1')
+        p2_rec = batch.records.get(record_type='person', passage__passage_id='P2')
+
+        # PATCH keeps matched_entity_label and returns updated passages when approving record in skipped passage
+        patch_p1 = self.client.patch(
+            f'/api/staging/records/{p_rec.id}/',
+            data=json.dumps({'review_status': 'approved'}),
+            content_type='application/json',
+        )
+        self.assertEqual(patch_p1.status_code, 200)
+        self.assertEqual(patch_p1.json()['record']['matched_entity_id'], existing_p.id)
+        self.assertEqual(patch_p1.json()['record']['matched_entity_label'], 'Wyatt Earp')
+
+        patch_p2 = self.client.patch(
+            f'/api/staging/records/{p2_rec.id}/',
+            data=json.dumps({'review_status': 'approved'}),
+            content_type='application/json',
+        )
+        self.assertEqual(patch_p2.status_code, 200)
+        p2_state = next(p for p in patch_p2.json()['passages'] if p['id'] == p2_rec.passage_id)
+        self.assertTrue(p2_state['included'])
+
+        # Bulk reject location while event is approved -> blocked with 400
+        guard_resp = self.client.post(
+            f'/api/staging/batches/{batch.id}/records/bulk-action/',
+            data=json.dumps({'action': 'reject', 'record_ids': [loc_rec.id]}),
+            content_type='application/json',
+        )
+        self.assertEqual(guard_resp.status_code, 400)
+        self.assertIn('Tombstone, Arizona Territory', guard_resp.json()['error'])
+
+        # Bulk reject event -> snapshots and unchecks quote_snippet_attachments while keeping description
+        rej_ev = self.client.post(
+            f'/api/staging/batches/{batch.id}/records/bulk-action/',
+            data=json.dumps({'action': 'reject', 'record_ids': [ev_rec.id]}),
+            content_type='application/json',
+        )
+        self.assertEqual(rej_ev.status_code, 200)
+        ev_rec.refresh_from_db()
+        self.assertEqual(ev_rec.payload['description'], 'Earp arrived in town.')
+        self.assertEqual(ev_rec.payload['quote_snippet_attachments'], [False])
+
+        # Bulk approve event -> restores quote_snippet_attachments
+        app_ev = self.client.post(
+            f'/api/staging/batches/{batch.id}/records/bulk-action/',
+            data=json.dumps({'action': 'approve', 'record_ids': [ev_rec.id]}),
+            content_type='application/json',
+        )
+        self.assertEqual(app_ev.status_code, 200)
+        ev_rec.refresh_from_db()
+        self.assertEqual(ev_rec.payload['quote_snippet_attachments'], [True])
+
+    def test_noop_merge_audit_log_guard_and_v2_compatibility(self):
+        from django.test import override_settings
+        from .importers.json_importer import JsonEventImporter
+        from .interchange import export_workspace_bundle
+        from .models import MergeAuditLog
+        from .staging import commit_batch, create_staging_batch
+
+        p = Person.objects.create(name='Doc Holliday', owner=self.owner)
+        p.timelines.add(self.tl)
+
+        raw_noop = {
+            'title': 'No-op Reimport',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'citation_detail': '99',
+                    'quote': 'Doc Holliday was in town.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {'record_type': 'person', 'payload': {'name': 'Doc Holliday'}},
+                    ],
+                }
+            ],
+        }
+        with override_settings(GEMINI_API_KEY=''):
+            batch1 = create_staging_batch(self.owner, raw_noop, timeline_id=self.tl.id, source_id=self.source.id)
+            commit_batch(batch1, self.owner)
+
+        self.assertEqual(MergeAuditLog.objects.filter(entity_type='person', survivor_id=p.id).count(), 0)
+
+        # Real enrichment (new alias) DOES create a MergeAuditLog with distinct before/after
+        raw_real = {
+            'title': 'Real Enrichment',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'citation_detail': '100',
+                    'quote': 'John Henry Holliday was called Doc Holliday.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {
+                            'record_type': 'person',
+                            'payload': {'name': 'Doc Holliday', 'aliases': ['John Henry Holliday']},
+                        },
+                    ],
+                }
+            ],
+        }
+        with override_settings(GEMINI_API_KEY=''):
+            batch2 = create_staging_batch(self.owner, raw_real, timeline_id=self.tl.id, source_id=self.source.id)
+            commit_batch(batch2, self.owner)
+
+        logs = MergeAuditLog.objects.filter(entity_type='person', survivor_id=p.id)
+        self.assertEqual(logs.count(), 1)
+        log = logs.first()
+        self.assertNotEqual(log.snapshot_json['before'], log.snapshot_json['after'])
+
+        # v2 export/import remains backward compatible
+        bundle = export_workspace_bundle(self.owner, timeline_ids=[self.tl.id])
+        self.assertEqual(bundle['schema_version'], '2.0')
+        importer = JsonEventImporter(user=self.owner)
+        res = importer.import_bundle(bundle, mode='commit')
+        self.assertTrue(res['ok'], res.get('errors'))
