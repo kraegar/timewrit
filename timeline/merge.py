@@ -505,6 +505,7 @@ def execute_merge(entity_type, survivor, absorbed, user=None):
     absorbed_label = _entity_label(etype, absorbed)
 
     snapshot = _snapshot_absorbed(etype, absorbed)
+    snapshot['before'] = _snapshot_absorbed(etype, survivor)
     summary = {
         'events': 0,
         'relationships': 0,
@@ -861,6 +862,7 @@ def execute_merge(entity_type, survivor, absorbed, user=None):
         _copy_scalar_if_blank(survivor, absorbed, 'researcher_notes')
         survivor.save()
 
+    snapshot['after'] = _snapshot_absorbed(etype, survivor)
     audit_log = MergeAuditLog.objects.create(
         entity_type=etype,
         survivor_id=survivor.id,
