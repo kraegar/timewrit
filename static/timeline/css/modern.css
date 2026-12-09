@@ -3581,6 +3581,13 @@ html.dark .leaflet-container.tw-canvas-blank {
   color: var(--emerald);
 }
 
+.tw-stg-match-badge--muted {
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  border: 1px solid var(--border-subtle);
+  font-weight: 600;
+}
+
 .tw-stg-inferred-badge {
   display: inline-flex;
   align-items: center;

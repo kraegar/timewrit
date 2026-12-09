@@ -8,7 +8,10 @@
         <span id="m-stg-subtitle" style="font-size:11.5px;color:var(--text-muted);">Normalize passages, verify derivations &amp; commit</span>
       </div>
       <div style="display:flex;align-items:center;gap:8px;">
-        <button type="button" id="m-stg-format-toggle-btn" class="tw-btn tw-btn-soft" title="View Passage-Grouped JSON Format">
+        <button type="button" id="m-stg-copy-prompt-btn" class="tw-btn tw-btn-soft" title="Copy LLM extraction prompt to clipboard">
+          <i class="fa-regular fa-copy" style="color:var(--accent);"></i><span>Copy Extractor Prompt</span>
+        </button>
+        <button type="button" id="m-stg-format-toggle-btn" class="tw-btn tw-btn-soft" title="View Passage-Grouped JSON Format &amp; Extractor Skill">
           <i class="fa-regular fa-file-code" style="color:var(--accent);"></i><span>JSON Format</span>
         </button>
         <button type="button" id="m-stg-close" class="tw-btn tw-btn-ghost tw-btn-icon" title="Close">
@@ -20,15 +23,20 @@
     <div id="m-stg-error" class="hidden" style="margin:10px 18px 0;padding:8px 12px;border-radius:8px;background:var(--rose-soft);color:var(--rose);font-size:12px;font-weight:600;"></div>
     <div id="m-stg-success" class="hidden" style="margin:10px 18px 0;padding:8px 12px;border-radius:8px;background:var(--emerald-soft);color:var(--emerald);font-size:12px;font-weight:600;"></div>
 
-    <!-- Collapsible Generic Passage-Grouped JSON Format Reference -->
+    <!-- Collapsible Generic Passage-Grouped JSON Format & Extractor Skill Reference -->
     <div id="m-stg-format-panel" class="tw-stg-format-panel hidden">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;">
-        <strong style="font-size:12.5px;color:var(--text-primary);">
-          <i class="fa-solid fa-code" style="color:var(--accent);margin-right:6px;"></i>Passage-Grouped JSON Format (Domain-Agnostic)
-        </strong>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <strong style="font-size:12.5px;color:var(--text-primary);margin-right:4px;">
+            <i class="fa-solid fa-code" style="color:var(--accent);margin-right:6px;"></i>Reference &amp; Extractor Skill
+          </strong>
+          <button type="button" id="m-stg-tab-json" class="tw-stg-filter-pill active">JSON Format</button>
+          <button type="button" id="m-stg-tab-prompt" class="tw-stg-filter-pill">Extractor Prompt / Skill</button>
+        </div>
         <button type="button" id="m-stg-format-close-btn" class="tw-btn tw-btn-ghost" style="font-size:11.5px;padding:3px 8px;">Hide</button>
       </div>
-      <pre class="tw-stg-format-pre">{
+      <div id="m-stg-format-json-pane">
+        <pre class="tw-stg-format-pre">{
   "source": { "title": "Source Title", "author": "Author", "source_tier": "secondary" },
   "theme": "Optional batch theme / focus",
   "target_timeline": "Optional Timeline ID or name",
@@ -47,6 +55,24 @@
     }
   ]
 }</pre>
+      </div>
+      <div id="m-stg-format-prompt-pane" class="hidden" style="display:flex;flex-direction:column;gap:8px;">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
+          <div style="display:flex;align-items:center;gap:8px;flex:1;min-width:220px;">
+            <label for="m-stg-prompt-scope-input" style="font-size:11.5px;font-weight:600;color:var(--text-secondary);white-space:nowrap;">Optional Topic / Scope:</label>
+            <input type="text" id="m-stg-prompt-scope-input" class="tw-input" style="flex:1;font-size:12px;" placeholder="e.g., Tombstone, Arizona Territory 1879-1882">
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <button type="button" id="m-stg-copy-prompt-panel-btn" class="tw-btn tw-btn-primary" style="font-size:11.5px;padding:4px 10px;">
+              <i class="fa-regular fa-copy"></i><span>Copy Prompt to Clipboard</span>
+            </button>
+            <button type="button" id="m-stg-download-skill-btn" class="tw-btn tw-btn-soft" style="font-size:11.5px;padding:4px 10px;">
+              <i class="fa-solid fa-download"></i><span>Download .md Skill</span>
+            </button>
+          </div>
+        </div>
+        <pre id="m-stg-prompt-preview" class="tw-stg-format-pre" style="max-height:220px;overflow-y:auto;">Loading extractor prompt template...</pre>
+      </div>
     </div>
 
     <!-- Setup View: Upload/Paste JSON + Resume Draft -->
@@ -193,6 +219,12 @@
             <button type="button" class="tw-stg-filter-pill" data-stg-match="inferred">Inferred</button>
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <button type="button" id="m-stg-select-visible-btn" class="tw-btn tw-btn-soft" style="font-size:11.5px;padding:4px 9px;" title="Approve all currently visible uncommitted derivations">
+              <i class="fa-solid fa-check-square" style="color:var(--emerald);"></i><span>Select All Visible</span>
+            </button>
+            <button type="button" id="m-stg-deselect-visible-btn" class="tw-btn tw-btn-soft" style="font-size:11.5px;padding:4px 9px;" title="Reject all currently visible uncommitted derivations">
+              <i class="fa-regular fa-square" style="color:var(--text-muted);"></i><span>Deselect All Visible</span>
+            </button>
             <select id="m-stg-type-filter" class="tw-select" style="font-size:12px;min-width:125px;">
               <option value="all">All Types</option>
               <option value="person">Person</option>
