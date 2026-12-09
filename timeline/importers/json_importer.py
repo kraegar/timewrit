@@ -1521,6 +1521,7 @@ class JsonEventImporter:
                                     matched_note = ex_n
                                     break
 
+                            sn_passage_meta = sn.get("passage_meta") if isinstance(sn.get("passage_meta"), dict) else {}
                             if matched_note is not None:
                                 n_created = False
                                 note_obj = matched_note
@@ -1531,6 +1532,8 @@ class JsonEventImporter:
                                     note_obj.date_context = sn.get("date_context")
                                 if sn.get("dispute_group"):
                                     note_obj.dispute_group = sn.get("dispute_group")
+                                if sn_passage_meta:
+                                    note_obj.passage_meta = sn_passage_meta
                                 note_obj.is_private = bool(sn.get("is_private", note_obj.is_private))
                                 note_obj.save()
                             else:
@@ -1548,6 +1551,7 @@ class JsonEventImporter:
                                     dispute_group=sn.get("dispute_group") or None,
                                     sequence=sn.get("sequence", 0),
                                     is_private=bool(sn.get("is_private", False)),
+                                    passage_meta=sn_passage_meta,
                                 )
                                 existing_notes.append(note_obj)
                             if sn.get("export_uid"):

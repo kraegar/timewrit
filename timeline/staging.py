@@ -143,7 +143,7 @@ Return ONLY a single valid JSON object (no markdown fences, no commentary) match
    - **Point events vs. spans:** For single-day or point-in-time events, set `end_date: null` (never duplicate `start_date` into `end_date`). Only set `end_date` for true multi-day/multi-year spans.
    - **Routes:** Only set `end_location` when the event describes a journey/route/expedition; otherwise omit or set `end_location: null`.
    - **Conservative dates:** Never fabricate `-01-01` for year-only or month-only dates; use `"1881"` or `"1881-10"` and preserve the original phrasing in `date_text` (e.g., `"late October 1881"`, `"circa 1854"`).
-   - Supported fields: `title`, `description`, `date_text`, `start_date`, `start_date_precision`, `start_date_granularity`, `end_date`, `end_date_precision`, `end_date_granularity`, `location`, `end_location`, `is_approximate_route`, `participants` (`[{"name": "...", "role": "..."}]`), `notes`.
+   - Supported fields: `title`, `description`, `quote_snippets` (list of short verbatim quote strings supporting this event), `date_text`, `start_date`, `start_date_precision`, `start_date_granularity`, `end_date`, `end_date_precision`, `end_date_granularity`, `location`, `end_location`, `is_approximate_route`, `participants` (`[{"name": "...", "role": "..."}]`), `notes`.
 4. **People (`record_type: "person"`) & `track_as_record`:**
    - Set `track_as_record: true` for substantive historical figures/places that belong in the canonical database.
    - Set `track_as_record: false` (`"Text / Notes Only"`) for passing mentions, unnamed/minor bystanders, or figures you only want preserved in event/note text without creating standalone records.
@@ -810,12 +810,21 @@ def create_staging_batch(user, raw_data, title=None, timeline_id=None, source_id
                         init_status = 'pending'
                 else:
                     init_status = 'pending'
+                rec_payload = dict(item['payload'] or {})
+                rec_meta = {}
+                if item['record_type'] == 'event':
+                    rec_meta['extracted_participants'] = list(rec_payload.get('participants') or [])
+                    if init_status == 'rejected':
+                        snips = list(rec_payload.get('quote_snippets') or [])
+                        atts = list(rec_payload.get('quote_snippet_attachments') or [True] * len(snips))
+                        rec_meta['snippet_attachment_snapshot'] = atts
+                        rec_payload['quote_snippet_attachments'] = [False] * len(snips)
                 staged_rows.append(
                     StagedRecord(
                         batch=batch,
                         passage=passage,
                         record_type=item['record_type'],
-                        payload=item['payload'],
+                        payload=rec_payload,
                         verbatim_quote=item['verbatim_quote'],
                         citation_detail=item['citation_detail'],
                         is_inferred=item['is_inferred'],
@@ -823,6 +832,7 @@ def create_staging_batch(user, raw_data, title=None, timeline_id=None, source_id
                         coalesce_key=item.get('coalesce_key') or '',
                         order=rec_order,
                         matched_entity_id=matched_id,
+                        reconcile_meta=rec_meta,
                         review_status=init_status,
                     )
                 )
@@ -1038,6 +1048,143 @@ def serialize_batch(batch, user, include_candidates=True):
     return summary
 
 
+def _find_checked_events_using_location(batch, location_name):
+    """Returns titles of checked (approved) staged events in `batch` that reference `location_name`."""
+    target_norm = _normalize_location_name(location_name)
+    if not target_norm:
+        return []
+    conflicts = []
+    for ev in batch.records.select_related('passage').filter(record_type='event', review_status='approved'):
+        if ev.passage_id and ev.passage and not ev.passage.included:
+            continue
+        pl = ev.payload or {}
+        loc_norm = _normalize_location_name(pl.get('location') or '')
+        end_norm = _normalize_location_name(pl.get('end_location') or '')
+        if target_norm in (loc_norm, end_norm):
+            conflicts.append(_clean_str(pl.get('title'), 255) or f"Event #{ev.id}")
+    return conflicts
+
+
+def _sync_person_tracking_to_staged_events(batch, person_name, is_tracked, exclude_person_id=None):
+    """
+    Synchronizes a staged person's `track_as_record` state with `payload.participants`
+    across all uncommitted staged events in `batch` (both checked and unchecked),
+    without mutating already-committed canonical DB records.
+    """
+    person_norm = _normalize_person_name(person_name)
+    if not person_norm:
+        return []
+
+    updated_ids = []
+    # Keep duplicate uncommitted person records for the same person in sync
+    other_people = batch.records.filter(record_type='person').exclude(review_status='committed')
+    if exclude_person_id is not None:
+        other_people = other_people.exclude(id=exclude_person_id)
+    for p_rec in other_people:
+        p_name = _clean_str((p_rec.payload or {}).get('name'), 255)
+        if _normalize_person_name(p_name) != person_norm:
+            continue
+        p_fields = []
+        if bool(p_rec.track_as_record) != bool(is_tracked):
+            p_rec.track_as_record = bool(is_tracked)
+            p_fields.append('track_as_record')
+        if not is_tracked:
+            if p_rec.matched_entity_id is not None:
+                p_rec.matched_entity_id = None
+                p_fields.append('matched_entity_id')
+            rmeta = dict(p_rec.reconcile_meta or {})
+            if rmeta.get('action') == 'link_existing':
+                rmeta['action'] = 'create_new'
+                rmeta['target_id'] = None
+                rmeta['target_label'] = None
+                p_rec.reconcile_meta = rmeta
+                p_fields.append('reconcile_meta')
+        if p_fields:
+            p_rec.save(update_fields=p_fields)
+            updated_ids.append(p_rec.id)
+
+    for ev_rec in batch.records.filter(record_type='event').exclude(review_status='committed'):
+        ev_pl = dict(ev_rec.payload or {})
+        ev_meta = dict(ev_rec.reconcile_meta or {})
+        cur_parts = list(ev_pl.get('participants') or [])
+        if 'extracted_participants' not in ev_meta:
+            ev_meta['extracted_participants'] = list(cur_parts)
+        extracted = list(ev_meta.get('extracted_participants') or [])
+
+        changed = False
+        if not is_tracked:
+            filtered = []
+            for pt in cur_parts:
+                pt_name = pt.get('name') if isinstance(pt, dict) else pt
+                if _normalize_person_name(pt_name or '') == person_norm:
+                    changed = True
+                else:
+                    filtered.append(pt)
+            if changed:
+                ev_pl['participants'] = filtered
+        else:
+            existing_norms = {
+                _normalize_person_name((pt.get('name') if isinstance(pt, dict) else pt) or '')
+                for pt in cur_parts
+            }
+            for orig_pt in extracted:
+                orig_name = orig_pt.get('name') if isinstance(orig_pt, dict) else orig_pt
+                if _normalize_person_name(orig_name or '') == person_norm and person_norm not in existing_norms:
+                    cur_parts.append(orig_pt if isinstance(orig_pt, dict) else {'name': orig_name, 'role': None})
+                    existing_norms.add(person_norm)
+                    changed = True
+            if changed:
+                ev_pl['participants'] = cur_parts
+
+        if changed or 'extracted_participants' not in (ev_rec.reconcile_meta or {}):
+            ev_rec.payload = ev_pl
+            ev_rec.reconcile_meta = ev_meta
+            ev_rec.save(update_fields=['payload', 'reconcile_meta'])
+            if changed:
+                updated_ids.append(ev_rec.id)
+
+    return updated_ids
+
+
+def _cascade_event_snippet_state(ev_rec, new_status):
+    """
+    Snapshots/unchecks nested `quote_snippet_attachments` when an event is unchecked
+    (`rejected`) and restores them when re-checked (`approved`), leaving `description` intact.
+    """
+    if ev_rec.record_type != 'event' or ev_rec.review_status == 'committed':
+        return False
+    pl = dict(ev_rec.payload or {})
+    meta = dict(ev_rec.reconcile_meta or {})
+    snippets = list(pl.get('quote_snippets') or [])
+    if not snippets and (ev_rec.verbatim_quote or '').strip():
+        snippets = [ev_rec.verbatim_quote.strip()]
+        pl['quote_snippets'] = snippets
+    n = len(snippets)
+    if n == 0:
+        return False
+
+    cur_atts = pl.get('quote_snippet_attachments')
+    if not isinstance(cur_atts, list) or len(cur_atts) != n:
+        cur_atts = [True] * n
+
+    if new_status == 'rejected':
+        if ev_rec.review_status != 'rejected':
+            meta['snippet_attachment_snapshot'] = [bool(x) for x in cur_atts]
+        pl['quote_snippet_attachments'] = [False] * n
+    elif new_status == 'approved':
+        snap = meta.get('snippet_attachment_snapshot')
+        if isinstance(snap, list) and len(snap) == n:
+            pl['quote_snippet_attachments'] = [bool(x) for x in snap]
+        else:
+            pl['quote_snippet_attachments'] = [True] * n
+    else:
+        return False
+
+    ev_rec.payload = pl
+    ev_rec.reconcile_meta = meta
+    return True
+
+
 def update_staged_passage(passage, user, data):
     """Updates inclusion, relevance, or summary on a StagedPassage, cascading inclusion to uncommitted records."""
     if not _can_access_batch(user, passage.batch):
@@ -1054,9 +1201,18 @@ def update_staged_passage(passage, user, data):
         updated_fields.append('included')
         uncommitted = passage.extractions.exclude(review_status='committed')
         if new_inc:
-            uncommitted.filter(review_status__in=('rejected', 'pending')).update(review_status='approved')
+            target_qs = uncommitted.filter(review_status__in=('rejected', 'pending'))
+            for ev_rec in target_qs.filter(record_type='event'):
+                if _cascade_event_snippet_state(ev_rec, 'approved'):
+                    ev_rec.review_status = 'approved'
+                    ev_rec.save(update_fields=['review_status', 'payload', 'reconcile_meta'])
+            target_qs.exclude(record_type='event').update(review_status='approved')
         else:
-            uncommitted.update(review_status='rejected')
+            for ev_rec in uncommitted.filter(record_type='event'):
+                if _cascade_event_snippet_state(ev_rec, 'rejected'):
+                    ev_rec.review_status = 'rejected'
+                    ev_rec.save(update_fields=['review_status', 'payload', 'reconcile_meta'])
+            uncommitted.exclude(record_type='event').update(review_status='rejected')
 
     if 'relevance' in data:
         rel = _clean_str(data.get('relevance')).lower()
@@ -1084,11 +1240,36 @@ def update_staged_record(record, user, data):
         raise ValueError("Invalid JSON object.")
 
     updated_fields = []
+    prev_track = bool(record.track_as_record)
+
+    # Guard: prevent unchecking or setting a Location to Text / Notes Only while a checked event uses it
+    if record.record_type == 'location':
+        unchecking = (
+            'review_status' in data
+            and _clean_str(data.get('review_status')).lower() == 'rejected'
+            and record.review_status == 'approved'
+        )
+        setting_text_only = (
+            'track_as_record' in data
+            and not bool(data.get('track_as_record'))
+            and record.track_as_record
+        )
+        if unchecking or setting_text_only:
+            loc_name = _clean_str((record.payload or {}).get('name'), 255)
+            conflicts = _find_checked_events_using_location(record.batch, loc_name)
+            if conflicts:
+                raise ValueError(
+                    f"Cannot remove {loc_name} as a location while it is used in {', '.join(conflicts)}."
+                )
 
     if 'review_status' in data:
         status = _clean_str(data.get('review_status')).lower()
         if status not in ('pending', 'approved', 'rejected'):
             raise ValueError("review_status must be 'pending', 'approved', or 'rejected'.")
+        if record.record_type == 'event' and _cascade_event_snippet_state(record, status):
+            for f in ('payload', 'reconcile_meta'):
+                if f not in updated_fields:
+                    updated_fields.append(f)
         record.review_status = status
         updated_fields.append('review_status')
         if status == 'approved' and record.passage_id and record.passage and not record.passage.included:
@@ -1115,9 +1296,16 @@ def update_staged_record(record, user, data):
         payload = data.get('payload')
         if not isinstance(payload, dict):
             raise ValueError("payload must be a JSON object.")
+        merged_input = dict(payload)
+        if record.record_type == 'event':
+            existing_pl = record.payload or {}
+            if 'quote_snippets' not in merged_input and existing_pl.get('quote_snippets') is not None:
+                merged_input['quote_snippets'] = existing_pl.get('quote_snippets')
+            if 'quote_snippet_attachments' not in merged_input and existing_pl.get('quote_snippet_attachments') is not None:
+                merged_input['quote_snippet_attachments'] = existing_pl.get('quote_snippet_attachments')
         clean_pl, _, _ = normalize_record_payload(
             record.record_type,
-            payload,
+            merged_input,
             verbatim_quote=record.verbatim_quote,
             is_inferred=record.is_inferred,
             track_as_record=record.track_as_record,
@@ -1125,7 +1313,8 @@ def update_staged_record(record, user, data):
             idx=record.id or 1,
         )
         record.payload = clean_pl
-        updated_fields.append('payload')
+        if 'payload' not in updated_fields:
+            updated_fields.append('payload')
 
     if 'parent_location' in data and record.record_type == 'location':
         updated_payload = dict(record.payload or {})
@@ -1249,6 +1438,14 @@ def update_staged_record(record, user, data):
 
     if updated_fields:
         record.save(update_fields=updated_fields)
+
+    if record.record_type == 'person' and 'track_as_record' in data and bool(record.track_as_record) != prev_track:
+        _sync_person_tracking_to_staged_events(
+            record.batch,
+            (record.payload or {}).get('name') or '',
+            bool(record.track_as_record),
+            exclude_person_id=record.id,
+        )
     return record
 
 
@@ -1345,6 +1542,19 @@ def _find_duplicate_sourced_note(obj, source, citation_detail, text):
     return None
 
 
+def _build_passage_meta(rec, batch):
+    if not rec or not getattr(rec, 'passage_id', None) or not getattr(rec, 'passage', None):
+        return {}
+    p = rec.passage
+    return {
+        'passage_id': p.passage_id or '',
+        'citation_detail': rec.citation_detail or p.citation_detail or '',
+        'page_range': p.page_range or '',
+        'full_quote': (p.quote or '').strip(),
+        'batch_id': batch.id if batch else None,
+    }
+
+
 def _get_or_create_deduped_sourced_note(
     obj,
     *,
@@ -1355,12 +1565,23 @@ def _get_or_create_deduped_sourced_note(
     label=None,
     date_context=None,
     owner=None,
+    staged_passage=None,
+    passage_meta=None,
 ):
     clean_text = (text or '').strip()
     if not clean_text or not obj or not obj.pk:
         return None, False
     existing = _find_duplicate_sourced_note(obj, source, citation_detail, clean_text)
     if existing is not None:
+        backfill_fields = []
+        if staged_passage is not None and getattr(existing, 'staged_passage_id', None) is None:
+            existing.staged_passage = staged_passage
+            backfill_fields.append('staged_passage')
+        if passage_meta and not getattr(existing, 'passage_meta', None):
+            existing.passage_meta = passage_meta
+            backfill_fields.append('passage_meta')
+        if backfill_fields:
+            existing.save(update_fields=backfill_fields)
         return existing, False
     ct = ContentType.objects.get_for_model(obj.__class__)
     note = SourcedNote.objects.create(
@@ -1372,6 +1593,8 @@ def _get_or_create_deduped_sourced_note(
         text=clean_text,
         source=source,
         citation_detail=_clean_str(citation_detail, 255) or None,
+        staged_passage=staged_passage,
+        passage_meta=passage_meta or {},
         owner=owner,
     )
     return note, True
@@ -1389,7 +1612,57 @@ def _attach_verbatim_quote_note(obj, rec, batch, user):
         note_type='quote',
         label=f"Staged {rec.get_record_type_display()}",
         owner=user,
+        staged_passage=rec.passage,
+        passage_meta=_build_passage_meta(rec, batch),
     )
+
+
+def _attach_event_snippet_quote_notes(ev, rec, batch, user):
+    """
+    Creates `SourcedNote(note_type='quote')` records on `ev` ONLY for checked
+    `quote_snippets` (falling back to `verbatim_quote` when `quote_snippets` is
+    absent/empty), storing full-passage provenance for event detail back-links.
+    """
+    if not ev or not ev.pk:
+        return 0
+    pl = rec.payload or {}
+    snippets = list(pl.get('quote_snippets') or [])
+    attachments = pl.get('quote_snippet_attachments')
+
+    if not snippets and (rec.verbatim_quote or '').strip():
+        snippets = [rec.verbatim_quote.strip()]
+        if attachments is None:
+            attachments = [True]
+
+    if not snippets:
+        return 0
+
+    if not isinstance(attachments, list):
+        attachments = [True] * len(snippets)
+
+    p_meta = _build_passage_meta(rec, batch)
+    created_count = 0
+    for idx, raw_snip in enumerate(snippets):
+        if idx < len(attachments) and not attachments[idx]:
+            continue
+        snip_text = _clean_str(raw_snip)
+        if not snip_text:
+            continue
+        _, created = _get_or_create_deduped_sourced_note(
+            ev,
+            source=batch.source,
+            citation_detail=rec.citation_detail,
+            text=snip_text,
+            note_type='quote',
+            label='Event Quote',
+            date_context=_clean_str(pl.get('start_date'), 100) or None,
+            owner=user,
+            staged_passage=rec.passage,
+            passage_meta=p_meta,
+        )
+        if created:
+            created_count += 1
+    return created_count
 
 
 def _resolve_named_entity(model_cls, name, resolved_map, etype):
@@ -2628,20 +2901,27 @@ def _enrich_existing_event(rec, batch, user, resolved_map, cal_cfg=None):
         )
     else:
         _maybe_upgrade_event_dates(ev, p, cal_cfg, source=batch.source, citation_detail=rec.citation_detail)
-        quote_text = (rec.verbatim_quote or '').strip()
-        note_text = quote_text or _clean_str(p.get('description')) or _clean_str(p.get('title'))
-        if note_text:
-            _, note_created_inline = _get_or_create_deduped_sourced_note(
-                ev,
-                source=batch.source,
-                citation_detail=rec.citation_detail,
-                text=note_text,
-                note_type='quote' if quote_text else 'fact',
-                label=_clean_str(p.get('title'), 100) or 'Reconciled Event Account',
-                date_context=_clean_str(p.get('start_date'), 100) or None,
-                owner=user,
-            )
+        if p.get('quote_snippets'):
+            snip_created = _attach_event_snippet_quote_notes(ev, rec, batch, user)
+            note_created_inline = snip_created > 0
             handled_note_inline = True
+        else:
+            quote_text = (rec.verbatim_quote or '').strip()
+            note_text = quote_text or _clean_str(p.get('description')) or _clean_str(p.get('title'))
+            if note_text:
+                _, note_created_inline = _get_or_create_deduped_sourced_note(
+                    ev,
+                    source=batch.source,
+                    citation_detail=rec.citation_detail,
+                    text=note_text,
+                    note_type='quote' if quote_text else 'fact',
+                    label=_clean_str(p.get('title'), 100) or 'Reconciled Event Account',
+                    date_context=_clean_str(p.get('start_date'), 100) or None,
+                    owner=user,
+                    staged_passage=rec.passage,
+                    passage_meta=_build_passage_meta(rec, batch),
+                )
+                handled_note_inline = True
 
     _attach_citation(ev, 'description', batch.source, rec.citation_detail)
     _record_staging_merge_audit_log('event', ev, rec, batch, user, before_snap)
@@ -2792,6 +3072,7 @@ def commit_batch(batch, user, record_ids=None):
         resolved_map = {'person': {}, 'location': {}, 'location_uid': {}, 'event': {}}
         untracked_keys = {'person': set(), 'location': set()}
         passage_event_map = {}
+        passage_event_has_snippets = set()
         created_count = 0
         enriched_count = 0
         notes_attached = 0
@@ -2956,9 +3237,13 @@ def commit_batch(batch, user, record_ids=None):
                         committed_locations=committed_locations,
                         promotion_stats=promotion_stats,
                     )
+                    notes_attached += _attach_event_snippet_quote_notes(target, rec, batch, user)
+                    skip_auto_quote_note = True
                 rec.matched_entity_id = target.pk
                 if rec.passage_id:
                     passage_event_map.setdefault(rec.passage_id, target)
+                    if isinstance((rec.payload or {}).get('quote_snippets'), list) and len((rec.payload or {}).get('quote_snippets')) > 0:
+                        passage_event_has_snippets.add(rec.passage_id)
                 ev_q = _normalize_note_whitespace(rec.verbatim_quote)
                 if ev_q:
                     ev_d = _normalize_note_whitespace(rec.citation_detail)
@@ -3028,7 +3313,7 @@ def commit_batch(batch, user, record_ids=None):
 
         # 4. Finalize untracked person/location records (keep text in passage event notes if available, no standalone record)
         for u_rec in deferred_untracked_recs:
-            if u_rec.passage_id and u_rec.passage_id in passage_event_map:
+            if u_rec.passage_id and u_rec.passage_id in passage_event_map and u_rec.passage_id not in passage_event_has_snippets:
                 ev_target = passage_event_map[u_rec.passage_id]
                 if (u_rec.verbatim_quote or '').strip():
                     _, note_created = _attach_verbatim_quote_note(ev_target, u_rec, batch, user)

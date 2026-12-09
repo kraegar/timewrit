@@ -30,6 +30,7 @@
     return {
       modal: document.getElementById('m-staging-modal'),
       err: document.getElementById('m-stg-error'),
+      warning: document.getElementById('m-stg-warning'),
       ok: document.getElementById('m-stg-success'),
       formatPanel: document.getElementById('m-stg-format-panel'),
       formatJsonPane: document.getElementById('m-stg-format-json-pane'),
@@ -93,8 +94,9 @@
   }
 
   function _showError(msg) {
-    const { err, ok } = _els();
+    const { err, warning, ok } = _els();
     if (ok) ok.classList.add('hidden');
+    if (warning) warning.classList.add('hidden');
     if (!err) return;
     if (!msg) {
       err.classList.add('hidden');
@@ -105,9 +107,24 @@
     }
   }
 
-  function _showSuccess(msg) {
-    const { err, ok } = _els();
+  function _showWarning(msg) {
+    const { err, warning, ok } = _els();
     if (err) err.classList.add('hidden');
+    if (ok) ok.classList.add('hidden');
+    if (!warning) return;
+    if (!msg) {
+      warning.classList.add('hidden');
+      warning.textContent = '';
+    } else {
+      warning.textContent = msg;
+      warning.classList.remove('hidden');
+    }
+  }
+
+  function _showSuccess(msg) {
+    const { err, warning, ok } = _els();
+    if (err) err.classList.add('hidden');
+    if (warning) warning.classList.add('hidden');
     if (!ok) return;
     if (!msg) {
       ok.classList.add('hidden');
@@ -451,6 +468,75 @@
     });
   }
 
+  function _normLocKey(name) {
+    return String(name || '').trim().toLowerCase().replace(/[^a-z0-9\s]/g, '').replace(/\s+/g, ' ').trim();
+  }
+
+  function _findCheckedEventsUsingLocation(locName) {
+    const target = _normLocKey(locName);
+    if (!target) return [];
+    const conflicts = [];
+    _getCheckedRecords().forEach(rec => {
+      if (rec.record_type !== 'event') return;
+      const p = rec.payload || {};
+      const locKey = _normLocKey(p.location);
+      const endKey = _normLocKey(p.end_location);
+      if (target === locKey || target === endKey) {
+        conflicts.push(p.title || `Event #${rec.id}`);
+      }
+    });
+    return conflicts;
+  }
+
+  function _buildMatchControls(rec, right, isCommitted, isTextOnly) {
+    if (!['person', 'location', 'event'].includes(rec.record_type)) return;
+    const isMatched = !isTextOnly && Boolean(rec.matched_entity_id);
+    const matchBadge = _el('span', {
+      className: `tw-stg-match-badge ${
+        isTextOnly
+          ? 'tw-stg-match-badge--muted'
+          : (isMatched ? 'tw-stg-match-badge--existing' : 'tw-stg-match-badge--new')
+      }`,
+    }, isTextOnly
+      ? 'Not tracked as record'
+      : (isMatched ? `Matches: ${rec.matched_entity_label || '#' + rec.matched_entity_id}` : 'New'));
+    right.appendChild(matchBadge);
+
+    const sel = _el('select', {
+      className: 'tw-select',
+      style: 'font-size:11px;max-width:190px;',
+      disabled: isCommitted || isTextOnly,
+      title: isCommitted
+        ? 'Locked (Committed)'
+        : (isTextOnly ? 'Disabled while set to Text / Notes Only' : 'Override matched existing record'),
+    });
+    sel.appendChild(_el('option', { value: '' }, `Create New ${rec.record_type}`));
+    const cands = rec.match_candidates || [];
+    const candIds = new Set(cands.map(c => c.id));
+    cands.forEach(c => {
+      const opt = _el('option', { value: String(c.id) }, `${c.label} (${Math.round(c.score * 100)}%)`);
+      if (!isTextOnly && Number(rec.matched_entity_id) === Number(c.id)) opt.selected = true;
+      sel.appendChild(opt);
+    });
+    const allOpts = ((currentBatch.existing_options && currentBatch.existing_options[rec.record_type]) || [])
+      .filter(o => !candIds.has(o.id));
+    allOpts.forEach(o => {
+      const opt = _el('option', { value: String(o.id) }, o.label);
+      if (!isTextOnly && Number(rec.matched_entity_id) === Number(o.id)) opt.selected = true;
+      sel.appendChild(opt);
+    });
+    sel.addEventListener('change', async () => {
+      try {
+        const val = sel.value ? Number(sel.value) : null;
+        await _patchRecord(rec.id, { matched_entity_id: val });
+        _renderBatchReview();
+      } catch (err) {
+        _showError(err.message);
+      }
+    });
+    right.appendChild(sel);
+  }
+
   function _buildDerivationRow(rec, isBatchCommitted) {
     const isCommitted = isBatchCommitted || rec.review_status === 'committed';
     const isChecked = rec.review_status === 'approved' || rec.review_status === 'committed';
@@ -470,10 +556,20 @@
     });
     chk.style.accentColor = 'var(--accent)';
     chk.addEventListener('change', async () => {
+      if (!chk.checked && rec.record_type === 'location') {
+        const locName = (rec.payload && rec.payload.name) || 'this location';
+        const conflicts = _findCheckedEventsUsingLocation(locName);
+        if (conflicts.length) {
+          chk.checked = true;
+          _showWarning(`Cannot remove ${locName} as a location while it is used in ${conflicts.join(', ')}.`);
+          return;
+        }
+      }
       try {
         await _patchRecord(rec.id, { review_status: chk.checked ? 'approved' : 'rejected' });
         _renderBatchReview();
       } catch (err) {
+        chk.checked = !chk.checked;
         _showError(err.message);
       }
     });
@@ -535,6 +631,14 @@
             : 'Kept in event/note text only (no standalone record). Click to track as standalone entity.'),
       }, tracked ? 'Track as Record' : 'Text / Notes Only');
       trackBtn.addEventListener('click', async () => {
+        if (tracked && rec.record_type === 'location') {
+          const locName = (rec.payload && rec.payload.name) || 'this location';
+          const conflicts = _findCheckedEventsUsingLocation(locName);
+          if (conflicts.length) {
+            _showWarning(`Cannot remove ${locName} as a location while it is used in ${conflicts.join(', ')}.`);
+            return;
+          }
+        }
         try {
           await _patchRecord(rec.id, { track_as_record: !tracked });
           _renderBatchReview();
@@ -545,56 +649,172 @@
       right.appendChild(trackBtn);
     }
 
-    if (['person', 'location', 'event'].includes(rec.record_type)) {
-      const isMatched = !isTextOnly && Boolean(rec.matched_entity_id);
-      const matchBadge = _el('span', {
-        className: `tw-stg-match-badge ${
-          isTextOnly
-            ? 'tw-stg-match-badge--muted'
-            : (isMatched ? 'tw-stg-match-badge--existing' : 'tw-stg-match-badge--new')
-        }`,
-      }, isTextOnly
-        ? 'Not tracked as record'
-        : (isMatched ? `Matches: ${rec.matched_entity_label || '#' + rec.matched_entity_id}` : 'New'));
-      right.appendChild(matchBadge);
-
-      const sel = _el('select', {
-        className: 'tw-select',
-        style: 'font-size:11px;max-width:190px;',
-        disabled: isCommitted || isTextOnly,
-        title: isCommitted
-          ? 'Locked (Committed)'
-          : (isTextOnly ? 'Disabled while set to Text / Notes Only' : 'Override matched existing record'),
-      });
-      sel.appendChild(_el('option', { value: '' }, `Create New ${rec.record_type}`));
-      const cands = rec.match_candidates || [];
-      const candIds = new Set(cands.map(c => c.id));
-      cands.forEach(c => {
-        const opt = _el('option', { value: String(c.id) }, `${c.label} (${Math.round(c.score * 100)}%)`);
-        if (!isTextOnly && Number(rec.matched_entity_id) === Number(c.id)) opt.selected = true;
-        sel.appendChild(opt);
-      });
-      const allOpts = ((currentBatch.existing_options && currentBatch.existing_options[rec.record_type]) || [])
-        .filter(o => !candIds.has(o.id));
-      allOpts.forEach(o => {
-        const opt = _el('option', { value: String(o.id) }, o.label);
-        if (!isTextOnly && Number(rec.matched_entity_id) === Number(o.id)) opt.selected = true;
-        sel.appendChild(opt);
-      });
-      sel.addEventListener('change', async () => {
-        try {
-          const val = sel.value ? Number(sel.value) : null;
-          await _patchRecord(rec.id, { matched_entity_id: val });
-          _renderBatchReview();
-        } catch (err) {
-          _showError(err.message);
-        }
-      });
-      right.appendChild(sel);
-    }
-
+    _buildMatchControls(rec, right, isCommitted, isTextOnly);
     row.appendChild(right);
     return row;
+  }
+
+  function _buildEventDerivationCard(rec, isBatchCommitted) {
+    const isCommitted = isBatchCommitted || rec.review_status === 'committed';
+    const isChecked = rec.review_status === 'approved' || rec.review_status === 'committed';
+    const p = rec.payload || {};
+
+    const card = _el('div', {
+      className: `tw-stg-event-card${rec.review_status === 'rejected' ? ' is-rejected' : ''}`,
+      'data-rec-id': rec.id,
+    });
+
+    // Event Header
+    const header = _el('div', { className: 'tw-stg-event-header' });
+    const left = _el('div', { className: 'tw-stg-deriv-main' });
+    const chk = _el('input', {
+      type: 'checkbox',
+      className: 'm-stg-deriv-check',
+      checked: isChecked,
+      disabled: isCommitted,
+      title: isCommitted ? 'Locked (Committed)' : 'Create Tracked Event',
+    });
+    chk.style.accentColor = 'var(--accent)';
+    chk.addEventListener('change', async () => {
+      try {
+        await _patchRecord(rec.id, { review_status: chk.checked ? 'approved' : 'rejected' });
+        _renderBatchReview();
+      } catch (err) {
+        chk.checked = !chk.checked;
+        _showError(err.message);
+      }
+    });
+    left.appendChild(chk);
+
+    const titleCol = _el('div', { style: 'min-width:0;flex:1;' });
+    const titleRow = _el('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;' });
+    titleRow.appendChild(_el('span', {
+      className: 'tw-chip',
+      style: 'text-transform:uppercase;font-size:10px;font-weight:700;background:var(--accent-soft);color:var(--accent-text);border-color:transparent;',
+    }, 'Create Tracked Event'));
+    titleRow.appendChild(_el('strong', { style: 'font-size:12.5px;color:var(--text-primary);' }, _derivationPrimaryLabel(rec)));
+    if (rec.is_inferred) {
+      titleRow.appendChild(_el('span', { className: 'tw-stg-inferred-badge' }, 'Inferred'));
+    }
+    if (rec.review_status === 'committed') {
+      titleRow.appendChild(_el('span', { className: 'tw-chip', style: 'background:var(--accent-soft);color:var(--accent-text);border-color:transparent;font-size:10px;' }, 'Committed'));
+    }
+    titleCol.appendChild(titleRow);
+
+    // Date, Location, Participants metadata line
+    const metaParts = [];
+    if (p.date_text || p.start_date) {
+      const dt = p.date_text || p.start_date;
+      const end = p.end_date ? ` → ${p.end_date}` : '';
+      metaParts.push(`Date: ${dt}${end}`);
+    }
+    if (p.location) {
+      metaParts.push(p.end_location ? `Route: ${p.location} → ${p.end_location}` : `At: ${p.location}`);
+    }
+    if (Array.isArray(p.participants) && p.participants.length) {
+      metaParts.push(`Participants: ${p.participants.map(pt => pt.role ? `${pt.name} (${pt.role})` : pt.name).join(', ')}`);
+    }
+    if (metaParts.length) {
+      titleCol.appendChild(_el('div', { style: 'font-size:11.5px;color:var(--text-secondary);margin-top:3px;line-height:1.4;' }, metaParts.join(' · ')));
+    }
+    const rmeta = rec.reconcile_meta || {};
+    if (rmeta.action) {
+      const aiNote = _el('div', { className: 'tw-stg-ai-hint' });
+      const labelTxt = rmeta.target_label ? `${rmeta.action.replace(/_/g, ' ')} -> ${rmeta.target_label}` : rmeta.action.replace(/_/g, ' ');
+      aiNote.appendChild(_el('strong', null, `AI: ${labelTxt}`));
+      if (rmeta.reason) aiNote.appendChild(document.createTextNode(` — ${rmeta.reason}`));
+      titleCol.appendChild(aiNote);
+    }
+
+    left.appendChild(titleCol);
+    header.appendChild(left);
+
+    const right = _el('div', { className: 'tw-stg-deriv-controls' });
+    _buildMatchControls(rec, right, isCommitted, false);
+    header.appendChild(right);
+    card.appendChild(header);
+
+    // Editable Event Description
+    const descWrap = _el('div', { style: 'margin-top:8px;' });
+    descWrap.appendChild(_el('label', {
+      style: 'display:block;font-size:10.5px;font-weight:700;color:var(--text-muted);text-transform:uppercase;margin-bottom:3px;',
+    }, 'Event Description'));
+    const descArea = _el('textarea', {
+      className: 'tw-input tw-stg-event-desc',
+      rows: 2,
+      disabled: isCommitted,
+      placeholder: 'Concise event description...',
+    });
+    descArea.value = p.description || '';
+    descArea.addEventListener('change', async () => {
+      const nextDesc = descArea.value;
+      if ((p.description || '') === nextDesc) return;
+      try {
+        const nextPayload = Object.assign({}, rec.payload || {}, { description: nextDesc });
+        await _patchRecord(rec.id, { payload: nextPayload });
+      } catch (err) {
+        _showError(err.message);
+      }
+    });
+    descWrap.appendChild(descArea);
+    card.appendChild(descWrap);
+
+    // Nested Quote Snippets
+    let snippets = Array.isArray(p.quote_snippets) ? p.quote_snippets.slice() : [];
+    if (!snippets.length && rec.verbatim_quote) {
+      snippets = [rec.verbatim_quote];
+    }
+    if (snippets.length) {
+      const atts = Array.isArray(p.quote_snippet_attachments) && p.quote_snippet_attachments.length === snippets.length
+        ? p.quote_snippet_attachments.slice()
+        : snippets.map(() => true);
+
+      const snipWrap = _el('div', { className: 'tw-stg-snippets-list' });
+      snipWrap.appendChild(_el('div', {
+        style: 'font-size:10.5px;font-weight:700;color:var(--text-muted);text-transform:uppercase;',
+      }, 'Event Quote Snippets'));
+
+      snippets.forEach((snipText, idx) => {
+        const isSnipChecked = isChecked && Boolean(atts[idx]);
+        const snipRow = _el('div', {
+          className: `tw-stg-snippet-row${isSnipChecked ? '' : ' is-unattached'}`,
+        });
+        snipRow.appendChild(_el('span', { className: 'tw-stg-snippet-badge' }, `Event Text ${idx + 1}`));
+        snipRow.appendChild(_el('span', { className: 'tw-stg-snippet-text' }, snipText));
+
+        const attachLbl = _el('label', { className: 'tw-stg-snippet-attach-lbl' });
+        const attachChk = _el('input', {
+          type: 'checkbox',
+          checked: isSnipChecked,
+          disabled: isCommitted || !isChecked,
+          title: !isChecked ? 'Enable the parent event to attach snippets' : 'Attach this snippet as a quote note on the event',
+        });
+        attachChk.style.accentColor = 'var(--accent)';
+        attachChk.addEventListener('change', async () => {
+          const nextAtts = atts.slice();
+          nextAtts[idx] = attachChk.checked;
+          try {
+            const nextPayload = Object.assign({}, rec.payload || {}, {
+              quote_snippets: snippets,
+              quote_snippet_attachments: nextAtts,
+            });
+            await _patchRecord(rec.id, { payload: nextPayload });
+            _renderBatchReview();
+          } catch (err) {
+            attachChk.checked = !attachChk.checked;
+            _showError(err.message);
+          }
+        });
+        attachLbl.appendChild(attachChk);
+        attachLbl.appendChild(_el('span', null, 'Attach to event'));
+        snipRow.appendChild(attachLbl);
+        snipWrap.appendChild(snipRow);
+      });
+
+      card.appendChild(snipWrap);
+    }
+
+    return card;
   }
 
   function _buildPassageCard(passage, isBatchCommitted) {
@@ -647,15 +867,28 @@
       card.appendChild(_el('div', { className: 'tw-stg-passage-summary' }, passage.passage_summary));
     }
 
-    // Derived Records List
+    // Derived Records List grouped into: People & Locations, Events, Relationships/Notes/Disputes
     const exts = (passage.extractions || []).filter(rec => _filterExtraction(passage, rec));
     const derivWrap = _el('div', { className: 'tw-stg-derivations-list' });
     if (exts.length === 0) {
       derivWrap.appendChild(_el('div', { style: 'font-size:11.5px;color:var(--text-muted);font-style:italic;padding:4px 0;' }, 'No derivations match active filters for this passage.'));
     } else {
-      exts.forEach(rec => {
-        derivWrap.appendChild(_buildDerivationRow(rec, isBatchCommitted));
-      });
+      const entityExts = exts.filter(r => r.record_type === 'person' || r.record_type === 'location');
+      const eventExts = exts.filter(r => r.record_type === 'event');
+      const otherExts = exts.filter(r => !['person', 'location', 'event'].includes(r.record_type));
+
+      if (entityExts.length) {
+        derivWrap.appendChild(_el('div', { className: 'tw-stg-section-label' }, 'People & Locations'));
+        entityExts.forEach(rec => derivWrap.appendChild(_buildDerivationRow(rec, isBatchCommitted)));
+      }
+      if (eventExts.length) {
+        derivWrap.appendChild(_el('div', { className: 'tw-stg-section-label' }, 'Events & Quote Snippets'));
+        eventExts.forEach(rec => derivWrap.appendChild(_buildEventDerivationCard(rec, isBatchCommitted)));
+      }
+      if (otherExts.length) {
+        derivWrap.appendChild(_el('div', { className: 'tw-stg-section-label' }, 'Relationships, Notes & Disputes'));
+        otherExts.forEach(rec => derivWrap.appendChild(_buildDerivationRow(rec, isBatchCommitted)));
+      }
     }
     card.appendChild(derivWrap);
     return card;
@@ -801,13 +1034,27 @@
       method: 'PATCH',
       body: JSON.stringify(body),
     });
-    const localRec = _findRecord(recId);
-    if (localRec && res.record) {
-      Object.assign(localRec, res.record);
-      (currentBatch.passages || []).forEach(p => {
-        const pExt = (p.extractions || []).find(e => Number(e.id) === Number(recId));
-        if (pExt) Object.assign(pExt, res.record);
+    if (Array.isArray(res.records)) {
+      const byId = new Map(res.records.map(r => [Number(r.id), r]));
+      (currentBatch.records || []).forEach(r => {
+        const updated = byId.get(Number(r.id));
+        if (updated) Object.assign(r, updated);
       });
+      (currentBatch.passages || []).forEach(p => {
+        (p.extractions || []).forEach(ext => {
+          const updated = byId.get(Number(ext.id));
+          if (updated) Object.assign(ext, updated);
+        });
+      });
+    } else {
+      const localRec = _findRecord(recId);
+      if (localRec && res.record) {
+        Object.assign(localRec, res.record);
+        (currentBatch.passages || []).forEach(p => {
+          const pExt = (p.extractions || []).find(e => Number(e.id) === Number(recId));
+          if (pExt) Object.assign(pExt, res.record);
+        });
+      }
     }
     if (res.counts) {
       currentBatch.counts = res.counts;
