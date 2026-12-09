@@ -1600,6 +1600,19 @@ class SourcedNote(models.Model):
         default=False,
         help_text="Hide this note from public/unauthenticated views and exports",
     )
+    staged_passage = models.ForeignKey(
+        'StagedPassage',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='sourced_notes',
+        help_text="Optional originating StagedPassage for full-passage back-link",
+    )
+    passage_meta = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text="Optional passage provenance metadata (passage_id, citation_detail, page_range, full_quote, batch_id)",
+    )
 
     owner = models.ForeignKey(User, on_delete=models.CASCADE, related_name='sourced_notes', null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True)

@@ -94,6 +94,8 @@ FIXED_PAYLOAD_SCHEMAS = {
     'event': (
         'title',
         'description',
+        'quote_snippets',
+        'quote_snippet_attachments',
         'date_text',
         'start_date',
         'start_date_jdn',
@@ -480,6 +482,89 @@ def _clean_participants(raw_participants):
     return out
 
 
+def _clean_quote_snippets(raw_snippets, raw_attachments=None, fallback_quote=''):
+    """
+    Normalizes `quote_snippets` into `(snippets, attachments)` where `snippets` is a
+    deduplicated list of non-empty verbatim quote strings (falling back to `[fallback_quote]`
+    when absent/empty) and `attachments` is a parallel list of booleans.
+    """
+    items = []
+    if isinstance(raw_snippets, list):
+        items = raw_snippets
+    elif isinstance(raw_snippets, str) and raw_snippets.strip():
+        items = [raw_snippets]
+
+    snippets = []
+    derived_attach = []
+    seen = set()
+    for item in items:
+        item_attach = True
+        if isinstance(item, dict):
+            txt = _clean_str(item.get('text') or item.get('quote') or item.get('snippet'))
+            if 'attached' in item:
+                item_attach = bool(item.get('attached'))
+            elif 'attach' in item:
+                item_attach = bool(item.get('attach'))
+        else:
+            txt = _clean_str(item)
+        if not txt:
+            continue
+        key = txt.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        snippets.append(txt)
+        derived_attach.append(item_attach)
+
+    if not snippets:
+        fb = _clean_str(fallback_quote)
+        if fb:
+            snippets = [fb]
+            derived_attach = [True]
+
+    if isinstance(raw_attachments, list):
+        attachments = [
+            bool(raw_attachments[i]) if i < len(raw_attachments) else True
+            for i in range(len(snippets))
+        ]
+    else:
+        attachments = derived_attach if len(derived_attach) == len(snippets) else [True] * len(snippets)
+
+    return snippets, attachments
+
+
+def _format_dispute_positions(raw_positions):
+    """Formats non-canonical dispute `positions` lists/strings into readable claim text."""
+    if isinstance(raw_positions, str):
+        return _clean_str(raw_positions)
+    if not isinstance(raw_positions, list):
+        return ''
+    parts = []
+    for item in raw_positions:
+        if isinstance(item, dict):
+            label = _clean_str(item.get('source') or item.get('label') or item.get('author'))
+            body = _clean_str(
+                item.get('position')
+                or item.get('claim')
+                or item.get('text')
+                or item.get('value')
+                or item.get('summary')
+                or item.get('description')
+            )
+            if label and body:
+                parts.append(f"{label}: {body}")
+            elif body or label:
+                parts.append(body or label)
+        else:
+            s = _clean_str(item)
+            if s:
+                parts.append(s)
+    if not parts:
+        return ''
+    sep = ' vs. ' if len(parts) == 2 else '; '
+    return sep.join(parts)
+
+
 _WORD_ORDINALS = {
     'first': 1, 'second': 2, 'third': 3, 'fourth': 4, 'fifth': 5,
     'sixth': 6, 'seventh': 7, 'eighth': 8, 'ninth': 9, 'tenth': 10,
@@ -777,17 +862,38 @@ def normalize_record_payload(
     elif record_type == 'event' and not _clean_str(p.get('title')) and _clean_str(p.get('name')):
         p['title'] = p.get('name')
     elif record_type == 'sourced_note':
+        if not _clean_str(p.get('target_name')) and _clean_str(p.get('target')):
+            p['target_name'] = p.get('target')
         if not _clean_str(p.get('label')):
-            p['label'] = p.get('title') or p.get('name_or_title') or ''
+            p['label'] = p.get('title') or p.get('topic') or p.get('name_or_title') or ''
         if not _clean_str(p.get('date_context')) and _clean_str(p.get('date_text') or p.get('date')):
             p['date_context'] = p.get('date_text') or p.get('date')
-        if not _clean_str(p.get('text')):
-            p['text'] = p.get('note') or p.get('content') or p.get('summary') or ''
+        raw_note_text = (
+            p.get('text')
+            or p.get('note')
+            or p.get('content')
+            or p.get('body')
+            or p.get('description')
+            or p.get('summary')
+            or ''
+        )
+        if isinstance(raw_note_text, list):
+            raw_note_text = '\n'.join(_clean_str(x) for x in raw_note_text if _clean_str(x))
+        p['text'] = raw_note_text
     elif record_type == 'dispute':
-        if not _clean_str(p.get('claim_label')) and _clean_str(p.get('name_or_title')):
-            p['claim_label'] = p.get('name_or_title')
+        if not _clean_str(p.get('target_name')) and _clean_str(p.get('target')):
+            p['target_name'] = p.get('target')
+        if not _clean_str(p.get('claim_label')):
+            p['claim_label'] = (
+                p.get('topic')
+                or p.get('title')
+                or p.get('label')
+                or p.get('name_or_title')
+                or ''
+            )
         if not _clean_str(p.get('field_name')) and _clean_str(p.get('field') or p.get('disputed_field')):
             p['field_name'] = p.get('field') or p.get('disputed_field')
+        formatted_positions = _format_dispute_positions(p.get('positions'))
         if not _clean_str(p.get('alternative_value')):
             p['alternative_value'] = (
                 p.get('claim')
@@ -796,8 +902,17 @@ def normalize_record_payload(
                 or p.get('value')
                 or p.get('content')
                 or p.get('summary')
+                or formatted_positions
+                or p.get('description')
+                or p.get('notes')
+                or verbatim_quote
                 or ''
             )
+        if formatted_positions:
+            alt_now = _clean_str(p.get('alternative_value'))
+            notes_now = _clean_str(p.get('notes'))
+            if formatted_positions != alt_now and formatted_positions not in notes_now:
+                p['notes'] = f"{notes_now}\n{formatted_positions}".strip() if notes_now else formatted_positions
 
     if record_type == 'location' and not _clean_str(p.get('location_type')) and _clean_str(p.get('type')):
         p['location_type'] = p.get('type')
@@ -992,9 +1107,17 @@ def normalize_record_payload(
             is_approx_route = False
             end_loc_name = None
 
+        snippets, snippet_attachments = _clean_quote_snippets(
+            p.get('quote_snippets'),
+            p.get('quote_snippet_attachments'),
+            fallback_quote=verbatim_quote,
+        )
+
         out = {
             'title': title,
             'description': desc,
+            'quote_snippets': snippets,
+            'quote_snippet_attachments': snippet_attachments,
             'date_text': date_text,
             'start_date': s_val,
             'start_date_jdn': s_jdn,

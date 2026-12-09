@@ -13131,3 +13131,402 @@ class PassageGroupedIngestionTests(TestCase):
             self.assertEqual(data['status'], 'ok')
             self.assertIn('extractor_prompt_template', data)
             self.assertNotIn('AIzaSecretShouldNeverLeak', resp.content.decode('utf-8'))
+
+    def test_normalizer_quote_snippets_and_non_canonical_note_dispute_payloads(self):
+        from .ingestion_normalizer import normalize_ingestion_payload
+
+        raw = {
+            'title': 'Sample Extraction',
+            'passages': [
+                {
+                    'passage_id': 'p24-example',
+                    'page_range': '24',
+                    'source_images': ['page_024.jpg'],
+                    'citation_detail': 'p. 24',
+                    'quote': (
+                        'Full passage text kept once at the passage level, covering Nicholas Earp '
+                        'joining a Monmouth volunteer brigade under Wyatt Berry Stapp and later '
+                        'fighting in Vera Cruz before returning by December 1847.'
+                    ),
+                    'passage_summary': 'Nicholas Earp joins a volunteer brigade in Monmouth under Wyatt Berry Stapp and serves through December 1847.',
+                    'relevance': 'high',
+                    'included': True,
+                    'extractions': [
+                        {
+                            'record_type': 'person',
+                            'name_or_title': 'Wyatt Berry Stapp',
+                            'track_as_record': False,
+                            'is_inferred': False,
+                            'verbatim_quote': 'that honor went to Wyatt Berry Stapp, a local merchant',
+                            'citation_detail': 'p. 24',
+                            'payload': {
+                                'name': 'Wyatt Berry Stapp',
+                                'aliases': [],
+                                'description': 'Local merchant and volunteer brigade commander.',
+                            },
+                        },
+                        {
+                            'record_type': 'location',
+                            'name_or_title': 'Monmouth, Illinois',
+                            'track_as_record': True,
+                            'is_inferred': False,
+                            'payload': {'name': 'Monmouth, Illinois', 'parent_location': 'Illinois'},
+                        },
+                        {
+                            'record_type': 'relationship',
+                            'payload': {
+                                'from_person': 'Nicholas Earp',
+                                'to_person': 'Wyatt Berry Stapp',
+                                'relationship_type': 'subordinate',
+                            },
+                        },
+                        {
+                            'record_type': 'event',
+                            'name_or_title': 'Nicholas Earp Serves with Illinois Mounted Volunteers',
+                            'track_as_record': True,
+                            'is_inferred': False,
+                            'verbatim_quote': 'As soon as Monmouth began organizing a volunteer brigade, Nicholas signed up.',
+                            'citation_detail': 'p. 24',
+                            'payload': {
+                                'title': 'Nicholas Earp Serves with Illinois Mounted Volunteers',
+                                'description': 'Nicholas Earp enlisted in 1846 as third sergeant in the Monmouth volunteer brigade under Wyatt Berry Stapp and returned by December 1847.',
+                                'quote_snippets': [
+                                    'As soon as Monmouth began organizing a volunteer brigade, Nicholas signed up.',
+                                    'The Illinois Mounted Volunteers went off to fight in Vera Cruz, and by December 1847 Nicholas was back home',
+                                ],
+                                'start_date': '1846',
+                                'start_date_precision': 'circa',
+                                'start_date_granularity': 'year',
+                                'end_date': '1847-12',
+                                'end_date_precision': 'before',
+                                'end_date_granularity': 'month',
+                                'location': 'Monmouth, Illinois',
+                                'end_location': None,
+                                'is_approximate_route': False,
+                                'participants': ['Nicholas Earp', 'Wyatt Berry Stapp'],
+                            },
+                        },
+                        {
+                            'record_type': 'event',
+                            'verbatim_quote': 'Fallback event quote.',
+                            'payload': {'title': 'Fallback Snippet Event', 'start_date': '1847', 'quote_snippets': []},
+                        },
+                        {
+                            'record_type': 'sourced_note',
+                            'payload': {'note': 'Non-canonical note body preserved cleanly.', 'title': 'Brigade Note'},
+                        },
+                        {
+                            'record_type': 'dispute',
+                            'payload': {
+                                'topic': 'Enlistment Rank',
+                                'positions': ['Third sergeant in muster roll', 'Private in later memoir'],
+                            },
+                        },
+                    ],
+                }
+            ],
+        }
+        norm = normalize_ingestion_payload(raw)
+        p0 = norm['passages'][0]
+        self.assertEqual(p0['passage_id'], 'p24-example')
+        self.assertTrue(p0['included'])
+        self.assertEqual(p0['relevance'], 'high')
+        self.assertEqual(p0['citation_detail'], 'p. 24')
+
+        ev1 = next(r for r in norm['records'] if r['record_type'] == 'event' and 'Illinois Mounted Volunteers' in r['payload']['title'])
+        self.assertEqual(len(ev1['payload']['quote_snippets']), 2)
+        self.assertEqual(ev1['payload']['quote_snippet_attachments'], [True, True])
+
+        ev_fb = next(r for r in norm['records'] if r['record_type'] == 'event' and r['payload']['title'] == 'Fallback Snippet Event')
+        self.assertEqual(ev_fb['payload']['quote_snippets'], ['Fallback event quote.'])
+        self.assertEqual(ev_fb['payload']['quote_snippet_attachments'], [True])
+
+        sn = next(r for r in norm['records'] if r['record_type'] == 'sourced_note')
+        self.assertEqual(sn['payload']['text'], 'Non-canonical note body preserved cleanly.')
+        self.assertEqual(sn['payload']['label'], 'Brigade Note')
+
+        disp = next(r for r in norm['records'] if r['record_type'] == 'dispute')
+        self.assertEqual(disp['payload']['claim_label'], 'Enlistment Rank')
+        self.assertIn('Third sergeant in muster roll', disp['payload']['alternative_value'])
+        self.assertIn('Private in later memoir', disp['payload']['alternative_value'])
+
+    def test_event_uncheck_snippet_cascade_and_restore(self):
+        from .staging import create_staging_batch, update_staged_record
+
+        raw = {
+            'title': 'Snippet Cascade Test',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'quote': 'Full passage text.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {
+                            'record_type': 'event',
+                            'payload': {
+                                'title': 'Enlistment at Monmouth',
+                                'description': 'Preserved description text.',
+                                'quote_snippets': ['Snippet one.', 'Snippet two.'],
+                                'start_date': '1846',
+                            },
+                        }
+                    ],
+                },
+                {
+                    'passage_id': 'P2',
+                    'quote': 'Low relevance passage.',
+                    'relevance': 'low',
+                    'extractions': [
+                        {
+                            'record_type': 'event',
+                            'payload': {
+                                'title': 'Pending Event',
+                                'quote_snippets': ['Alpha.', 'Beta.'],
+                                'start_date': '1847',
+                            },
+                        }
+                    ],
+                },
+            ],
+        }
+        batch = create_staging_batch(self.editor, raw, timeline_id=self.tl.id, source_id=self.source.id)
+        ev1 = batch.records.get(record_type='event', payload__title='Enlistment at Monmouth')
+        self.assertEqual(ev1.review_status, 'approved')
+
+        # Uncheck snippet 2
+        pl = dict(ev1.payload)
+        pl['quote_snippet_attachments'] = [True, False]
+        update_staged_record(ev1, self.editor, {'payload': pl})
+        ev1.refresh_from_db()
+        self.assertEqual(ev1.payload['quote_snippet_attachments'], [True, False])
+
+        # Uncheck event -> cascades snippets to [False, False] while keeping description intact
+        update_staged_record(ev1, self.editor, {'review_status': 'rejected'})
+        ev1.refresh_from_db()
+        self.assertEqual(ev1.payload['quote_snippet_attachments'], [False, False])
+        self.assertEqual(ev1.payload['description'], 'Preserved description text.')
+        self.assertEqual(ev1.reconcile_meta.get('snippet_attachment_snapshot'), [True, False])
+
+        # Re-check event -> restores [True, False]
+        update_staged_record(ev1, self.editor, {'review_status': 'approved'})
+        ev1.refresh_from_db()
+        self.assertEqual(ev1.payload['quote_snippet_attachments'], [True, False])
+
+        # Event with no prior snapshot defaults to [True, True] when checked
+        ev2 = batch.records.get(record_type='event', payload__title='Pending Event')
+        update_staged_record(ev2, self.editor, {'review_status': 'approved'})
+        ev2.refresh_from_db()
+        self.assertEqual(ev2.payload['quote_snippet_attachments'], [True, True])
+
+    def test_person_tracking_sync_across_checked_and_unchecked_events_preserves_canonical_db(self):
+        from .staging import create_staging_batch, update_staged_record
+
+        canon_person = Person.objects.create(name='Wyatt Berry Stapp', owner=self.editor)
+        canon_ev = TimelineEvent.objects.create(title='Existing Canonical Event', owner=self.editor)
+        canon_ev.timelines.add(self.tl)
+        EventParticipant.objects.create(event=canon_ev, person=canon_person, role='Commander')
+
+        raw = {
+            'title': 'Person Sync Test',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'quote': 'Wyatt Berry Stapp led the brigade.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {
+                            'record_type': 'person',
+                            'track_as_record': True,
+                            'payload': {'name': 'Wyatt Berry Stapp'},
+                        },
+                        {
+                            'record_type': 'event',
+                            'payload': {
+                                'title': 'Checked Brigade Event',
+                                'start_date': '1846',
+                                'participants': [
+                                    {'name': 'Nicholas Earp', 'role': 'Sergeant'},
+                                    {'name': 'Wyatt Berry Stapp', 'role': 'Commander'},
+                                ],
+                            },
+                        },
+                    ],
+                },
+                {
+                    'passage_id': 'P2',
+                    'quote': 'Later skirmish.',
+                    'relevance': 'low',
+                    'included': False,
+                    'extractions': [
+                        {
+                            'record_type': 'event',
+                            'payload': {
+                                'title': 'Unchecked Skirmish Event',
+                                'start_date': '1847',
+                                'participants': [{'name': 'Wyatt Berry Stapp', 'role': 'Captain'}],
+                            },
+                        },
+                    ],
+                },
+            ],
+        }
+        batch = create_staging_batch(self.editor, raw, timeline_id=self.tl.id, source_id=self.source.id)
+        stapp_rec = batch.records.get(record_type='person', payload__name='Wyatt Berry Stapp')
+        ev_checked = batch.records.get(record_type='event', payload__title='Checked Brigade Event')
+        ev_unchecked = batch.records.get(record_type='event', payload__title='Unchecked Skirmish Event')
+        self.assertEqual(ev_checked.review_status, 'approved')
+        self.assertEqual(ev_unchecked.review_status, 'rejected')
+
+        # Toggle person to Text / Notes Only -> removed from BOTH checked & unchecked staged events; canonical DB untouched
+        update_staged_record(stapp_rec, self.editor, {'track_as_record': False})
+        ev_checked.refresh_from_db()
+        ev_unchecked.refresh_from_db()
+        self.assertEqual([pt['name'] for pt in ev_checked.payload['participants']], ['Nicholas Earp'])
+        self.assertEqual(ev_unchecked.payload['participants'], [])
+        self.assertTrue(EventParticipant.objects.filter(event=canon_ev, person=canon_person).exists())
+
+        # Toggle person back to Track as Record -> re-added (with extracted role) to BOTH events
+        update_staged_record(stapp_rec, self.editor, {'track_as_record': True})
+        ev_checked.refresh_from_db()
+        ev_unchecked.refresh_from_db()
+        self.assertIn({'name': 'Wyatt Berry Stapp', 'role': 'Commander'}, ev_checked.payload['participants'])
+        self.assertIn({'name': 'Wyatt Berry Stapp', 'role': 'Captain'}, ev_unchecked.payload['participants'])
+
+    def test_location_uncheck_warning_while_referenced_by_checked_event(self):
+        from .staging import create_staging_batch
+
+        raw = {
+            'title': 'Location Guard Test',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'quote': 'Nicholas enlisted in Monmouth, Illinois.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {'record_type': 'location', 'track_as_record': True, 'payload': {'name': 'Monmouth, Illinois'}},
+                        {
+                            'record_type': 'event',
+                            'payload': {
+                                'title': 'Nicholas Earp Enlists',
+                                'start_date': '1846',
+                                'location': 'Monmouth, Illinois',
+                            },
+                        },
+                    ],
+                }
+            ],
+        }
+        batch = create_staging_batch(self.editor, raw, timeline_id=self.tl.id, source_id=self.source.id)
+        loc_rec = batch.records.get(record_type='location', payload__name='Monmouth, Illinois')
+        ev_rec = batch.records.get(record_type='event', payload__title='Nicholas Earp Enlists')
+
+        self.client.force_login(self.editor)
+        # Uncheck location while checked event uses it -> HTTP 400 warning
+        resp1 = self.client.patch(
+            f'/api/staging/records/{loc_rec.id}/',
+            data=json.dumps({'review_status': 'rejected'}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp1.status_code, 400)
+        self.assertIn('Cannot remove Monmouth, Illinois as a location while it is used in Nicholas Earp Enlists.', resp1.json()['error'])
+        loc_rec.refresh_from_db()
+        self.assertEqual(loc_rec.review_status, 'approved')
+
+        # Set to Text / Notes Only while checked event uses it -> HTTP 400 warning
+        resp2 = self.client.patch(
+            f'/api/staging/records/{loc_rec.id}/',
+            data=json.dumps({'track_as_record': False}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp2.status_code, 400)
+        self.assertIn('Nicholas Earp Enlists', resp2.json()['error'])
+        loc_rec.refresh_from_db()
+        self.assertTrue(loc_rec.track_as_record)
+
+        # Uncheck conflicting event first -> now location uncheck succeeds
+        resp3 = self.client.patch(
+            f'/api/staging/records/{ev_rec.id}/',
+            data=json.dumps({'review_status': 'rejected'}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp3.status_code, 200)
+        resp4 = self.client.patch(
+            f'/api/staging/records/{loc_rec.id}/',
+            data=json.dumps({'review_status': 'rejected'}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp4.status_code, 200)
+        loc_rec.refresh_from_db()
+        self.assertEqual(loc_rec.review_status, 'rejected')
+
+    def test_selective_snippet_commit_and_full_passage_backlink_roundtrip(self):
+        from .interchange import export_workspace_bundle
+        from .importers.json_importer import JsonEventImporter
+        from .staging import commit_batch, create_staging_batch, update_staged_record
+
+        full_quote = (
+            'Full passage text kept once at the passage level, covering Nicholas Earp joining a '
+            'Monmouth volunteer brigade under Wyatt Berry Stapp and later fighting in Vera Cruz '
+            'before returning by December 1847.'
+        )
+        snip1 = 'As soon as Monmouth began organizing a volunteer brigade, Nicholas signed up.'
+        snip2 = 'The Illinois Mounted Volunteers went off to fight in Vera Cruz, and by December 1847 Nicholas was back home'
+
+        raw = {
+            'title': 'Selective Snippet Commit',
+            'passages': [
+                {
+                    'passage_id': 'p24-example',
+                    'page_range': '24',
+                    'citation_detail': 'p. 24',
+                    'quote': full_quote,
+                    'relevance': 'high',
+                    'extractions': [
+                        {
+                            'record_type': 'event',
+                            'payload': {
+                                'title': 'Nicholas Earp Serves with Illinois Mounted Volunteers',
+                                'description': 'Edited concise event description.',
+                                'quote_snippets': [snip1, snip2],
+                                'start_date': '1846',
+                            },
+                        }
+                    ],
+                }
+            ],
+        }
+        batch = create_staging_batch(self.editor, raw, timeline_id=self.tl.id, source_id=self.source.id)
+        ev_rec = batch.records.get(record_type='event')
+        pl = dict(ev_rec.payload)
+        pl['quote_snippet_attachments'] = [True, False]
+        update_staged_record(ev_rec, self.editor, {'payload': pl})
+
+        commit_batch(batch, self.editor)
+        ev = TimelineEvent.objects.get(title='Nicholas Earp Serves with Illinois Mounted Volunteers')
+        self.assertEqual(ev.description, 'Edited concise event description.')
+
+        ev_ct = ContentType.objects.get_for_model(TimelineEvent)
+        notes = list(SourcedNote.objects.filter(content_type=ev_ct, object_id=ev.pk, note_type='quote'))
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(notes[0].text, snip1)
+        self.assertEqual(notes[0].staged_passage.passage_id, 'p24-example')
+        self.assertEqual(notes[0].passage_meta.get('full_quote'), full_quote)
+        self.assertEqual(notes[0].passage_meta.get('citation_detail'), 'p. 24')
+
+        # Event detail API exposes passage_provenance
+        self.client.force_login(self.editor)
+        ev_api = self.client.get(f'/api/events/{ev.id}/').json()
+        sn_api = ev_api['event']['sourced_notes'][0]
+        self.assertEqual(sn_api['text'], snip1)
+        self.assertIsNotNone(sn_api['passage_provenance'])
+        self.assertEqual(sn_api['passage_provenance']['passage_id'], 'p24-example')
+        self.assertEqual(sn_api['passage_provenance']['full_quote'], full_quote)
+
+        # v2 export & re-import preserves passage_meta
+        bundle = export_workspace_bundle(user=self.editor)
+        exported_ev = next(e for e in bundle['events'] if e['title'] == ev.title)
+        self.assertEqual(exported_ev['sourced_notes'][0]['passage_meta']['full_quote'], full_quote)
+        notes[0].delete()
+        JsonEventImporter(user=self.editor).import_bundle(bundle, mode="commit")
+        reimported_note = SourcedNote.objects.get(content_type=ev_ct, object_id=ev.pk, note_type='quote')
+        self.assertEqual(reimported_note.passage_meta.get('full_quote'), full_quote)

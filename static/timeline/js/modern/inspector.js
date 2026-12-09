@@ -492,6 +492,26 @@
     const privateBadge = n.is_private
       ? '<span class="tw-badge" style="background:rgba(244,63,94,.12);color:var(--rose);font-size:10px;padding:1px 6px;"><i class="fa-solid fa-lock" style="font-size:8.5px;margin-right:3px;"></i>Private</span>'
       : '';
+    const prov = n.passage_provenance && typeof n.passage_provenance === 'object' ? n.passage_provenance : null;
+    let passageBacklinkHtml = '';
+    if (prov && prov.full_quote && prov.full_quote.trim() !== (n.text || '').trim()) {
+      const pMetaBits = [
+        prov.passage_id ? `(${escapeHtml(prov.passage_id)})` : '',
+        prov.citation_detail ? `· ${escapeHtml(prov.citation_detail)}` : '',
+      ].filter(Boolean).join(' ');
+      passageBacklinkHtml = `
+        <details class="tw-sn-passage-ref">
+          <summary>
+            <i class="fa-solid fa-book-open" style="font-size:9.5px;margin-right:4px;color:var(--accent);"></i>
+            View full passage ${pMetaBits}
+          </summary>
+          <blockquote class="tw-sn-full-passage-quote">${escapeHtml(prov.full_quote)}</blockquote>
+        </details>`;
+    }
+    const passageChipHtml = (prov && prov.passage_id)
+      ? `<span class="tw-chip" style="font-size:10px;padding:1px 6px;margin-left:auto;">Passage ${escapeHtml(prov.passage_id)}</span>`
+      : '';
+
     const srcObj = n.source && typeof n.source === 'object' ? n.source : null;
     const pinpoint = n.citation_detail ? `<span>, ${escapeHtml(n.citation_detail)}</span>` : '';
     let footerHtml = '';
@@ -504,11 +524,12 @@
             <span>${escapeHtml(srcObj.title)}</span>
           </a>${pinpoint}
           ${tierBadge}
+          ${passageChipHtml}
         </div>`;
     } else if (n.citation_detail) {
-      footerHtml = `<div class="tw-sn-footer"><span>${escapeHtml(n.citation_detail)}</span></div>`;
+      footerHtml = `<div class="tw-sn-footer"><span>${escapeHtml(n.citation_detail)}</span>${passageChipHtml}</div>`;
     } else {
-      footerHtml = `<div class="tw-sn-footer"><span class="tw-sn-unsourced">Unsourced entry</span></div>`;
+      footerHtml = `<div class="tw-sn-footer"><span class="tw-sn-unsourced">Unsourced entry</span>${passageChipHtml}</div>`;
     }
 
     return `
@@ -525,6 +546,7 @@
             ${canEdit && n.id ? `<button type="button" data-delete-sourced-note="${n.id}" title="Remove entry" style="border:none;background:transparent;color:var(--text-muted);cursor:pointer;padding:0 4px;font-size:13px;line-height:1;flex-shrink:0;">&times;</button>` : ''}
           </div>` : ''}
         <div class="tw-sn-body tw-prose">${renderMarkdown(n.text || '')}</div>
+        ${passageBacklinkHtml}
         ${footerHtml}
       </div>`;
   }

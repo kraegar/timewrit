@@ -542,6 +542,7 @@ def export_workspace_bundle(user=None, timeline_ids=None):
                 "dispute_group": note.dispute_group or "",
                 "sequence": note.sequence,
                 "is_private": bool(note.is_private),
+                "passage_meta": note.passage_meta if isinstance(getattr(note, "passage_meta", None), dict) else {},
             })
         return items
 

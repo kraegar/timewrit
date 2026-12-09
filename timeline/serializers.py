@@ -204,6 +204,26 @@ def serialize_sourced_notes(notes_manager, sources_cache=None, include_private=F
                 'source_title': d_src.title if d_src else '',
                 'is_resolved': bool(df.is_resolved),
             })
+        p_meta = note.passage_meta if isinstance(getattr(note, 'passage_meta', None), dict) else {}
+        if not p_meta and getattr(note, 'staged_passage_id', None) and getattr(note, 'staged_passage', None):
+            sp = note.staged_passage
+            p_meta = {
+                'passage_id': sp.passage_id or '',
+                'citation_detail': note.citation_detail or sp.citation_detail or '',
+                'page_range': sp.page_range or '',
+                'full_quote': (sp.quote or '').strip(),
+                'batch_id': sp.batch_id,
+            }
+        passage_provenance = None
+        if p_meta and (p_meta.get('full_quote') or p_meta.get('passage_id')):
+            passage_provenance = {
+                'passage_id': p_meta.get('passage_id') or '',
+                'citation_detail': p_meta.get('citation_detail') or (note.citation_detail or ''),
+                'page_range': p_meta.get('page_range') or '',
+                'full_quote': p_meta.get('full_quote') or '',
+                'batch_id': p_meta.get('batch_id'),
+                'staged_passage_id': getattr(note, 'staged_passage_id', None),
+            }
         items.append({
             'id': note.id,
             'note_type': note.note_type or 'fact',
@@ -218,6 +238,7 @@ def serialize_sourced_notes(notes_manager, sources_cache=None, include_private=F
             'disputes': linked_disputes,
             'sequence': note.sequence,
             'is_private': bool(note.is_private),
+            'passage_provenance': passage_provenance,
         })
     return items
 

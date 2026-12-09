@@ -267,7 +267,7 @@ def event_detail_json(request, event_id):
     """Returns fresh serialized Event details (including editable FK/M2M IDs for staff)."""
     event = get_object_or_404(
         TimelineEvent.objects.select_related('location', 'end_location', 'owner')
-        .prefetch_related('timelines', 'people', 'participants__person__aliases', 'participants__source', 'location__aliases', 'end_location__aliases', 'tags', 'additional_images', 'attachments', 'disputed_facts__source', 'disputed_facts__disputed_note', 'research_questions', 'sourced_notes__source', 'sourced_notes__disputes__source', 'citations__source'),
+        .prefetch_related('timelines', 'people', 'participants__person__aliases', 'participants__source', 'location__aliases', 'end_location__aliases', 'tags', 'additional_images', 'attachments', 'disputed_facts__source', 'disputed_facts__disputed_note', 'research_questions', 'sourced_notes__source', 'sourced_notes__staged_passage', 'sourced_notes__disputes__source', 'citations__source'),
         pk=event_id,
     )
     if not _can_view_private_record(event, request.user):
@@ -7660,6 +7660,7 @@ def staging_record_patch_json(request, record_id):
             'review_status': record.review_status,
             'reviewer_notes': record.reviewer_notes,
         },
+        'records': batch_ser['records'],
         'coalesced_entities': batch_ser['coalesced_entities'],
         'counts': batch_ser['counts'],
     })
