@@ -337,7 +337,7 @@
           <input type="hidden" name="fact_id" value="">
           <div id="m-dispute-form-heading" style="font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase;">Record Conflicting Field Value</div>
           <div style="font-size:11px;color:var(--text-muted);line-height:1.4;">
-            Use this for conflicting scalar values (dates, locations, names/titles, descriptions). For side-by-side competing primary-source quotes/accounts, use a <strong>Sourced Fact &amp; Quote</strong> with a shared competing accounts group tag above.
+            Record a competing or alternative value/claim (<code>alternative_value</code>) for a specific field or contested question rather than creating a primary or standalone event. For side-by-side competing primary-source quotes/accounts, use a <strong>Sourced Fact &amp; Quote</strong> with a shared competing accounts group tag above.
           </div>
           <select name="field_name" class="tw-select" style="width:100%;font-size:12px;">
             ${fieldOptions.map(([val, label]) => `<option value="${escapeHtml(val)}">${escapeHtml(label)}</option>`).join('')}
@@ -485,7 +485,8 @@
   };
 
   function _renderSingleSourcedNoteCard(n, canEdit) {
-    const { escapeHtml, renderMarkdown, renderSourceTierBadge } = window.TW.utils;
+    const { escapeHtml, renderMarkdown, renderSourceTierBadge, formatHistoriographicalLabel } = window.TW.utils;
+    const displayLabel = formatHistoriographicalLabel ? formatHistoriographicalLabel(n.label) : (n.label || '');
     const typeCls = n.note_type === 'quote' ? 'is-quote' : (n.note_type === 'note' ? 'is-note' : '');
     const typeBadge = n.note_type === 'quote'
       ? '<span class="tw-sn-type-badge"><i class="fa-solid fa-quote-left" style="font-size:9px;margin-right:3px;"></i>Quote</span>'
@@ -541,7 +542,7 @@
            ${n.disputes.map(d => `
              <div style="font-size:11px;display:flex;align-items:flex-start;justify-content:space-between;gap:6px;">
                <div style="min-width:0;flex:1;color:var(--text-secondary);">
-                 <strong style="color:var(--rose);"><i class="fa-solid fa-scale-unbalanced" style="font-size:9.5px;margin-right:3px;"></i>${escapeHtml(d.claim_label || 'Competing Account')}</strong>:
+                 <strong style="color:var(--rose);"><i class="fa-solid fa-scale-unbalanced" style="font-size:9.5px;margin-right:3px;"></i>${escapeHtml(formatHistoriographicalLabel ? formatHistoriographicalLabel(d.claim_label, 'Competing Account') : (d.claim_label || 'Competing Account'))}</strong>:
                  <span>${escapeHtml((d.alternative_value || '').slice(0, 140))}${(d.alternative_value || '').length > 140 ? '…' : ''}</span>
                </div>
                <button type="button" data-jump-dispute="${d.id}" class="tw-btn tw-btn-ghost" style="padding:1px 6px;font-size:10px;color:var(--rose);flex-shrink:0;">View</button>
@@ -551,10 +552,10 @@
 
     return `
       <div class="tw-sn-card ${typeCls}"${n.id ? ` id="m-sn-${n.id}"` : ''}>
-        ${(n.label || n.date_context || typeBadge || disputedBadge || privateBadge || canEdit) ? `
+        ${(displayLabel || n.date_context || typeBadge || disputedBadge || privateBadge || canEdit) ? `
           <div class="tw-sn-header">
             <div class="tw-sn-meta">
-              ${n.label ? `<span class="tw-sn-label">${escapeHtml(n.label)}</span>` : ''}
+              ${displayLabel ? `<span class="tw-sn-label">${escapeHtml(displayLabel)}</span>` : ''}
               ${n.date_context ? `<span class="tw-sn-period"><i class="fa-regular fa-calendar" style="margin-right:3px;opacity:.7;"></i>${escapeHtml(n.date_context)}</span>` : ''}
               ${typeBadge}
               ${disputedBadge}
@@ -576,7 +577,9 @@
   function _isRawStagedMention(n) {
     if (!n) return false;
     const lbl = (n.label || '').trim();
-    return n.note_type === 'quote' && /^Staged\s+/i.test(lbl);
+    if (n.note_type !== 'quote') return false;
+    if (/^Staged\s+Disputed\s+Fact$/i.test(lbl)) return false;
+    return /^Staged\s+/i.test(lbl) || /^(?:Biographical Mention|Place Mention|Relationship Mention|Source Mention)$/i.test(lbl);
   }
 
   function _renderSourcedNotesSection(entityType, entityId, notes, canEdit = false) {
@@ -637,7 +640,7 @@
       <details class="tw-staged-mentions-details" ${curatedNotes.length === 0 ? 'open' : ''} style="margin-top:${curatedNotes.length ? '10px' : '0'};border:1px solid var(--border-subtle);border-radius:8px;padding:7px 10px;background:var(--bg-subtle);">
         <summary style="cursor:pointer;font-size:11.5px;font-weight:700;color:var(--text-secondary);display:flex;align-items:center;justify-content:space-between;gap:8px;">
           <span><i class="fa-solid fa-quote-left" style="color:var(--accent);margin-right:5px;font-size:10.5px;"></i>Source Mentions (${stagedMentions.length})</span>
-          <span style="font-size:10.5px;font-weight:500;color:var(--text-muted);">Raw staged quotes</span>
+          <span style="font-size:10.5px;font-weight:500;color:var(--text-muted);">Passage excerpts</span>
         </summary>
         <div class="tw-sn-list" style="margin-top:8px;">
           ${_buildNoteBlocks(stagedMentions)}
@@ -653,6 +656,9 @@
         <input type="hidden" name="note_id" value="">
         <input type="hidden" name="batch_id" value="">
         <div id="m-sn-form-heading" style="font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase;">Add Sourced Fact or Quote</div>
+        <div style="font-size:11px;color:var(--text-muted);line-height:1.35;">
+          Attach a quote, fact, or analysis note to this record. For a competing value/claim on a field, use <strong>+ Add Dispute</strong> instead.
+        </div>
         <div class="tw-sn-editor-top" style="grid-template-columns:115px 1fr 110px;">
           <select name="note_type" class="tw-select" style="width:100%;font-size:12px;">
             <option value="fact">Statement / Fact</option>

@@ -1,4 +1,5 @@
 import copy
+import datetime
 import json
 import os
 import re
@@ -50,6 +51,7 @@ from .models import (
     DisputedFact,
     EntityCitation,
     EventParticipant,
+    GENDER_CHOICES,
     IngestionBatch,
     Location,
     LocationAlias,
@@ -57,6 +59,7 @@ from .models import (
     Person,
     PersonAlias,
     PersonRelationship,
+    SOURCED_NOTE_TYPE_CHOICES,
     SOURCE_TIER_CHOICES,
     Source,
     SourcedNote,
@@ -170,6 +173,8 @@ def get_staging_schema_payload():
         'record_types': list(VALID_RECORD_TYPES),
         'relationship_types': [c[0] for c in PersonRelationship.RELATIONSHIP_CHOICES],
         'dispute_fields': [c[0] for c in DisputedFact.DISPUTED_FIELD_CHOICES],
+        'note_types': [c[0] for c in SOURCED_NOTE_TYPE_CHOICES],
+        'gender_choices': [c[0] for c in GENDER_CHOICES],
         'relevance_levels': list(VALID_RELEVANCE_LEVELS),
         'extractor_prompt_template': PASSAGE_EXTRACTOR_PROMPT_TEMPLATE,
     }
@@ -292,7 +297,7 @@ def _sanitize_staged_aliases(payload, record_type):
     cleaned = []
     seen = set()
     for raw_al in payload.get('aliases') or []:
-        clean_al, is_moniker, _ = _unpack_staged_alias(raw_al)
+        clean_al, is_moniker, alias_type = _unpack_staged_alias(raw_al)
         if not clean_al:
             continue
         cls = _classify_staged_alias(clean_al, canonical, record_type, is_moniker=is_moniker)
@@ -301,8 +306,13 @@ def _sanitize_staged_aliases(payload, record_type):
         key = clean_al.lower()
         if key not in seen:
             seen.add(key)
-            if isinstance(raw_al, dict) and is_moniker:
-                cleaned.append({'name': clean_al, 'is_moniker': True})
+            if isinstance(raw_al, dict) and (is_moniker or (alias_type and alias_type != 'other')):
+                entry = {'name': clean_al}
+                if _clean_str(raw_al.get('alias_type')):
+                    entry['alias_type'] = alias_type
+                if is_moniker:
+                    entry['is_moniker'] = True
+                cleaned.append(entry)
             else:
                 cleaned.append(clean_al)
     payload['aliases'] = cleaned
@@ -1758,7 +1768,7 @@ def update_staged_record(record, user, data):
                         continue
                     cleaned_disputes.append({
                         'field_name': fname,
-                        'claim_label': _clean_str(item.get('claim_label'), 120) or 'Final Pass AI Review',
+                        'claim_label': _clean_str(item.get('claim_label'), 120) or 'Alternative Claim',
                         'alternative_value': alt_val,
                         'notes': _clean_str(item.get('notes'), 500) or '',
                     })
@@ -1961,6 +1971,16 @@ def _get_or_create_deduped_sourced_note(
     return note, True
 
 
+_VERBATIM_QUOTE_LABELS = {
+    'person': 'Biographical Mention',
+    'location': 'Place Mention',
+    'event': 'Event Quote',
+    'relationship': 'Relationship Mention',
+    'dispute': 'Competing Account',
+    'sourced_note': 'Source Excerpt',
+}
+
+
 def _attach_verbatim_quote_note(obj, rec, batch, user):
     quote = (rec.verbatim_quote or '').strip()
     if not quote or not obj or not obj.pk:
@@ -1971,7 +1991,7 @@ def _attach_verbatim_quote_note(obj, rec, batch, user):
         citation_detail=rec.citation_detail,
         text=quote,
         note_type='quote',
-        label=f"Staged {rec.get_record_type_display()}",
+        label=_VERBATIM_QUOTE_LABELS.get(rec.record_type, 'Source Mention'),
         owner=user,
         staged_passage=rec.passage,
         passage_meta=_build_passage_meta(rec, batch),
@@ -2329,7 +2349,7 @@ def _route_date_conflict_to_dispute(obj, field_name, raw_val, raw_prec, raw_gran
         field_name=field_name,
         alternative_value=_clean_str(raw_val),
         source=batch.source,
-        claim_label='Staged Source Account',
+        claim_label='Competing Account',
         citation_detail=rec.citation_detail,
         notes=_clean_str(rec.verbatim_quote, 300) or None,
         owner=user,
@@ -2497,6 +2517,21 @@ def _commit_person(rec, batch, user, resolved_map, cal_cfg, extra_records=None, 
         before_snap = _snapshot_entity_for_merge('person', person)
         if apply_enrich:
             _apply_person_enrichment(person, meta, cal_cfg, batch=batch, user=user)
+        person_extra_fields = []
+        inc_burial = _clean_str(p.get('burial_location'), 255)
+        if inc_burial and not (person.burial_location or '').strip():
+            person.burial_location = inc_burial
+            person_extra_fields.append('burial_location')
+        inc_wiki = _clean_str(p.get('wikipedia_url'), 200)
+        if inc_wiki and not (person.wikipedia_url or '').strip():
+            person.wikipedia_url = inc_wiki
+            person_extra_fields.append('wikipedia_url')
+        inc_gender = _clean_str(p.get('gender')).lower()
+        if inc_gender in VALID_GENDERS and inc_gender != 'unknown' and (person.gender in (None, '', 'unknown')):
+            person.gender = inc_gender
+            person_extra_fields.append('gender')
+        if person_extra_fields:
+            person.save(update_fields=person_extra_fields)
         for df in ('birth_date', 'death_date'):
             if p.get(df):
                 _route_date_conflict_to_dispute(
@@ -2513,6 +2548,8 @@ def _commit_person(rec, batch, user, resolved_map, cal_cfg, extra_records=None, 
             disambiguation=_clean_str(p.get('disambiguation'), 255) or None,
             description=_clean_str(p.get('description')) or None,
             gender=gender,
+            burial_location=_clean_str(p.get('burial_location'), 255) or None,
+            wikipedia_url=_clean_str(p.get('wikipedia_url'), 200) or None,
             owner=user,
         )
         _apply_parsed_date(
@@ -2866,6 +2903,61 @@ def _fill_blank_event_locations(
     return bool(updated_fields)
 
 
+def _parse_time_field(raw_val):
+    if raw_val in (None, ''):
+        return None
+    if isinstance(raw_val, datetime.time):
+        return raw_val
+    s = _clean_str(raw_val)
+    if not s:
+        return None
+    parts = s.split(':')
+    if len(parts) not in (2, 3):
+        return None
+    try:
+        hh = int(parts[0])
+        mm = int(parts[1])
+        ss = int(parts[2]) if len(parts) == 3 else 0
+        return datetime.time(hh, mm, ss)
+    except (TypeError, ValueError):
+        return None
+
+
+def _assign_event_parent(ev, parent_ev):
+    """Assigns `ev.parent = parent_ev` only if it does not introduce a cycle or self-reference."""
+    if not ev or not ev.pk or not parent_ev or not parent_ev.pk or parent_ev.pk == ev.pk:
+        return False
+    curr = parent_ev
+    visited = {ev.pk}
+    while curr is not None:
+        if curr.pk in visited:
+            return False
+        visited.add(curr.pk)
+        curr = curr.parent if curr.parent_id else None
+    ev.parent = parent_ev
+    ev.save(update_fields=['parent'])
+    return True
+
+
+def _resolve_event_parent(payload, resolved_map, user):
+    if not isinstance(payload, dict):
+        return None
+    raw_pid = payload.get('parent_event_id')
+    if raw_pid not in (None, '', False) and not isinstance(raw_pid, bool):
+        try:
+            pid = int(raw_pid)
+        except (TypeError, ValueError):
+            pid = None
+        if pid and pid > 0:
+            cand = TimelineEvent.objects.filter(pk=pid).first()
+            if cand and can_edit_entity(user, cand):
+                return cand
+    parent_title = _clean_str(payload.get('parent_event'), 255)
+    if parent_title:
+        return _resolve_named_entity(TimelineEvent, parent_title, resolved_map, 'event')
+    return None
+
+
 def _commit_event(
     rec,
     batch,
@@ -2917,11 +3009,33 @@ def _commit_event(
                     field_name='location',
                     alternative_value=_clean_str(p['location']),
                     source=batch.source,
-                    claim_label='Staged Source Account',
+                    claim_label='Competing Account',
                     citation_detail=rec.citation_detail,
                     notes=_clean_str(rec.verbatim_quote, 300) or None,
                     owner=user,
                 )
+        ev_extra_fields = []
+        inc_st = _parse_time_field(p.get('start_time'))
+        if inc_st is not None and ev.start_time is None:
+            ev.start_time = inc_st
+            ev_extra_fields.append('start_time')
+        inc_et = _parse_time_field(p.get('end_time'))
+        if inc_et is not None and ev.end_time is None:
+            ev.end_time = inc_et
+            ev_extra_fields.append('end_time')
+        inc_do = p.get('day_order')
+        if isinstance(inc_do, int) and not isinstance(inc_do, bool) and ev.day_order is None:
+            ev.day_order = inc_do
+            ev_extra_fields.append('day_order')
+        if bool(p.get('is_era_band')) and not ev.is_era_band:
+            ev.is_era_band = True
+            ev_extra_fields.append('is_era_band')
+        if ev_extra_fields:
+            ev.save(update_fields=ev_extra_fields)
+        if ev.parent_id is None:
+            parent_ev = _resolve_event_parent(p, resolved_map, user)
+            if parent_ev is not None:
+                _assign_event_parent(ev, parent_ev)
     else:
         loc_obj = None
         loc_name = _clean_str(p.get('location'), 255)
@@ -2962,6 +3076,10 @@ def _commit_event(
         ev = TimelineEvent(
             title=title,
             description=_clean_str(p.get('description')) or '',
+            start_time=_parse_time_field(p.get('start_time')),
+            end_time=_parse_time_field(p.get('end_time')),
+            day_order=p.get('day_order') if (isinstance(p.get('day_order'), int) and not isinstance(p.get('day_order'), bool)) else None,
+            is_era_band=bool(p.get('is_era_band')),
             location=loc_obj,
             end_location=end_loc_obj,
             is_approximate_route=is_approx_route,
@@ -2997,6 +3115,9 @@ def _commit_event(
                 ev.end_date_granularity = 'day'
         ev.save()
         created_new = True
+        parent_ev = _resolve_event_parent(p, resolved_map, user)
+        if parent_ev is not None:
+            _assign_event_parent(ev, parent_ev)
 
     if batch.timeline_id:
         ev.timelines.add(batch.timeline)
@@ -3577,7 +3698,7 @@ def _attach_staged_disputes_from_meta(target, rec, batch, user):
             field_name=fname,
             alternative_value=alt_val,
             source=batch.source,
-            claim_label=_clean_str(item.get('claim_label'), 120) or 'Final Pass AI Review',
+            claim_label=_clean_str(item.get('claim_label'), 120) or 'Alternative Claim',
             citation_detail=rec.citation_detail,
             notes=_clean_str(item.get('notes'), 500) or _clean_str(rec.verbatim_quote, 300) or None,
             owner=user,
@@ -4070,6 +4191,7 @@ def commit_batch(batch, user, record_ids=None):
         enriched_count = 0
         notes_attached = 0
         committed_locations = []
+        committed_events = []
         batch_event_quote_participants = []
         deferred_untracked_recs = []
 
@@ -4259,6 +4381,7 @@ def commit_batch(batch, user, record_ids=None):
                     notes_attached += _attach_event_snippet_quote_notes(target, rec, batch, user)
                     skip_auto_quote_note = True
                 rec.matched_entity_id = target.pk
+                committed_events.append((target, rec))
                 if rec.passage_id:
                     passage_event_map.setdefault(rec.passage_id, target)
                     if isinstance((rec.payload or {}).get('quote_snippets'), list) and len((rec.payload or {}).get('quote_snippets')) > 0:
@@ -4372,6 +4495,12 @@ def commit_batch(batch, user, record_ids=None):
             committed_record_ids.add(rec.id)
             rec.review_status = 'committed'
             rec.save(update_fields=['review_status', 'matched_entity_id'])
+
+        for ev_obj, ev_rec in committed_events:
+            if ev_obj.parent_id is None:
+                p_ev = _resolve_event_parent(ev_rec.payload or {}, resolved_map, user)
+                if p_ev is not None:
+                    _assign_event_parent(ev_obj, p_ev)
 
         if promotion_stats['committed'] > 0:
             created_count += promotion_stats['created']

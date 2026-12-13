@@ -15918,3 +15918,296 @@ class ConsolidatedStagingImportMergeTests(TestCase):
         self.assertEqual(audit.snapshot_json['after']['description'], 'Known in Lincoln County.')
 
 
+class StagingParityAndHistoriographicalLabelTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='parity_researcher', password='pw')
+        self.other_user = User.objects.create_user(username='parity_other', password='pw')
+        self.tl = Timeline.objects.create(name='Parity Timeline', owner=self.user)
+        self.source = Source.objects.create(
+            title='Primary County Ledger',
+            source_tier='primary',
+            owner=self.user,
+        )
+        self.client.force_login(self.user)
+
+    def test_inline_editing_staged_dispute_and_sourced_note_standalone_and_nested(self):
+        from .staging import commit_batch, create_staging_batch, update_staged_record
+
+        raw = {
+            'title': 'Dispute and Note Inline Edit Batch',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'citation_detail': 'p. 14',
+                    'quote': 'Witnesses disagreed on who fired first at the corral.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {
+                            'record_type': 'event',
+                            'name_or_title': 'Corral Confrontation',
+                            'payload': {
+                                'title': 'Corral Confrontation',
+                                'start_date': '1881-10-26',
+                                'end_date': '1881-10-26',  # point event duplicate must normalize to None
+                            },
+                        },
+                        {
+                            'record_type': 'dispute',
+                            'payload': {
+                                'target_type': 'event',
+                                'target_name': 'Corral Confrontation',
+                                'field_name': 'claim',
+                                'claim_label': 'Initial claim',
+                                'alternative_value': 'Initial value',
+                                'notes': 'Initial note',
+                            },
+                        },
+                        {
+                            'record_type': 'sourced_note',
+                            'payload': {
+                                'target_type': 'event',
+                                'target_name': 'Corral Confrontation',
+                                'note_type': 'fact',
+                                'label': 'Initial Label',
+                                'date_context': '1881',
+                                'text': 'Initial sourced note text.',
+                            },
+                        },
+                    ],
+                },
+            ],
+        }
+        batch = create_staging_batch(self.user, raw, timeline_id=self.tl.id, source_id=self.source.id)
+        ev_rec = batch.records.get(record_type='event')
+        disp_rec = batch.records.get(record_type='dispute')
+        note_rec = batch.records.get(record_type='sourced_note')
+
+        # Point event invariant: duplicate end_date normalized to None
+        self.assertIsNone(ev_rec.payload['end_date'])
+
+        # Inline PATCH edit via API for dispute and sourced_note
+        resp_disp = self.client.patch(
+            reverse('staging_record_patch_json', args=[disp_rec.id]),
+            data=json.dumps({
+                'payload': {
+                    **disp_rec.payload,
+                    'field_name': 'description',
+                    'claim_label': 'Who Fired First',
+                    'alternative_value': 'Billy Claiborne claimed McLaury fired first.',
+                    'notes': 'Coroner inquest testimony.',
+                },
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_disp.status_code, 200)
+        disp_rec.refresh_from_db()
+        self.assertEqual(disp_rec.payload['field_name'], 'description')
+        self.assertEqual(disp_rec.payload['claim_label'], 'Who Fired First')
+        self.assertEqual(disp_rec.payload['alternative_value'], 'Billy Claiborne claimed McLaury fired first.')
+
+        resp_note = self.client.patch(
+            reverse('staging_record_patch_json', args=[note_rec.id]),
+            data=json.dumps({
+                'reviewer_notes': 'Verified against page 14 scan.',
+                'payload': {
+                    **note_rec.payload,
+                    'note_type': 'note',
+                    'label': 'Eyewitness Account',
+                    'date_context': 'Oct 26, 1881',
+                    'text': 'Updated eyewitness analysis note.',
+                },
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp_note.status_code, 200)
+        note_rec.refresh_from_db()
+        self.assertEqual(note_rec.payload['note_type'], 'note')
+        self.assertEqual(note_rec.payload['label'], 'Eyewitness Account')
+        self.assertEqual(note_rec.reviewer_notes, 'Verified against page 14 scan.')
+
+        # Parent-ignored cascade: rejecting parent event rejects nested dispute & sourced_note
+        update_staged_record(ev_rec, self.user, {'review_status': 'rejected'})
+        disp_rec.refresh_from_db()
+        note_rec.refresh_from_db()
+        self.assertEqual(disp_rec.review_status, 'rejected')
+        self.assertEqual(note_rec.review_status, 'rejected')
+        with self.assertRaises(ValueError):
+            update_staged_record(disp_rec, self.user, {'review_status': 'approved'})
+
+        # Re-approving parent event restores nested children
+        update_staged_record(ev_rec, self.user, {'review_status': 'approved'})
+        disp_rec.refresh_from_db()
+        note_rec.refresh_from_db()
+        self.assertEqual(disp_rec.review_status, 'approved')
+        self.assertEqual(note_rec.review_status, 'approved')
+
+        # Commit and verify edited values landed on canonical models
+        commit_batch(batch, self.user)
+        ev = TimelineEvent.objects.get(title='Corral Confrontation')
+        self.assertIsNone(ev.end_date)
+        ev_ct = ContentType.objects.get_for_model(TimelineEvent)
+        df = DisputedFact.objects.get(content_type=ev_ct, object_id=ev.pk)
+        self.assertEqual(df.field_name, 'description')
+        self.assertEqual(df.claim_label, 'Who Fired First')
+        self.assertEqual(df.alternative_value, 'Billy Claiborne claimed McLaury fired first.')
+        sn = SourcedNote.objects.get(content_type=ev_ct, object_id=ev.pk, label='Eyewitness Account')
+        self.assertEqual(sn.note_type, 'note')
+        self.assertEqual(sn.date_context, 'Oct 26, 1881')
+        self.assertEqual(sn.text, 'Updated eyewitness analysis note.')
+        self.assertIsNotNone(sn.staged_passage)
+        self.assertEqual(sn.passage_meta.get('passage_id'), 'P1')
+
+    def test_event_person_location_staging_drawer_parity_and_commit(self):
+        from .staging import commit_batch, create_staging_batch, update_staged_record
+
+        raw = {
+            'title': 'Model Parity Batch',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'citation_detail': 'p. 22',
+                    'quote': 'Virgil Earp led the afternoon patrol during the 1880s boom.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {
+                            'record_type': 'location',
+                            'payload': {
+                                'name': 'Tombstone, Arizona Territory',
+                                'established_date': '1879',
+                                'ceased_date': '1880s',
+                                'description': 'Silver mining boomtown.',
+                            },
+                        },
+                        {
+                            'record_type': 'person',
+                            'payload': {
+                                'name': 'Virgil Earp',
+                                'gender': 'male',
+                                'burial_location': 'Riverview Cemetery, Portland, OR',
+                                'wikipedia_url': 'https://en.wikipedia.org/wiki/Virgil_Earp',
+                                'aliases': [
+                                    {'name': 'Virge', 'alias_type': 'nickname', 'is_moniker': True},
+                                    {'name': 'Virgil Walter Earp', 'alias_type': 'birth_name'},
+                                ],
+                            },
+                        },
+                        # Child event appears BEFORE parent event to verify 2nd-pass parent resolution
+                        {
+                            'record_type': 'event',
+                            'payload': {
+                                'title': 'Afternoon Patrol',
+                                'parent_event': 'Tombstone Patrol Campaign',
+                                'start_date': '1881-10-26',
+                                'start_time': '14:30',
+                                'end_time': '15:00',
+                                'day_order': 2,
+                                'is_era_band': False,
+                                'location': 'Tombstone, Arizona Territory',
+                                'quote_snippets': ['Led the afternoon patrol.', 'Checked Fremont Street.'],
+                                'quote_snippet_attachments': [True, False],
+                            },
+                        },
+                        {
+                            'record_type': 'event',
+                            'payload': {
+                                'title': 'Tombstone Patrol Campaign',
+                                'start_date': '1881',
+                                'end_date': '1882',
+                                'is_era_band': True,
+                                'location': 'Tombstone, Arizona Territory',
+                            },
+                        },
+                    ],
+                },
+            ],
+        }
+        batch = create_staging_batch(self.user, raw, timeline_id=self.tl.id, source_id=self.source.id)
+        loc_rec = batch.records.get(record_type='location')
+        self.assertEqual(loc_rec.payload['established_date_granularity'], 'year')
+        self.assertNotEqual(loc_rec.payload['established_date_precision'], 'exact')
+        self.assertEqual(loc_rec.payload['ceased_date_granularity'], 'decade')
+        self.assertEqual(loc_rec.payload['ceased_date_precision'], 'decade')
+
+        # Test updating event fields via PATCH (e.g. changing day_order)
+        child_rec = batch.records.get(record_type='event', payload__title='Afternoon Patrol')
+        update_staged_record(child_rec, self.user, {
+            'payload': {**child_rec.payload, 'day_order': 3},
+        })
+
+        commit_batch(batch, self.user)
+
+        loc = Location.objects.get(name='Tombstone, Arizona Territory')
+        self.assertEqual(loc.established_date_granularity, 'year')
+        self.assertNotEqual(loc.established_date_precision, 'exact')
+        self.assertEqual(loc.ceased_date_granularity, 'decade')
+
+        virgil = Person.objects.get(name='Virgil Earp')
+        self.assertEqual(virgil.gender, 'male')
+        self.assertEqual(virgil.burial_location, 'Riverview Cemetery, Portland, OR')
+        self.assertEqual(virgil.wikipedia_url, 'https://en.wikipedia.org/wiki/Virgil_Earp')
+        self.assertTrue(PersonAlias.objects.filter(person=virgil, name='Virge', alias_type='nickname').exists())
+        self.assertTrue(PersonAlias.objects.filter(person=virgil, name='Virgil Walter Earp', alias_type='birth_name').exists())
+
+        parent_ev = TimelineEvent.objects.get(title='Tombstone Patrol Campaign')
+        child_ev = TimelineEvent.objects.get(title='Afternoon Patrol')
+        self.assertTrue(parent_ev.is_era_band)
+        self.assertEqual(child_ev.parent_id, parent_ev.id)
+        self.assertEqual(child_ev.start_time.strftime('%H:%M'), '14:30')
+        self.assertEqual(child_ev.end_time.strftime('%H:%M'), '15:00')
+        self.assertEqual(child_ev.day_order, 3)
+        self.assertIsNone(child_ev.end_date)
+
+        # Only the checked quote_snippet should be attached as SourcedNote
+        ev_ct = ContentType.objects.get_for_model(TimelineEvent)
+        child_notes = SourcedNote.objects.filter(content_type=ev_ct, object_id=child_ev.pk)
+        self.assertEqual(child_notes.count(), 1)
+        self.assertEqual(child_notes.first().text, 'Led the afternoon patrol.')
+
+    def test_historiographical_labels_and_conflict_routing(self):
+        from .staging import commit_batch, create_staging_batch
+
+        existing_p = Person.objects.create(
+            name='Morgan Earp',
+            birth_date='1851-04-24',
+            birth_date_precision='exact',
+            birth_date_granularity='day',
+            owner=self.user,
+        )
+        raw = {
+            'title': 'Historiographical Labels Batch',
+            'passages': [
+                {
+                    'passage_id': 'P1',
+                    'citation_detail': 'p. 9',
+                    'quote': 'Morgan Earp was born in 1852 according to the county register.',
+                    'relevance': 'high',
+                    'extractions': [
+                        {
+                            'record_type': 'person',
+                            'payload': {
+                                'name': 'Morgan Earp',
+                                'birth_date': '1852',
+                            },
+                        },
+                    ],
+                },
+            ],
+        }
+        batch = create_staging_batch(self.user, raw, timeline_id=self.tl.id, source_id=self.source.id)
+        p_rec = batch.records.get(record_type='person')
+        p_rec.matched_entity_id = existing_p.id
+        p_rec.save(update_fields=['matched_entity_id'])
+
+        commit_batch(batch, self.user)
+
+        p_ct = ContentType.objects.get_for_model(Person)
+        notes = SourcedNote.objects.filter(content_type=p_ct, object_id=existing_p.pk)
+        self.assertTrue(notes.filter(label='Biographical Mention').exists())
+        self.assertFalse(notes.filter(label__startswith='Staged ').exists())
+
+        disputes = DisputedFact.objects.filter(content_type=p_ct, object_id=existing_p.pk, field_name='birth_date')
+        self.assertEqual(disputes.count(), 1)
+        self.assertEqual(disputes.first().claim_label, 'Competing Account')
+
+
+

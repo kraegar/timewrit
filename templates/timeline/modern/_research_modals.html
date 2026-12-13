@@ -17,9 +17,12 @@
           <label for="m-rd-log-kind">Record Type</label>
           <select id="m-rd-log-kind" class="tw-select" style="width:100%;">
             <option value="research_question">Research Question (Follow-Up Task)</option>
-            <option value="researcher_note">Private Researcher Note</option>
-            <option value="disputed_fact">Disputed Fact (Conflicting Claim)</option>
+            <option value="researcher_note">Sourced Note (Quote, Fact, or Private Analysis)</option>
+            <option value="disputed_fact">Disputed Fact (Competing / Alternative Claim)</option>
           </select>
+          <div style="font-size:11px;color:var(--text-muted);margin-top:4px;line-height:1.35;">
+            <strong>Research Question:</strong> open verification task · <strong>Sourced Note:</strong> quote, fact, or analysis on a record · <strong>Disputed Fact:</strong> competing field value/claim rather than a primary event.
+          </div>
         </div>
 
         <div id="m-rd-log-target-locked" class="hidden" style="padding:8px 10px;border-radius:8px;background:var(--bg-subtle);border:1px solid var(--border-subtle);font-size:12.5px;">

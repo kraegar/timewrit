@@ -660,7 +660,41 @@
   }
 
   const GRANULARITY_CHOICES = ['day', 'month', 'year', 'decade', 'century'];
-  const PRECISION_CHOICES = ['exact', 'circa', 'before', 'after'];
+  const PRECISION_CHOICES = ['exact', 'circa', 'before', 'after', 'decade'];
+  const DISPUTE_FIELD_OPTIONS = [
+    { value: 'claim', label: 'Specific Claim / Detail' },
+    { value: 'start_date', label: 'Start Date' },
+    { value: 'end_date', label: 'End Date' },
+    { value: 'birth_date', label: 'Birth Date' },
+    { value: 'death_date', label: 'Death Date' },
+    { value: 'established_date', label: 'Established Date' },
+    { value: 'ceased_date', label: 'Ceased Date' },
+    { value: 'location', label: 'Location' },
+    { value: 'end_location', label: 'End Location' },
+    { value: 'name', label: 'Name' },
+    { value: 'title', label: 'Title' },
+    { value: 'description', label: 'Description' },
+  ];
+  const NOTE_TYPE_OPTIONS = [
+    { value: 'fact', label: 'Statement / Fact' },
+    { value: 'quote', label: 'Direct Quote' },
+    { value: 'note', label: 'Analysis / Note' },
+  ];
+  const GENDER_OPTIONS = [
+    { value: 'unknown', label: 'Unknown' },
+    { value: 'male', label: 'Male' },
+    { value: 'female', label: 'Female' },
+    { value: 'non-binary', label: 'Non-binary' },
+    { value: 'intersex', label: 'Intersex' },
+    { value: 'other', label: 'Other' },
+  ];
+  const ALIAS_TYPE_OPTIONS = [
+    { value: 'other', label: 'Other' },
+    { value: 'nickname', label: 'Nickname / Epithet' },
+    { value: 'birth_name', label: 'Birth / Maiden Name' },
+    { value: 'title', label: 'Title / Honorific' },
+    { value: 'variant', label: 'Spelling Variant' },
+  ];
 
   function _syncRecordCopies(recId, mutator) {
     const rid = Number(recId);
@@ -709,6 +743,31 @@
         if (chkEl && recordUpdates && 'review_status' in recordUpdates) {
           chkEl.checked = updated.review_status === 'approved' || updated.review_status === 'committed';
         }
+        const nestedTitleEl = row.querySelector(':scope > .tw-stg-deriv-main .m-stg-nested-title');
+        if (nestedTitleEl) {
+          const up = updated.payload || {};
+          const nextTitle = updated.record_type === 'dispute'
+            ? (up.claim_label || '')
+            : (up.label || up.note_type || '');
+          nestedTitleEl.textContent = nextTitle;
+          nestedTitleEl.style.display = nextTitle ? '' : 'none';
+        }
+        const nestedPrimEl = row.querySelector(':scope > .tw-stg-deriv-main .m-stg-nested-primary');
+        if (nestedPrimEl) {
+          const up = updated.payload || {};
+          const nextPrim = updated.record_type === 'dispute' ? (up.alternative_value || '') : (up.text || '');
+          nestedPrimEl.textContent = nextPrim;
+          nestedPrimEl.style.display = nextPrim ? '' : 'none';
+        }
+        const nestedSecEl = row.querySelector(':scope > .tw-stg-deriv-main .m-stg-nested-secondary');
+        if (nestedSecEl) {
+          const up = updated.payload || {};
+          const nextSec = updated.record_type === 'dispute'
+            ? ((up.notes && up.notes !== up.alternative_value) ? up.notes : '')
+            : (up.date_context ? `Date: ${up.date_context}` : '');
+          nestedSecEl.textContent = nextSec;
+          nestedSecEl.style.display = nextSec ? '' : 'none';
+        }
       }
       _recomputeLocalCounts();
       _renderCountsBar(currentBatch.counts);
@@ -732,6 +791,9 @@
         payload: rec.payload || {},
         reconcile_meta: rec.reconcile_meta || {},
       };
+      if ('reviewer_notes' in rec && rec.reviewer_notes !== undefined) {
+        body.reviewer_notes = rec.reviewer_notes || '';
+      }
       if (rec.record_type === 'relationship') {
         body.relationship_mode = rec.track_as_record !== false ? 'relationship' : 'note_only';
       }
@@ -782,6 +844,38 @@
       if (nm && !seen.has(k)) seen.set(k, nm);
     });
     return Array.from(seen.values()).sort((a, b) => a.localeCompare(b));
+  }
+
+  function _getEventParentOptions(excludeRecId, excludeTitle) {
+    const exclTitleNorm = String(excludeTitle || '').trim().toLowerCase();
+    const staged = [];
+    const seenStaged = new Set();
+    (currentBatch?.records || []).forEach(r => {
+      if (r.record_type !== 'event' || Number(r.id) === Number(excludeRecId)) return;
+      const t = String((r.payload && r.payload.title) || '').trim();
+      const k = t.toLowerCase();
+      if (!t || k === exclTitleNorm || seenStaged.has(k)) return;
+      seenStaged.add(k);
+      staged.push({ value: `staged:${t}`, label: `[Batch] ${t}` });
+    });
+    const existing = [];
+    ((currentBatch?.existing_options && currentBatch.existing_options.event) || []).forEach(o => {
+      const lbl = String(o.label || '').trim();
+      if (!lbl) return;
+      existing.push({ value: `id:${o.id}`, label: lbl });
+    });
+    return staged.concat(existing);
+  }
+
+  function _syncDateSelectsFromRecord(recId, prefix, precSel, granSel) {
+    const fresh = _findRecord(recId);
+    const fp = (fresh && fresh.payload) || {};
+    if (precSel && fp[`${prefix}_precision`]) {
+      precSel.value = fp[`${prefix}_precision`];
+    }
+    if (granSel && fp[`${prefix}_granularity`]) {
+      granSel.value = fp[`${prefix}_granularity`];
+    }
   }
 
   function _makeDrawerField(labelText, inputEl) {
@@ -847,7 +941,11 @@
       _mutateLocalRecord(rec.id, { payloadUpdates: { start_date: startInp.value.trim() || null } });
       syncClearEndBtn();
     });
-    startInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+    startInp.addEventListener('change', () => {
+      _flushDirtyRecords()
+        .then(() => _syncDateSelectsFromRecord(rec.id, 'start_date', startPrecSel, startGranSel))
+        .catch(e => _showError(e.message));
+    });
 
     endInp.addEventListener('input', () => {
       _mutateLocalRecord(rec.id, { payloadUpdates: { end_date: endInp.value.trim() || null } });
@@ -917,9 +1015,74 @@
     grid.appendChild(_makeDrawerField('Granularity', startGranSel));
     grid.appendChild(_makeDrawerField('Precision', startPrecSel));
     grid.appendChild(_makeDrawerField('End Date', endInp));
+
+    const startTimeInp = _el('input', {
+      type: 'time',
+      className: 'tw-input',
+      style: 'font-size:12px;',
+      value: (p.start_time || '').slice(0, 5),
+      disabled: isCommitted,
+    });
+    startTimeInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { start_time: startTimeInp.value || null } }));
+    startTimeInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+
+    const endTimeInp = _el('input', {
+      type: 'time',
+      className: 'tw-input',
+      style: 'font-size:12px;',
+      value: (p.end_time || '').slice(0, 5),
+      disabled: isCommitted,
+    });
+    endTimeInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { end_time: endTimeInp.value || null } }));
+    endTimeInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+
+    const dayOrderInp = _el('input', {
+      type: 'number',
+      step: '1',
+      className: 'tw-input',
+      style: 'font-size:12px;',
+      placeholder: 'Optional sequence #',
+      value: p.day_order !== null && p.day_order !== undefined ? String(p.day_order) : '',
+      disabled: isCommitted,
+    });
+    dayOrderInp.addEventListener('input', () => {
+      const raw = dayOrderInp.value.trim();
+      const parsed = raw === '' ? null : parseInt(raw, 10);
+      _mutateLocalRecord(rec.id, { payloadUpdates: { day_order: Number.isNaN(parsed) ? null : parsed } });
+    });
+    dayOrderInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+
+    const eraBandChk = _el('input', { type: 'checkbox', checked: Boolean(p.is_era_band), disabled: isCommitted });
+    eraBandChk.addEventListener('change', () => {
+      _mutateLocalRecord(rec.id, { payloadUpdates: { is_era_band: Boolean(eraBandChk.checked) } });
+      _flushDirtyRecords().catch(e => _showError(e.message));
+    });
+    const eraBandWrap = _el('label', { style: 'display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer;min-height:30px;' });
+    eraBandWrap.appendChild(eraBandChk);
+    eraBandWrap.appendChild(_el('span', null, 'Render as shaded era band'));
+
+    grid.appendChild(_makeDrawerField('Start Time', startTimeInp));
+    grid.appendChild(_makeDrawerField('End Time', endTimeInp));
+    grid.appendChild(_makeDrawerField('Day Order', dayOrderInp));
+    grid.appendChild(_makeDrawerField('Timeline Band', eraBandWrap));
     grid.appendChild(_makeDrawerField('Location', locSel));
     grid.appendChild(_makeDrawerField('End Location', endLocSel));
     grid.appendChild(_makeDrawerField('Route', approxRouteWrap));
+
+    const parentOpts = _getEventParentOptions(rec.id, p.title);
+    if (parentOpts.length) {
+      const curParentVal = p.parent_event_id ? `id:${p.parent_event_id}` : (p.parent_event ? `staged:${p.parent_event}` : '');
+      const parentSel = _makeSelect(parentOpts, curParentVal, '— None (Top-level event) —', isCommitted);
+      parentSel.addEventListener('change', () => {
+        const val = parentSel.value || '';
+        const updates = val.startsWith('id:')
+          ? { parent_event_id: Number(val.slice(3)), parent_event: null }
+          : (val.startsWith('staged:') ? { parent_event: val.slice(7), parent_event_id: null } : { parent_event: null, parent_event_id: null });
+        _mutateLocalRecord(rec.id, { payloadUpdates: updates });
+        _flushDirtyRecords().catch(e => _showError(e.message));
+      });
+      grid.appendChild(_makeDrawerField('Parent Event', parentSel));
+    }
     drawer.appendChild(grid);
     drawer.appendChild(clearEndBtn);
 
@@ -997,6 +1160,52 @@
     notesInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
     drawer.appendChild(_makeDrawerField('Sourced Notes', notesInp));
 
+    let drawerSnippets = Array.isArray(p.quote_snippets) ? p.quote_snippets.slice() : [];
+    if (!drawerSnippets.length && rec.verbatim_quote) {
+      drawerSnippets = [rec.verbatim_quote];
+    }
+    if (drawerSnippets.length) {
+      const snipField = _el('div', { className: 'tw-stg-drawer-field' });
+      snipField.appendChild(_el('label', null, 'Quote Snippets (Attach to Event)'));
+      const snipList = _el('div', { style: 'display:flex;flex-direction:column;gap:4px;' });
+      drawerSnippets.forEach((snipText, idx) => {
+        const curRec = _findRecord(rec.id) || rec;
+        const curPl = curRec.payload || {};
+        const curAtts = Array.isArray(curPl.quote_snippet_attachments) && curPl.quote_snippet_attachments.length === drawerSnippets.length
+          ? curPl.quote_snippet_attachments
+          : drawerSnippets.map(() => true);
+        const rowLbl = _el('label', { style: 'display:flex;align-items:flex-start;gap:6px;font-size:11.5px;color:var(--text-secondary);cursor:pointer;padding:4px 6px;border:1px solid var(--border-subtle);border-radius:6px;background:var(--bg-subtle);' });
+        const sChk = _el('input', { type: 'checkbox', checked: Boolean(curAtts[idx]), disabled: isCommitted });
+        sChk.style.accentColor = 'var(--accent)';
+        sChk.style.marginTop = '2px';
+        sChk.addEventListener('change', async () => {
+          const latest = _findRecord(rec.id) || rec;
+          const lPl = latest.payload || {};
+          const nextAtts = Array.isArray(lPl.quote_snippet_attachments) && lPl.quote_snippet_attachments.length === drawerSnippets.length
+            ? lPl.quote_snippet_attachments.slice()
+            : drawerSnippets.map(() => true);
+          nextAtts[idx] = sChk.checked;
+          try {
+            await _patchRecord(rec.id, {
+              payload: Object.assign({}, lPl, {
+                quote_snippets: drawerSnippets,
+                quote_snippet_attachments: nextAtts,
+              }),
+            });
+            _renderBatchReview();
+          } catch (err) {
+            sChk.checked = !sChk.checked;
+            _showError(err.message);
+          }
+        });
+        rowLbl.appendChild(sChk);
+        rowLbl.appendChild(_el('span', null, snipText));
+        snipList.appendChild(rowLbl);
+      });
+      snipField.appendChild(snipList);
+      drawer.appendChild(snipField);
+    }
+
     return drawer;
   }
 
@@ -1010,38 +1219,54 @@
     nameInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
     grid.appendChild(_makeDrawerField('Name', nameInp));
 
-    const aliasesStr = (p.aliases || []).map(a => (typeof a === 'object' ? a.name : a)).filter(Boolean).join(', ');
-    const aliasesInp = _el('input', { type: 'text', className: 'tw-input', style: 'font-size:12px;', placeholder: 'Comma-separated aliases', value: aliasesStr, disabled: isCommitted });
-    aliasesInp.addEventListener('input', () => {
-      const list = aliasesInp.value.split(',').map(s => s.trim()).filter(Boolean);
-      _mutateLocalRecord(rec.id, { payloadUpdates: { aliases: list } });
+    const genderSel = _makeSelect(GENDER_OPTIONS, p.gender || 'unknown', null, isCommitted);
+    genderSel.addEventListener('change', () => {
+      _mutateLocalRecord(rec.id, { payloadUpdates: { gender: genderSel.value || 'unknown' } });
+      _flushDirtyRecords().catch(e => _showError(e.message));
     });
-    aliasesInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
-    grid.appendChild(_makeDrawerField('Aliases', aliasesInp));
+    grid.appendChild(_makeDrawerField('Gender', genderSel));
+
+    const burialInp = _el('input', { type: 'text', className: 'tw-input', style: 'font-size:12px;', placeholder: 'Cemetery / burial site', value: p.burial_location || '', disabled: isCommitted });
+    burialInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { burial_location: burialInp.value.trim() || null } }));
+    burialInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+    grid.appendChild(_makeDrawerField('Burial Location', burialInp));
+
+    const wikiInp = _el('input', { type: 'url', className: 'tw-input', style: 'font-size:12px;', placeholder: 'https://en.wikipedia.org/wiki/...', value: p.wikipedia_url || '', disabled: isCommitted });
+    wikiInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { wikipedia_url: wikiInp.value.trim() || null } }));
+    wikiInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+    grid.appendChild(_makeDrawerField('Wikipedia URL', wikiInp));
 
     const bDateInp = _el('input', { type: 'text', className: 'tw-input', style: 'font-size:12px;', placeholder: 'YYYY or YYYY-MM-DD', value: p.birth_date || '', disabled: isCommitted });
-    bDateInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { birth_date: bDateInp.value.trim() || null } }));
-    bDateInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
     const bPrecSel = _makeSelect(PRECISION_CHOICES, p.birth_date_precision || 'exact', null, isCommitted);
+    const bGranSel = _makeSelect(GRANULARITY_CHOICES, p.birth_date_granularity || 'day', null, isCommitted);
+    bDateInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { birth_date: bDateInp.value.trim() || null } }));
+    bDateInp.addEventListener('change', () => {
+      _flushDirtyRecords()
+        .then(() => _syncDateSelectsFromRecord(rec.id, 'birth_date', bPrecSel, bGranSel))
+        .catch(e => _showError(e.message));
+    });
     bPrecSel.addEventListener('change', () => {
       _mutateLocalRecord(rec.id, { payloadUpdates: { birth_date_precision: bPrecSel.value } });
       _flushDirtyRecords().catch(e => _showError(e.message));
     });
-    const bGranSel = _makeSelect(GRANULARITY_CHOICES, p.birth_date_granularity || 'day', null, isCommitted);
     bGranSel.addEventListener('change', () => {
       _mutateLocalRecord(rec.id, { payloadUpdates: { birth_date_granularity: bGranSel.value } });
       _flushDirtyRecords().catch(e => _showError(e.message));
     });
 
     const dDateInp = _el('input', { type: 'text', className: 'tw-input', style: 'font-size:12px;', placeholder: 'YYYY or YYYY-MM-DD', value: p.death_date || '', disabled: isCommitted });
-    dDateInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { death_date: dDateInp.value.trim() || null } }));
-    dDateInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
     const dPrecSel = _makeSelect(PRECISION_CHOICES, p.death_date_precision || 'exact', null, isCommitted);
+    const dGranSel = _makeSelect(GRANULARITY_CHOICES, p.death_date_granularity || 'day', null, isCommitted);
+    dDateInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { death_date: dDateInp.value.trim() || null } }));
+    dDateInp.addEventListener('change', () => {
+      _flushDirtyRecords()
+        .then(() => _syncDateSelectsFromRecord(rec.id, 'death_date', dPrecSel, dGranSel))
+        .catch(e => _showError(e.message));
+    });
     dPrecSel.addEventListener('change', () => {
       _mutateLocalRecord(rec.id, { payloadUpdates: { death_date_precision: dPrecSel.value } });
       _flushDirtyRecords().catch(e => _showError(e.message));
     });
-    const dGranSel = _makeSelect(GRANULARITY_CHOICES, p.death_date_granularity || 'day', null, isCommitted);
     dGranSel.addEventListener('change', () => {
       _mutateLocalRecord(rec.id, { payloadUpdates: { death_date_granularity: dGranSel.value } });
       _flushDirtyRecords().catch(e => _showError(e.message));
@@ -1054,6 +1279,69 @@
     grid.appendChild(_makeDrawerField('Death Precision', dPrecSel));
     grid.appendChild(_makeDrawerField('Death Granularity', dGranSel));
     drawer.appendChild(grid);
+
+    // Aliases with alias_type support
+    const aliasesWrap = _el('div', { className: 'tw-stg-drawer-field' });
+    aliasesWrap.appendChild(_el('label', null, 'Aliases & Epithets'));
+    const aliasChips = _el('div', { className: 'tw-stg-drawer-chips' });
+    const _aliasTypeLabel = (t) => (ALIAS_TYPE_OPTIONS.find(o => o.value === t) || {}).label || t;
+    const renderAliasChips = () => {
+      aliasChips.innerHTML = '';
+      const curList = Array.isArray((_findRecord(rec.id)?.payload || {}).aliases)
+        ? (_findRecord(rec.id).payload.aliases)
+        : [];
+      curList.forEach((al, idx) => {
+        const alName = typeof al === 'object' ? (al && (al.name || al.alias || al.value)) : al;
+        const alType = typeof al === 'object' ? ((al && al.alias_type) || (al && al.is_moniker ? 'nickname' : 'other')) : 'other';
+        if (!alName) return;
+        const chip = _el('span', { className: 'tw-stg-drawer-chip' });
+        chip.appendChild(_el('span', null, alType && alType !== 'other' ? `${alName} (${_aliasTypeLabel(alType)})` : alName));
+        if (!isCommitted) {
+          const rmBtn = _el('button', { type: 'button', title: 'Remove alias' }, '×');
+          rmBtn.addEventListener('click', () => {
+            const next = curList.slice();
+            next.splice(idx, 1);
+            _mutateLocalRecord(rec.id, { payloadUpdates: { aliases: next } });
+            renderAliasChips();
+            _flushDirtyRecords().catch(e => _showError(e.message));
+          });
+          chip.appendChild(rmBtn);
+        }
+        aliasChips.appendChild(chip);
+      });
+    };
+    renderAliasChips();
+    aliasesWrap.appendChild(aliasChips);
+    if (!isCommitted) {
+      const addAliasRow = _el('div', { style: 'display:flex;gap:6px;flex-wrap:wrap;margin-top:4px;' });
+      const newAliasInp = _el('input', { type: 'text', className: 'tw-input', style: 'font-size:11.5px;max-width:190px;', placeholder: 'Add alias or epithet...' });
+      const aliasTypeSel = _makeSelect(ALIAS_TYPE_OPTIONS, 'other', null, false);
+      aliasTypeSel.style.maxWidth = '160px';
+      const addAliasBtn = _el('button', { type: 'button', className: 'tw-btn tw-btn-soft', style: 'font-size:11px;padding:3px 8px;' }, '+ Alias');
+      addAliasBtn.addEventListener('click', () => {
+        const nm = newAliasInp.value.trim();
+        if (!nm) return;
+        const curList = Array.isArray((_findRecord(rec.id)?.payload || {}).aliases)
+          ? (_findRecord(rec.id).payload.aliases).slice()
+          : [];
+        if (!curList.some(a => ((typeof a === 'object' ? (a.name || a.alias || a.value) : a) || '').toLowerCase() === nm.toLowerCase())) {
+          const atype = aliasTypeSel.value || 'other';
+          const entry = atype === 'nickname'
+            ? { name: nm, alias_type: atype, is_moniker: true }
+            : { name: nm, alias_type: atype };
+          curList.push(entry);
+          _mutateLocalRecord(rec.id, { payloadUpdates: { aliases: curList } });
+          renderAliasChips();
+          _flushDirtyRecords().catch(e => _showError(e.message));
+        }
+        newAliasInp.value = '';
+      });
+      addAliasRow.appendChild(newAliasInp);
+      addAliasRow.appendChild(aliasTypeSel);
+      addAliasRow.appendChild(addAliasBtn);
+      aliasesWrap.appendChild(addAliasRow);
+    }
+    drawer.appendChild(aliasesWrap);
 
     const trackLbl = _el('label', { style: 'display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:var(--text-secondary);cursor:pointer;' });
     const trackChk = _el('input', { type: 'checkbox', checked: rec.track_as_record !== false, disabled: isCommitted });
@@ -1068,7 +1356,7 @@
       }
     });
     trackLbl.appendChild(trackChk);
-    trackLbl.appendChild(_el('span', null, 'Track as standalone Person record'));
+    trackLbl.appendChild(_el('span', null, 'Track as canonical Person record (uncheck for Text / Notes Only)'));
     drawer.appendChild(trackLbl);
 
     const descInp = _el('textarea', { className: 'tw-input', rows: 2, style: 'font-size:12px;', disabled: isCommitted, placeholder: 'Biographical description...' });
@@ -1082,6 +1370,52 @@
     notesInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { notes: notesInp.value || null } }));
     notesInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
     drawer.appendChild(_makeDrawerField('Sourced Notes', notesInp));
+
+    let drawerSnippets = Array.isArray(p.quote_snippets) ? p.quote_snippets.slice() : [];
+    if (!drawerSnippets.length && rec.verbatim_quote) {
+      drawerSnippets = [rec.verbatim_quote];
+    }
+    if (drawerSnippets.length) {
+      const snipField = _el('div', { className: 'tw-stg-drawer-field' });
+      snipField.appendChild(_el('label', null, 'Quote Snippets (Attach to Event)'));
+      const snipList = _el('div', { style: 'display:flex;flex-direction:column;gap:4px;' });
+      drawerSnippets.forEach((snipText, idx) => {
+        const curRec = _findRecord(rec.id) || rec;
+        const curPl = curRec.payload || {};
+        const curAtts = Array.isArray(curPl.quote_snippet_attachments) && curPl.quote_snippet_attachments.length === drawerSnippets.length
+          ? curPl.quote_snippet_attachments
+          : drawerSnippets.map(() => true);
+        const rowLbl = _el('label', { style: 'display:flex;align-items:flex-start;gap:6px;font-size:11.5px;color:var(--text-secondary);cursor:pointer;padding:4px 6px;border:1px solid var(--border-subtle);border-radius:6px;background:var(--bg-subtle);' });
+        const sChk = _el('input', { type: 'checkbox', checked: Boolean(curAtts[idx]), disabled: isCommitted });
+        sChk.style.accentColor = 'var(--accent)';
+        sChk.style.marginTop = '2px';
+        sChk.addEventListener('change', async () => {
+          const latest = _findRecord(rec.id) || rec;
+          const lPl = latest.payload || {};
+          const nextAtts = Array.isArray(lPl.quote_snippet_attachments) && lPl.quote_snippet_attachments.length === drawerSnippets.length
+            ? lPl.quote_snippet_attachments.slice()
+            : drawerSnippets.map(() => true);
+          nextAtts[idx] = sChk.checked;
+          try {
+            await _patchRecord(rec.id, {
+              payload: Object.assign({}, lPl, {
+                quote_snippets: drawerSnippets,
+                quote_snippet_attachments: nextAtts,
+              }),
+            });
+            _renderBatchReview();
+          } catch (err) {
+            sChk.checked = !sChk.checked;
+            _showError(err.message);
+          }
+        });
+        rowLbl.appendChild(sChk);
+        rowLbl.appendChild(_el('span', null, snipText));
+        snipList.appendChild(rowLbl);
+      });
+      snipField.appendChild(snipList);
+      drawer.appendChild(snipField);
+    }
 
     return drawer;
   }
@@ -1113,6 +1447,49 @@
     coordsInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
     grid.appendChild(_makeDrawerField('Coordinates', coordsInp));
 
+    const estDateInp = _el('input', { type: 'text', className: 'tw-input', style: 'font-size:12px;', placeholder: 'YYYY or YYYY-MM-DD', value: p.established_date || '', disabled: isCommitted });
+    const estPrecSel = _makeSelect(PRECISION_CHOICES, p.established_date_precision || 'exact', null, isCommitted);
+    const estGranSel = _makeSelect(GRANULARITY_CHOICES, p.established_date_granularity || 'day', null, isCommitted);
+    estDateInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { established_date: estDateInp.value.trim() || null } }));
+    estDateInp.addEventListener('change', () => {
+      _flushDirtyRecords()
+        .then(() => _syncDateSelectsFromRecord(rec.id, 'established_date', estPrecSel, estGranSel))
+        .catch(e => _showError(e.message));
+    });
+    estPrecSel.addEventListener('change', () => {
+      _mutateLocalRecord(rec.id, { payloadUpdates: { established_date_precision: estPrecSel.value } });
+      _flushDirtyRecords().catch(e => _showError(e.message));
+    });
+    estGranSel.addEventListener('change', () => {
+      _mutateLocalRecord(rec.id, { payloadUpdates: { established_date_granularity: estGranSel.value } });
+      _flushDirtyRecords().catch(e => _showError(e.message));
+    });
+
+    const ceasedDateInp = _el('input', { type: 'text', className: 'tw-input', style: 'font-size:12px;', placeholder: 'YYYY or YYYY-MM-DD', value: p.ceased_date || '', disabled: isCommitted });
+    const ceasedPrecSel = _makeSelect(PRECISION_CHOICES, p.ceased_date_precision || 'exact', null, isCommitted);
+    const ceasedGranSel = _makeSelect(GRANULARITY_CHOICES, p.ceased_date_granularity || 'day', null, isCommitted);
+    ceasedDateInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { ceased_date: ceasedDateInp.value.trim() || null } }));
+    ceasedDateInp.addEventListener('change', () => {
+      _flushDirtyRecords()
+        .then(() => _syncDateSelectsFromRecord(rec.id, 'ceased_date', ceasedPrecSel, ceasedGranSel))
+        .catch(e => _showError(e.message));
+    });
+    ceasedPrecSel.addEventListener('change', () => {
+      _mutateLocalRecord(rec.id, { payloadUpdates: { ceased_date_precision: ceasedPrecSel.value } });
+      _flushDirtyRecords().catch(e => _showError(e.message));
+    });
+    ceasedGranSel.addEventListener('change', () => {
+      _mutateLocalRecord(rec.id, { payloadUpdates: { ceased_date_granularity: ceasedGranSel.value } });
+      _flushDirtyRecords().catch(e => _showError(e.message));
+    });
+
+    grid.appendChild(_makeDrawerField('Established Date', estDateInp));
+    grid.appendChild(_makeDrawerField('Est. Precision', estPrecSel));
+    grid.appendChild(_makeDrawerField('Est. Granularity', estGranSel));
+    grid.appendChild(_makeDrawerField('Ceased Date', ceasedDateInp));
+    grid.appendChild(_makeDrawerField('Ceased Precision', ceasedPrecSel));
+    grid.appendChild(_makeDrawerField('Ceased Granularity', ceasedGranSel));
+
     drawer.appendChild(grid);
 
     const descInp = _el('textarea', { className: 'tw-input', rows: 2, style: 'font-size:12px;', disabled: isCommitted, placeholder: 'Location description...' });
@@ -1127,6 +1504,148 @@
     notesInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
     drawer.appendChild(_makeDrawerField('Sourced Notes', notesInp));
 
+    let drawerSnippets = Array.isArray(p.quote_snippets) ? p.quote_snippets.slice() : [];
+    if (!drawerSnippets.length && rec.verbatim_quote) {
+      drawerSnippets = [rec.verbatim_quote];
+    }
+    if (drawerSnippets.length) {
+      const snipField = _el('div', { className: 'tw-stg-drawer-field' });
+      snipField.appendChild(_el('label', null, 'Quote Snippets (Attach to Event)'));
+      const snipList = _el('div', { style: 'display:flex;flex-direction:column;gap:4px;' });
+      drawerSnippets.forEach((snipText, idx) => {
+        const curRec = _findRecord(rec.id) || rec;
+        const curPl = curRec.payload || {};
+        const curAtts = Array.isArray(curPl.quote_snippet_attachments) && curPl.quote_snippet_attachments.length === drawerSnippets.length
+          ? curPl.quote_snippet_attachments
+          : drawerSnippets.map(() => true);
+        const rowLbl = _el('label', { style: 'display:flex;align-items:flex-start;gap:6px;font-size:11.5px;color:var(--text-secondary);cursor:pointer;padding:4px 6px;border:1px solid var(--border-subtle);border-radius:6px;background:var(--bg-subtle);' });
+        const sChk = _el('input', { type: 'checkbox', checked: Boolean(curAtts[idx]), disabled: isCommitted });
+        sChk.style.accentColor = 'var(--accent)';
+        sChk.style.marginTop = '2px';
+        sChk.addEventListener('change', async () => {
+          const latest = _findRecord(rec.id) || rec;
+          const lPl = latest.payload || {};
+          const nextAtts = Array.isArray(lPl.quote_snippet_attachments) && lPl.quote_snippet_attachments.length === drawerSnippets.length
+            ? lPl.quote_snippet_attachments.slice()
+            : drawerSnippets.map(() => true);
+          nextAtts[idx] = sChk.checked;
+          try {
+            await _patchRecord(rec.id, {
+              payload: Object.assign({}, lPl, {
+                quote_snippets: drawerSnippets,
+                quote_snippet_attachments: nextAtts,
+              }),
+            });
+            _renderBatchReview();
+          } catch (err) {
+            sChk.checked = !sChk.checked;
+            _showError(err.message);
+          }
+        });
+        rowLbl.appendChild(sChk);
+        rowLbl.appendChild(_el('span', null, snipText));
+        snipList.appendChild(rowLbl);
+      });
+      snipField.appendChild(snipList);
+      drawer.appendChild(snipField);
+    }
+
+    return drawer;
+  }
+
+  function _buildDisputeEditDrawer(rec, isCommitted) {
+    const p = rec.payload || {};
+    const drawer = _el('div', { className: 'tw-stg-edit-drawer', 'data-drawer-for': rec.id });
+    drawer.appendChild(_el('div', { className: 'tw-stg-drawer-hint' }, 'Disputed Fact: record a competing or alternative value/claim for a field or contested question rather than a standalone event.'));
+    const grid = _el('div', { className: 'tw-stg-drawer-grid' });
+
+    const fieldSel = _makeSelect(DISPUTE_FIELD_OPTIONS, p.field_name || 'claim', null, isCommitted);
+    fieldSel.addEventListener('change', () => {
+      _mutateLocalRecord(rec.id, { payloadUpdates: { field_name: fieldSel.value || 'claim' } });
+      _flushDirtyRecords().catch(e => _showError(e.message));
+    });
+    grid.appendChild(_makeDrawerField('Disputed Field', fieldSel));
+
+    const claimLblInp = _el('input', { type: 'text', className: 'tw-input', style: 'font-size:12px;', placeholder: 'e.g. Who fired first?', value: p.claim_label || '', disabled: isCommitted });
+    claimLblInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { claim_label: claimLblInp.value.trim() || null } }));
+    claimLblInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+    grid.appendChild(_makeDrawerField('Claim Label', claimLblInp));
+    drawer.appendChild(grid);
+
+    const altInp = _el('textarea', { className: 'tw-input', rows: 2, style: 'font-size:12px;', disabled: isCommitted, placeholder: 'Alternative / competing claim value *' });
+    altInp.value = p.alternative_value || '';
+    altInp.addEventListener('input', () => {
+      if (altInp.value.trim()) {
+        _mutateLocalRecord(rec.id, { payloadUpdates: { alternative_value: altInp.value } });
+      }
+    });
+    altInp.addEventListener('change', () => {
+      if (!altInp.value.trim()) {
+        _showWarning('Alternative value cannot be empty for a Disputed Fact.');
+        altInp.value = (_findRecord(rec.id)?.payload || {}).alternative_value || '';
+        return;
+      }
+      _mutateLocalRecord(rec.id, { payloadUpdates: { alternative_value: altInp.value.trim() } });
+      _flushDirtyRecords().catch(e => _showError(e.message));
+    });
+    drawer.appendChild(_makeDrawerField('Alternative Value', altInp));
+
+    const notesInp = _el('textarea', { className: 'tw-input', rows: 2, style: 'font-size:12px;', disabled: isCommitted, placeholder: 'Historiographical context or comparison notes...' });
+    notesInp.value = p.notes || '';
+    notesInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { notes: notesInp.value.trim() || null } }));
+    notesInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+    drawer.appendChild(_makeDrawerField('Historiographical Notes', notesInp));
+
+    return drawer;
+  }
+
+  function _buildSourcedNoteEditDrawer(rec, isCommitted) {
+    const p = rec.payload || {};
+    const drawer = _el('div', { className: 'tw-stg-edit-drawer', 'data-drawer-for': rec.id });
+    drawer.appendChild(_el('div', { className: 'tw-stg-drawer-hint' }, 'Sourced Note: attach a verbatim quote, fact, or analysis note to a person, location, or event.'));
+    const grid = _el('div', { className: 'tw-stg-drawer-grid' });
+
+    const typeSel = _makeSelect(NOTE_TYPE_OPTIONS, p.note_type || 'fact', null, isCommitted);
+    typeSel.addEventListener('change', () => {
+      _mutateLocalRecord(rec.id, { payloadUpdates: { note_type: typeSel.value || 'fact' } });
+      _flushDirtyRecords().catch(e => _showError(e.message));
+    });
+    grid.appendChild(_makeDrawerField('Note Type', typeSel));
+
+    const labelInp = _el('input', { type: 'text', className: 'tw-input', style: 'font-size:12px;', placeholder: 'e.g. Occupation, Eyewitness Account', value: p.label || '', disabled: isCommitted });
+    labelInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { label: labelInp.value.trim() || null } }));
+    labelInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+    grid.appendChild(_makeDrawerField('Topic / Label', labelInp));
+
+    const dateCtxInp = _el('input', { type: 'text', className: 'tw-input', style: 'font-size:12px;', placeholder: 'e.g. 1881, Oct 1881', value: p.date_context || '', disabled: isCommitted });
+    dateCtxInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { payloadUpdates: { date_context: dateCtxInp.value.trim() || null } }));
+    dateCtxInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+    grid.appendChild(_makeDrawerField('Date Context', dateCtxInp));
+    drawer.appendChild(grid);
+
+    const textInp = _el('textarea', { className: 'tw-input', rows: 2, style: 'font-size:12px;', disabled: isCommitted, placeholder: 'Fact, quote, or analysis text *' });
+    textInp.value = p.text || '';
+    textInp.addEventListener('input', () => {
+      if (textInp.value.trim()) {
+        _mutateLocalRecord(rec.id, { payloadUpdates: { text: textInp.value } });
+      }
+    });
+    textInp.addEventListener('change', () => {
+      if (!textInp.value.trim() && !(rec.verbatim_quote || '').trim()) {
+        _showWarning('Note text cannot be empty.');
+        textInp.value = (_findRecord(rec.id)?.payload || {}).text || '';
+        return;
+      }
+      _mutateLocalRecord(rec.id, { payloadUpdates: { text: textInp.value.trim() } });
+      _flushDirtyRecords().catch(e => _showError(e.message));
+    });
+    drawer.appendChild(_makeDrawerField('Note / Quote Text', textInp));
+
+    const revNotesInp = _el('input', { type: 'text', className: 'tw-input', style: 'font-size:12px;', placeholder: 'Optional staging review note...', value: rec.reviewer_notes || '', disabled: isCommitted });
+    revNotesInp.addEventListener('input', () => _mutateLocalRecord(rec.id, { recordUpdates: { reviewer_notes: revNotesInp.value } }));
+    revNotesInp.addEventListener('change', () => _flushDirtyRecords().catch(e => _showError(e.message)));
+    drawer.appendChild(_makeDrawerField('Reviewer Notes (Staging)', revNotesInp));
+
     return drawer;
   }
 
@@ -1134,6 +1653,8 @@
     if (rec.record_type === 'event') return _buildEventEditDrawer(rec, isCommitted, cardDescArea);
     if (rec.record_type === 'person') return _buildPersonEditDrawer(rec, isCommitted);
     if (rec.record_type === 'location') return _buildLocationEditDrawer(rec, isCommitted);
+    if (rec.record_type === 'dispute') return _buildDisputeEditDrawer(rec, isCommitted);
+    if (rec.record_type === 'sourced_note') return _buildSourcedNoteEditDrawer(rec, isCommitted);
     return null;
   }
 
@@ -1256,21 +1777,21 @@
       if (!isRelMode) {
         right.appendChild(_el('span', {
           className: 'tw-stg-match-badge tw-stg-match-badge--muted',
-          title: `Saves as a Sourced Note on ${fromName} instead of creating a PersonRelationship`,
-        }, `Saves as note on ${fromName}`));
+          title: `Saves a SourcedNote on ${fromName} (from_person) instead of creating a PersonRelationship edge`,
+        }, `Saves SourcedNote on ${fromName}`));
       }
       const modeGroup = _el('div', { className: 'tw-stg-rel-mode-group', role: 'group', 'aria-label': 'Relationship mode' });
       const relBtn = _el('button', {
         type: 'button',
         className: `tw-stg-rel-mode-btn${isRelMode ? ' is-active' : ''}`,
         disabled: isCommitted,
-        title: isCommitted ? 'Locked (Committed)' : 'Create a canonical PersonRelationship record',
+        title: isCommitted ? 'Locked (Committed)' : 'Create a canonical PersonRelationship edge between both people',
       }, 'Relationship');
       const noteBtn = _el('button', {
         type: 'button',
         className: `tw-stg-rel-mode-btn${!isRelMode ? ' is-note-active' : ''}`,
         disabled: isCommitted,
-        title: isCommitted ? 'Locked (Committed)' : `Save as a Sourced Note on ${fromName} instead of a PersonRelationship`,
+        title: isCommitted ? 'Locked (Committed)' : `Save a SourcedNote on ${fromName} (from_person) instead of creating a PersonRelationship edge`,
       }, 'Note Only');
       relBtn.addEventListener('click', async () => {
         if (isRelMode || isCommitted) return;
@@ -1298,7 +1819,7 @@
     _buildMatchControls(rec, right, isCommitted, isTextOnly);
 
     let drawerHost = null;
-    if (rec.record_type === 'person' || rec.record_type === 'location') {
+    if (['person', 'location', 'dispute', 'sourced_note'].includes(rec.record_type)) {
       const isOpen = openDrawerIds.has(Number(rec.id));
       const editToggle = _el('button', {
         type: 'button',
@@ -1449,11 +1970,11 @@
     }
     topRow.appendChild(_el('span', { className: badgeClass }, badgeInfo.text));
 
-    if (isDispute && p.claim_label) {
-      topRow.appendChild(_el('strong', { style: 'font-size:12px;color:var(--text-primary);' }, p.claim_label));
-    } else if (!isDispute && (p.label || p.note_type)) {
-      topRow.appendChild(_el('strong', { style: 'font-size:12px;color:var(--text-primary);' }, p.label || p.note_type));
-    }
+    const nestedTitleText = isDispute ? (p.claim_label || '') : (p.label || p.note_type || '');
+    topRow.appendChild(_el('strong', {
+      className: 'm-stg-nested-title',
+      style: nestedTitleText ? 'font-size:12px;color:var(--text-primary);' : 'font-size:12px;color:var(--text-primary);display:none;',
+    }, nestedTitleText));
     if (childRec.is_inferred) {
       topRow.appendChild(_el('span', { className: 'tw-stg-inferred-badge' }, 'Inferred'));
     }
@@ -1463,23 +1984,62 @@
     textCol.appendChild(topRow);
 
     if (isDispute) {
-      if (p.alternative_value) {
-        textCol.appendChild(_el('div', { style: 'font-size:11.5px;color:var(--text-primary);margin-top:3px;line-height:1.4;' }, p.alternative_value));
-      }
-      if (p.notes && p.notes !== p.alternative_value) {
-        textCol.appendChild(_el('div', { style: 'font-size:11px;color:var(--text-secondary);margin-top:2px;line-height:1.35;' }, p.notes));
-      }
+      textCol.appendChild(_el('div', {
+        className: 'm-stg-nested-primary',
+        style: p.alternative_value ? 'font-size:11.5px;color:var(--text-primary);margin-top:3px;line-height:1.4;' : 'font-size:11.5px;color:var(--text-primary);margin-top:3px;line-height:1.4;display:none;',
+      }, p.alternative_value || ''));
+      const hasNotes = Boolean(p.notes && p.notes !== p.alternative_value);
+      textCol.appendChild(_el('div', {
+        className: 'm-stg-nested-secondary',
+        style: hasNotes ? 'font-size:11px;color:var(--text-secondary);margin-top:2px;line-height:1.35;' : 'font-size:11px;color:var(--text-secondary);margin-top:2px;line-height:1.35;display:none;',
+      }, hasNotes ? p.notes : ''));
     } else {
-      if (p.date_context) {
-        textCol.appendChild(_el('div', { style: 'font-size:11px;color:var(--text-muted);margin-top:2px;' }, `Date: ${p.date_context}`));
-      }
-      if (p.text) {
-        textCol.appendChild(_el('div', { style: 'font-size:11.5px;color:var(--text-primary);margin-top:3px;line-height:1.4;' }, p.text));
-      }
+      textCol.appendChild(_el('div', {
+        className: 'm-stg-nested-secondary',
+        style: p.date_context ? 'font-size:11px;color:var(--text-muted);margin-top:2px;' : 'font-size:11px;color:var(--text-muted);margin-top:2px;display:none;',
+      }, p.date_context ? `Date: ${p.date_context}` : ''));
+      textCol.appendChild(_el('div', {
+        className: 'm-stg-nested-primary',
+        style: p.text ? 'font-size:11.5px;color:var(--text-primary);margin-top:3px;line-height:1.4;' : 'font-size:11.5px;color:var(--text-primary);margin-top:3px;line-height:1.4;display:none;',
+      }, p.text || ''));
     }
 
     mainRow.appendChild(textCol);
+
+    const isOpen = !parentIgnored && openDrawerIds.has(Number(childRec.id));
+    const nestedEditToggle = _el('button', {
+      type: 'button',
+      className: 'tw-stg-edit-toggle',
+      style: 'margin-left:auto;flex-shrink:0;',
+      disabled: parentIgnored,
+      'aria-expanded': isOpen ? 'true' : 'false',
+      title: parentIgnored ? 'Enable the parent item to edit this nested item' : 'Expand or collapse inline edit fields',
+    }, isOpen ? 'Hide Fields' : 'Edit Fields');
+    const nestedDrawerHost = _el('div', { style: 'width:100%;' });
+    if (isOpen) {
+      const dEl = _buildInlineEditDrawer(childRec, isCommitted);
+      if (dEl) nestedDrawerHost.appendChild(dEl);
+    }
+    nestedEditToggle.addEventListener('click', () => {
+      if (parentIgnored) return;
+      const rid = Number(childRec.id);
+      const nowOpen = !openDrawerIds.has(rid);
+      if (nowOpen) {
+        openDrawerIds.add(rid);
+        nestedDrawerHost.innerHTML = '';
+        const dEl = _buildInlineEditDrawer(_findRecord(rid) || childRec, isCommitted);
+        if (dEl) nestedDrawerHost.appendChild(dEl);
+      } else {
+        openDrawerIds.delete(rid);
+        nestedDrawerHost.innerHTML = '';
+      }
+      nestedEditToggle.setAttribute('aria-expanded', nowOpen ? 'true' : 'false');
+      nestedEditToggle.textContent = nowOpen ? 'Hide Fields' : 'Edit Fields';
+    });
+    mainRow.appendChild(nestedEditToggle);
+
     row.appendChild(mainRow);
+    row.appendChild(nestedDrawerHost);
 
     // Support 2-level nesting (e.g., dispute nested under a sourced_note that is nested under a person)
     const grandChildren = (nestedByParentId && nestedByParentId.get(Number(childRec.id))) || [];
