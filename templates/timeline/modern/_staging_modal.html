@@ -239,6 +239,17 @@
             <input type="search" id="m-stg-search-input" class="tw-input" style="font-size:12px;min-width:190px;" placeholder="Search quotes, names, citations...">
           </div>
         </div>
+
+        <details class="tw-stg-type-guide">
+          <summary><i class="fa-solid fa-circle-info" style="color:var(--accent);margin-right:5px;"></i>Entry Types &amp; Modes Guide</summary>
+          <div class="tw-stg-type-guide-grid">
+            <div><strong>Event:</strong> Dated/placed occurrence or span on the timeline (<code>end_date: null</code> for point events).</div>
+            <div><strong>Sourced Note:</strong> Verbatim quote, fact, or analysis note attached to a person, location, or event.</div>
+            <div><strong>Disputed Fact:</strong> Competing or alternative value/claim (<code>alternative_value</code>) rather than a standalone event.</div>
+            <div><strong>Relationship vs. Note Only:</strong> <em>Relationship</em> creates a canonical <code>PersonRelationship</code> edge; <em>Note Only</em> saves a <code>SourcedNote</code> on <code>from_person</code> instead.</div>
+            <div><strong>Track as Record vs. Text / Notes Only:</strong> <em>Track as Record</em> creates/links a canonical Person or Location; <em>Text / Notes Only</em> keeps the mention in text/notes without a standalone record.</div>
+          </div>
+        </details>
       </div>
 
       <!-- Final Pass Review Findings Panel -->

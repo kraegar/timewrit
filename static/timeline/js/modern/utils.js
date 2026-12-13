@@ -595,6 +595,26 @@
       </div>`;
   }
 
+  const _HISTORIOGRAPHICAL_LABEL_MAP = {
+    'staged disputed fact': 'Competing Account',
+    'staged source account': 'Competing Account',
+    'final pass ai review': 'Alternative Claim',
+    'staged person': 'Biographical Mention',
+    'staged location': 'Place Mention',
+    'staged event': 'Event Quote',
+    'staged relationship': 'Relationship Mention',
+    'staged sourced note': 'Source Excerpt',
+  };
+
+  function formatHistoriographicalLabel(label, fallback = '') {
+    const raw = String(label || '').trim();
+    if (!raw) return fallback;
+    const mapped = _HISTORIOGRAPHICAL_LABEL_MAP[raw.toLowerCase()];
+    if (mapped) return mapped;
+    if (/^staged\s+/i.test(raw)) return 'Source Mention';
+    return raw;
+  }
+
   function renderDisputedFacts(disputedMap, fieldName, canEdit = null) {
     if (!disputedMap || !disputedMap[fieldName] || !disputedMap[fieldName].length) return '';
     const hasEdit = canEdit !== null
@@ -604,7 +624,7 @@
     const grouped = new Map();
     const ungrouped = [];
     items.forEach(d => {
-      const lbl = (d.claim_label || '').trim();
+      const lbl = formatHistoriographicalLabel(d.claim_label, '');
       if (lbl) {
         if (!grouped.has(lbl)) grouped.set(lbl, []);
         grouped.get(lbl).push(d);
@@ -860,6 +880,7 @@
     wireHistoricalDateInputs,
     computeAgeAtDate,
     renderSourceTierBadge,
+    formatHistoriographicalLabel,
     renderDisputedFacts,
     renderSourcesList,
     getLicenseDeedUrl,

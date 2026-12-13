@@ -70,6 +70,8 @@ FIXED_PAYLOAD_SCHEMAS = {
         'death_date_precision',
         'death_date_granularity',
         'gender',
+        'burial_location',
+        'wikipedia_url',
         'aliases',
         'roles',
         'notes',
@@ -95,6 +97,8 @@ FIXED_PAYLOAD_SCHEMAS = {
     ),
     'event': (
         'title',
+        'parent_event',
+        'parent_event_id',
         'description',
         'quote_snippets',
         'quote_snippet_attachments',
@@ -103,10 +107,14 @@ FIXED_PAYLOAD_SCHEMAS = {
         'start_date_jdn',
         'start_date_precision',
         'start_date_granularity',
+        'start_time',
         'end_date',
         'end_date_jdn',
         'end_date_precision',
         'end_date_granularity',
+        'end_time',
+        'day_order',
+        'is_era_band',
         'location',
         'end_location',
         'is_approximate_route',
@@ -444,7 +452,7 @@ def _clean_aliases(raw_aliases, canonical_name, record_type, roles=None):
     cleaned = []
     seen = set()
     for raw_al in raw_aliases:
-        al_str, is_moniker, _ = _unpack_alias(raw_al)
+        al_str, is_moniker, alias_type = _unpack_alias(raw_al)
         al_str = _collapse_ws(al_str)
         if not al_str:
             continue
@@ -471,11 +479,52 @@ def _clean_aliases(raw_aliases, canonical_name, record_type, roles=None):
         if al_low in seen:
             continue
         seen.add(al_low)
-        if isinstance(raw_al, dict) and is_moniker:
-            cleaned.append({'name': al_str, 'is_moniker': True})
+        if isinstance(raw_al, dict) and (is_moniker or (alias_type and alias_type != 'other')):
+            entry = {'name': al_str}
+            if _clean_str(raw_al.get('alias_type')):
+                entry['alias_type'] = alias_type
+            if is_moniker:
+                entry['is_moniker'] = True
+            cleaned.append(entry)
         else:
             cleaned.append(al_str)
     return cleaned
+
+
+_TIME_STR_RE = re.compile(r'^(\d{1,2}):(\d{2})(?::(\d{2}))?$')
+
+
+def _normalize_time_str(raw_val, label_for_error='time'):
+    """Validates and normalizes `HH:MM` or `HH:MM:SS` strings, returning `None` when empty."""
+    if raw_val in (None, ''):
+        return None
+    s = _collapse_ws(raw_val)
+    if not s:
+        return None
+    m = _TIME_STR_RE.fullmatch(s)
+    if not m:
+        raise ValueError(f"{label_for_error} has invalid time format: {raw_val!r} (expected HH:MM or HH:MM:SS).")
+    hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+    if hh > 23 or mm > 59 or ss > 59:
+        raise ValueError(f"{label_for_error} has out-of-range time: {raw_val!r}.")
+    return f"{hh:02d}:{mm:02d}:{ss:02d}" if ss else f"{hh:02d}:{mm:02d}"
+
+
+def _normalize_day_order(raw_val, label_for_error='day_order'):
+    """Parses optional integer `day_order`, rejecting booleans and non-integers."""
+    if raw_val in (None, ''):
+        return None
+    if isinstance(raw_val, bool):
+        raise ValueError(f"{label_for_error} must be an integer, not boolean.")
+    if isinstance(raw_val, int):
+        return raw_val
+    s = _collapse_ws(raw_val)
+    if not s:
+        return None
+    try:
+        return int(s)
+    except (TypeError, ValueError):
+        raise ValueError(f"{label_for_error} has invalid integer: {raw_val!r}.")
 
 
 def _clean_roles(raw_roles):
@@ -1009,6 +1058,8 @@ def normalize_record_payload(
             'death_date_precision': None,
             'death_date_granularity': None,
             'gender': gender,
+            'burial_location': _collapse_ws(p.get('burial_location'))[:255] or None,
+            'wikipedia_url': _clean_str(p.get('wikipedia_url'), 200) or None,
             'aliases': aliases,
             'roles': roles,
             'notes': notes_str or None,
@@ -1222,8 +1273,28 @@ def normalize_record_payload(
             fallback_quote=verbatim_quote,
         )
 
+        parent_event = _collapse_ws(p.get('parent_event') or p.get('parent') or '')[:255] or None
+        if parent_event and _strip_accents_and_punct(parent_event) == _strip_accents_and_punct(title):
+            parent_event = None
+        raw_parent_id = p.get('parent_event_id')
+        parent_event_id = None
+        if raw_parent_id not in (None, '', False) and not isinstance(raw_parent_id, bool):
+            try:
+                pid_int = int(raw_parent_id)
+                if pid_int > 0:
+                    parent_event_id = pid_int
+            except (TypeError, ValueError):
+                parent_event_id = None
+
+        start_time = _normalize_time_str(p.get('start_time'), label_for_error=f"Record #{idx} (event) start_time")
+        end_time = _normalize_time_str(p.get('end_time'), label_for_error=f"Record #{idx} (event) end_time")
+        day_order = _normalize_day_order(p.get('day_order'), label_for_error=f"Record #{idx} (event) day_order")
+        is_era_band = bool(p.get('is_era_band'))
+
         out = {
             'title': title,
+            'parent_event': parent_event,
+            'parent_event_id': parent_event_id,
             'description': desc,
             'quote_snippets': snippets,
             'quote_snippet_attachments': snippet_attachments,
@@ -1232,10 +1303,14 @@ def normalize_record_payload(
             'start_date_jdn': s_jdn,
             'start_date_precision': s_prec,
             'start_date_granularity': s_gran,
+            'start_time': start_time,
             'end_date': e_val,
             'end_date_jdn': e_jdn,
             'end_date_precision': e_prec,
             'end_date_granularity': e_gran,
+            'end_time': end_time,
+            'day_order': day_order,
+            'is_era_band': is_era_band,
             'location': loc_name,
             'end_location': end_loc_name,
             'is_approximate_route': is_approx_route,
