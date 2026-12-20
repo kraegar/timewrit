@@ -16210,4 +16210,17 @@ class StagingParityAndHistoriographicalLabelTests(TestCase):
         self.assertEqual(disputes.first().claim_label, 'Competing Account')
 
 
+class MapUserLocationViewTests(TestCase):
+    """Ensure the main map view renders the My Location control and privacy notice."""
+
+    def test_index_renders_locate_control_and_privacy_modal(self):
+        response = self.client.get('/')
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'id="m-map-locate-btn"')
+        self.assertContains(response, 'id="m-locate-privacy-modal"')
+        self.assertContains(response, 'Your location is never sent to, stored by, or used by TimeWrit.')
+        self.assertContains(response, 'just for your benefit')
+
+
+
 

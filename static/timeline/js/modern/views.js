@@ -6,6 +6,21 @@
   const maps = {}; // elementId -> { map, layerGroup, hasFitted }
   let networkInstance = null;
 
+  const LOCATE_ACK_STORAGE_KEY = 'tw_locate_privacy_ack';
+  const userLoc = {
+    watchId: null,
+    active: false,
+    locating: false,
+    following: false,
+    marker: null,
+    accuracyCircle: null,
+    lastLatLng: null,
+    lastAccuracy: null,
+    firstFix: true,
+    sessionAck: false,
+    wired: false,
+  };
+
   // -------------------------------------------------------------------------
   // 1. Geographic Map View (Leaflet: Markers + Travel Journeys + Playback Sync)
   // -------------------------------------------------------------------------
@@ -136,7 +151,7 @@
     if (force) entry.userPickedBase = false;
   }
 
-  function _wireBaseLayerTracking(entry) {
+  function _wireBaseLayerTracking(entry, elementId) {
     if (!entry || !entry.map || !entry.layersByKey) return;
     entry.map.on('baselayerchange', (e) => {
       const matched = Object.entries(entry.layersByKey).find(([, layer]) => layer === e.layer);
@@ -144,7 +159,251 @@
       if (!entry._programmaticBaseSwap) {
         entry.userPickedBase = true;
       }
+      if (elementId === 'm-map-canvas' && userLoc.active && CANVAS_BASEMAP_KEYS.has(entry.activeBaseKey)) {
+        _stopUserLocation();
+        window.TW.editor?.showToast?.('Location turned off on non-geographic canvas basemaps.', true);
+      }
     });
+  }
+
+  function _ensureUserLocPane(map) {
+    if (!map) return;
+    let pane = map.getPane('twUserLocation');
+    if (!pane) {
+      pane = map.createPane('twUserLocation');
+      pane.style.zIndex = '640';
+    }
+  }
+
+  function _updateLocateButtonUI() {
+    const btn = document.getElementById('m-map-locate-btn');
+    const label = document.getElementById('m-map-locate-label');
+    const stopBtn = document.getElementById('m-map-locate-stop-btn');
+    if (!btn) return;
+    btn.classList.toggle('is-active', userLoc.active);
+    btn.classList.toggle('is-locating', userLoc.active && userLoc.locating);
+    if (label) {
+      if (!userLoc.active) label.textContent = 'My Location';
+      else if (userLoc.locating) label.textContent = 'Locating…';
+      else if (userLoc.following) label.textContent = 'Following';
+      else label.textContent = 'Re-center';
+    }
+    if (stopBtn) {
+      stopBtn.classList.toggle('hidden', !userLoc.active);
+    }
+  }
+
+  function _stopUserLocation() {
+    if (userLoc.watchId !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
+      navigator.geolocation.clearWatch(userLoc.watchId);
+    }
+    const mainMap = maps['m-map-canvas']?.map;
+    if (mainMap) {
+      if (userLoc.marker && mainMap.hasLayer(userLoc.marker)) mainMap.removeLayer(userLoc.marker);
+      if (userLoc.accuracyCircle && mainMap.hasLayer(userLoc.accuracyCircle)) mainMap.removeLayer(userLoc.accuracyCircle);
+    }
+    userLoc.watchId = null;
+    userLoc.active = false;
+    userLoc.locating = false;
+    userLoc.following = false;
+    userLoc.marker = null;
+    userLoc.accuracyCircle = null;
+    userLoc.lastLatLng = null;
+    userLoc.lastAccuracy = null;
+    userLoc.firstFix = true;
+    _updateLocateButtonUI();
+  }
+
+  function _canUseGeolocationOnMainMap() {
+    const entry = maps['m-map-canvas'];
+    if (!entry || !entry.map) return false;
+    if (CANVAS_BASEMAP_KEYS.has(entry.activeBaseKey)) {
+      window.TW.editor?.showToast?.('Switch to a geographic basemap (Street, Terrain, Satellite, or Minimal) to show your real-world location.', true);
+      return false;
+    }
+    if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
+      window.TW.editor?.showToast?.('Your browser does not support geolocation.', true);
+      return false;
+    }
+    return true;
+  }
+
+  function _startUserLocation() {
+    if (!_canUseGeolocationOnMainMap()) return;
+    const entry = maps['m-map-canvas'];
+    const m = entry.map;
+
+    if (userLoc.watchId !== null) {
+      navigator.geolocation.clearWatch(userLoc.watchId);
+      userLoc.watchId = null;
+    }
+
+    userLoc.active = true;
+    userLoc.locating = true;
+    userLoc.following = true;
+    userLoc.firstFix = true;
+    _updateLocateButtonUI();
+
+    userLoc.watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        const lat = pos.coords.latitude;
+        const lng = pos.coords.longitude;
+        const accuracy = Number(pos.coords.accuracy) || 0;
+        const latLng = [lat, lng];
+
+        _ensureUserLocPane(m);
+
+        if (!userLoc.accuracyCircle) {
+          userLoc.accuracyCircle = L.circle(latLng, {
+            radius: accuracy,
+            pane: 'twUserLocation',
+            color: '#2563eb',
+            weight: 1.5,
+            opacity: 0.45,
+            fillColor: '#3b82f6',
+            fillOpacity: 0.14,
+            interactive: false,
+          }).addTo(m);
+        } else {
+          userLoc.accuracyCircle.setLatLng(latLng);
+          userLoc.accuracyCircle.setRadius(accuracy);
+        }
+
+        const popupHtml = `
+          <div style="font-size:12px;line-height:1.45;">
+            <strong style="color:#2563eb;">Your Current Location</strong><br>
+            <span>Accuracy: ±${Math.round(accuracy)} m</span><br>
+            <span style="color:var(--text-muted);font-family:monospace;">${lat.toFixed(5)}, ${lng.toFixed(5)}</span>
+          </div>`;
+
+        if (!userLoc.marker) {
+          const locIcon = L.divIcon({
+            className: 'tw-user-loc-icon',
+            html: '<div class="tw-user-loc-pulse"></div><div class="tw-user-loc-dot"></div>',
+            iconSize: [22, 22],
+            iconAnchor: [11, 11],
+          });
+          userLoc.marker = L.marker(latLng, {
+            pane: 'twUserLocation',
+            icon: locIcon,
+            zIndexOffset: 1000,
+          }).bindPopup(popupHtml).addTo(m);
+        } else {
+          userLoc.marker.setLatLng(latLng);
+          userLoc.marker.setPopupContent(popupHtml);
+        }
+
+        userLoc.locating = false;
+        userLoc.lastLatLng = latLng;
+        userLoc.lastAccuracy = accuracy;
+
+        if (userLoc.following) {
+          if (userLoc.firstFix) {
+            m.flyTo(latLng, Math.max(m.getZoom(), 15), { duration: 0.9 });
+            userLoc.firstFix = false;
+          } else {
+            m.panTo(latLng, { animate: true });
+          }
+        }
+        _updateLocateButtonUI();
+      },
+      (err) => {
+        let msg = 'Unable to determine your location.';
+        if (err && err.code === 1) {
+          msg = 'Location permission denied. Enable location access in your browser to use this feature.';
+        } else if (err && err.code === 2) {
+          msg = 'Current location is unavailable.';
+        } else if (err && err.code === 3) {
+          msg = 'Location request timed out. Please try again.';
+        }
+        if (typeof window !== 'undefined' && window.isSecureContext === false) {
+          msg += ' (Geolocation requires HTTPS.)';
+        }
+        window.TW.editor?.showToast?.(msg, true);
+        if ((err && err.code === 1) || userLoc.firstFix) {
+          _stopUserLocation();
+        }
+      },
+      { enableHighAccuracy: true, maximumAge: 10000, timeout: 15000 }
+    );
+  }
+
+  function _wireUserLocationUI() {
+    if (userLoc.wired) return;
+    const locateBtn = document.getElementById('m-map-locate-btn');
+    const stopBtn = document.getElementById('m-map-locate-stop-btn');
+    const modal = document.getElementById('m-locate-privacy-modal');
+    const closeBtn = document.getElementById('m-locate-privacy-close');
+    const cancelBtn = document.getElementById('m-locate-privacy-cancel');
+    const confirmBtn = document.getElementById('m-locate-privacy-confirm');
+    const rememberCb = document.getElementById('m-locate-privacy-remember');
+    if (!locateBtn) return;
+    userLoc.wired = true;
+
+    const closeModal = () => {
+      if (modal) modal.classList.add('hidden');
+    };
+
+    locateBtn.addEventListener('click', () => {
+      if (userLoc.active) {
+        const m = maps['m-map-canvas']?.map;
+        if (m && userLoc.lastLatLng) {
+          if (!userLoc.following) {
+            userLoc.following = true;
+            m.flyTo(userLoc.lastLatLng, Math.max(m.getZoom(), 15), { duration: 0.6 });
+            _updateLocateButtonUI();
+          } else {
+            m.panTo(userLoc.lastLatLng, { animate: true });
+          }
+        }
+        return;
+      }
+
+      if (!_canUseGeolocationOnMainMap()) return;
+
+      let storedAck = false;
+      try {
+        storedAck = localStorage.getItem(LOCATE_ACK_STORAGE_KEY) === '1';
+      } catch (_) {}
+
+      if (userLoc.sessionAck || storedAck || !modal) {
+        _startUserLocation();
+      } else {
+        modal.classList.remove('hidden');
+      }
+    });
+
+    if (stopBtn) {
+      stopBtn.addEventListener('click', () => _stopUserLocation());
+    }
+
+    if (confirmBtn) {
+      confirmBtn.addEventListener('click', () => {
+        userLoc.sessionAck = true;
+        if (rememberCb && rememberCb.checked) {
+          try {
+            localStorage.setItem(LOCATE_ACK_STORAGE_KEY, '1');
+          } catch (_) {}
+        }
+        closeModal();
+        _startUserLocation();
+      });
+    }
+
+    if (closeBtn) closeBtn.addEventListener('click', closeModal);
+    if (cancelBtn) cancelBtn.addEventListener('click', closeModal);
+    if (modal) {
+      modal.addEventListener('click', (e) => {
+        if (e.target === modal) closeModal();
+      });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && !modal.classList.contains('hidden')) {
+          closeModal();
+        }
+      });
+    }
+
+    _updateLocateButtonUI();
   }
 
   function _getActiveOverlayBounds(mapEntry) {
@@ -183,9 +442,18 @@
         userPickedBase: false,
         _programmaticBaseSwap: false,
       };
-      _wireBaseLayerTracking(entry);
+      _wireBaseLayerTracking(entry, elementId);
       _applyBasemapToEntry(entry, preferredKey, true);
       L.control.layers(layers, null, { position: 'topright' }).addTo(m);
+      if (elementId === 'm-map-canvas') {
+        m.on('dragstart', () => {
+          if (userLoc.active && userLoc.following) {
+            userLoc.following = false;
+            _updateLocateButtonUI();
+          }
+        });
+        _wireUserLocationUI();
+      }
       maps[elementId] = entry;
     } else {
       entry.layerGroup.clearLayers();
@@ -361,7 +629,7 @@
       }
     });
 
-    if (!skipFit && !(elementId === 'm-map-canvas' && ((window.TW.mapOverlays && (window.TW.mapOverlays.isCalibrating() || window.TW.mapOverlays.isPickingCoords())) || (window.TW.mapMarkup && window.TW.mapMarkup.isDrawing())))) {
+    if (!skipFit && !(elementId === 'm-map-canvas' && ((window.TW.mapOverlays && (window.TW.mapOverlays.isCalibrating() || window.TW.mapOverlays.isPickingCoords())) || (window.TW.mapMarkup && window.TW.mapMarkup.isDrawing()) || (userLoc.active && userLoc.following)))) {
       setTimeout(() => {
         entry.map.invalidateSize();
         if (allBounds.length) {
