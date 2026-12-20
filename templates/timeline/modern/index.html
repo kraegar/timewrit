@@ -576,6 +576,16 @@
             <div id="m-markup-list" class="tw-map-overlays-list"></div>
           </div>
         </div>
+
+        <div id="m-map-locate-wrap" class="tw-map-control-group tw-map-locate-group">
+          <button type="button" id="m-map-locate-btn" class="tw-btn tw-map-overlays-pill tw-map-locate-btn" title="Show your current location on the map">
+            <i class="fa-solid fa-location-crosshairs" id="m-map-locate-icon"></i>
+            <span id="m-map-locate-label">My Location</span>
+          </button>
+          <button type="button" id="m-map-locate-stop-btn" class="tw-btn tw-map-overlays-pill tw-map-locate-stop hidden" title="Turn off current location" aria-label="Turn off current location">
+            <i class="fa-solid fa-xmark"></i>
+          </button>
+        </div>
       </div>
 
       <!-- Quick-Compare Chronological Pill Strip (shown when >=2 overlays exist) -->
@@ -1339,6 +1349,38 @@
         <button type="button" id="m-welcome-tour" class="tw-btn"><i class="fa-solid fa-route" style="color:var(--purple);"></i> Guided Tour</button>
         <button type="button" id="m-welcome-map" class="tw-btn"><i class="fa-solid fa-map-location-dot" style="color:var(--emerald);"></i> Open Map</button>
         <button type="button" id="m-welcome-start" class="tw-btn tw-btn-primary"><i class="fa-solid fa-timeline"></i> Explore Timeline</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Current Location Privacy Notice Modal -->
+  <div id="m-locate-privacy-modal" class="tw-modal-overlay hidden" style="z-index:135;" role="dialog" aria-modal="true" aria-labelledby="m-locate-privacy-title">
+    <div class="tw-modal" style="max-width:440px;">
+      <div class="tw-modal-header">
+        <div style="display:flex;align-items:center;gap:9px;">
+          <i class="fa-solid fa-location-crosshairs" style="color:#2563eb;font-size:16px;"></i>
+          <h3 id="m-locate-privacy-title" style="margin:0;font-size:15px;font-weight:700;">Show Your Current Location</h3>
+        </div>
+        <button type="button" class="tw-btn tw-btn-ghost tw-btn-icon" id="m-locate-privacy-close" aria-label="Close"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <div class="tw-modal-body" style="display:flex;flex-direction:column;gap:12px;">
+        <p style="margin:0;font-size:13px;line-height:1.55;color:var(--text-secondary);">
+          TimeWrit will ask your browser for your current location so you can see where you are on the map, including on top of any enabled Historical Map Overlays.
+        </p>
+        <div class="tw-card" style="padding:11px 13px;background:var(--bg-subtle);border-left:3px solid #2563eb;font-size:12.5px;line-height:1.5;color:var(--text-primary);">
+          <i class="fa-solid fa-shield-halved" style="color:#2563eb;margin-right:6px;"></i>
+          <strong>Your location is never sent to, stored by, or used by TimeWrit.</strong> It stays strictly in your browser — this is just for your benefit.
+        </div>
+        <label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--text-secondary);cursor:pointer;">
+          <input type="checkbox" id="m-locate-privacy-remember" style="accent-color:#2563eb;">
+          <span>Don't show this notice again on this device</span>
+        </label>
+      </div>
+      <div class="tw-modal-footer">
+        <button type="button" id="m-locate-privacy-cancel" class="tw-btn">Cancel</button>
+        <button type="button" id="m-locate-privacy-confirm" class="tw-btn tw-btn-primary">
+          <i class="fa-solid fa-location-crosshairs"></i> Continue &amp; Locate Me
+        </button>
       </div>
     </div>
   </div>
